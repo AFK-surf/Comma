@@ -80,7 +80,7 @@ test "w28b ui: dual hits on same task use real keys, FocusTaskPreview switches, 
 
   let slot_30 = comma_app_state::TaskPreviewSlot::{ group: "g_a", conv: "t_dup", reveal: "a-30", state: comma_app_state::TaskPreviewState::PreviewReady("Hit thirty only"), messages: Some([w28b_msg("a-30", "Hit thirty only")]), commit_seq: 1 }
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviewContexts([slot_30]))))
-  t.run_for(400.0)
+  t.run_shown(200.0)
   debug_assert(ux_word_rect(t, "Hit thirty only") is Some(_) && pmt_lit(t, "Hit thirty only"), "a-30 rendered and lit")
 
   let a5_before = count_focus(Some(("g_a", "t_dup", "a-5", "1700000000000")))
@@ -94,7 +94,7 @@ test "w28b ui: dual hits on same task use real keys, FocusTaskPreview switches, 
 
   let slot_5 = comma_app_state::TaskPreviewSlot::{ group: "g_a", conv: "t_dup", reveal: "a-5", state: comma_app_state::TaskPreviewState::PreviewReady("Hit five only"), messages: Some([w28b_msg("a-5", "Hit five only")]), commit_seq: 2 }
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviewContexts([slot_30, slot_5]))))
-  t.run_for(400.0)
+  t.run_shown(200.0)
   debug_assert(ux_word_rect(t, "Hit five only") is Some(_) && pmt_lit(t, "Hit five only") && ux_word_rect(t, "Hit thirty only") is None, "a-5 rendered and lit, a-30 replaced")
 
   m.act(comma_app_state::AppAction::ClosePalette)

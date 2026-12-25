@@ -152,7 +152,7 @@ test "P-216 Drive document pictures: put in, uploaded beside the document, saved
   }
   // (a picture put in: uploaded beside the document, a block of its own)
   let e = comma_app::doc_editing_open(doc_id, "# Trip\n\nDay one\n", "e16")
-  comma_app::take_pictures(e, 1, [("Map of Lisbon.PNG", png)])
+  comma_app::take_pictures(e, at=9, [("Map of Lisbon.PNG", png)])
   debug_assert(s.puts == ["trip/Map-of-Lisbon.PNG"], "uploaded beside it under a name Markdown keeps whole: \{s.puts.length()}")
   debug_assert(s.files.get("trip/Map-of-Lisbon.PNG") is Some(bytes) && bytes.length() == png.length(), "its bytes on the server")
   debug_assert(e.markdown() == "# Trip\n\nDay one\n\n![Map-of-Lisbon](Map-of-Lisbon.PNG)\n", "its block:\n\{e.markdown()}")
@@ -162,7 +162,7 @@ test "P-216 Drive document pictures: put in, uploaded beside the document, saved
   debug_assert(s.files.get("trip/notes.md") is Some(saved) && saved.to_string().contains("![Map-of-Lisbon](Map-of-Lisbon.PNG)"), "the document saved with its picture")
   // (a second picture of the same name: beside the first, not over it)
   let e2 = comma_app::doc_editing_open("synch:comma-drive:trip/notes.md", "# Trip\n", "v2")
-  comma_app::take_pictures(e2, 0, [("Map of Lisbon.PNG", png)])
+  comma_app::take_pictures(e2, [("Map of Lisbon.PNG", png)])
   debug_assert(s.puts.contains("trip/Map-of-Lisbon-2.PNG"), "a free name: \{s.puts.length()}")
   comma_app::doc_editing_close(doc_id)
   // (opened again, the bridge's held bytes let go as a new run's are: the picture read back from Drive and drawn)
@@ -175,12 +175,12 @@ test "P-216 Drive document pictures: put in, uploaded beside the document, saved
   let t = dp_editor(again)
   app.settle()
   t.run_for(300.0)
-  debug_assert(t.query(view::Role::Image, label="Map-of-Lisbon") is Some(_), "the picture's block")
-  debug_assert(t.query(view::Role::Status, label="picture-missing:Map-of-Lisbon.PNG") is None, "drawn from Drive, not its placeholder")
+  debug_assert(t.query(view::Role::Image, label="Map-of-Lisbon") is Some(_), "drawn from Drive, not its place kept or its words")
   t.dispose()
   comma_app::doc_editing_close(doc_id)
   comma_app::set_file_reader(None)
   comma_app::set_document_pictures(None)
+  b.assert_current()
 }
 
 test "P-216 Drive document pictures: a save waits on a picture still uploading, is refused (its edits kept) where the upload is refused, and goes once it is uploaded again" {
@@ -195,13 +195,13 @@ test "P-216 Drive document pictures: a save waits on a picture still uploading, 
   let fl = match comma_app_state::find_file(b.model.files.get(), doc_id) { Some(f) => f; None => { debug_assert(false, "listed"); return } }
   let e = comma_app::doc_editing_open(doc_id, "Plan\n", "e5")
   // (the picture's upload held: Save waits, the document not written)
-  comma_app::take_pictures(e, 0, [("shot.png", png)])
+  comma_app::take_pictures(e, [("shot.png", png)])
   comma_app::document_save(b.model, fl)
   app.settle()
   debug_assert(!s.puts.contains("notes.md") && comma_app::doc_editing(doc_id) is Some(_), "waits on the picture: the document not written yet")
   // (while it waits the page takes nothing: no picture put in, its words as they were saved)
   let waiting_text = e.markdown()
-  comma_app::take_pictures(e, 0, [("late.png", png)])
+  comma_app::take_pictures(e, [("late.png", png)])
   debug_assert(e.markdown() == waiting_text && !s.puts.contains("late.png"), "nothing taken while saving")
   // (the upload answered: the document saved, the editing closed)
   s.hold = false
@@ -214,7 +214,7 @@ test "P-216 Drive document pictures: a save waits on a picture still uploading, 
   // (a picture refused: Save refused, the edits kept, said; Save again uploads it again and saves)
   s.refuse = 2
   let e2 = comma_app::doc_editing_open(doc_id, "Plan\n\n![shot](shot.png)\n", "v2")
-  comma_app::take_pictures(e2, 0, [("chart.png", png)])
+  comma_app::take_pictures(e2, [("chart.png", png)])
   app.settle()
   debug_assert(s.puts.contains("refused:chart.png"), "its upload refused")
   let before = s.puts.length()
@@ -234,10 +234,11 @@ test "P-216 Drive document pictures: a save waits on a picture still uploading, 
   // (a picture the person took out of the page again: its refused upload holds no save)
   s.refuse = 1
   let e3 = comma_app::doc_editing_open(doc_id, "Plan\n", "v3")
-  comma_app::take_pictures(e3, 0, [("gone.png", png)])
+  comma_app::take_pictures(e3, [("gone.png", png)])
   app.settle()
-  let blocks = e3.blocks.v
-  e3.blocks.v = [blocks[0]]
+  // (the picture is after the paragraph's four letters and two ends)
+  let _ = e3.run(fn(a) { a.tr.delete(6, 7); true })
+  debug_assert(!e3.markdown().contains("gone.png"), "taken out")
   let n_before = docs_after
   comma_app::document_save(b.model, fl)
   app.settle()
@@ -247,6 +248,7 @@ test "P-216 Drive document pictures: a save waits on a picture still uploading, 
   comma_app::doc_editing_close(doc_id)
   comma_app::set_file_reader(None)
   comma_app::set_document_pictures(None)
+  b.assert_current()
 }
 
 test "P-216 Drive document pictures: a new run opens the document and reads its picture from Drive, the same bytes; every name taken refuses one more" {
@@ -259,7 +261,7 @@ test "P-216 Drive document pictures: a new run opens the document and reads its 
   app.settle()
   let doc_id = "synch:comma-drive:a.md"
   let e = comma_app::doc_editing_open(doc_id, "A\n", "e2")
-  comma_app::take_pictures(e, 0, [("p.png", png)])
+  comma_app::take_pictures(e, [("p.png", png)])
   app.settle()
   debug_assert(s.files.get("p.png") is Some(up) && up == png, "uploaded byte for byte")
   // (the document saved with it)
@@ -282,10 +284,16 @@ test "P-216 Drive document pictures: a new run opens the document and reads its 
   app2.settle()
   t.run_for(300.0)
   debug_assert(s.gets.contains("p.png"), "read from Drive")
-  debug_assert(t.query(view::Role::Status, label="picture-missing:p.png") is None && t.query(view::Role::Image, label="p") is Some(_), "drawn from Drive")
+  debug_assert(t.query(view::Role::Image, label="p") is Some(_), "drawn from Drive")
   let host = comma_app::document_pictures_host()
   match host {
-    Some(h) => debug_assert((h.read)(doc_id, "p.png") is Some(back) && back == png, "the bytes read back the same")
+    Some(h) => {
+      debug_assert((h.read)(doc_id, "p.png") is Some(back) && back == png, "the bytes read back the same")
+      debug_assert(!(h.gone)(doc_id, "p.png") && !(h.gone)(doc_id, "lost.png"), "not gone before it is asked for")
+      (h.ask)(doc_id, "lost.png")
+      app2.settle()
+      debug_assert((h.gone)(doc_id, "lost.png") && !(h.gone)(doc_id, "p.png"), "no such file beside the document: gone once Drive says so")
+    }
     None => debug_assert(false, "the bridge keeps the document's pictures")
   }
   t.dispose()
@@ -301,11 +309,13 @@ test "P-216 Drive document pictures: a new run opens the document and reads its 
   app2.settle()
   let puts = s.puts.length()
   let full = comma_app::doc_editing_open(doc_id, "A\n", "v3")
-  comma_app::take_pictures(full, 0, [("q.png", png)])
+  comma_app::take_pictures(full, [("q.png", png)])
   app2.settle()
   debug_assert(s.puts.length() == puts && !full.markdown().contains("q"), "not put in: \{s.puts.length() - puts} uploads")
   comma_app::doc_editing_close(doc_id)
   comma_app::set_file_reader(None)
   comma_app::set_document_pictures(None)
+  b.assert_current()
+  b2.assert_current()
 }
 

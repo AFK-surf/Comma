@@ -37,6 +37,8 @@ fn pp_settings(fx : Array[comma_app_state::Effect]) -> Array[comma_app_state::Se
   let out : Array[comma_app_state::SettingsCmd] = []
   for e in fx {
     match e {
+      // (People's changes go as People's own)
+      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::RequestFrom(_, c)) => out.push(c)
       comma_app_state::Effect::Settings(c) => out.push(c)
       _ => ()
     }
@@ -198,6 +200,9 @@ test "people together: Collaborate takes another person and an address, starts w
   pp_menu_row(t, "Bo Chen")
   t.run_for(250.0)
   debug_assert(shows(t, msg("people_together_with", args=[("names", "Ann Lee and Bo Chen")])), "with Ann and Bo")
+  // (the menu stays open for more: put away first)
+  t.key(ui::key_escape)
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("people_invite_email"))
   t.run_for(300.0)
   t.click(view::Role::TextField, label=msg("people_invite_email"))
@@ -283,6 +288,7 @@ test "people read failed: the rail says it with Retry, which reads People again;
   t.run_for(300.0)
   t.click(view::Role::Button, label=msg("people_actions", args=[("name", "Ann Lee")]))
   t.run_for(250.0)
+  debug_assert(marks_lead(t, msg("task_requests_mode_review"), msg("task_requests_mode_auto")), "how their requests come, checked before its words")
   t.click(view::Role::MenuItem, label=msg("people_their_tasks"))
   t.run_for(300.0)
   match signals::untracked(fn() { m.route.get() }) {
@@ -364,7 +370,7 @@ test "people picker: each person with their face, their picture once its bytes a
   t.dispose()
 }
 
-test "people tasks (#7080): Leave task confirms, hides optimistically, closes sidebar tab, and restores on failure" {
+test "people tasks (#7080): Leave task confirms, hides optimistically, and restores on failure" {
   let m = pp_model()
   let active_collab = comma_app_state::CollabRow::{ id: "col_active", invited: false, title: "Build Linux together", task: "cnv_member_1", group: "g_cat", workspace: "w_cat", host: "u_a", host_name: "Ann Lee", host_avatar: "", members: [], member_people: [], at_ms: 800L, task_status: "" }
   let invited_collab = comma_app_state::CollabRow::{ id: "col_invited", invited: true, title: "Pending invite", task: "cnv_invited_1", group: "g_cat", workspace: "w_cat", host: "u_a", host_name: "Ann Lee", host_avatar: "", members: [], member_people: [], at_ms: 600L, task_status: "" }
@@ -393,7 +399,7 @@ test "people tasks (#7080): Leave task confirms, hides optimistically, closes si
   t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::AnswerCollaboration("col_active", "leave"))), "dispatched leave")
   debug_assert(t.query(view::Role::Button, label="Build Linux together") is None, "hidden optimistically while in flight")
-  debug_assert(signals::untracked(fn() { m.sidebar.tabs.get() }).length() == 0, "matching sidebar tab closed")
+  debug_assert(signals::untracked(fn() { m.sidebar.tabs.get() }).length() == 1, "its sidebar tab stays until it went through")
 
   // Failure settles "answer:col_active" -> row is restored.
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Change("answer:col_active", "failed"))))

@@ -41,7 +41,7 @@ pub enum ExtraCmd {
   // (useTaskRequestsCategory.tsx: each hook instance's `run`).
   RequestFrom(String, ExtraCmd)
   // An area no longer shown: what it alone keeps and reads stops (briefing: the proactive switch's topic, its value
-  // let go and its reads in flight coming back to nothing).
+  // let go and its reads in flight coming back to nothing; models, general: the wait for a workspace being set up).
   Close(String)
   RevokeSession(String)
   RevokeOtherSessions
@@ -131,6 +131,7 @@ pub enum ExtraCmd {
   VoicePreview(String, String, String)
   VoiceCreateKey(String)
   VoiceSetKeyActive(String, Bool)
+  VoiceRenameKey(String, String)
   ClearVoiceCreatedKey
   DeleteVoiceKey(String)
   // (router | task, the model ("" Comma's own), its profile ("" the system's choice), its effort ("" its default), whether
@@ -183,6 +184,8 @@ pub enum ExtraCmd {
   // hidden once it was decided (TaskRequestInbox.tsx, CftReplyReview.tsx).
   AcceptTaskRequestOn(String, comma_protocol::AcceptPlace)
   MoreTaskRequests
+  // A request read by its id, as one opened that no page read lists (`taskRequests.getIncoming`).
+  LookupTaskRequest(String)
   ReplyCftRequest(String, comma_protocol::CftReplyAction)
   WithdrawSentRequest(String)
   UpdateSentRequest(String, String)
@@ -232,8 +235,9 @@ enum ExtraReq {
   SessionsPage(String, Int)
   RevokeSession(String)
   RevokeOthers
-  DeletionCode
-  DeleteAccount
+  // (the opening of the dialog it was asked in: one closed since hears nothing)
+  DeletionCode(Int)
+  DeleteAccount(Int)
   EmailCode(Int)
   EmailNewCode(Int)
   EmailConfirm(Int)
@@ -260,7 +264,8 @@ enum ExtraReq {
   Accept(String, String, Int)
   Shared(String, Bool)
   StopSharing(String, String)
-  Briefing(String)
+  // (workspace, the showing it was asked in, the changes adopted when it was asked)
+  Briefing(String, String, (Int, Int))
   BriefingSave(String)
   // (group, the scope it runs in): the owner's proactive messages read; (group) put
   Proactive(String, String)
@@ -306,6 +311,8 @@ enum ExtraReq {
   IncomingRequestArchived(String, String, String)
   // (workspace, the cursor asked with)
   MoreIncomingRequests(String, String)
+  // (workspace, request): the request opened that no page read lists
+  IncomingRequestFound(String, String)
   // (workspace, key, request): its answer is the request as it now stands.
   TaskRequestAccepted(String, String, String)
   TaskRequestAnswered(String, String, String)
@@ -478,12 +485,17 @@ pub struct ExtraView {
   pub labels_error : Bool
   pub archived : Option[Array[comma_protocol::ArchivedTask]]
   pub archived_more : Bool
+  // Whether a page of them is being read.
+  pub archived_loading : Bool
   pub archived_error : Option[String]
   pub shared : Option[Array[comma_protocol::SharedTask]]
   pub shared_more : Bool
+  pub shared_loading : Bool
   pub shared_error : Option[String]
   pub briefing : Option[comma_protocol::BriefingSettings]
   pub briefing_error : Option[String]
+  // Its sources still being found, read again meanwhile (`RecommendationsValue.discovering`).
+  pub briefing_discovering : Bool
   // The owner's automatic proactive messages (None until read), and why they are not shown: `owner_only` (another
   // person's workspace: the row is hidden), else the read's refusal.
   pub proactive : Option[Bool]
@@ -491,7 +503,9 @@ pub struct ExtraView {
   pub voice_line : Option[comma_protocol::VoiceLine]
   pub voice_keys : Option[Array[comma_protocol::VoiceKey]]
   pub browser_clear : Option[(String, String)]
-  pub voice_error : Bool
+  pub voice_line_error : Bool
+  pub voice_keys_error : Bool
+  pub voice_line_reading : Bool
   pub voice_verify_sent : String
   pub voice_created_key : Option[comma_protocol::VoiceKeyCreated]
   pub voice_preview : Option[comma_protocol::VoicePreview]
@@ -581,6 +595,7 @@ struct ExtraState {
   mut deletion_block : Option[(String, Array[String])]
   mut email_step : Int
   mut email_flow_gen : Int
+  mut deletion_flow_gen : Int
   mut email_challenge : String
   mut email_code : String
   mut email_pending_at : String
@@ -615,6 +630,11 @@ struct ExtraState {
   mut models_reread : Bool
   mut models_need_recovery : Bool
   mut models_stale_retries : Int
+  // The area showing the models ("models" or "general", "" none); while the workspace is still being set up, the reads
+  // to make again and their timer (`models_provisioning`).
+  mut models_shown : String
+  mut models_waiting : Array[String]
+  mut models_wait : Option[Int]
   mut profiles : Array[comma_protocol::ModelProfile]
   mut profiles_gen : Int
   mut profiles_reread : Bool
@@ -652,6 +672,17 @@ struct ExtraState {
   mut shared_error : Option[String]
   mut briefing : Option[comma_protocol::BriefingSettings]
   mut briefing_error : Option[String]
+  // (recommendations.ts `Shown`, while Settings › Briefing shows it: `discovering`, `discoveryWait`,
+  // `serverRefreshing`, `discoveries`, `pollFailures`, `lastLoadedAt`; its reads' scope, none when it is not shown (a
+  // read of a scope gone comes back to nothing); and the next read's timer)
+  mut briefing_live : Option[String]
+  mut briefing_discovering : Bool
+  mut briefing_wait : Bool
+  mut briefing_refreshing : Bool
+  mut briefing_discoveries : Int
+  mut briefing_failures : Int
+  mut briefing_loaded_at : Int64
+  mut briefing_timer : Option[Int]
   // (recommendations.ts `#proactive` and `#proactiveLive`, by the workspace's group: what each shows, and the reads
   // each started runs (a scope its stop closes: a read of a scope gone comes back to nothing))
   proactive : Map[String, ProactiveValue]
@@ -660,7 +691,11 @@ struct ExtraState {
   mut voice_keys : Option[Array[comma_protocol::VoiceKey]]
   mut browser_clear : Option[(String, String)]
   mut browser_local : Option[(String, Bool)]
-  mut voice_error : Bool
+  mut voice_line_error : Bool
+  mut voice_keys_error : Bool
+  // (a key's changes done once both halves are read again (voice.ts `#reread`); a read out meanwhile is of before them)
+  mut voice_settles : Array[String]
+  mut voice_again : Bool
   mut voice_verify_sent : String
   mut voice_verify_gen : Int
   mut voice_created_key : Option[comma_protocol::VoiceKeyCreated]
@@ -741,6 +776,7 @@ fn new_extra_state() -> ExtraState {
     deletion_block: None,
     email_step: 0,
     email_flow_gen: 0,
+    deletion_flow_gen: 0,
     email_challenge: "",
     email_code: "",
     email_pending_at: "",
@@ -770,6 +806,9 @@ fn new_extra_state() -> ExtraState {
     models_reread: false,
     models_need_recovery: false,
     models_stale_retries: 0,
+    models_shown: "",
+    models_waiting: [],
+    models_wait: None,
     profiles: [],
     profiles_gen: 0,
     profiles_reread: false,
@@ -802,13 +841,24 @@ fn new_extra_state() -> ExtraState {
     shared_error: None,
     briefing: None,
     briefing_error: None,
+    briefing_live: None,
+    briefing_discovering: false,
+    briefing_wait: false,
+    briefing_refreshing: false,
+    briefing_discoveries: 0,
+    briefing_failures: 0,
+    briefing_loaded_at: 0L,
+    briefing_timer: None,
     proactive: Map::new(),
     proactive_live: Map::new(),
     voice_line: None,
     voice_keys: None,
     browser_clear: None,
     browser_local: None,
-    voice_error: false,
+    voice_line_error: false,
+    voice_keys_error: false,
+    voice_settles: [],
+    voice_again: false,
     voice_verify_sent: "",
     voice_verify_gen: 0,
     voice_created_key: None,
@@ -1113,18 +1163,23 @@ pub fn Core::extra(self : Core) -> ExtraView {
     labels_error: x.labels_error,
     archived: self.archived_with_stations(),
     archived_more: x.archived_cursor.is_some(),
+    archived_loading: x.reading.contains("archived"),
     archived_error: x.archived_error,
     shared: x.shared,
     shared_more: x.shared_cursor.is_some(),
+    shared_loading: x.reading.contains("shared"),
     shared_error: x.shared_error,
     briefing: x.briefing,
     briefing_error: x.briefing_error,
+    briefing_discovering: x.briefing_discovering,
     proactive: match x.proactive.get(x.group) { Some(ProactiveValue::Ready(on)) => Some(on); _ => None },
     proactive_error: match x.proactive.get(x.group) { Some(ProactiveValue::OwnerOnly) => Some("owner_only"); Some(ProactiveValue::Failed(e)) => Some(e); _ => None },
     voice_line: x.voice_line,
     voice_keys: x.voice_keys,
     browser_clear: x.browser_clear,
-    voice_error: x.voice_error,
+    voice_line_error: x.voice_line_error,
+    voice_keys_error: x.voice_keys_error,
+    voice_line_reading: x.reading.contains("voice_line"),
     voice_verify_sent: x.voice_verify_sent,
     voice_created_key: x.voice_created_key,
     voice_preview: x.voice_preview,
@@ -1385,11 +1440,19 @@ fn Core::read_archived(self : Core, group : String, cursor : Option[String]) -> 
   if self.extra.reading.contains("archived") {
     return
   }
-  if self.extra.archived_error is Some(_) {
-    self.extra.archived_error = None
-    self.bump_extra()
-  }
+  self.extra.archived_error = None
   self.extra_read("archived", comma_protocol::archived_tasks_path(group, cursor), ExtraReq::Archived(group, cursor is Some(_)))
+  self.bump_extra()
+}
+
+// The shared list's, the same (task-shares.ts `#readList`).
+fn Core::read_shared(self : Core, group : String, cursor : Option[String]) -> Unit {
+  if self.extra.reading.contains("shared") {
+    return
+  }
+  self.extra.shared_error = None
+  self.extra_read("shared", comma_protocol::task_shares_path(group, cursor), ExtraReq::Shared(group, cursor is Some(_)))
+  self.bump_extra()
 }
 
 // A profile's turned-off models shown at once (models.ts `models.offer`).
@@ -1466,6 +1529,55 @@ fn Core::read_agent_models(self : Core, ws : String) -> Unit {
     comma_protocol::agent_models_path(ws),
     ExtraReq::AgentModels(ws, self.extra.workspace_epoch, self.extra.models_gen),
   )
+}
+
+// Whether the answer to `area`'s read ("models" or "profiles") says the workspace is still being set up (202
+// `workspace_provisioning`, a new Team Workspace). That is no failure: the page showing it keeps loading and reads it
+// again after the server's hint, 1-10 s, until the workspace is ready (models.ts `#load`). With no page showing it the
+// read just ends (`#readRouter`, `#reloadProfiles`: a failed read leaves what was there).
+// Bound: one timer at a time, only while the page shows.
+fn Core::models_provisioning(self : Core, area : String, r : Result[json::Json, String]) -> Bool {
+  let wait = match r {
+    Ok(v) => comma_protocol::provisioning_wait_ms(v)
+    Err(_) => None
+  }
+  let ms = match wait {
+    Some(ms) => ms
+    None => return false
+  }
+  let x = self.extra
+  if area == "models" { x.models_reread = false } else { x.profiles_reread = false }
+  if x.models_shown != "" {
+    if !x.models_waiting.contains(area) {
+      x.models_waiting.push(area)
+    }
+    if x.models_wait is None {
+      x.models_wait = Some(self.set_timer(Timer::Live(LiveTimer::ModelsWait(x.workspace_epoch)), ms.to_int64()))
+    }
+  }
+  true
+}
+
+fn Core::stop_models_wait(self : Core) -> Unit {
+  match self.extra.models_wait {
+    Some(id) => self.cancel_timer(id)
+    None => ()
+  }
+  self.extra.models_wait = None
+  self.extra.models_waiting = []
+}
+
+fn Core::on_models_wait(self : Core, epoch : Int) -> Unit {
+  let x = self.extra
+  if epoch != x.workspace_epoch {
+    return
+  }
+  let areas = x.models_waiting
+  x.models_wait = None
+  x.models_waiting = []
+  for area in areas {
+    if area == "models" { self.read_agent_models(x.workspace) } else { self.read_profiles(x.workspace) }
+  }
 }
 
 fn Core::models_write_pending(self : Core) -> Bool {
@@ -1656,6 +1768,7 @@ fn Core::reset_extra_for_workspace(self : Core, ws_id : String, group_id : Strin
   let link_preview = self.extra.link_preview
   let link_read = self.extra.entered_read
   match self.extra.credit_poll_timer { Some(id) => self.cancel_timer(id); None => () }
+  self.cancel_briefing_timer()
   let pending_cft = self.extra.pending_cft_grant
   // (the loopback sign-ins are the account's, not the workspace's: they go on, shown nowhere)
   let loops = self.extra.loops
@@ -1849,11 +1962,15 @@ fn Core::on_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
     ExtraCmd::Open(area) => self.open_extra(area)
     ExtraCmd::Close(area) =>
       if area == "briefing" {
+        self.clear_briefing_shown()
         // (recommendations.ts `proactive` stop: `#proactiveLive.stop`, `#proactive.delete`)
         let g = self.extra.group
         self.extra.proactive_live.remove(g)
         self.extra.proactive.remove(g)
         self.bump_extra()
+      } else if area == self.extra.models_shown {
+        self.extra.models_shown = ""
+        self.stop_models_wait()
       }
     ExtraCmd::RevokeSession(id) => {
       // (gone from the list at once; the list is read again either way)
@@ -1871,12 +1988,12 @@ fn Core::on_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       self.extra_change("sessions:others", "POST", comma_protocol::REVOKE_OTHER_SESSIONS_PATH, Some(comma_protocol::revoke_others_body()), ExtraReq::RevokeOthers)
     }
     ExtraCmd::RequestDeletionCode =>
-      self.extra_change("deletion:code", "POST", comma_protocol::ACCOUNT_DELETION_CODE_PATH, Some(comma_protocol::jobj([])), ExtraReq::DeletionCode)
+      self.extra_change("deletion:code", "POST", comma_protocol::ACCOUNT_DELETION_CODE_PATH, Some(comma_protocol::jobj([])), ExtraReq::DeletionCode(self.extra.deletion_flow_gen))
     ExtraCmd::DeleteAccount(code) =>
       match self.extra.deletion {
         Some(challenge) =>
           if comma_protocol::six_digits(code) {
-            self.extra_change("deletion:delete", "POST", comma_protocol::ACCOUNT_DELETION_PATH, Some(comma_protocol::account_deletion_body(challenge, code)), ExtraReq::DeleteAccount)
+            self.extra_change("deletion:delete", "POST", comma_protocol::ACCOUNT_DELETION_PATH, Some(comma_protocol::account_deletion_body(challenge, code)), ExtraReq::DeleteAccount(self.extra.deletion_flow_gen))
           } else {
             self.extra.failed = Some(("deletion:delete", "invalid_code"))
             self.bump_extra()
@@ -1928,19 +2045,21 @@ fn Core::on_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
         x.email_challenge = ""
         x.email_code = ""
         x.email_pending_at = ""
-        let keep : Array[String] = []
-        for k in x.busy {
-          if !k.starts_with("email:") {
-            keep.push(k)
-          }
-        }
-        x.busy.clear()
-        for k in keep {
-          x.busy.push(k)
-        }
       } else if flow == "deletion" {
+        x.deletion_flow_gen = x.deletion_flow_gen + 1
         x.deletion = None
         x.deletion_block = None
+      }
+      // (what the one before still waited on holds nothing here)
+      let keep : Array[String] = []
+      for k in x.busy {
+        if !k.starts_with(flow + ":") {
+          keep.push(k)
+        }
+      }
+      x.busy.clear()
+      for k in keep {
+        x.busy.push(k)
       }
       match x.failed {
         Some((k, _)) => if k.starts_with(if flow == "email" { "email:" } else { "deletion:" }) { x.failed = None }
@@ -2289,7 +2408,7 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       self.extra_change("share:" + id, "DELETE", comma_protocol::task_share_path(group, id), None, ExtraReq::StopSharing(group, id))
     ExtraCmd::MoreShared =>
       match self.extra.shared_cursor {
-        Some(c) => self.extra_read("shared", comma_protocol::task_shares_path(group, Some(c)), ExtraReq::Shared(group, true))
+        Some(c) => self.read_shared(group, Some(c))
         None => ()
       }
     ExtraCmd::MoreProfiles =>
@@ -2302,12 +2421,17 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
         Some(b) => b
         None => return
       }
+      // (AppSettingsRoute.tsx `recommendationsPending`: one save at a time, whichever control's)
+      for k in self.extra.busy {
+        if k.starts_with("briefing:") {
+          return
+        }
+      }
       if what != "member" && what != "auto_sources" && what != "schedule" && what != "time" && !what.starts_with("source:") {
         return
       }
+      // (the controls keep the settings held until the server's answer: `saveRecommendationSettings`)
       let after = briefing_with(before, what, value)
-      // (shown at once)
-      self.extra.briefing = Some(after)
       let patch = briefing_patch(after, what, value == "true", self.info.timezone.unwrap_or(""))
       self.extra_change("briefing:" + what, "PATCH", comma_protocol::recommendation_settings_path(ws), Some(patch), ExtraReq::BriefingSave(ws))
     }
@@ -2358,7 +2482,9 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
     }
     ExtraCmd::VoiceSetPin(e164, pin) =>
       if e164 != "" {
-        self.extra_change("voice:pin:" + e164, "PUT", comma_protocol::voice_pin_path(ws), Some(comma_protocol::voice_pin_body(e164, pin)), ExtraReq::VoiceChange(ws, "voice:pin:" + e164))
+        // (a PIN taken away is a row's own change, not its dialog's)
+        let key = (if pin == "" { "voice:clear_pin:" } else { "voice:pin:" }) + e164
+        self.extra_change(key, "PUT", comma_protocol::voice_pin_path(ws), Some(comma_protocol::voice_pin_body(e164, pin)), ExtraReq::VoiceChange(ws, key))
       }
     ExtraCmd::VoiceSetPreferences(voice, router_calls) =>
       self.extra_change("voice:prefs", "PUT", comma_protocol::voice_preferences_path(ws), Some(comma_protocol::voice_preferences_body(voice, router_calls)), ExtraReq::VoiceChange(ws, "voice:prefs"))
@@ -2377,14 +2503,19 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
     ExtraCmd::VoiceCreateKey(name) => {
       let n = name.trim(" \t\r\n").to_string()
       if n != "" {
-        self.extra.voice_created_key = None
         self.extra_change("voicekey:new", "POST", comma_protocol::voice_keys_path(ws), Some(comma_protocol::voice_create_key_body(n)), ExtraReq::VoiceKeyCreated(ws))
       }
     }
     ExtraCmd::VoiceSetKeyActive(key, active) =>
       if key != "" {
-        self.extra_change("voicekey:" + key, "PATCH", comma_protocol::voice_key_path(ws, key), Some(comma_protocol::voice_update_key_body(None, Some(active))), ExtraReq::VoiceChange(ws, "voicekey:" + key))
+        self.extra_change("voicekey:status:" + key, "PATCH", comma_protocol::voice_key_path(ws, key), Some(comma_protocol::voice_update_key_body(None, Some(active))), ExtraReq::VoiceChange(ws, "voicekey:status:" + key))
       }
+    ExtraCmd::VoiceRenameKey(key, name) => {
+      let n = name.trim(" \t\r\n").to_string()
+      if key != "" && n != "" {
+        self.extra_change("voicekey:name:" + key, "PATCH", comma_protocol::voice_key_path(ws, key), Some(comma_protocol::voice_update_key_body(Some(n), None)), ExtraReq::VoiceChange(ws, "voicekey:name:" + key))
+      }
+    }
     ExtraCmd::ClearVoiceCreatedKey =>
       if self.extra.voice_created_key.is_some() {
         self.extra.voice_created_key = None
@@ -2715,6 +2846,10 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
         self.requests_call(ws, "task_requests_more", "GET", comma_protocol::incoming_task_requests_path(ws, Some(cursor)), None, ExtraReq::MoreIncomingRequests(ws, cursor))
       }
     }
+    ExtraCmd::LookupTaskRequest(req_id) =>
+      if req_id != "" {
+        self.requests_call(ws, "task_request_lookup:" + req_id, "GET", comma_protocol::incoming_task_request_path(ws, req_id), None, ExtraReq::IncomingRequestFound(ws, req_id))
+      }
     ExtraCmd::ReplyCftRequest(req_id, action) =>
       if req_id != "" {
         self.requests_call(ws, "cft_reply:" + req_id, "POST", comma_protocol::cft_reply_path(ws, req_id, comma_protocol::cft_reply_endpoint(action)), Some(comma_protocol::cft_reply_body(action)), ExtraReq::TaskRequestAnswered(ws, "cft_reply:" + req_id, req_id))
@@ -2858,7 +2993,7 @@ fn briefing_patch(b : comma_protocol::BriefingSettings, what : String, on : Bool
   comma_protocol::jobj(fields)
 }
 
-// The briefing as a change shows it before the server answers.
+// The settings held with a change made to them, as its PATCH says them whole.
 fn briefing_with(b : comma_protocol::BriefingSettings, what : String, value : String) -> comma_protocol::BriefingSettings {
   let on = value == "true"
   if what == "member" {
@@ -2879,6 +3014,170 @@ fn briefing_with(b : comma_protocol::BriefingSettings, what : String, value : St
     comma_protocol::BriefingSettings::{ ..b, sources }
   } else {
     b
+  }
+}
+
+// The next read of the briefing's settings, if one waits, no longer comes.
+fn Core::cancel_briefing_timer(self : Core) -> Unit {
+  match self.extra.briefing_timer {
+    Some(id) => {
+      self.extra.briefing_timer = None
+      self.cancel_timer(id)
+    }
+    None => ()
+  }
+}
+
+// What a showing of Settings › Briefing holds beside the envelope let go (recommendations.ts topic stop: `#live.stop`,
+// `#shown.delete`): its reads stop, and none of them is waited on any more.
+fn Core::clear_briefing_shown(self : Core) -> Unit {
+  let x = self.extra
+  self.cancel_briefing_timer()
+  x.briefing_live = None
+  x.briefing_error = None
+  x.briefing_discovering = false
+  x.briefing_wait = false
+  x.briefing_refreshing = false
+  x.briefing_discoveries = 0
+  x.briefing_failures = 0
+  x.briefing_loaded_at = 0L
+}
+
+// Settings › Briefing opened (recommendations.ts's topic start, `#read`): the envelope kept on this device shown at
+// once, then read on this device's timezone (the one a schedule made by this read is given).
+fn Core::open_briefing(self : Core, ws : String) -> Unit {
+  let x = self.extra
+  self.clear_briefing_shown()
+  if x.briefing is None {
+    match self.kept_json("recommendations:" + ws) {
+      Some(v) =>
+        match comma_protocol::decode_briefing_settings(v, "$") {
+          Ok(b) => x.briefing = Some(b)
+          Err(_) => ()
+        }
+      None => ()
+    }
+  }
+  self.restart_briefing(ws)
+}
+
+// Read at once in a scope of its own: a read under way comes back to nothing (`#restart`).
+fn Core::restart_briefing(self : Core, ws : String) -> Unit {
+  let live = self.uuid_v4()
+  self.cancel_briefing_timer()
+  self.extra.briefing_live = Some(live)
+  self.ask_briefing(ws, live)
+}
+
+fn Core::ask_briefing(self : Core, ws : String, live : String) -> Unit {
+  let path = comma_protocol::recommendations_read_path(ws, self.info.timezone.unwrap_or(""))
+  self.extra.briefing_loaded_at = self.now
+  self.extra_read("briefing:" + live, path, ExtraReq::Briefing(ws, live, self.briefing_seq(ws)))
+}
+
+// The settings' changes and the dismissals adopted so far (`#mutationSeq`).
+fn Core::briefing_seq(self : Core, ws : String) -> (Int, Int) {
+  (self.rec_settings_seq_of(ws), if ws == self.rec.workspace { self.rec.mutation_seq } else { 0 })
+}
+
+// Whether Home, open under Settings, reads this workspace's briefing itself: the two are one topic (`keyOf`), so what
+// the clock or the window's return asks is asked once, and Settings takes Home's answer (`rec_merge_envelope`).
+fn Core::home_reads_briefing(self : Core, ws : String) -> Bool {
+  self.rec.open && self.rec.workspace == ws
+}
+
+// The window came back (`recommendations.revisit`): read again when the last read is a minute old or more.
+fn Core::revisit_briefing(self : Core) -> Unit {
+  let x = self.extra
+  if x.briefing_live is Some(_) && !self.home_reads_briefing(x.workspace) && self.now - x.briefing_loaded_at >= REC_REVISIT_MS {
+    self.restart_briefing(x.workspace)
+  }
+}
+
+// How long until the next read (`#nextWait`), or None: every 2 s while a run is under way, every 1.5 s while the
+// sources are being found or the first briefing is being prepared, else once the day's delivery had its grace.
+fn Core::briefing_next_wait(self : Core) -> Option[Int64] {
+  let x = self.extra
+  if x.briefing_refreshing {
+    return Some(REC_RUN_POLL_MS)
+  }
+  if x.briefing_wait {
+    return Some(REC_DISCOVERY_MS)
+  }
+  match (x.briefing, self.tz_offset_sec) {
+    (Some(b), Some(resolver)) if b.schedule_on =>
+      match ms_until_daily_delivery(b.hour, b.minute, b.timezone, self.now, resolver) {
+        Some(delay) => Some(delay + REC_DELIVERY_GRACE_MS)
+        None => None
+      }
+    _ => None
+  }
+}
+
+// The briefing read (`#read`'s answer, then `#nextWait`): kept on this device as a save's answer is, and at most 10
+// checks made while its sources are being found or its first briefing is being prepared.
+fn Core::briefing_read(self : Core, ws : String, live : String, seq : (Int, Int), r : Result[json::Json, String]) -> Unit {
+  let x = self.extra
+  // (a change adopted a newer envelope while this read was out: `#mutationSeq`)
+  if seq == self.briefing_seq(ws) {
+    match (r, then(r, comma_protocol::decode_briefing_settings)) {
+      (Ok(raw), Ok(b)) => {
+        let state = raw.get_str("state").unwrap_or("")
+        let none_made = match raw.get("snapshot") { None | Some(json::Json::Null) => true; _ => false }
+        let mut any_on = false
+        for s in b.sources {
+          if s.enabled {
+            any_on = true
+          }
+        }
+        x.briefing = Some(b)
+        match comma_protocol::decode_recommendation_envelope(raw, "$") {
+          // (Home's briefing takes it as it takes a save's answer: its settings, never an older snapshot)
+          Ok(e) => self.rec_merge_envelope(ws, e, raw, RecSource::SettingsPatch)
+          Err(_) => ()
+        }
+        x.briefing_error = None
+        x.briefing_failures = 0
+        x.briefing_refreshing = state == "refreshing"
+        let checking = x.briefing_discoveries < REC_MAX_DISCOVERY && state != "refreshing" && state != "error" &&
+          (!b.sources_checked || (none_made && any_on))
+        if checking {
+          x.briefing_discoveries = x.briefing_discoveries + 1
+        }
+        x.briefing_wait = checking
+        x.briefing_discovering = checking && !b.sources_checked
+      }
+      (_, Err(e)) => {
+        x.briefing_wait = false
+        x.briefing_failures = x.briefing_failures + 1
+        if !x.briefing_refreshing || x.briefing_failures > REC_READ_FAILURES {
+          x.briefing_refreshing = false
+          x.briefing_error = Some(e)
+        }
+      }
+      _ => ()
+    }
+  }
+  self.schedule_briefing(ws, live)
+}
+
+fn Core::schedule_briefing(self : Core, ws : String, live : String) -> Unit {
+  self.cancel_briefing_timer()
+  match self.briefing_next_wait() {
+    Some(ms) => self.extra.briefing_timer = Some(self.set_timer(Timer::Live(LiveTimer::BriefingPoll(ws, live)), ms))
+    None => ()
+  }
+}
+
+fn Core::on_briefing_timer(self : Core, ws : String, live : String) -> Unit {
+  if self.extra.briefing_live == Some(live) {
+    let x = self.extra
+    x.briefing_timer = None
+    if !x.briefing_refreshing && !x.briefing_wait && self.home_reads_briefing(ws) {
+      self.schedule_briefing(ws, live)
+    } else {
+      self.ask_briefing(ws, live)
+    }
   }
 }
 
@@ -2914,6 +3213,8 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
     }
   } else if area == "models" {
     // (each read again; a refusal before is said again only if one is refused again)
+    self.stop_models_wait()
+    self.extra.models_shown = area
     self.extra.models_read_error = None
     self.extra.profiles_read_error = None
     self.extra.catalog_read_error = None
@@ -2937,6 +3238,8 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
     self.sync_models_error()
     self.read_profiles(ws)
   } else if area == "general" {
+    self.stop_models_wait()
+    self.extra.models_shown = area
     self.extra.models_read_error = None
     self.extra.models_stale_retries = 0
     self.sync_models_error()
@@ -2947,7 +3250,7 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
   } else if area == "labels" {
     self.extra_read("labels", comma_protocol::labels_path(group), ExtraReq::Labels(group))
   } else if area == "briefing" {
-    self.extra_read("briefing", comma_protocol::recommendations_path(ws), ExtraReq::Briefing(ws))
+    self.open_briefing(ws)
     // (recommendations.ts `proactive` start: the value kept for this workspace shown `ready` at once, then read in
     // the topic's scope)
     match self.kept_json("proactive:" + group) {
@@ -2964,13 +3267,11 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
     }
     self.extra_read("proactive:" + live, comma_protocol::proactive_path(group), ExtraReq::Proactive(group, live))
   } else if area == "voice" {
-    self.extra.voice_error = false
-    self.extra_read("voice_line", comma_protocol::voice_line_path(ws), ExtraReq::VoiceLine(ws))
-    self.extra_read("voice_keys", comma_protocol::voice_keys_path(ws), ExtraReq::VoiceKeys(ws))
+    self.read_voice(ws)
   } else if area == "archived" {
     self.read_archived(group, None)
   } else if area == "shared" {
-    self.extra_read("shared", comma_protocol::task_shares_path(group, None), ExtraReq::Shared(group, false))
+    self.read_shared(group, None)
   } else if area == "condensed" {
     self.extra_read("condensed", comma_protocol::condensed_workspace_path(group), ExtraReq::Condensed(group))
   } else if area == "incoming_requests" {
@@ -3054,6 +3355,44 @@ fn clock_of(s : String, h : Int, m : Int) -> (Int, Int) {
   (if hh > 23 { h } else { hh }, if mm > 59 { m } else { mm })
 }
 
+// Settings › Voice's two halves read, each failing apart (voice.ts `#load`): what failed before stays said till it is read.
+fn Core::read_voice(self : Core, ws : String) -> Unit {
+  self.extra_read("voice_line", comma_protocol::voice_line_path(ws), ExtraReq::VoiceLine(ws))
+  self.extra_read("voice_keys", comma_protocol::voice_keys_path(ws), ExtraReq::VoiceKeys(ws))
+}
+
+// A key's change taken: the page is read again and only then is the change done (voice.ts `#reread`).
+fn Core::voice_key_changed(self : Core, ws : String, key : String) -> Unit {
+  let x = self.extra
+  x.voice_settles.push(key)
+  if x.reading.contains("voice_line") || x.reading.contains("voice_keys") {
+    x.voice_again = true
+  } else {
+    self.read_voice(ws)
+    self.voice_read_again(ws)
+  }
+  self.bump_extra()
+}
+
+fn Core::voice_read_again(self : Core, ws : String) -> Unit {
+  let x = self.extra
+  if x.reading.contains("voice_line") || x.reading.contains("voice_keys") {
+    return
+  }
+  if x.voice_again {
+    x.voice_again = false
+    self.read_voice(ws)
+    if x.reading.contains("voice_line") || x.reading.contains("voice_keys") {
+      return
+    }
+  }
+  let done = x.voice_settles
+  x.voice_settles = []
+  for key in done {
+    self.extra_settled(key, None)
+  }
+}
+
 fn err_of(r : Result[json::Json, String]) -> Option[String] {
   match r {
     Ok(_) => None
@@ -3088,8 +3427,14 @@ fn Core::on_extra_http(self : Core, gen : Int, req : ExtraReq, r : HttpResult, t
       HttpResult::Failed(_) => None
     }
     match (req, e.code) {
-      (ExtraReq::DeletionCode, "sole_owner_must_transfer") => self.extra.deletion_block = Some(("sole_owner", comma_protocol::deletion_orgs(body)))
-      (ExtraReq::DeletionCode, "subscription_active") => self.extra.deletion_block = Some(("subscription", []))
+      (ExtraReq::DeletionCode(g), "sole_owner_must_transfer") | (ExtraReq::DeleteAccount(g), "sole_owner_must_transfer") =>
+        if g == self.extra.deletion_flow_gen {
+          self.extra.deletion_block = Some(("sole_owner", comma_protocol::deletion_orgs(body)))
+        }
+      (ExtraReq::DeletionCode(g), "subscription_active") | (ExtraReq::DeleteAccount(g), "subscription_active") =>
+        if g == self.extra.deletion_flow_gen {
+          self.extra.deletion_block = Some(("subscription", []))
+        }
       (ExtraReq::EmailNewCode(g), "email_pending_deletion") =>
         if g == self.extra.email_flow_gen {
           self.extra.email_pending_at = match body { Some(b) => b.get_str("deletion_scheduled_at").unwrap_or(""); None => "" }
@@ -3109,6 +3454,12 @@ fn Core::on_extra_http(self : Core, gen : Int, req : ExtraReq, r : HttpResult, t
       (ExtraReq::QuotaReset(_, _, _, _), _) => done(Err("reset_pending"))
       (ExtraReq::ModelChange(_, _, "model:profile"), Some(400)) | (ExtraReq::ModelChange(_, _, "model:profile"), Some(422)) | (ExtraReq::ProfileSaved(_, _, _), Some(422)) =>
         done(Err(if e.code == "" || e.code == "http_422" || e.code == "unprocessable_entity" { if e.message != "" { e.message } else { "key_rejected" } } else { e.code }))
+      // (useVoiceSettingsCategory.tsx `numberErrorMessage`, `customVoiceError`: told by the answer's status)
+      (ExtraReq::VoiceVerifyStart(_, _, _), Some(409)) | (ExtraReq::VoiceChange(_, _), Some(409)) => done(Err("voice_number_in_use"))
+      (ExtraReq::VoiceVerifyStart(_, _, _), Some(429)) | (ExtraReq::VoiceChange(_, _), Some(429)) =>
+        done(Err(if e.code == "voice_number_in_use" { e.code } else { "rate_limited" }))
+      // (billingError.ts `billingFailureReason`)
+      (ExtraReq::VoicePreview(_), st) if st == Some(402) || e.code == "billing_unavailable" || e.code == "budget_exhausted" => done(Err("billing"))
       // (recommendations.ts `#readProactive`: a 403 is another person's workspace, the owner's alone)
       (ExtraReq::Proactive(_, _), Some(403)) => done(Err("owner_only"))
       (ExtraReq::JoinPersonalMeeting(_, _, _), Some(429)) =>
@@ -3179,7 +3530,10 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
       self.extra_settled("sessions:others", err_of(r))
       self.open_extra("privacy")
     }
-    ExtraReq::DeletionCode =>
+    ExtraReq::DeletionCode(g) => {
+      if g != x.deletion_flow_gen {
+        return
+      }
       match r {
         Ok(v) =>
           match decode_or(v, comma_protocol::decode_challenge) {
@@ -3192,14 +3546,15 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
           }
         Err(e) => self.extra_settled("deletion:code", Some(e))
       }
-    ExtraReq::DeleteAccount =>
+    }
+    ExtraReq::DeleteAccount(g) =>
       match r {
         Ok(_) => {
           self.extra_settled("deletion:delete", None)
           // (the account is gone: its session ends, as a 401 ends it)
           self.product_unauthorized()
         }
-        Err(e) => self.extra_settled("deletion:delete", Some(e))
+        Err(e) => if g == x.deletion_flow_gen { self.extra_settled("deletion:delete", Some(e)) }
       }
     ExtraReq::EmailCode(g) | ExtraReq::EmailNewCode(g) => {
       if g != x.email_flow_gen {
@@ -3655,18 +4010,13 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         }
         Err(e) => self.extra_settled("share:" + id, Some(e))
       }
-    ExtraReq::Briefing(ws) => {
-      self.extra_done("briefing")
-      if ws != x.workspace {
+    ExtraReq::Briefing(ws, live, seq) => {
+      self.extra_done("briefing:" + live)
+      // (`this.#shown.get(key) !== shown`: the page left, or read anew, since)
+      if x.briefing_live != Some(live) {
         return
       }
-      match then(r, comma_protocol::decode_briefing_settings) {
-        Ok(b) => {
-          x.briefing = Some(b)
-          x.briefing_error = None
-        }
-        Err(e) => x.briefing_error = Some(e)
-      }
+      self.briefing_read(ws, live, seq, r)
     }
     ExtraReq::BriefingSave(ws) => {
       let mut key = "briefing:"
@@ -3691,10 +4041,7 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
           }
           self.extra_settled(key, None)
         }
-        Err(e) => {
-          self.extra_settled(key, Some(e))
-          self.extra_read("briefing", comma_protocol::recommendations_path(ws), ExtraReq::Briefing(ws))
-        }
+        Err(e) => self.extra_settled(key, Some(e))
       }
     }
     ExtraReq::Proactive(group, live) => {
@@ -3729,9 +4076,13 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         return
       }
       match then(r, comma_protocol::decode_voice_line) {
-        Ok(l) => x.voice_line = Some(l)
-        Err(_) => x.voice_error = true
+        Ok(l) => {
+          x.voice_line = Some(l)
+          x.voice_line_error = false
+        }
+        Err(_) => x.voice_line_error = true
       }
+      self.voice_read_again(ws)
     }
     ExtraReq::VoiceKeys(ws) => {
       self.extra_done("voice_keys")
@@ -3739,9 +4090,13 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         return
       }
       match then(r, comma_protocol::decode_voice_keys) {
-        Ok(ks) => x.voice_keys = Some(ks)
-        Err(_) => x.voice_error = true
+        Ok(ks) => {
+          x.voice_keys = Some(ks)
+          x.voice_keys_error = false
+        }
+        Err(_) => x.voice_keys_error = true
       }
+      self.voice_read_again(ws)
     }
     ExtraReq::VoiceChange(ws, key) => {
       if key.starts_with("voice:") {
@@ -3749,6 +4104,7 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
           Ok(l) =>
             if ws == x.workspace {
               x.voice_line = Some(l)
+              x.voice_line_error = false
               if key == "voice:verify_check" {
                 x.voice_verify_sent = ""
               }
@@ -3756,22 +4112,18 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
           Err(_) => ()
         }
       }
-      self.extra_settled(key, err_of(r))
-      if (key.starts_with("voicekey:") || err_of(r).is_some()) && ws == x.workspace {
-        self.extra_read("voice_keys", comma_protocol::voice_keys_path(ws), ExtraReq::VoiceKeys(ws))
+      if key.starts_with("voicekey:") && err_of(r).is_none() && ws == x.workspace {
+        self.voice_key_changed(ws, key)
+      } else {
+        self.extra_settled(key, err_of(r))
       }
     }
     ExtraReq::VoiceKeyDeleted(ws, kid) => {
       let err = err_of(r)
       if err.is_none() && ws == x.workspace {
-        match x.voice_keys {
-          Some(ks) => x.voice_keys = Some(keep(ks, fn(k : comma_protocol::VoiceKey) { k.key_id != kid }))
-          None => ()
-        }
-      }
-      self.extra_settled("voicekey:" + kid, err)
-      if ws == x.workspace {
-        self.extra_read("voice_keys", comma_protocol::voice_keys_path(ws), ExtraReq::VoiceKeys(ws))
+        self.voice_key_changed(ws, "voicekey:" + kid)
+      } else {
+        self.extra_settled("voicekey:" + kid, err)
       }
     }
     ExtraReq::BrowserCleared(ws, team) => {
@@ -3807,9 +4159,10 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         Ok(k) => {
           if ws == x.workspace {
             x.voice_created_key = Some(k)
-            self.extra_read("voice_keys", comma_protocol::voice_keys_path(ws), ExtraReq::VoiceKeys(ws))
+            self.voice_key_changed(ws, "voicekey:new")
+          } else {
+            self.extra_settled("voicekey:new", None)
           }
-          self.extra_settled("voicekey:new", None)
         }
         Err(e) => self.extra_settled("voicekey:new", Some(e))
       }
@@ -3818,6 +4171,9 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         return
       }
       self.extra_done("models")
+      if self.models_provisioning("models", r) {
+        return
+      }
       let write_busy = self.models_write_pending()
       if gen != x.models_gen || write_busy {
         // Stale snapshot (a model/place/style write happened or settled after this GET started, or a write is still
@@ -3863,6 +4219,9 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         return
       }
       self.extra_done("profiles")
+      if self.models_provisioning("profiles", r) {
+        return
+      }
       if gen != x.profiles_gen {
         // Stale snapshot: a save/delete/add/quota/sign-in mutation settled after this GET was issued.
         // Never overwrite newer profile state; if initial load never landed (`!profiles_read`) or a refresh was
@@ -3913,7 +4272,7 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         return
       }
       // (models.ts `models.moreProfiles`: the page's profiles not already shown added after them, its cursor kept; a
-      // refused read changes nothing)
+      // refused read changes nothing it shows, and is said: useModelsCategory.tsx `loadMoreProfiles`'s `write`)
       match then(r, comma_protocol::decode_profile_page) {
         Ok(pg) => {
           let rows = x.profiles.copy()
@@ -3924,8 +4283,11 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
           }
           x.profiles = rows
           x.profiles_next = pg.1
+          if x.failed is Some(("profiles_more", _)) {
+            x.failed = None
+          }
         }
-        Err(_) => ()
+        Err(e) => x.failed = Some(("profiles_more", e))
       }
     }
     ExtraReq::Catalog(ws, ws_epoch) => {
@@ -4217,10 +4579,9 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
           self.extra_settled("model:signin", None)
         }
         Err(e) => {
-          if e == "authorization_expired" {
-            self.stop_sign_in_poll()
-            x.sign_in = None
-          }
+          // (useSubscriptionSignIn.ts `fail`: over whatever the reason, the page offers to sign in from the start)
+          self.stop_sign_in_poll()
+          x.sign_in = None
           x.sign_in_error = e
           self.extra_settled("model:signin", Some(e))
         }
@@ -4305,7 +4666,7 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
     // (answered in `on_extra_http`, task_requests.pion and sign_in_loopback.pion)
     ExtraReq::ReqPart(_, _) | ExtraReq::Loop(_, _) => ()
     // (a Requests change's: answered in task_requests.pion `requests_call_result`)
-    ExtraReq::ReqCall(_) | ExtraReq::RequestLookup(_, _, _, _, _) | ExtraReq::MoreIncomingRequests(_, _) |
+    ExtraReq::ReqCall(_) | ExtraReq::RequestLookup(_, _, _, _, _) | ExtraReq::MoreIncomingRequests(_, _) | ExtraReq::IncomingRequestFound(_, _) |
     ExtraReq::TaskRequestAccepted(_, _, _) | ExtraReq::TaskRequestAction(_, _) | ExtraReq::TaskRequestAnswered(_, _, _) |
     ExtraReq::SentRequestChange(_, _) | ExtraReq::IncomingRequestArchived(_, _, _) => ()
     ExtraReq::Collabs(ws, epoch) => {

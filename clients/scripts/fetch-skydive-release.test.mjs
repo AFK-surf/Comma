@@ -291,6 +291,38 @@ test("supports offline local overrides and verified cache reuse without network"
     });
     assert.equal(overrideResult.source, "override");
     assert.equal(readFileSync(overrideResult.hostPath, "utf8"), "host-bin");
+    assert.equal(overrideResult.noticesPath, undefined);
+    assert.equal(existsSync(join(overrideOut, "THIRD_PARTY_NOTICES")), false);
+
+    const overrideWithNoticesDir = join(root, "local-with-notices");
+    mkdirSync(overrideWithNoticesDir, { recursive: true });
+    const localHostWithNotices = join(overrideWithNoticesDir, "SkydiveHost");
+    writeFileSync(localHostWithNotices, "host-with-notices");
+    writeFileSync(
+      join(overrideWithNoticesDir, "THIRD_PARTY_NOTICES"),
+      "override-notices-text"
+    );
+    const overrideNoticesOut = join(root, "override-notices-out");
+    const overrideNoticesResult = await fetchSkydiveRelease({
+      platform: "linux",
+      arch: "x64",
+      outDir: overrideNoticesOut,
+      hostOverride: localHostWithNotices,
+      allowNetwork: false,
+    });
+    assert.equal(overrideNoticesResult.source, "override");
+    assert.equal(
+      readFileSync(overrideNoticesResult.hostPath, "utf8"),
+      "host-with-notices"
+    );
+    assert.equal(
+      overrideNoticesResult.noticesPath,
+      join(overrideNoticesOut, "THIRD_PARTY_NOTICES")
+    );
+    assert.equal(
+      readFileSync(overrideNoticesResult.noticesPath, "utf8"),
+      "override-notices-text"
+    );
 
     const tarBytes = makeTarGz([
       { name: "SkydiveHost", content: "cached-host" },

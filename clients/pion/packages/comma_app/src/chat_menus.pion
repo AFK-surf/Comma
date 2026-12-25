@@ -1,0 +1,478 @@
+// What a right press, a finger's long press and the menu key open in a conversation (ConversationView.tsx
+// `handleContextMenuCapture`): on a picture or a video its media menu (useMediaContextMenu.tsx), on a web link of a
+// message its link menu, on anything else that is pressed nothing, on the rest of a message its own menu
+// (`message_menu`). A menu is for what was under it as it opened: the link, the message's words, the picture and the
+// video's frame are taken then, whatever its row shows by the time one of its entries is pressed.
+
+import "codec"
+import "comma_app_state"
+import "comma_ui"
+import "hostapi"
+import "player"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+// The menus opened at a point of `view`, each made the first time it opens.
+struct MenuPlace {
+  view : view::View
+  made : Map[String, (comma_ui::ContextMenu, signals::Ref[() -> Array[comma_ui::ContextEntry]])]
+}
+
+fn MenuPlace::new(view : view::View) -> MenuPlace {
+  MenuPlace::{ view, made: Map::new() }
+}
+
+// The place told last, where it is `v`'s, else `v`'s from now on: its menus made once.
+fn place_on(last : signals::Ref[Option[MenuPlace]], v : view::View) -> MenuPlace {
+  match last.v {
+    Some(p) if physical_equal(p.view, v) => p
+    _ => {
+      let p = MenuPlace::new(v)
+      last.v = Some(p)
+      p
+    }
+  }
+}
+
+// The menu named `label` opened with `rows` at (`wx`, `wy`) of the window.
+fn MenuPlace::open(self : MenuPlace, label : String, wx : Double, wy : Double, rows : () -> Array[comma_ui::ContextEntry], ground_first~ : Bool = true) -> Unit {
+  let layer = match chat_layer() { Some(l) => l; None => return }
+  signals::untracked(fn() {
+    let (cm, shown) = match self.made.get(label) {
+      Some(x) => x
+      None => {
+        let cm = comma_ui::ContextMenu::new()
+        let shown = signals::ref_new(rows)
+        comma_ui::context_menu_node(layer, self.view, cm, fn() { (shown.v)() }, label~, ground_first~)
+        self.made.set(label, (cm, shown))
+        (cm, shown)
+      }
+    }
+    shown.v = rows
+    let (x, y, _, _) = self.view.rect()
+    let s = self.view.drawn_scale()
+    link_cards_wait(self.view, cm, wx, wy)
+    cm.open_at((wx - x) / s, (wy - y) / s)
+  })
+}
+
+// A conversation with these menus: Home, a Task's page, the Chat Sidebar, the floating Router and the Tasks Feed's
+// column, each a ConversationView. A conversation only shown (a preview, the Threads pane, a shared page) has none.
+struct ChatMenus {
+  model : comma_app_state::AppModel
+  thread : String
+  at : MenuPlace
+  // The pictures its entries wait for (which act, its media key, told once), and what tells of them, made with the first.
+  waits : signals::Signal[Array[PictureWait]]
+  told : signals::Ref[Bool]
+  acts : signals::Ref[Int]
+  // The videos copied from here.
+  copied : Array[String]
+}
+
+struct PictureWait {
+  act : Int
+  key : String
+  done : (Option[(Bytes, String)]) -> Unit
+  stop : () -> Unit
+}
+
+// Conversation `thread`'s, opened in `v`'s layer.
+fn ChatMenus::new(model : comma_app_state::AppModel, thread : String, v : view::View) -> ChatMenus {
+  ChatMenus::{ model, thread, at: MenuPlace::new(v), waits: signals::signal_ref([]), told: signals::ref_new(false), acts: signals::ref_new(0), copied: [] }
+}
+
+let chat_menus : ui::Context[Option[ChatMenus]] = ui::Context::new(fn() { None })
+
+// Tells what is made in `v` from here on that it is conversation `thread`'s.
+fn provide_chat_menus(v : view::View, model : comma_app_state::AppModel, thread : String) -> Unit {
+  let menus = ChatMenus::new(model, thread, v)
+  chat_menus.provide_is(v, Some(menus))
+  // (`lifetimeRef`: left, its page kept or not, what its entries still wait for is let go of and nothing is said of it)
+  let _ = v.when_active(fn() {
+    fn() {
+      let waits = signals::untracked(fn() { menus.waits.get() })
+      menus.waits.set([])
+      for w in waits {
+        (w.stop)()
+      }
+      for k in menus.copied {
+        model.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StopChatCopy(k))))
+      }
+      menus.copied.clear()
+    }
+  }, while_covered=true)
+}
+
+// The message whose row this is, for the words in it: as it is now, and its own menu opened.
+struct MessageRow {
+  now : () -> comma_app_state::Message
+  menu : (view::Menu) -> Unit
+}
+
+let message_row_of : ui::Context[Option[MessageRow]] = ui::Context::new(fn() { None })
+
+// `v` opens nothing of its own nor its message's (`.comma-chat-block-extras`, `.comma-chat-task-cards`,
+// `.comma-chat-message-actions`).
+fn opens_no_menu(v : view::View) -> Unit {
+  let _ = v.on_menu(fn(_ev : view::Menu) { ui::leave_menu_to_host() })
+}
+
+// Whether `ev` is asked on a control in `v` (`isInteractiveTarget`): what takes a press there, or with the keys what has
+// the focus, which in a message only a control has.
+fn on_control(v : view::View, ev : view::Menu) -> Bool {
+  if ev.by == view::MenuBy::Keys {
+    return true
+  }
+  match v.tree.target_at(ev.wx, ev.wy) {
+    view::Target::Pressed(id) if v.tree.holds(v.id(), id) =>
+      match v.tree.said_of(id) {
+        Some(s) =>
+          match s.role {
+            view::Role::Button | view::Role::Link | view::Role::Checkbox | view::Role::Switch | view::Role::Radio | view::Role::Slider | view::Role::Tab | view::Role::Combobox | view::Role::TextField | view::Role::Option | view::Role::MenuItem => true
+            _ => false
+          }
+        None => false
+      }
+    _ => false
+  }
+}
+
+// --- A link --------------------------------------------------------------------------------------------------------------
+
+// (`new URL(href).origin === window.location.origin`: only a page has an http(s) origin of its own)
+fn own_page_link(href : String) -> Bool {
+  let own = ascii_lower(ui::env("__origin"))
+  if own == "" || !own.starts_with("http") {
+    return false
+  }
+  let at = ascii_lower(href.trim(" \t\r\n").to_string())
+  if !at.starts_with(own) {
+    return false
+  }
+  let rest = at.slice(own.length(), at.length()).to_string()
+  rest == "" || rest.starts_with("/") || rest.starts_with("?") || rest.starts_with("#")
+}
+
+// The link of `runs`, the words `w` shows, at (`x`, `y`) of `w`: found over each of its letters, so a link over two
+// lines has only its own.
+fn link_under(w : view::View, runs : Array[text::Run], x : Double, y : Double) -> Option[String] {
+  let parts : Array[(Int, Int)] = []
+  let hrefs : Array[String] = []
+  let mut at = 0
+  for r in runs {
+    let n = u_len(r.text)
+    if r.link != "" {
+      let mut i = 0
+      while i < n {
+        let unit = u_at(r.text, i)
+        let step = if unit >= 0xD800 && unit < 0xDC00 && i + 1 < n { 2 } else { 1 }
+        parts.push((at + i, at + i + step))
+        hrefs.push(r.link)
+        i += step
+      }
+    }
+    at += n
+  }
+  let (lw, lh) = w.laid_size()
+  for i, box in ui::runs_pieces(w, parts)(lw, lh) {
+    match box {
+      Some((bx, by, bw, bh)) if x >= bx && x < bx + bw && y >= by && y < by + bh => return Some(hrefs[i])
+      _ => ()
+    }
+  }
+  None
+}
+
+///|
+/// What a link's menu does with `url` (LinkContextMenu.tsx): opened in the browser or in a tab of Comma's, or copied.
+pub fn link_menu_act(m : comma_app_state::AppModel, url : String, what : String) -> Unit {
+  match what {
+    "open-external-browser" => m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(url)))
+    "open-in-comma" => m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab(url)))
+    "copy-link" => {
+      ui::clipboard_set(url)
+      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("common_copied"), "", comma_app_state::NoticeTone::NoticeDone)))
+    }
+    _ => ()
+  }
+}
+
+// The links of `runs` in `w`, words of a message: tapped, `tap`; asked for a menu, the link's, and beside them their
+// message's.
+fn message_links(w : view::View, runs : () -> Array[text::Run], tap : (String) -> Unit) -> ui::RunsLinks {
+  let (menus, row) = match (chat_menus.untracked(w), message_row_of.untracked(w)) {
+    (Some(c), Some(r)) => (c, r)
+    _ => return ui::runs_links(w, runs, tap)
+  }
+  let open = fn(said : String, wx : Double, wy : Double) {
+    // (`resolveHttpLinkFromEventTarget`: the address as `new URL` writes it)
+    let href = if link_is_web(said) { comma_app_state::browser_address(said) } else { "" }
+    if href == "" || own_page_link(href) {
+      ui::leave_menu_to_host()
+      return
+    }
+    let words = message_copy_words((row.now)())
+    let in_comma = browser_hosted() || comma_app_state::link_tab_kind(href) != ""
+    menus.at.open(msg("chat_link_menu"), wx, wy, fn() {
+      comma_ui::link_menu_entries(fn(what : String) {
+        if what == "copy-message" {
+          if words == "" {
+            return
+          }
+          ui::clipboard_set(words)
+          menus.model.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("copy_message_title"), msg("copy_message_detail"), comma_app_state::NoticeTone::NoticeDone)))
+          return
+        }
+        link_menu_act(menus.model, href, what)
+        if what != "copy-link" {
+          note_link_opened(w, href)
+        }
+      }, open_external=msg("chat_open_in_external_browser"), open_in_comma=msg("chat_open_in_comma"), copy_link=msg("chat_copy_link"), copy_message=msg("chat_copy_message"), disabled=fn(id : String) { id == "open-in-comma" && !in_comma })
+    })
+  }
+  // (a finger held on a link: at the hand, on the link's line)
+  let links = ui::runs_links(w, runs, tap, hold=fn(href : String, at : (Double, Double, Double, Double)) { open(href, at.0, at.1 + at.3 / 2.0) })
+  let _ = w.on_menu(fn(ev : view::Menu) {
+    match if ev.by == view::MenuBy::Keys { None } else { link_under(w, signals::untracked(runs), ev.x, ev.y) } {
+      Some(href) => open(href, ev.wx, ev.wy)
+      None => (row.menu)(ev)
+    }
+  })
+  links
+}
+
+// --- A picture or a video ----------------------------------------------------------------------------------------------------
+
+// What a media menu is of: its media key ("" a picture only here), its name, the message's file it is (Add to Context
+// attaches that by reference, never its bytes), and the picture's bytes where they are what is shown.
+struct ChatMedia {
+  key : String
+  name : String
+  file : Option[comma_app_state::ChatFile]
+  bytes : Option[Bytes]
+}
+
+fn chat_file_media(f : comma_app_state::ChatFile) -> ChatMedia {
+  ChatMedia::{ key: comma_app_state::chat_file_key(f), name: chat_file_label(f), file: Some(f), bytes: None }
+}
+
+let media_name_ends : Array[String] = ["png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "bmp", "ico", "tif", "tiff", "mp4", "webm", "mov", "m4v"]
+
+// The picture of media key `key` told by `words`: a message's file, or a picture its Markdown names, called by its
+// address's last part, else by its words where that is a picture's name (`mediaElementSource`).
+fn picture_media(m : comma_app_state::AppModel, key : String, words : String) -> ChatMedia {
+  let full = comma_app_state::original_key(key)
+  match signals::untracked(fn() { m.chat_file_by_key(full) }) {
+    Some(f) => return chat_file_media(f)
+    None => ()
+  }
+  let last_of = fn(path : String) {
+    let mut last = path
+    for s in path.split("/") {
+      last = s.to_string()
+    }
+    last
+  }
+  let last = match web_picture_address(full) {
+    // (its `%xx` read, else as written)
+    Some(url) => { let s = last_of(link_path(url)); codec::decode_uri_component(s).unwrap_or(s) }
+    None => last_of(full)
+  }
+  let named = fn(s : String) { media_name_ends.contains(ascii_lower(extension(s))) }
+  let name = if named(last) { last } else if named(words) { words } else { "image" }
+  ChatMedia::{ key: full, name, file: None, bytes: None }
+}
+
+// (`mediaFileName`: a picture with no extension of its own takes its type's)
+fn picture_file_name(name : String, mime : String) -> String {
+  if extension(name) != "" {
+    return name
+  }
+  name + "." + (match mime {
+    "image/svg+xml" => "svg"
+    "image/jpeg" => "jpg"
+    "image/gif" => "gif"
+    "image/webp" => "webp"
+    "image/avif" => "avif"
+    "image/bmp" => "bmp"
+    "image/tiff" => "tiff"
+    "image/x-icon" => "ico"
+    _ => "png"
+  })
+}
+
+fn say_media(m : comma_app_state::AppModel, title : String, detail : String, done : Bool) -> Unit {
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg(title), detail, if done { comma_app_state::NoticeTone::NoticeDone } else { comma_app_state::NoticeTone::NoticeFailed })))
+}
+
+///|
+/// A picture put on the clipboard and said as the system answers the write, never before: Image copied with its `name`,
+/// or Couldn't copy the image.
+pub fn copy_picture(m : comma_app_state::AppModel, name : String, bytes : Bytes) -> Unit {
+  ui::clipboard_set_image_then(bytes, fn(ok : Bool) {
+    if ok {
+      say_media(m, "drive_preview_copied_title", msg("drive_preview_copied_description", args=[("name", name)]), true)
+    } else {
+      say_media(m, "drive_preview_copy_failed_title", "", false)
+    }
+  })
+}
+
+// (`readBrowserMediaBlob`'s `timeoutMs`)
+let picture_wait_ms : Double = 30000.0
+
+// The whole picture `x`, told to `f` once with its type: at once where it is here, else as it is read (a thumbnail's
+// original, one whose read failed before read again); None, refused or not here in time. Never once the conversation is
+// closed.
+fn ChatMenus::whole_picture(self : ChatMenus, x : ChatMedia, f : (Option[(Bytes, String)]) -> Unit) -> Unit {
+  let m = self.model
+  match x.bytes {
+    Some(b) => { f(Some((b, ""))); return }
+    None => ()
+  }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadMediaAgain(x.key))))
+  match signals::untracked(fn() { m.media_of(x.key) }) {
+    Some(comma_app_state::MediaState::MediaHere(b, mime)) => { f(Some((b, mime))); return }
+    Some(comma_app_state::MediaState::MediaRefused(_)) => { f(None); return }
+    _ => ()
+  }
+  self.acts.v += 1
+  let act = self.acts.v
+  let stop = ui::after(self.at.view, picture_wait_ms, fn() { self.picture_told(act, None) })
+  let next = signals::untracked(fn() { self.waits.get() }).copy()
+  next.push(PictureWait::{ act, key: x.key, done: f, stop })
+  self.waits.set(next)
+  if self.told.v {
+    return
+  }
+  self.told.v = true
+  self.at.view.reacts(fn() {
+    let out : Array[(Int, Option[comma_app_state::MediaState])] = []
+    for w in self.waits.get() {
+      match m.media_of(w.key) {
+        None | Some(comma_app_state::MediaState::MediaAsked) => ()
+        st => out.push((w.act, st))
+      }
+    }
+    out
+  }, fn(over : Array[(Int, Option[comma_app_state::MediaState])]) {
+    for o in over {
+      self.picture_told(o.0, match o.1 {
+        Some(comma_app_state::MediaState::MediaHere(b, mime)) => Some((b, mime))
+        _ => None
+      })
+    }
+  })
+}
+
+// (what act `act` waited for: told, and waited for no more)
+fn ChatMenus::picture_told(self : ChatMenus, act : Int, got : Option[(Bytes, String)]) -> Unit {
+  let keep : Array[PictureWait] = []
+  let mut its : Option[PictureWait] = None
+  for w in signals::untracked(fn() { self.waits.get() }) {
+    if w.act == act { its = Some(w) } else { keep.push(w) }
+  }
+  match its {
+    Some(w) => {
+      self.waits.set(keep)
+      (w.stop)()
+      (w.done)(got)
+    }
+    None => ()
+  }
+}
+
+// Added to the message being written: a message's file by reference (`attachConversationFiles`), any other picture's
+// bytes.
+fn ChatMenus::attach(self : ChatMenus, x : ChatMedia, failed~ : String = "image_context_attach_failed") -> Unit {
+  let m = self.model
+  match x.file {
+    // (a station's picture is attached from here, as the server holds no such file)
+    Some(f) if !f.local && !(f.hosted && comma_app_state::chat_file_previews_as_image(f)) => {
+      let task = if self.thread == "home" { signals::untracked(fn() { m.more.home_conversation.get() }) } else { self.thread }
+      m.attach_task_file(self.thread, task, comma_app_state::TaskFileRow::{ key: x.key, message: f.message, index: f.index, name: x.name, mime: f.mime, image: f.kind == "image", size: f.size, at_ms: 0L }, failed~)
+    }
+    _ =>
+      self.whole_picture(x, fn(got : Option[(Bytes, String)]) {
+        match got {
+          Some((b, mime)) => attach_files(m, [(picture_file_name(x.name, mime), b)], true, thread=self.thread)
+          None => say_media(m, failed, "", false)
+        }
+      })
+  }
+}
+
+fn ChatMenus::save(self : ChatMenus, x : ChatMedia) -> Unit {
+  let m = self.model
+  let ask = fn(c : comma_app_state::MoreCmd) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c))) }
+  match (x.bytes, x.file) {
+    (Some(b), _) => ask(comma_app_state::MoreCmd::SavePicture(picture_file_name(x.name, ""), b))
+    (None, Some(_)) => ask(comma_app_state::MoreCmd::DownloadChatFile(x.key, x.name))
+    (None, None) => {
+      let mime = match signals::untracked(fn() { m.media_of(x.key) }) {
+        Some(comma_app_state::MediaState::MediaHere(_, t)) => t
+        _ => ""
+      }
+      ask(comma_app_state::MoreCmd::DownloadChatFile(x.key, picture_file_name(x.name, mime)))
+    }
+  }
+}
+
+// Picture `x`'s menu, asked for as `ev` says, opened in `place` (the conversation, or over it what the picture is in).
+fn ChatMenus::picture_menu(self : ChatMenus, place : MenuPlace, ev : view::Menu, x : ChatMedia) -> Unit {
+  let m = self.model
+  place.open(msg("image_context_menu"), ev.wx, ev.wy, fn() {
+    comma_ui::media_menu_entries(fn(what : String) {
+      match what {
+        "add-to-context" => self.attach(x)
+        "copy" =>
+          self.whole_picture(x, fn(got : Option[(Bytes, String)]) {
+            match got {
+              Some((b, _)) => copy_picture(m, x.name, b)
+              None => say_media(m, "drive_preview_copy_failed_title", "", false)
+            }
+          })
+        "save" => self.save(x)
+        _ => ()
+      }
+    }, add_to_context=msg("image_context_add"), copy=msg("drive_preview_copy_image"), save=msg("image_context_save"))
+  })
+}
+
+// Video `x`'s menu: Copy (the whole file, where the host puts files on the clipboard, a Mac or Windows: `canCopyFile`) and Copy Current
+// Frame, the frame shown as the menu opens (`captureVideoFrame`).
+fn ChatMenus::video_menu(self : ChatMenus, place : MenuPlace, ev : view::Menu, x : ChatMedia, media : player::Media, copy_frame : (ui::NativeView, Double) -> Unit) -> Unit {
+  let m = self.model
+  let (at, shown) = video_frame_shown(media)
+  place.open(msg("video_context_menu"), ev.wx, ev.wy, fn() {
+    comma_ui::media_menu_entries(fn(what : String) {
+      match (what, shown) {
+        ("add-to-context", _) => self.attach(x, failed="video_context_attach_failed")
+        ("copy", _) => {
+          if !self.copied.contains(x.key) {
+            self.copied.push(x.key)
+          }
+          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CopyChatFile(x.key, x.name))))
+        }
+        ("copy-frame", Some(n)) => copy_frame(n, at)
+        ("save", _) => self.save(x)
+        _ => ()
+      }
+    }, can_copy=hostapi::host().clipboard_files_supported(), can_copy_frame=shown is Some(_) && hostapi::host().clipboard_set_image_then is Some(_), add_to_context=msg("image_context_add"), copy=msg("common_copy"), copy_frame=msg("video_context_copy_frame"), save=msg("video_context_save"))
+  })
+}
+
+// The menu of the pictures a preview over the conversation shows (`lightbox_node`'s `menu`), `of` the one drawn as a
+// source: opened over the picture, in the preview's own layer.
+fn ChatMenus::preview_menu(self : ChatMenus, of : (String) -> Option[ChatMedia]) -> (view::View, view::Menu, String) -> Unit {
+  let place : signals::Ref[Option[MenuPlace]] = signals::ref_new(None)
+  fn(v : view::View, ev : view::Menu, src : String) {
+    match of(src) {
+      Some(x) => self.picture_menu(place_on(place, v), ev, x)
+      None => ()
+    }
+  }
+}

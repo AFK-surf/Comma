@@ -1,0 +1,1226 @@
+// The keys of the document editor's page, what is typed or pasted in it, and what a few letters typed make of a line or
+// of the words before them: Tiptap's key bindings, input rules and paste rules, asked in the order the other desktop
+// client asks them. See prose_node.pion for what this follows, and its licence.
+
+import "utf16"
+
+// --- Keys ---------------------------------------------------------------------------------------------------------
+
+///|
+/// A key pressed on the page; whether the page took it (what it does not take the canvas does: a letter deleted, the
+/// caret moved). `key`: its name, after the modifiers held in this order: `Mod-` (Command on a Mac, Control elsewhere),
+/// `Ctrl-` (on a Mac), `Alt-`, `Shift-`, as "Mod-Shift-8".
+pub fn PmEditor::press(self : PmEditor, key : String, now : Int) -> Bool {
+  if key == "Enter" || key.ends_with("-Enter") {
+    return self.enter(key, now)
+  }
+  // (cells selected are emptied, all of a table's take it away)
+  if self.sel.kind == PmSelKind::PmCells && (key == "Backspace" || key == "Mod-Backspace" || key == "Delete" || key == "Mod-Delete") {
+    self.clear_cells(now)
+    return true
+  }
+  match key {
+    "Backspace" => self.backspace(now, true)
+    "Mod-Backspace" => self.backspace(now, false)
+    "Shift-Backspace" => self.run(now, back_plain)
+    "Delete" | "Mod-Delete" => self.delete(now)
+    "Tab" => self.tab(now)
+    "Shift-Tab" =>
+      self.run(now, fn(a) { a.next_cell(-1) }) || self.run(now, fn(a) { a.lift_item(PmKind::PmTask) }) || self.run(now, fn(a) { a.lift_item(PmKind::PmItem) })
+    "ArrowDown" => self.arrow_down(now)
+    "Mod-b" => self.run(now, fn(a) { a.toggle_mark(PmMarkKind::PmBold) })
+    "Mod-i" | "Mod-Shift-i" => self.run(now, fn(a) { a.toggle_mark(PmMarkKind::PmItalic) })
+    "Mod-e" => self.run(now, fn(a) { a.toggle_mark(PmMarkKind::PmCodeWords) })
+    "Mod-Shift-s" => self.run(now, fn(a) { a.toggle_mark(PmMarkKind::PmStrike) })
+    "Mod-Shift-b" => self.run(now, fn(a) { a.toggle_quote() }) || self.press("Mod-b", now)
+    "Mod-Shift-7" => self.run(now, fn(a) { a.toggle_list(pm_node(PmKind::PmNumbers, [])) })
+    "Mod-Shift-8" => self.run(now, fn(a) { a.toggle_list(pm_node(PmKind::PmBullets, [])) })
+    "Mod-Shift-9" => self.run(now, fn(a) { a.toggle_list(pm_node(PmKind::PmTasks, [])) })
+    "Mod-Alt-0" => self.run(now, fn(a) { a.set_block(pm_node(PmKind::PmParagraph, [])) })
+    "Mod-Alt-1" => self.heading(1, now)
+    "Mod-Alt-2" => self.heading(2, now)
+    "Mod-Alt-3" => self.heading(3, now)
+    "Mod-Alt-4" => self.heading(4, now)
+    "Mod-Alt-5" => self.heading(5, now)
+    "Mod-Alt-6" => self.heading(6, now)
+    "Mod-Alt-c" => self.run(now, fn(a) { a.toggle_block(pm_node(PmKind::PmCode, [])) })
+    "Mod-a" => self.run(now, fn(a) { a.select_all() })
+    "Mod-z" => self.undo(now)
+    "Mod-Shift-z" | "Mod-y" => self.redo(now)
+    _ => self.mac && self.mac_key(key, now)
+  }
+}
+
+fn PmEditor::mac_key(self : PmEditor, key : String, now : Int) -> Bool {
+  match key {
+    "Ctrl-h" | "Alt-Backspace" => self.run(now, back_plain)
+    "Ctrl-d" | "Ctrl-Alt-Backspace" | "Alt-Delete" | "Alt-d" => self.run(now, delete_plain)
+    "Ctrl-a" => self.run(now, fn(a) { a.select_side(false) })
+    "Ctrl-e" => self.run(now, fn(a) { a.select_side(true) })
+    _ => false
+  }
+}
+
+fn PmEditor::heading(self : PmEditor, level : Int, now : Int) -> Bool {
+  self.run(now, fn(a) { a.toggle_block(pm_node(PmKind::PmHeading, [], num=level)) })
+}
+
+fn back_plain(a : PmAct) -> Bool {
+  a.undo_rule() || clear_first(a) || a.delete_selection() || a.join_backward() || a.select_backward()
+}
+
+fn delete_plain(a : PmAct) -> Bool {
+  a.delete_selection() || a.delete_current() || a.join_forward() || a.select_forward()
+}
+
+// (an empty block that starts the page, or its cell alone, becomes a paragraph)
+fn clear_first(a : PmAct) -> Bool {
+  let doc = a.tr.doc
+  let sel = a.tr.selection()
+  let at = doc.resolve(sel.anchor)
+  let parent = at.parent()
+  let up = if parent.kind.is_textblock() && at.pos > 0 { doc.resolve(at.pos - 1) } else { at }
+  let start = if up.parent().kind.is_isolating() && up.parent().kids.length() == 1 { at.offset == 0 } else { doc.at_start().from() == at.pos }
+  if !sel.empty() || !parent.kind.is_textblock() || parent.text_between(0, parent.size) != "" || !start || parent.kind == PmKind::PmParagraph {
+    return false
+  }
+  a.clear_blocks()
+}
+
+fn PmEditor::backspace(self : PmEditor, now : Int, plain : Bool) -> Bool {
+  // (both kinds of lists are asked, whatever the first did)
+  let one = self.back_in_list(PmKind::PmItem, now)
+  let two = self.back_in_list(PmKind::PmTask, now)
+  if one || two {
+    return true
+  }
+  if plain && (self.back_in_code(now) || self.back_in_quote(now)) {
+    return true
+  }
+  self.run(now, back_plain)
+}
+
+fn PmEditor::look(self : PmEditor) -> PmAct {
+  pm_act(self.change(), rule=self.rule)
+}
+
+fn PmEditor::back_in_code(self : PmEditor, now : Int) -> Bool {
+  let at = self.doc.resolve(self.sel.anchor)
+  if !self.sel.empty() || at.parent().kind != PmKind::PmCode || (at.pos != 1 && at.parent().size > 0) {
+    return false
+  }
+  self.run(now, fn(a) { a.clear_blocks() })
+}
+
+fn PmEditor::back_in_quote(self : PmEditor, now : Int) -> Bool {
+  let at = self.doc.resolve(self.sel.from())
+  let d = at.depth()
+  if !self.sel.empty() || at.offset != 0 || d < 1 {
+    return false
+  }
+  let parent = at.nodes[d - 1]
+  let index = at.index(d - 1)
+  if index == 0 {
+    return false
+  }
+  if parent.kind == PmKind::PmQuote {
+    return self.run(now, fn(a) { a.lift_out(PmKind::PmQuote) })
+  }
+  let before = parent.kids[index - 1]
+  match before.last() {
+    Some(n) if before.kind == PmKind::PmQuote && n.kind.is_textblock() => {
+      let to = at.before(d) - 2
+      self.run(now, fn(a) {
+        a.tr.replace(to, at.after(d), pm_slice(at.parent().kids))
+        a.tr.select(pm_caret(to))
+        true
+      })
+    }
+    _ => false
+  }
+}
+
+fn wraps(item : PmKind, list : PmKind) -> Bool {
+  list.is_list() && list.item() == item
+}
+
+// (Backspace beside a list or in one (`handleBackspace` of the list keymap))
+fn PmEditor::back_in_list(self : PmEditor, item : PmKind, now : Int) -> Bool {
+  if self.rule is Some(_) && self.run(now, fn(a) { a.undo_rule() }) {
+    return true
+  }
+  if !self.sel.empty() {
+    return false
+  }
+  let at = self.doc.resolve(self.sel.anchor)
+  let d = at.depth()
+  let within = self.look().is_in(item)
+  if !within && wraps(item, self.doc.resolve(if at.pos > 2 { at.pos - 2 } else { 0 }).parent().kind) {
+    let list = self.doc.resolve(at.before(d) - 1)
+    let mut last = -1
+    list.parent().between(0, list.parent().size, fn(n, pos, _parent, _index) {
+      if n.kind == item {
+        last = pos
+      }
+      true
+    })
+    if last < 0 {
+      return false
+    }
+    let start = list.start(list.depth()) + last + 1
+    let in_last = self.doc.resolve(start)
+    let target = in_last.end(in_last.depth())
+    return self.run(now, fn(a) {
+      a.tr.delete(at.before(d), at.after(d))
+      a.tr.insert(target, [at.parent()])
+      a.tr.select(pm_caret(target + 1))
+      ignore(a.next().join_words_backward())
+      true
+    })
+  }
+  if !within || at.offset > 0 || d < 1 || at.nodes[d - 1].kind != item || at.index(d - 1) != 0 {
+    return false
+  }
+  self.run(now, fn(a) { a.lift_item(item) })
+}
+
+fn PmEditor::delete(self : PmEditor, now : Int) -> Bool {
+  if self.hoist(PmKind::PmTask, now) || self.hoist(PmKind::PmItem, now) {
+    return true
+  }
+  let one = self.delete_in_list(PmKind::PmItem, now)
+  let two = self.delete_in_list(PmKind::PmTask, now)
+  one || two || self.run(now, delete_plain)
+}
+
+// (Delete at the end of an item whose nested list goes on nesting: that list's items come up beside it)
+fn PmEditor::hoist(self : PmEditor, item : PmKind, now : Int) -> Bool {
+  let at = self.doc.resolve(self.sel.from())
+  if !self.sel.empty() || !at.parent().kind.is_textblock() || at.offset != at.parent().size {
+    return false
+  }
+  let d = match parent_where(at, fn(n) { n.kind == item }) { Some(d) => d; None => return false }
+  let i = at.index(d) + 1
+  if i >= at.nodes[d].kids.length() || !wraps(item, at.nodes[d].kids[i].kind) {
+    return false
+  }
+  let mut deep = false
+  for k in at.nodes[d].kids[i].kids {
+    deep = deep || (k.kind == item && k.kids.length() > 1)
+  }
+  let from = at.after(at.depth())
+  match self.doc.resolve(from).node_after() {
+    Some(list) if deep && wraps(item, list.kind) =>
+      self.run(now, fn(a) {
+        let to = at.after(d)
+        a.tr.delete(from, from + list.node_size())
+        a.tr.insert(a.tr.moved_from(0, to), list.kids)
+        a.tr.select(self.sel.over(a.tr.doc, a.tr.maps, 0))
+        true
+      })
+    _ => false
+  }
+}
+
+// (Delete at the end of an item (`handleDelete` of the list keymap))
+fn PmEditor::delete_in_list(self : PmEditor, item : PmKind, now : Int) -> Bool {
+  let at = self.doc.resolve(self.sel.from())
+  let d = match parent_where(at, fn(n) { n.kind == item }) { Some(d) => d; None => return false }
+  if !self.look().is_in(item) || self.sel.anchor + 1 != at.end(d) || !self.sel.empty() {
+    return false
+  }
+  // (the item that comes next is in a list deeper than this one, or out of it)
+  let next = parent_where(self.doc.resolve(at.pos - (at.depth() - d) + 4), fn(n) { n.kind == item })
+  match next {
+    Some(e) if e > d => {
+      let last = self.doc.at_end().to()
+      let to = if self.sel.from() + 4 < last { self.sel.from() + 4 } else { last }
+      self.run(now, fn(a) {
+        a.tr.select(pm_caret(to))
+        // (each reads the page as the one before it left it)
+        let lifted = a.next().lift_out(item)
+        let joined = a.next().join_backward()
+        lifted && joined
+      })
+    }
+    Some(e) if e < d => self.run(now, fn(a) { a.join_words_forward() })
+    _ =>
+      self.run(now, fn(a) {
+        match join_point(a.doc, a.sel.from(), 1) {
+          Some(p) => {
+            let edge = a.doc.resolve(p)
+            match (edge.node_before(), edge.node_after()) {
+              (Some(x), Some(y)) if !x.kind.is_isolating() && !y.kind.is_isolating() => {
+                a.tr.join(p, depth=2)
+                if a.tr.failed {
+                  a.tr.failed = false
+                  return false
+                }
+                true
+              }
+              _ => false
+            }
+          }
+          None => false
+        }
+      })
+  }
+}
+
+fn PmEditor::tab(self : PmEditor, now : Int) -> Bool {
+  self.run(now, fn(a) { a.next_cell(1) }) || self.run(now, fn(a) { a.sink_item(PmKind::PmTask) }) || self.tab_into(PmKind::PmItem, now) || self.tab_into(PmKind::PmTask, now) || self.run(now, fn(a) { a.sink_item(PmKind::PmItem) })
+}
+
+// (Tab at the start of a block right after a list takes it into the list's last item)
+fn PmEditor::tab_into(self : PmEditor, item : PmKind, now : Int) -> Bool {
+  let at = self.doc.resolve(self.sel.from())
+  let d = at.depth()
+  if !self.sel.empty() || at.offset != 0 || !at.parent().kind.is_textblock() || self.look().is_in(item) || at.index(d - 1) == 0 {
+    return false
+  }
+  let before = at.nodes[d - 1].kids[at.index(d - 1) - 1]
+  match before.last() {
+    Some(last) if wraps(item, before.kind) && last.kind == item && last.can_replace(last.kids.length(), last.kids.length(), [at.parent()]) =>
+      self.run(now, fn(a) {
+        let to = at.before(d) - 2
+        a.tr.delete(at.before(d), at.after(d))
+        a.tr.insert(to, [at.parent()])
+        a.tr.select(pm_caret(to + 1))
+        true
+      })
+    _ => false
+  }
+}
+
+// (down out of a code block that ends the page, or into what comes after it)
+fn PmEditor::arrow_down(self : PmEditor, now : Int) -> Bool {
+  let at = self.doc.resolve(self.sel.from())
+  if !self.sel.empty() || at.parent().kind != PmKind::PmCode || at.offset != at.parent().size {
+    return false
+  }
+  let after = at.after(at.depth())
+  if self.doc.resolve(after).node_after() is Some(_) {
+    return self.run(now, fn(a) {
+      a.tr.select(a.tr.doc.near(after))
+      true
+    })
+  }
+  self.run(now, fn(a) { a.exit_code() })
+}
+
+///|
+/// An arrow pressed where the words end that way (the page knows its lines): out of a table's cell, `way` -1 or 1, and
+/// with `down` to the cell above or below, at its start; false where the caret goes on as it does anywhere.
+pub fn PmEditor::leave_cell(self : PmEditor, down : Bool, way : Int, now : Int) -> Bool {
+  match self.sel.cells {
+    Some(c) => {
+      self.select(self.doc.near(c.head, side=way), now)
+      return true
+    }
+    None => ()
+  }
+  if self.sel.kind != PmSelKind::PmWords || (down && !self.sel.empty()) {
+    return false
+  }
+  let at = self.doc.resolve(self.sel.head)
+  let d = at_cell_end(at, way)
+  if d < 2 {
+    return false
+  }
+  let sel = if !down {
+    self.doc.near(at.pos + way, side=way)
+  } else {
+    let table = at.nodes[d - 2]
+    let row = at.index(d - 2) + way
+    if row < 0 {
+      self.doc.near(at.before(d - 2), side=-1)
+    } else if row >= table.kids.length() {
+      self.doc.near(at.after(d - 2))
+    } else {
+      let mut pos = at.start(d - 2) + 1
+      for i in 0..<row {
+        pos += table.kids[i].node_size()
+      }
+      for i in 0..<at.index(d - 1) {
+        pos += table.kids[row].kids[i].node_size()
+      }
+      self.doc.near(pos)
+    }
+  }
+  if sel == self.sel {
+    return false
+  }
+  self.select(sel, now)
+  true
+}
+
+// (Enter, with any modifiers: the keys and the rules of each extension by turns, a rule told of a line's end)
+fn PmEditor::enter(self : PmEditor, key : String, now : Int) -> Bool {
+  let plain = key == "Enter"
+  if plain && self.run(now, fn(a) { a.split_item(PmKind::PmTask) }) {
+    return true
+  }
+  let at = match self.look().cursor() { Some(p) => p.pos; None => -1 }
+  let rules = fn(from : Int, to : Int) -> Bool { at >= 0 && self.rules(from, to, at, at, "\n", false, now) }
+  if rules(0, 3) || (plain && self.run(now, fn(a) { a.split_item(PmKind::PmItem) })) || rules(3, 12) {
+    return true
+  }
+  if (key == "Mod-Enter" || key == "Shift-Enter") && self.run(now, fn(a) { a.put_break() }) {
+    return true
+  }
+  if plain && self.leave_code(now) {
+    return true
+  }
+  if rules(12, pm_rules) {
+    return true
+  }
+  if plain {
+    return self.run(now, fn(a) { a.newline_in_code() || a.paragraph_near() || a.lift_empty() || a.split_block() })
+  }
+  key == "Mod-Enter" && self.run(now, fn(a) { a.exit_code() })
+}
+
+// (the third Enter in a row at a code block's end goes out of it)
+fn PmEditor::leave_code(self : PmEditor, now : Int) -> Bool {
+  let at = self.doc.resolve(self.sel.from())
+  let code = at.parent()
+  if !self.sel.empty() || code.kind != PmKind::PmCode || at.offset != code.size || !code.text_between(0, code.size).ends_with("\n\n") {
+    return false
+  }
+  self.run(now, fn(a) {
+    a.tr.delete(at.pos - 2, at.pos)
+    a.next().exit_code()
+  })
+}
+
+// --- Words typed --------------------------------------------------------------------------------------------------
+
+///|
+/// Words typed in the place of what is selected.
+pub fn PmEditor::type_words(self : PmEditor, words : String, now : Int) -> Unit {
+  self.put_words(words, self.sel.from(), self.sel.to(), now)
+}
+
+///|
+/// Words typed in the place of a range, as a completion or a correction puts them.
+pub fn PmEditor::put_words(self : PmEditor, words : String, from : Int, to : Int, now : Int) -> Unit {
+  if words == "" {
+    self.delete_words(from, to, now)
+    return
+  }
+  if self.rules(0, pm_rules, from, to, words, true, now) {
+    return
+  }
+  let tr = self.change()
+  let a = self.doc.resolve(from)
+  if from == self.sel.from() && to == self.sel.to() && (self.sel.kind != PmSelKind::PmWords || !a.same_parent(self.doc.resolve(to))) {
+    tr.replace_selection_with(pm_text(words))
+  } else {
+    tr.insert_text(words, from, to)
+  }
+  self.dispatch(tr, now)
+}
+
+///|
+/// Takes away letters within a block, as the canvas does where no key of the page did; the next ones typed wear what
+/// they did.
+pub fn PmEditor::delete_words(self : PmEditor, from : Int, to : Int, now : Int) -> Unit {
+  let tr = self.change()
+  tr.delete(from, to)
+  match self.doc.resolve(from).marks_across() {
+    Some(m) => tr.ensure_marks(m)
+    None => ()
+  }
+  self.dispatch(tr, now)
+}
+
+///|
+/// An input method begins: the words it puts in until `composed` are one step of undo, and no rule reads them.
+pub fn PmEditor::compose(self : PmEditor) -> Unit {
+  self.compositions += 1
+}
+
+///|
+/// The words an input method is on, in the place of a range.
+pub fn PmEditor::put_composed(self : PmEditor, words : String, from : Int, to : Int, now : Int) -> Unit {
+  let tr = self.change()
+  if words == "" {
+    tr.delete(from, to)
+  } else {
+    tr.insert_text(words, from, to)
+  }
+  tr.composition = self.compositions
+  self.dispatch(tr, now)
+}
+
+///|
+/// An input method is done: the rules read what it left before the caret.
+pub fn PmEditor::composed(self : PmEditor, now : Int) -> Unit {
+  match self.look().cursor() {
+    Some(p) => ignore(self.rules(0, pm_rules, p.pos, p.pos, "", false, now))
+    None => ()
+  }
+}
+
+// --- Rules --------------------------------------------------------------------------------------------------------
+
+// (the rules in the order they are asked: a task 0, struck words 1, a numbered list 2, italic words 3 and 4, a dividing
+// line 5, headings 6 to 11, code blocks 12 and 13, code 14, a list 15, a quote 16, bold words 17 and 18)
+let pm_rules : Int = 19
+
+// (what a rule found: how many letters of the line's end it is of; of words in marks, whether a space comes before
+// them, how long a mark is and how many letters are between two)
+struct RuleFind {
+  length : Int
+  space : Bool
+  mark : Int
+  inner : Int
+  num : Int
+  word : String
+}
+
+fn found_line(length : Int, num~ : Int = 0, word~ : String = "") -> Option[RuleFind] {
+  Some(RuleFind::{ length, space: false, mark: 0, inner: 0, num, word })
+}
+
+// (whether one of the rules from `first` on makes something of `words` typed; `put` where they are not in the page yet)
+fn PmEditor::rules(self : PmEditor, first : Int, end : Int, from : Int, to : Int, words : String, put : Bool, now : Int) -> Bool {
+  let at = self.doc.resolve(from)
+  let parent = at.parent()
+  if parent.kind == PmKind::PmCode {
+    return false
+  }
+  let beside = match at.node_before() { Some(n) => Some(n); None => at.node_after() }
+  match beside {
+    Some(n) if pm_mark_in(n.marks, PmMarkKind::PmCodeWords) is Some(_) => return false
+    _ => ()
+  }
+  // (what every rule but the first to look ends in is a sign, a space or a line's end)
+  let units = utf16::utf16_units(line_before(at) + words)
+  if units.length() == 0 {
+    return false
+  }
+  let added = utf16::len(words)
+  for which in first..<end {
+    match rule_match(which, units) {
+      Some(m) if before_says(at, units, m.length, added) =>
+        if self.apply_rule(which, m, from, to, words, put, now) {
+          return true
+        }
+      _ => ()
+    }
+  }
+  false
+}
+
+// (the words of the line before a place, as the rules read them (`getTextContentFromNodes`))
+fn line_before(at : PmPos) -> String {
+  let sb = StringBuilder::new()
+  let end = at.offset
+  let mut pos = 0
+  for k in at.parent().kids {
+    if pos >= end {
+      break
+    }
+    let next = pos + k.node_size()
+    if next > end - 500 {
+      if k.kind == PmKind::PmText {
+        sb.write_string(if next > end { utf16::slice(k.word, 0, end - pos) } else { k.word })
+      } else {
+        sb.write_string(if k.kind == PmKind::PmBreak { "\n" } else { "%leaf%" })
+      }
+    }
+    pos = next
+  }
+  sb.to_string()
+}
+
+// (whether the letters a rule found before those typed are the page's own, nothing else counted among them)
+fn before_says(at : PmPos, units : Array[Int], length : Int, added : Int) -> Bool {
+  let old = length - added
+  if old <= 0 {
+    return true
+  }
+  let start = at.offset - old
+  if start < 0 {
+    return false
+  }
+  let said = utf16::utf16_units(at.parent().text_between(start, at.offset))
+  if said.length() != old {
+    return false
+  }
+  for i in 0..<old {
+    if said[i] != units[units.length() - length + i] {
+      return false
+    }
+  }
+  true
+}
+
+fn rule_match(which : Int, u : Array[Int]) -> Option[RuleFind] {
+  let n = u.length()
+  let at = fn(i : Int) -> Int { if i >= 0 && i < n { u[i] } else { -1 } }
+  let last = at(n - 1)
+  let space = is_js_space(last)
+  match which {
+    1 => words_in_marks(u, n, 0x7E, 2)
+    3 => words_in_marks(u, n, 0x2A, 1)
+    4 => words_in_marks(u, n, 0x5F, 1)
+    17 => words_in_marks(u, n, 0x2A, 2)
+    18 => words_in_marks(u, n, 0x5F, 2)
+    14 => {
+      if last != 0x60 {
+        return None
+      }
+      let mut i = n - 2
+      while i >= 0 && at(i) != 0x60 {
+        i -= 1
+      }
+      if i < 0 || i == n - 2 || at(i - 1) == 0x60 { None } else { Some(RuleFind::{ length: n - i, space: false, mark: 1, inner: n - i - 2, num: 0, word: "" }) }
+    }
+    5 => {
+      let line = (n == 3 && at(0) == 0x2D && at(1) == 0x2D && last == 0x2D) || (n == 2 && at(0) == 0x2014 && last == 0x2D)
+      let other = n == 4 && space && (at(0) == 0x5F || at(0) == 0x2A) && at(1) == at(0) && at(2) == at(0)
+      if line || other { found_line(n) } else { None }
+    }
+    2 => {
+      if !space || at(n - 2) != 0x2E || n < 3 {
+        return None
+      }
+      let mut num = 0
+      for i in 0..<(n - 2) {
+        if !is_digit(at(i)) {
+          return None
+        }
+        // (a number no list can start at is held to the largest that can)
+        num = if num > 99999999 { 999999999 } else { num * 10 + at(i) - 0x30 }
+      }
+      found_line(n, num=num)
+    }
+    12 | 13 => {
+      let sign = if which == 12 { 0x60 } else { 0x7E }
+      if !space || n < 4 || at(0) != sign || at(1) != sign || at(2) != sign {
+        return None
+      }
+      let word = StringBuilder::new()
+      for i in 3..<(n - 1) {
+        if at(i) < 0x61 || at(i) > 0x7A {
+          return None
+        }
+        word.write_char(at(i).unsafe_to_char())
+      }
+      found_line(n, word=word.to_string())
+    }
+    0 | 15 | 16 => {
+      if !space {
+        return None
+      }
+      let mut i = 0
+      while is_js_space(at(i)) {
+        i += 1
+      }
+      if which == 0 {
+        let tick = at(i + 1)
+        if at(i) == 0x5B && i == n - 3 && tick == 0x5D {
+          found_line(n)
+        } else if at(i) == 0x5B && i == n - 4 && at(i + 2) == 0x5D && (tick == 0x28 || tick == 0x20 || tick == 0x7C || tick == 0x78) {
+          found_line(n, num=if tick == 0x78 { 1 } else { 0 })
+        } else {
+          None
+        }
+      } else if i == n - 2 && (if which == 16 { at(i) == 0x3E } else { at(i) == 0x2D || at(i) == 0x2B || at(i) == 0x2A }) {
+        found_line(n)
+      } else {
+        None
+      }
+    }
+    _ => {
+      if !space || n < 2 || n - 1 > which - 5 {
+        return None
+      }
+      for i in 0..<(n - 1) {
+        if at(i) != 0x23 {
+          return None
+        }
+      }
+      found_line(n, num=which - 5)
+    }
+  }
+}
+
+// (words between two marks of `mark` signs each that end at `end`, at the line's start or after a space, and more than
+// spaces: `(?:^|\s)(\*\*(?!\s+\*\*)((?:[^*]+))\*\*(?!\s+\*\*))`)
+fn words_in_marks(u : Array[Int], end : Int, sign : Int, mark : Int) -> Option[RuleFind] {
+  let at = fn(i : Int) -> Int { if i >= 0 { u[i] } else { -1 } }
+  for i in 0..<mark {
+    if at(end - 1 - i) != sign {
+      return None
+    }
+  }
+  let to = end - mark
+  let mut i = to - 1
+  let mut blank = true
+  while i >= 0 && at(i) != sign {
+    blank = blank && is_js_space(at(i))
+    i -= 1
+  }
+  let from = i + 1
+  if from == to || blank {
+    return None
+  }
+  for k in 1..<(mark + 1) {
+    if at(from - k) != sign {
+      return None
+    }
+  }
+  let start = from - mark
+  if start > 0 && !is_js_space(at(start - 1)) {
+    return None
+  }
+  let space = start > 0
+  Some(RuleFind::{ length: end - start + (if space { 1 } else { 0 }), space, mark, inner: to - from, num: 0, word: "" })
+}
+
+fn rule_mark(which : Int) -> Option[PmMarkKind] {
+  match which {
+    1 | 103 => Some(PmMarkKind::PmStrike)
+    3 | 4 => Some(PmMarkKind::PmItalic)
+    14 => Some(PmMarkKind::PmCodeWords)
+    17 | 18 => Some(PmMarkKind::PmBold)
+    _ => None
+  }
+}
+
+fn PmEditor::apply_rule(self : PmEditor, which : Int, m : RuleFind, from : Int, to : Int, words : String, put : Bool, now : Int) -> Bool {
+  let typed = if put {
+    let t = self.change()
+    t.insert_text(words, from, to)
+    Some(t)
+  } else {
+    None
+  }
+  let added = utf16::len(words)
+  let end = if put { from + added } else { to }
+  let start = from - (m.length - added)
+  let tr = match typed { Some(t) => pm_change(t.doc, t.selection(), t.stored); None => self.change() }
+  let did = match rule_mark(which) {
+    Some(kind) => mark_found(tr, start, end, m, pm_mark(kind), true)
+    None => make_line(tr, which, m, start, end)
+  }
+  if !did || tr.steps.length() == 0 || tr.failed {
+    return false
+  }
+  match typed {
+    Some(t) => {
+      self.dispatch(t, now)
+      if !self.doc.same(t.doc) {
+        return true
+      }
+    }
+    None => ()
+  }
+  tr.rule = Some(PmRule::{ steps: tr.steps, docs: tr.docs, from, to: end, words })
+  self.dispatch(tr, now)
+  true
+}
+
+// (words written in marks, in the page from `start` to `end`: the signs go and the words wear the mark; false where code
+// is among them. `off`: the next words do not wear it)
+fn mark_found(tr : PmTr, start : Int, end : Int, m : RuleFind, mark : PmMark, off : Bool) -> Bool {
+  let lead = start + (if m.space { 1 } else { 0 })
+  let from = lead + m.mark
+  let to = from + m.inner
+  if mark.kind != PmMarkKind::PmCodeWords {
+    let mut code = false
+    tr.doc.between(start, end, fn(n, pos, _parent, _index) {
+      code = code || (pos + n.node_size() > from && pm_mark_in(n.marks, PmMarkKind::PmCodeWords) is Some(_))
+      true
+    })
+    if code {
+      return false
+    }
+  }
+  if to < end {
+    tr.delete(to, end)
+  }
+  if from > start {
+    tr.delete(lead, from)
+  }
+  tr.add_mark(lead, lead + m.inner, mark)
+  if off {
+    tr.unstore_mark(mark.kind)
+  }
+  true
+}
+
+fn make_line(tr : PmTr, which : Int, m : RuleFind, start : Int, end : Int) -> Bool {
+  if which == 5 {
+    tr.insert(start - 1, [pm_node(PmKind::PmRule, [])])
+    tr.delete(tr.moved_from(0, start), tr.moved_from(0, end))
+    return true
+  }
+  if which >= 6 && which <= 13 {
+    let like = if which < 12 { pm_node(PmKind::PmHeading, [], num=m.num) } else { pm_node(PmKind::PmCode, [], word=m.word) }
+    let at = tr.doc.resolve(start)
+    let d = at.depth()
+    if !at.nodes[d - 1].can_put(at.index(d - 1), at.index_after(d - 1), like.kind) {
+      return false
+    }
+    tr.delete(start, end)
+    tr.set_blocks(start, start, like)
+    return true
+  }
+  let node = match which {
+    0 => pm_node(PmKind::PmTask, [], num=m.num)
+    2 => pm_node(PmKind::PmNumbers, [], num=m.num)
+    15 => pm_node(PmKind::PmBullets, [])
+    _ => pm_node(PmKind::PmQuote, [])
+  }
+  tr.delete(start, end)
+  let at = tr.doc.resolve(start)
+  match at.block_range(at) {
+    Some(r) =>
+      match find_wrapping(r, node) {
+        Some(w) => tr.wrap(r, w)
+        None => return false
+      }
+    None => return false
+  }
+  match tr.doc.resolve(start - 1).node_before() {
+    Some(b) if b.kind == node.kind && can_join(tr.doc, start - 1) && (which != 2 || (b.word == "" && b.kids.length() + b.num == m.num)) => tr.join(start - 1)
+    _ => ()
+  }
+  true
+}
+
+// --- Words pasted -------------------------------------------------------------------------------------------------
+
+///|
+/// Pastes words that came without a page's look (`html`: some look came with them all the same; `plain`: the person asked
+/// for the words alone).
+pub fn PmEditor::paste_words(self : PmEditor, text : String, now : Int, html~ : Bool = false, plain~ : Bool = false) -> Unit {
+  if text == "" {
+    return
+  }
+  let at = self.doc.resolve(self.sel.from())
+  let code = at.parent().kind == PmKind::PmCode
+  let lines = utf16::str_replace_all(utf16::str_replace_all(text, "\r\n", "\n"), "\r", "\n")
+  let slice = if code {
+    pm_slice([pm_text(lines)])
+  } else {
+    // (put on one after another, as reading a page puts them: code beside no other)
+    let mut marks : Array[PmMark] = []
+    for m in at.marks() {
+      marks = m.added(marks)
+    }
+    let blocks : Array[PmNode] = []
+    let sb = StringBuilder::new()
+    let add = fn() -> Unit {
+      let words = sb.to_string()
+      blocks.push(pm_node(PmKind::PmParagraph, if words == "" { [] } else { [pm_text(words, marks=marks)] }))
+      sb.reset()
+    }
+    let mut broke = false
+    for c in utf16::scalars(lines) {
+      if c == '\n' {
+        if !broke {
+          add()
+        }
+        broke = true
+      } else {
+        broke = false
+        sb.write_char(c)
+      }
+    }
+    add()
+    let kids = siblings_fit(blocks, at)
+    pm_slice(kids, open_start=max_open(kids, false), open_end=max_open(kids, true))
+  }
+  self.paste(slice, text, now, html=html, plain=plain)
+}
+
+// (blocks beside one another, in what they need to stand at a place: a list's items there (`normalizeSiblings`))
+fn siblings_fit(kids : Array[PmNode], at : PmPos) -> Array[PmNode] {
+  if kids.length() < 2 {
+    return kids
+  }
+  let mut d = at.depth()
+  while d >= 0 {
+    let mut m = Some(at.nodes[d].match_at(at.index(d)))
+    let mut last : Array[PmKind] = []
+    let out : Array[PmNode] = []
+    for node in kids {
+      match m {
+        Some(here) =>
+          match here.wrapping(node.kind) {
+            Some(wrap) => {
+              let beside = if out.length() > 0 && last.length() > 0 { beside_within(wrap, last, node, out[out.length() - 1], 0) } else { None }
+              match beside {
+                Some(more) => out[out.length() - 1] = more
+                None => {
+                  if out.length() > 0 {
+                    out[out.length() - 1] = closed_right(out[out.length() - 1], last.length())
+                  }
+                  let wrapped = wrapped_in(node, wrap, 0)
+                  out.push(wrapped)
+                  m = here.step(wrapped.kind)
+                  last = wrap
+                }
+              }
+            }
+            None => m = None
+          }
+        None => ()
+      }
+    }
+    if m is Some(_) {
+      return out
+    }
+    d -= 1
+  }
+  kids
+}
+
+fn wrapped_in(node : PmNode, wrap : Array[PmKind], from : Int) -> PmNode {
+  let mut out = node
+  let mut i = wrap.length() - 1
+  while i >= from {
+    out = pm_node(wrap[i], [out])
+    i -= 1
+  }
+  out
+}
+
+fn beside_within(wrap : Array[PmKind], last : Array[PmKind], node : PmNode, sibling : PmNode, d : Int) -> Option[PmNode] {
+  if d >= wrap.length() || d >= last.length() || wrap[d] != last[d] {
+    return None
+  }
+  let n = sibling.kids.length()
+  if n > 0 {
+    match beside_within(wrap, last, node, sibling.kids[n - 1], d + 1) {
+      Some(inner) => return Some(sibling.with_kids(pm_replaced(sibling.kids, n - 1, inner)))
+      None => ()
+    }
+  }
+  if sibling.match_at(n).step(if d == wrap.length() - 1 { node.kind } else { wrap[d + 1] }) is None {
+    return None
+  }
+  Some(sibling.with_kids(pm_joined(sibling.kids, [wrapped_in(node, wrap, d + 1)])))
+}
+
+fn closed_right(node : PmNode, d : Int) -> PmNode {
+  if d == 0 || node.kids.length() == 0 {
+    return node
+  }
+  let n = node.kids.length()
+  let kids = pm_replaced(node.kids, n - 1, closed_right(node.kids[n - 1], d - 1))
+  match node.match_at(n).fill_before([], true) {
+    Some(more) => node.with_kids(pm_joined(kids, more))
+    None => node.with_kids(kids)
+  }
+}
+
+///|
+/// Pastes a piece of a document, `text` its words alone; `own`: it was copied from an editor like this one, so the marks
+/// written in its words are words.
+pub fn PmEditor::paste(self : PmEditor, slice : PmSlice, text : String, now : Int, html~ : Bool = false, plain~ : Bool = false, own~ : Bool = false) -> Unit {
+  if self.link_over(slice, now) || self.paste_cells(slice, now) {
+    return
+  }
+  if !html {
+    match pasted_numbers(text) {
+      Some(list) => {
+        let tr = self.change()
+        tr.replace_selection_with(list)
+        self.dispatch(tr, now)
+        return
+      }
+      None => ()
+    }
+  }
+  let tr = self.change()
+  if slice.open_start == 0 && slice.open_end == 0 && slice.kids.length() == 1 {
+    tr.replace_selection_with(slice.kids[0], inherit=plain)
+  } else {
+    tr.replace_selection(slice)
+  }
+  tr.paste = !own
+  self.dispatch(tr, now)
+}
+
+///|
+/// Pastes code with its language, as another editor of code copies it.
+pub fn PmEditor::paste_code(self : PmEditor, text : String, language : String, now : Int) -> Bool {
+  if text == "" || language == "" || self.look().is_in(PmKind::PmCode) {
+    return false
+  }
+  let tr = self.change()
+  tr.replace_selection_with(pm_node(PmKind::PmCode, [pm_text(utf16::str_replace_all(utf16::str_replace_all(text, "\r\n", "\n"), "\r", "\n"))], word=language))
+  let sel = tr.selection()
+  if tr.doc.resolve(sel.from()).parent().kind != PmKind::PmCode {
+    tr.select(tr.doc.near(if sel.from() > 2 { sel.from() - 2 } else { 0 }))
+  }
+  self.dispatch(tr, now)
+  true
+}
+
+// (an address pasted over words links them to it)
+fn PmEditor::link_over(self : PmEditor, slice : PmSlice, now : Int) -> Bool {
+  if self.sel.empty() {
+    return false
+  }
+  let sb = StringBuilder::new()
+  for k in slice.kids {
+    sb.write_string(if k.kind == PmKind::PmText { k.word } else { k.text_between(0, k.size) })
+  }
+  let words = sb.to_string()
+  if words == "" {
+    return false
+  }
+  for l in link_runs(words) {
+    if l.is_link && l.value == words && links_itself(l.value) {
+      return self.run(now, fn(a) { a.set_mark(pm_mark(PmMarkKind::PmLink, value=l.href)) })
+    }
+  }
+  false
+}
+
+// (what is written in marks, or is an address, in what was just pasted; false where nothing of it may be made)
+fn pasted_marks(tr : PmTr, which : Int, from : Int, to : Int) -> Bool {
+  let blocks : Array[(PmNode, Int)] = []
+  tr.doc.between(from, to, fn(n, pos, _parent, _index) {
+    if n.kind.is_textblock() && n.kind != PmKind::PmCode {
+      blocks.push((n, pos))
+    }
+    true
+  })
+  for b in blocks {
+    let (block, pos) = b
+    let a = if from > pos { from } else { pos }
+    let e = if to < pos + block.size { to } else { pos + block.size }
+    if a >= e {
+      continue
+    }
+    let words = block.text_between(a - pos, e - pos, leaf="\u{FFFC}")
+    if which == 0 {
+      let units = utf16::len(words)
+      for l in plain_links(words) {
+        let start = tr.moved_from(0, a + l.from + 1)
+        let end = tr.moved_from(0, a + l.to + 1)
+        let m = RuleFind::{ length: l.to - l.from, space: false, mark: 0, inner: l.to - l.from, num: 0, word: "" }
+        if !mark_found(tr, start, end, m, pm_mark(PmMarkKind::PmLink, value=l.href), l.to < units) {
+          return false
+        }
+      }
+      continue
+    }
+    let u = utf16::utf16_units(words)
+    let kind = if which == 3 { PmMarkKind::PmStrike } else if which <= 5 { PmMarkKind::PmItalic } else if which == 6 { PmMarkKind::PmCodeWords } else { PmMarkKind::PmBold }
+    let sign = if which == 3 { 0x7E } else if which == 6 { 0x60 } else if which == 4 || which == 7 { 0x2A } else { 0x5F }
+    let mark = if which == 3 || which >= 7 { 2 } else { 1 }
+    for f in marks_in(u, sign, mark) {
+      let (at, m) = f
+      let start = tr.moved_from(0, a + at + 1)
+      let end = tr.moved_from(0, a + at + m.length + 1)
+      if !mark_found(tr, start, end, m, pm_mark(kind), at + m.length < u.length()) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+// (every run of words in marks, from the first on: where each starts)
+fn marks_in(u : Array[Int], sign : Int, mark : Int) -> Array[(Int, RuleFind)] {
+  let out : Array[(Int, RuleFind)] = []
+  let n = u.length()
+  let is_mark = fn(i : Int) -> Bool {
+    if i < 0 || i + mark > n {
+      return false
+    }
+    for k in 0..<mark {
+      if u[i + k] != sign {
+        return false
+      }
+    }
+    true
+  }
+  // (spaces and then the mark again come right after `i`)
+  let again = fn(i : Int) -> Bool {
+    let mut j = i
+    while j < n && is_js_space(u[j]) {
+      j += 1
+    }
+    j > i && is_mark(j)
+  }
+  let code = sign == 0x60
+  let mut i = 0
+  while i < n {
+    // (the mark is at the line's start, or a space is before it, which is part of what is found)
+    let lead = if code || (i == 0 && is_mark(0)) { 0 } else if is_js_space(u[i]) { 1 } else { -1 }
+    let open = i + lead
+    if lead < 0 || !is_mark(open) || (!code && again(open + mark)) {
+      i += 1
+      continue
+    }
+    let mut j = open + mark
+    while j < n && u[j] != sign {
+      j += 1
+    }
+    let fits = j > open + mark && is_mark(j) && (if code { !is_mark(j + 1) } else { !again(j + mark) })
+    if !fits {
+      i += 1
+      continue
+    }
+    if !(code && open > 0 && u[open - 1] == sign) {
+      out.push((i, RuleFind::{ length: j + mark - i, space: lead == 1, mark, inner: j - open - mark, num: 0, word: "" }))
+    }
+    i = j + mark
+  }
+  out
+}
+
+// (words whose every line starts with the next number, or letter, of one list, as that list; how each is numbered goes
+// by the first (`parsePlainTextOrderedListPaste`))
+fn pasted_numbers(text : String) -> Option[PmNode] {
+  let items : Array[PmNode] = []
+  let mut style = ""
+  let mut first = 0
+  for raw in text.split("\n") {
+    let line = utf16::utf16_units(raw)
+    let mut from = 0
+    let mut to = line.length()
+    while from < to && is_js_space(line[from]) {
+      from += 1
+    }
+    while to > from && is_js_space(line[to - 1]) {
+      to -= 1
+    }
+    if from == to {
+      continue
+    }
+    let mut i = from
+    while i < to && line[i] != 0x2E && line[i] != 0x29 {
+      i += 1
+    }
+    let sign = utf16::slice(raw, from, i)
+    let mut words = i + 1
+    while words < to && is_js_space(line[words]) {
+      words += 1
+    }
+    if words <= i + 1 || words >= to {
+      return None
+    }
+    for k in words..<to {
+      let c = line[k]
+      if c == 0x0D || c == 0x2028 || c == 0x2029 {
+        return None
+      }
+    }
+    if items.length() == 0 {
+      style = list_style(sign)?
+      first = list_number(sign, style)
+      if first < 1 {
+        return None
+      }
+    }
+    if list_sign(first + items.length(), style) != sign {
+      return None
+    }
+    items.push(pm_node(PmKind::PmItem, [pm_node(PmKind::PmParagraph, [pm_text(utf16::slice(raw, words, to))])]))
+  }
+  if items.length() == 0 { None } else { Some(pm_node(PmKind::PmNumbers, items, num=first, word=if style == "1" { "" } else { style })) }
+}
+
+// (how a list's sign counts: "1", "i", "I", "a" or "A")
+fn list_style(sign : String) -> Option[String] {
+  let mut digits = sign != ""
+  let mut low = sign != ""
+  let mut high = sign != ""
+  let mut n = 0
+  for c in utf16::scalars(sign) {
+    let k = c.to_int()
+    digits = digits && is_digit(k)
+    low = low && k >= 0x61 && k <= 0x7A
+    high = high && k >= 0x41 && k <= 0x5A
+    n += 1
+  }
+  if digits {
+    return Some("1")
+  }
+  if low || high {
+    let style = if low { "i" } else { "I" }
+    let num = list_number(sign, style)
+    if num > 0 && list_sign(num, style) == sign {
+      return Some(style)
+    }
+    if n <= 2 {
+      return Some(if low { "a" } else { "A" })
+    }
+  }
+  None
+}
+
+let roman_signs : Array[(Int, String)] = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")]
+
+fn list_number(sign : String, style : String) -> Int {
+  let word = utf16::to_lower(sign)
+  if style == "1" {
+    let mut n = 0
+    for c in utf16::scalars(word) {
+      n = if n > 99999999 { 999999999 } else { n * 10 + c.to_int() - 0x30 }
+    }
+    return n
+  }
+  if style == "a" || style == "A" {
+    let mut n = 0
+    for c in utf16::scalars(word) {
+      n = n * 26 + c.to_int() - 0x60
+    }
+    return n
+  }
+  let mut left = word
+  let mut n = 0
+  while left != "" {
+    let mut some = false
+    for r in roman_signs {
+      if left.starts_with(r.1) {
+        n += r.0
+        left = utf16::slice(left, r.1.length(), utf16::len(left))
+        some = true
+        break
+      }
+    }
+    if !some {
+      return 0
+    }
+  }
+  n
+}
+
+fn list_sign(num : Int, style : String) -> String {
+  if style == "1" {
+    return "\{num}"
+  }
+  let sb = StringBuilder::new()
+  if style == "a" || style == "A" {
+    if num > 26 {
+      let tens = (num - 1) / 26 - 1
+      if tens > 25 {
+        return ""
+      }
+      sb.write_char((0x61 + tens).unsafe_to_char())
+    }
+    sb.write_char((0x61 + (num - 1) % 26).unsafe_to_char())
+  } else {
+    let mut left = num
+    for r in roman_signs {
+      while left >= r.0 {
+        sb.write_string(r.1)
+        left -= r.0
+      }
+    }
+  }
+  let word = sb.to_string()
+  if style == "A" || style == "I" { utf16::to_upper(word) } else { word }
+}

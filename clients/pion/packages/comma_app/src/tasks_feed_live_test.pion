@@ -1,0 +1,134 @@
+// The Feed's running entries and the Tasks open in its columns, as TaskFeedEntryRow.tsx (`liveStep`) and
+// FeedColumnTaskChat.tsx (a ConversationView `rail`) show them.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+fn tfl_step(m : comma_app_state::AppModel, t : ui::Tester, words : String) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskSteps(if words == "" { [] } else { [("p", words)] }))))
+  t.run_for(700.0)
+}
+
+fn tfl_running() -> (comma_app_state::AppModel, ui::Tester) {
+  let steps : Array[comma_app_state::FeedMilestone] = []
+  for i in 0..<3 {
+    steps.push(comma_app_state::FeedMilestone::{ title: "Step \{i}", at_ms: comma_app_state::fixture_now_ms - (50 - i * 10).to_int64() * 60000L, message_id: "m-\{i}" })
+  }
+  let (m, _fx, t) = tlf_feed_page([tlf_entry("p", comma_app_state::TaskState::InProgress, 1L, steps~)])
+  (m, t)
+}
+
+test "Feed live step: what a running Task's Worker does now stands first and alone, Now beside it, its milestones behind Show earlier steps" {
+  let (m, t) = tfl_running()
+  let earlier = fn(n : Int) { t.query(view::Role::Button, label=count_words("task_feed_show_earlier_steps", n)) is Some(_) }
+  debug_assert(shows(t, "Step 2") && !shows(t, msg("task_feed_now")) && earlier(2), "not followed: the newest milestone: \{tlf_said(t)}")
+  tfl_step(m, t, "Running unit tests")
+  debug_assert(shows(t, "Running unit tests") && shows(t, msg("task_feed_now")) && !shows(t, "Step 2") && earlier(3), "the live step alone: \{tlf_said(t)}")
+  tfl_step(m, t, "Building the release")
+  debug_assert(shows(t, "Building the release") && !shows(t, "Running unit tests"), "it follows its Worker: \{tlf_said(t)}")
+  t.click(view::Role::Button, label=count_words("task_feed_show_earlier_steps", 3))
+  t.run_for(300.0)
+  debug_assert(shows(t, "Step 0") && shows(t, "Step 1") && shows(t, "Step 2") && tlf_at(t, "Building the release").1 < tlf_at(t, "Step 2").1, "shown all: it first, then every milestone: \{tlf_said(t)}")
+  t.click(view::Role::Button, label=msg("task_feed_hide_earlier_steps"))
+  tfl_step(m, t, "")
+  debug_assert(shows(t, "Step 2") && !shows(t, msg("task_feed_now")), "no longer followed: the newest milestone again: \{tlf_said(t)}")
+  t.dispose()
+}
+
+test "Feed live step: the newest milestone's own words are one line, opened at its message" {
+  let (m, t) = tfl_running()
+  tfl_step(m, t, "step 2: checking")
+  debug_assert(shows(t, "step 2: checking") && !shows(t, "Step 2"), "said once: \{tlf_said(t)}")
+  t.click(view::Role::Button, label=count_words("task_feed_show_earlier_steps", 2))
+  t.run_for(300.0)
+  debug_assert(shows(t, "Step 1") && shows(t, "Step 0") && !shows(t, "Step 2"), "shown all, still once: \{tlf_said(t)}")
+  m.act(comma_app_state::AppAction::ChatLoaded("p", [tfl_said("m-2", "Checked the sheet")]))
+  t.click(view::Role::Button, label="step 2: checking")
+  t.run_for(400.0)
+  debug_assert(m.more.step_reveal.untracked().0 == "p" && m.more.step_reveal.untracked().1 == "m-2", "its Task open at the milestone's message")
+  t.dispose()
+}
+
+test "Feed live step: a Task that does not run says none" {
+  let (m, _fx, t) = tlf_feed_page([tlf_entry("p", comma_app_state::TaskState::NeedsReview, 1L, words="Ready")])
+  tfl_step(m, t, "Running unit tests")
+  debug_assert(!shows(t, "Running unit tests") && !shows(t, msg("task_feed_now")), "its result alone: \{tlf_said(t)}")
+  t.dispose()
+}
+
+fn tfl_said(id : String, words : String) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from: "Worker", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown(words)] }
+}
+
+test "Feed column chat: the Task's live conversation, a message sent into it, its result accepted there" {
+  let (m, fx, t) = tlf_feed_page([tlf_entry("r", comma_app_state::TaskState::NeedsReview, 5L, words="Ready", version=7L)])
+  t.click(view::Role::Button, label="Task r")
+  t.run_for(300.0)
+  debug_assert(m.side_tasks() == [("r", "g-1")], "held open")
+  m.act(comma_app_state::AppAction::ChatLoaded("r", [tfl_said("a1", "First draft")]))
+  t.run_for(300.0)
+  debug_assert(shows(t, "First draft"), "its conversation: \{tlf_said(t)}")
+  m.act(comma_app_state::AppAction::ChatLoaded("r", [tfl_said("a1", "First draft"), tfl_said("a2", "Second draft")]))
+  t.run_for(300.0)
+  debug_assert(shows(t, "Second draft"), "as it goes on: \{tlf_said(t)}")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskReviews([("r", "g-1", 7L)]))))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("tasks_accept_result"))
+  debug_assert(tlf_more(fx, comma_app_state::MoreCmd::FeedAccept("g-1", "r", 7L)), "accepted from the column")
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("Looks good")
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SendMessage("r", "Looks good")), "sent into the Task")
+  t.click(view::Role::Button, label=msg("task_feed_back_to_column"))
+  t.run_for(300.0)
+  debug_assert(m.side_tasks() == [], "let go as the column goes back")
+  t.dispose()
+}
+
+test "Feed column chat: beside the same Task in the Chat Sidebar the draft is one, each scrolls on its own" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None))
+  let t = page(m, w=1800.0)
+  t.run_for(300.0)
+  tlf_feed(m, [tlf_entry("r", comma_app_state::TaskState::NeedsReview, 5L, words="Ready")])
+  t.run_for(300.0)
+  t.click(view::Role::Button, label="Task r")
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("r")))
+  let said : Array[comma_app_state::Message] = []
+  for i in 0..<60 { said.push(tfl_said("a\{i}", "Line \{i}")) }
+  m.act(comma_app_state::AppAction::ChatLoaded("r", said))
+  t.run_for(900.0)
+  let at = fn(w : String) -> Array[(Double, Double)] {
+    let out : Array[(Double, Double)] = []
+    for d in t.drawn() {
+      if d.words == w && d.alpha > 0.5 { out.push((d.x, d.y)) }
+    }
+    out
+  }
+  let foot = at("Line 59")
+  debug_assert(foot.length() == 2, "both at the foot: \{foot.length()}")
+  let left = if foot[0].0 < foot[1].0 { 0 } else { 1 }
+  t.wheel(foot[left].0 + 5.0, foot[left].1 - 100.0, -300.0)
+  t.run_for(400.0)
+  let after = at("Line 59")
+  let mut kept = false
+  for x in after { if x.0 == foot[1 - left].0 && x.1 == foot[1 - left].1 { kept = true } }
+  debug_assert(kept, "the sidebar's stays where it was")
+  debug_assert(after.length() == 1 || after[0].1 != after[1].1, "the column's moved")
+  let fields = t.all(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  debug_assert(fields.length() == 2, "a composer each: \{fields.length()}")
+  let f0 = fields[0].rect
+  t.tap(f0.0 + f0.2 * 0.5, f0.1 + f0.3 * 0.5)
+  t.run_for(100.0)
+  t.type_text("Shared words")
+  t.run_for(200.0)
+  let typed = t.all(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  debug_assert(typed.length() == 2 && typed[0].value == "Shared words" && typed[1].value == "Shared words", "one draft in both: \{typed[0].value} / \{typed[1].value} / \{m.draft_for("r")}")
+  // (sent from one of them, or taken away: gone from both)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("r", ""))))
+  t.run_for(200.0)
+  for f in t.all(view::Role::TextField, label=msg("chat_composer_placeholder")) { debug_assert(f.value == "", "cleared in both: \{f.value}") }
+  t.dispose()
+}

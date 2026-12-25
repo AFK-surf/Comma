@@ -13,6 +13,68 @@
    ]
   ]
  ],
+ "# One\n\n## Two\n\n### Three\n\n#### Four\n\n##### Five\n\n###### Six\n\nBody": [
+  [
+   "h",
+   [
+    "One"
+   ],
+   {
+    "level": 1
+   }
+  ],
+  [
+   "h",
+   [
+    "Two"
+   ],
+   {
+    "level": 2
+   }
+  ],
+  [
+   "h",
+   [
+    "Three"
+   ],
+   {
+    "level": 3
+   }
+  ],
+  [
+   "h",
+   [
+    "Four"
+   ],
+   {
+    "level": 4
+   }
+  ],
+  [
+   "h",
+   [
+    "Five"
+   ],
+   {
+    "level": 5
+   }
+  ],
+  [
+   "h",
+   [
+    "Six"
+   ],
+   {
+    "level": 6
+   }
+  ],
+  [
+   "p",
+   [
+    "Body"
+   ]
+  ]
+ ],
  "# Plan\n\nSome **bold** and `code`.\n\n- one\n- two\n  - nested\n1. first\n\n```kt\nval x = 1\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n---\n\nEnd": [
   [
    "h",
@@ -1606,6 +1668,41 @@
    ]
   ]
  ],
+ "- one\n- two\n\nWords that wrap onto a second line of the bubble": [
+  [
+   "list",
+   [
+    [
+     "li",
+     [
+      [
+       "p",
+       [
+        "one"
+       ]
+      ]
+     ]
+    ],
+    [
+     "li",
+     [
+      [
+       "p",
+       [
+        "two"
+       ]
+      ]
+     ]
+    ]
+   ]
+  ],
+  [
+   "p",
+   [
+    "Words that wrap onto a second line of the bubble"
+   ]
+  ]
+ ],
  "A $x$ and\n$$\ny^2\n$$": [
   [
    "p",
@@ -1634,6 +1731,23 @@
    "p",
    [
     "A longer sentence that wraps over a few lines. A longer sentence that wraps over a few lines. A longer sentence that wraps over a few lines. A longer sentence that wraps over a few lines."
+   ]
+  ]
+ ],
+ "Above\n\n---\n\nBelow": [
+  [
+   "p",
+   [
+    "Above"
+   ]
+  ],
+  [
+   "hr"
+  ],
+  [
+   "p",
+   [
+    "Below"
    ]
   ]
  ],
@@ -2891,6 +3005,14 @@
    ]
   ]
  ],
+ "Search now returns results while you type, and the list keeps its place when new messages arrive. Search now returns results while you type, and the list keeps its place when new messages arrive. Search now returns results while you type, and the list keeps its place when new messages arrive. Search now returns results while you type, and the list keeps its place when new messages arrive.": [
+  [
+   "p",
+   [
+    "Search now returns results while you type, and the list keeps its place when new messages arrive. Search now returns results while you type, and the list keeps its place when new messages arrive. Search now returns results while you type, and the list keeps its place when new messages arrive. Search now returns results while you type, and the list keeps its place when new messages arrive."
+   ]
+  ]
+ ],
  "See this:\n\n![sample](https://example.org/sample.png)": [
   [
    "p",
@@ -3003,6 +3125,38 @@
    "p",
    [
     "after"
+   ]
+  ]
+ ],
+ "Words\n\n# Title\n\n## Part\n\nMore words": [
+  [
+   "p",
+   [
+    "Words"
+   ]
+  ],
+  [
+   "h",
+   [
+    "Title"
+   ],
+   {
+    "level": 1
+   }
+  ],
+  [
+   "h",
+   [
+    "Part"
+   ],
+   {
+    "level": 2
+   }
+  ],
+  [
+   "p",
+   [
+    "More words"
    ]
   ]
  ],

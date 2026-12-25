@@ -142,6 +142,7 @@ test "P1-237: Model & API says it loads, then that a read failed with Retry, nev
   r.answer("GET", MS_WS + "/subscription-accounts", 200, MS_PROFILES)
   debug_assert(r.says("Work key") && !r.says(loading), "the profiles")
   r.t.dispose()
+  r.b.assert_current()
 }
 
 test "P1-236: a model the catalog does not know shows its id, a known one its name and Automatic; never blank" {
@@ -151,6 +152,7 @@ test "P1-236: a model the catalog does not know shows its id, a known one its na
   // (the Worker: an id the catalog does not list)
   debug_assert(r.says("mystery-1"), "the Worker's trigger shows the id")
   r.t.dispose()
+  r.b.assert_current()
 }
 
 test "P1-119: the Worker's picker saves the model, its effort, the system's account and pay-per-use on task-model" {
@@ -174,6 +176,7 @@ test "P1-119: the Worker's picker saves the model, its effort, the system's acco
   debug_assert(r.asked("PUT", MS_WS + "/task-model") == 2, "the last choice saved after it")
   debug_assert(r.body("PUT", MS_WS + "/task-model") == "{\"selection\":{\"kind\":\"catalog\",\"model\":\"claude-opus\",\"reasoning_effort\":\"high\",\"allow_paid\":true,\"profile_id\":null}}", "Automatic with pay-per-use: " + r.body("PUT", MS_WS + "/task-model"))
   r.t.dispose()
+  r.b.assert_current()
 }
 
 test "P1-235: choosing the Router's account or its model again keeps its effort and pay-per-use" {
@@ -189,6 +192,7 @@ test "P1-235: choosing the Router's account or its model again keeps its effort 
   r.settle()
   debug_assert(r.body("PUT", MS_WS + "/agents/ag_r/model") == "{\"selection\":{\"kind\":\"catalog\",\"model\":\"claude-opus\",\"reasoning_effort\":\"high\",\"allow_paid\":true,\"profile_id\":\"pf_key\"}}", "the account changed, the rest kept: " + r.body("PUT", MS_WS + "/agents/ag_r/model"))
   r.t.dispose()
+  r.b.assert_current()
 }
 
 test "P1-233, P1-234: every profile is listed, an off one as Off; a lapsed sign-in, a refused key and a used-up plan say so" {
@@ -200,9 +204,10 @@ test "P1-233, P1-234: every profile is listed, an off one as Off; a lapsed sign-
   // (the plan's page: each window, what is left and when it resets)
   r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_open_named", args=[("name", "Lin plan")]))
   r.settle()
-  debug_assert(r.says(comma_app::msg("settings_providers_window_5h")) && r.says(comma_app::msg("settings_providers_window_resets", args=[("time", "12-07 18:00")])) && r.says(comma_app::msg("settings_providers_quota_left", args=[("percent", "0")])), "the 5-hour window")
-  debug_assert(r.says(comma_app::msg("settings_providers_quota_week")) && r.says(comma_app::msg("settings_providers_window_resets", args=[("time", "12-12 09:00")])) && r.says(comma_app::msg("settings_providers_quota_left", args=[("percent", "62")])), "the week")
+  debug_assert(r.says(comma_app::msg("settings_providers_window_5h")) && r.says(comma_app::msg("settings_providers_window_resets", args=[("time", comma_app_state::keepalive_stamp(comma_app_state::iso_ms("2026-12-07T18:00:00Z"), false))])) && r.says(comma_app::msg("settings_providers_quota_left", args=[("percent", "0")])), "the 5-hour window")
+  debug_assert(r.says(comma_app::msg("settings_providers_quota_week")) && r.says(comma_app::msg("settings_providers_window_resets", args=[("time", comma_app_state::keepalive_stamp(comma_app_state::iso_ms("2026-12-12T09:00:00Z"), false))])) && r.says(comma_app::msg("settings_providers_quota_left", args=[("percent", "62")])), "the week")
   r.t.dispose()
+  r.b.assert_current()
 }
 
 test "P1-233, P1-117: a profile's page turns it on, renames it, replaces its key and removes it on Elixir's paths" {
@@ -235,7 +240,7 @@ test "P1-233, P1-117: a profile's page turns it on, renames it, replaces its key
   r.settle()
   debug_assert(r.t.query(view::Role::Dialog, label=comma_app::msg("settings_providers_rename_title")) is None && r.b.model.models_page.get() == comma_app_state::ModelsPage::ModelsProfile("pf_off"), "Escape: the dialog put away, the page kept")
   r.answer("GET", MS_WS + "/subscription-accounts", 200, ms_profiles("v6"))
-  // (a new key: its own page, back to the profile's once saved)
+  // (a new key: its own page, the rows again once saved: `settleForm(current, undefined)`)
   r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_replace_key"))
   r.settle()
   debug_assert(r.b.model.models_page.get() == comma_app_state::ModelsPage::ModelsReplaceKey("pf_off"), "the key's page")
@@ -245,7 +250,9 @@ test "P1-233, P1-117: a profile's page turns it on, renames it, replaces its key
   r.settle()
   debug_assert(r.body("PATCH", path) == "{\"version\":\"v6\",\"api_key\":\"sk-new\"}", "key: " + r.body("PATCH", path))
   r.answer("PATCH", path, 200, "{\"id\":\"pf_off\",\"credential_kind\":\"provider_api_key\",\"source\":\"anthropic\",\"name\":\"Old key\",\"disabled\":true,\"status\":\"active\",\"version\":\"v7\"}")
-  debug_assert(r.b.model.models_page.get() == comma_app_state::ModelsPage::ModelsProfile("pf_off"), "saved: the profile's page again")
+  debug_assert(r.b.model.models_page.get() == comma_app_state::ModelsPage::ModelsRoot, "saved: the rows again")
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_open_named", args=[("name", "Old key")]))
+  r.settle()
   // (removed, asked again first in its own dialog: Cancel back to the page, asked again then Enter removes it)
   r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_remove"))
   r.settle()
@@ -264,6 +271,7 @@ test "P1-233, P1-117: a profile's page turns it on, renames it, replaces its key
   r.answer("DELETE", path, 200, "{\"deleted\":true}")
   debug_assert(!r.says("Old key") && r.b.model.models_page.get() == comma_app_state::ModelsPage::ModelsRoot, "gone from the list, the rows again")
   r.t.dispose()
+  r.b.assert_current()
 }
 
 // (the keycaps drawn in `rect`: Escape's and the return keycap's (a dialog-shortcut key: `h-xl w-3xl` on its ground))
@@ -332,6 +340,7 @@ test "a profile's page: no keycaps on its head (Check now without Escape); Remov
   r.settle()
   debug_assert(r.body("DELETE", path) == "{\"version\":\"v1\"}", "Enter asked again removes it: " + r.body("DELETE", path))
   r.t.dispose()
+  r.b.assert_current()
 }
 
 test "TokenDance asks before using the new account and Not now disables it" {
@@ -354,5 +363,34 @@ test "TokenDance asks before using the new account and Not now disables it" {
   r.settle()
   debug_assert(r.body("PATCH", MS_WS + "/subscription-accounts/pf_new") == "{\"version\":\"v1\",\"disabled\":true}", "disable the new account")
   debug_assert(r.b.model.pref("routerProfileNoticeSeen", "") != "true", "ask next time")
+  r.t.dispose()
+  r.b.assert_current()
+}
+
+test "P-522: Model & API keeps loading while the workspace is being set up, then shows what it read; no failure, no Retry" {
+  let r = ms_open()
+  let setup = "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":2}"
+  r.answer("GET", "/v1/comma/model-catalog", 200, MS_CATALOG)
+  r.answer("GET", MS_WS + "/agent-models", 202, setup)
+  r.answer("GET", MS_WS + "/subscription-accounts", 202, setup)
+  debug_assert(r.says(comma_app::msg("common_loading")) && !r.says(comma_app::msg("settings_providers_error")) && !r.says(comma_app::msg("common_retry")), "loading, not failed")
+  r.host.advance(2000L)
+  r.settle()
+  r.answer("GET", MS_WS + "/agent-models", 200, MS_AGENTS)
+  r.answer("GET", MS_WS + "/subscription-accounts", 200, MS_PROFILES)
+  debug_assert(r.says("Work key") && r.says("Claude Opus") && !r.says(comma_app::msg("common_loading")), "shown by itself")
+  r.t.dispose()
+  r.b.assert_current()
+}
+
+test "P-522: leaving Settings stops the wait" {
+  let r = ms_open()
+  r.answer("GET", MS_WS + "/agent-models", 202, "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":2}")
+  let asked = r.asked("GET", MS_WS + "/agent-models")
+  r.b.act(comma_app_state::AppAction::CloseSettings)
+  r.settle()
+  r.host.advance(20000L)
+  r.settle()
+  debug_assert(r.asked("GET", MS_WS + "/agent-models") == asked, "nothing asked with the page gone")
   r.t.dispose()
 }

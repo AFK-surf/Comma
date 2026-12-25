@@ -42,7 +42,7 @@ fn cas_done(t : ui::Tester) -> Unit {
 }
 
 fn cas_status(thread : String, state : String, issue~ : String = "", wait_tool~ : String = "", started~ : Int64 = 0L, actor_role~ : String = "", tool_name~ : String = "", tool_goal~ : String = "", tool_target~ : String = "", loop_wake~ : Bool = false) -> comma_app_state::ParticipantStatusFeed {
-  comma_app_state::ParticipantStatusFeed::{ thread, participant_id: "p-1", state, issue, trigger: "", source: "", profile_id: "", credits: false, profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake, waiting: false, wait_tool, wait_started_ms: started, working: [], actor_role, tool_name, tool_goal, tool_target }
+  comma_app_state::ParticipantStatusFeed::{ thread, participant_id: "p-1", state, issue, trigger: "", source: "", profile_id: "", credits: false, profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake, working_provider: "", waiting: false, wait_tool, wait_started_ms: started, working: [], actor_role, tool_name, tool_goal, tool_target }
 }
 
 fn cas_live(m : comma_app_state::AppModel, lives : Array[comma_app_state::ChatLive]) -> Unit {
@@ -645,7 +645,7 @@ test "Chat Activity: a station-hosted Task in Home transcript does not displace 
   ]
   let m = comma_app_state::AppModel::new(tasks=[mk("a", "Server Alpha"), mk("b", "Server Beta"), mk(local, "Local Station")], chat~)
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ActiveWorkers(["a"]))))
-  debug_assert(slot_line(m, "home", chat) is SlotLine::SlotActive(_, "a", _), "station-hosted task does not evict active server task a")
+  debug_assert(slot_line(m, "home", chat) is SlotLine::SlotActive(_, "a", _, _), "station-hosted task does not evict active server task a")
 }
 
 test "Chat Activity: Task slot_line prioritizes live tool with elapsed, then live_milestone for worker, never attaches milestone to router" {
@@ -665,7 +665,7 @@ test "Chat Activity: Task slot_line prioritizes live tool with elapsed, then liv
     reply: comma_app_state::ReplyWait::NotAwaited,
   }])
   match slot_line(m, "t-live", msgs) {
-    SlotLine::SlotActive(summary, _, key) => {
+    SlotLine::SlotActive(summary, _, key, _) => {
       debug_assert(key == "Reading docs.example.com", "key stays stable without elapsed: " + key)
       debug_assert(summary == "Reading docs.example.com · 12s", "summary includes elapsed: " + summary)
     }
@@ -681,7 +681,7 @@ test "Chat Activity: Task slot_line prioritizes live tool with elapsed, then liv
     reply: comma_app_state::ReplyWait::NotAwaited,
   }])
   match slot_line(m, "t-live", msgs) {
-    SlotLine::SlotActive(summary, _, _) => debug_assert(summary == "Comparing staging and prod", "expected live_milestone, got: " + summary)
+    SlotLine::SlotActive(summary, _, _, _) => debug_assert(summary == "Comparing staging and prod", "expected live_milestone, got: " + summary)
     _ => debug_assert(false, "expected active milestone")
   }
 
@@ -694,7 +694,7 @@ test "Chat Activity: Task slot_line prioritizes live tool with elapsed, then liv
     reply: comma_app_state::ReplyWait::NotAwaited,
   }])
   match slot_line(m, "t-live", msgs) {
-    SlotLine::SlotActive(summary, _, _) => debug_assert(summary != "Comparing staging and prod", "router must not show worker milestone")
+    SlotLine::SlotActive(summary, _, _, _) => debug_assert(summary != "Comparing staging and prod", "router must not show worker milestone")
     _ => debug_assert(false, "expected active router fallback")
   }
 
@@ -707,7 +707,7 @@ test "Chat Activity: Task slot_line prioritizes live tool with elapsed, then liv
     reply: comma_app_state::ReplyWait::NotAwaited,
   }])
   match slot_line(m, "t-live", msgs) {
-    SlotLine::SlotActive(summary, _, _) => debug_assert(summary == "Comparing staging and prod", "workerStarting shows live_milestone, got: " + summary)
+    SlotLine::SlotActive(summary, _, _, _) => debug_assert(summary == "Comparing staging and prod", "workerStarting shows live_milestone, got: " + summary)
     _ => debug_assert(false, "expected workerStarting milestone")
   }
 
@@ -720,7 +720,7 @@ test "Chat Activity: Task slot_line prioritizes live tool with elapsed, then liv
     reply: comma_app_state::ReplyWait::NotAwaited,
   }])
   match slot_line(m, "t-live", msgs) {
-    SlotLine::SlotActive(summary, _, _) => debug_assert(summary == "Running nightly loop check", "Task loop_wake shows live tool: " + summary)
+    SlotLine::SlotActive(summary, _, _, _) => debug_assert(summary == "Running nightly loop check", "Task loop_wake shows live tool: " + summary)
     _ => debug_assert(false, "expected Task loop_wake active")
   }
   cas_live(m, [comma_app_state::ChatLive::{
@@ -919,7 +919,7 @@ test "Chat Activity: the band's light crosses a glyph from edge to edge and meet
   let base = 0x808080FFL
   let inks = (base, color::mix_rgba_oklab(base, 0.42, comma_tokens::palette_brand_300), color::mix_rgba_oklab(base, 0.42, comma_tokens::palette_brand_50))
   // (three CJK glyphs 13 wide under their 15-point band, its middle on the first two's shared edge)
-  let band = Some((13.0, 15.0, inks))
+  let band = Some((13.0, 15.0, inks, 0L))
   let first = shine_glyph(band, cas_glyph_at(6.5, 13.0))
   let second = shine_glyph(band, cas_glyph_at(19.5, 13.0))
   debug_assert(first.color is Some(_) && first.color_right is Some(_) && first.color != first.color_right, "the light changes across the first glyph")
@@ -927,7 +927,7 @@ test "Chat Activity: the band's light crosses a glyph from edge to edge and meet
   debug_assert(first.color_right == second.color, "the two meet at their shared edge")
   debug_assert(first.color_right == Some(shine_band_ink(0.0, 15.0, inks)), "at the band's middle there, its brightest")
   // (the band's edge just onto the first glyph: lit where it starts, its own colour where it ends)
-  let entering = shine_glyph(Some((-10.0, 15.0, inks)), cas_glyph_at(6.5, 13.0))
+  let entering = shine_glyph(Some((-10.0, 15.0, inks, 0L)), cas_glyph_at(6.5, 13.0))
   debug_assert(entering.color is Some(c) && c != base, "the band comes onto a glyph at its leading edge")
   debug_assert(entering.color_right == Some(base), "the rest of it still its own colour")
   // (wholly off the band: drawn as ever)

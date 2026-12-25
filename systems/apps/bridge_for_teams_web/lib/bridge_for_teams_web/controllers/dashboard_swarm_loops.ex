@@ -42,12 +42,6 @@ defmodule BridgeForTeamsWeb.DashboardSwarmLoops do
   defp manage_error(:agent_archived),
     do: conflict(gettext("The agent of this Loop is archived. Restore the agent to resume it."))
 
-  defp manage_error(:operator_paused),
-    do:
-      {:error, 409, "operator_paused",
-       gettext("This AI colleague is paused. Resume the colleague first to resume its Loops."),
-       %{}}
-
   defp manage_error({:quota, _scope, _max}),
     do:
       conflict(gettext("The limit of active Loops is reached. Pause or end another Loop first."))
@@ -66,12 +60,8 @@ defmodule BridgeForTeamsWeb.DashboardSwarmLoops do
   the chat it was asked in (`BridgeForTeams.WorkVisibility`).
   """
   def public_loop(loop, org, project, creators, titles) do
-    raw_status = loop_status(loop)
-    operator_paused? = not is_nil(project.operator_paused_at)
-    paused_by_operator? = operator_paused? and raw_status == "active"
-    status = if paused_by_operator?, do: "paused", else: raw_status
+    status = loop_status(loop)
     task = text(loop["task_conversation_id"])
-    allowed_actions = actions(loop["status"], loop["paused_by"])
 
     %{
       "id" => loop["loop_id"],
@@ -94,11 +84,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmLoops do
       "next_run_at" => if(status == "active", do: iso_timestamp(loop["next_run_at"])),
       "last_run_at" => iso_timestamp(loop["last_run_at"]),
       "last_outcome" => nil,
-      "actions" =>
-        if(operator_paused?,
-          do: Enum.filter(allowed_actions, &(&1 == "end")),
-          else: allowed_actions
-        ),
+      "actions" => actions(loop["status"], loop["paused_by"]),
       "href" =>
         if(task,
           do: "/orgs/#{org.slug}/projects/#{project.id}/tasks/#{task}",

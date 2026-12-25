@@ -51,4 +51,5 @@ test "Generated UI: a message that is only its generated UI, failed, is one mess
     _ => debug_assert(false, "read, the widget is its card")
   }
   debug_assert(model_card(m.chat.get(), "ui:m-ui:0") != Some(failed) && duf_holders(m.chat.get()).length() == 1, "the notice gone, still one message")
+  r.b.assert_current()
 }

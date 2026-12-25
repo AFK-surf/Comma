@@ -160,7 +160,7 @@ fn cell_host(root : view::View, top_aligned : Bool, body : (view::View, Layer) -
 
 fn matrix_settings_row(parent : view::View, checked : signals::Signal[Bool], disabled : Bool) -> Unit {
   let _ = parent.box(fn(card : view::View) -> Unit {
-    let _ = card.width(view::Live::Is(Some(260.0))).clips(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5)))
+    let _ = card.width(view::Live::Is(Some(260.0))).clips(view::Live::Is(true)).padding(view::Live::By(fn() { let w = line_width(card, comma_tokens::border_width_0_5); (w, w, w, w) }))
     face(card, fn() { comma_tokens::radius_xl }, fn() { colors().main_panel_item_bg }, edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) })
     let _ = card.box(fn(r : view::View) -> Unit {
       let _ = r
@@ -258,7 +258,7 @@ pub fn build_matrix_cell(root : view::View, row : MatrixRow, state : MatrixState
     MatrixRow::SelectDropdown =>
       cell_host(root, true, fn(p : view::View, layer : Layer) {
         let chosen = signals::signal(if is_open { 1 } else { 0 })
-        let _ = dropdown_node(p, layer, ["Auto detect", "English", "Simplified Chinese"], chosen, label="Language", width=220.0, disabled=fn() { is_disabled }, size=ControlSize::ControlSm)
+        let _ = dropdown_node(p, layer, ["Auto detect", "English", "Simplified Chinese"], chosen, label="Language", width=220.0, disabled=fn() { is_disabled }, rows=SelectRows::RowsSm)
       })
     MatrixRow::ModelPicker =>
       cell_host(root, true, fn(p : view::View, layer : Layer) {
@@ -658,7 +658,7 @@ pub fn check_matrix_cell(row : MatrixRow, state : MatrixState, t : ui::Tester, _
     MatrixState::OpenSelected =>
       match row {
         MatrixRow::SelectDropdown =>
-          if t.query(view::Role::MenuItemRadio, label="English") is None {
+          if t.query(view::Role::Option, label="English") is None {
             faults.push("SelectDropdown menu did not open")
           }
         MatrixRow::ModelPicker =>

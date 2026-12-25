@@ -14,8 +14,9 @@ test "document passage: keyboard, IME, cancellation, empty note and conversation
     let _ = compact_composer(root, composer, fn(s : String) { sent.v = s }, model=m, thread="t-doc")
   }, w=640.0, h=480.0, theme=comma_ui::ui_theme, platform=0)
   t.run_for(300.0)
+  let e = match doc_editing("chat-doc:" + comma_app_state::doc_edit_key("t-doc", id, file.name)) { Some(e) => e; None => abort("the page's editing") }
   let asking = fn() { t.query(view::Role::Group, label=msg("file_preview_document_edit")) is Some(_) }
-  dft_pick(t, 1, 5, 14)
+  dft_pick(e, t, 1, 5, 10)
   dft_press(t, "file_preview_document_edit_ask")
   debug_assert(asking(), "Ask opens the question")
   t.ime_state("ni", 2, 2, ca=0, cb=2)
@@ -26,7 +27,7 @@ test "document passage: keyboard, IME, cancellation, empty note and conversation
   t.key(ui::key_escape)
   t.run_for(150.0)
   debug_assert(!asking() && m.passages_for("t-doc").length() == 0, "cancel")
-  dft_pick(t, 1, 5, 14)
+  dft_pick(e, t, 1, 5, 10)
   t.key(1108, mods=ui::mod_cmd)
   t.run_for(200.0)
   debug_assert(asking(), "shortcut")
@@ -38,7 +39,7 @@ test "document passage: keyboard, IME, cancellation, empty note and conversation
   let first = m.passages_for("t-doc")
   debug_assert(first.length() == 1 && first[0].quote == "today" && first[0].before == "LaunchShip " && first[0].after == "." && first[0].heading == "Launch", "rendered context")
   debug_assert(m.passages_for("home").length() == 0 && staged_files(m, "t-doc")[0].name == "Use\nFriday", "only this composer")
-  dft_pick(t, 1, 0, 4)
+  dft_pick(e, t, 1, 0, 4)
   dft_press(t, "file_preview_document_edit_ask")
   t.key(1108, mods=ui::mod_ctrl)
   t.run_for(300.0)
@@ -67,7 +68,7 @@ fn passage_page(m : comma_app_state::AppModel, md : String) -> ui::Tester {
 test "document passage: a Drive preview stays read-only and cannot stage into Home" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
   let t = passage_page(m, "Read this preview.")
-  debug_assert(t.find("Read this preview.") is Some(_) && t.all(view::Role::TextField).length() == 0, "only rendered Markdown")
+  debug_assert(t.query(view::Role::Text, label="Read this preview.") is Some(_) && t.all(view::Role::TextField).length() == 0, "only rendered Markdown")
   t.drag(20.0, 22.0, 120.0, 22.0)
   t.run_for(300.0)
   debug_assert(t.query(view::Role::Button, label=msg("file_preview_document_edit_ask")) is None, "no Ask action")
@@ -78,35 +79,73 @@ test "document passage: a Drive preview stays read-only and cannot stage into Ho
   t.dispose()
 }
 
-test "document passage: a code selection keeps its literal delimiters and UTF-16 mark" {
+test "document passage: what a table's row holds past its columns is no part of the words the page counts" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
-  let w = "🚀 **a** + `b`"
-  let t = passage_page(m, "# Demo\n\n```\n" + w + "\n```\n")
-  dft_pick(t, 1, 3, 14)
+  let t = passage_page(m, "| a |\n|---|\n| 1 | hidden |\n\nShip today.\n")
+  let id = "chat-doc:" + comma_app_state::doc_edit_key("home", "att:sample:0", "example.md")
+  let e = match doc_editing(id) { Some(editor) => editor; None => abort("missing editor") }
+  dft_pick(e, t, 2, 5, 10)
   t.key(1108, mods=ui::mod_cmd)
   t.run_for(200.0)
   t.key(ui::key_enter)
   t.run_for(300.0)
   let ps = m.passages_for("home")
-  debug_assert(ps.length() == 1 && ps[0].quote == "**a** + `b`" && ps[0].start == 7, "literal code after heading and emoji")
-  let id = "chat-doc:" + comma_app_state::doc_edit_key("home", "att:sample:0", "example.md")
-  let e = match doc_editing(id) { Some(editor) => editor; None => abort("missing editor") }
-  let sets = page_field_sets(e, 1, -1, w, true)
-  debug_assert(sets.length() == 1 && sets[0].from == 3 && sets[0].to == 14 && sets[0].ground != 0L && sets[0].style == ui::words_set_underline, "literal range marked without inline styles")
-  debug_assert(page_field_sets(e, 1, -1, w.replace("a", "z"), true).length() == 0, "stale quote gets no mark")
+  debug_assert(ps.length() == 1 && ps[0].quote == "today" && ps[0].before == "a1Ship " && ps[0].start == 7, "its place among the words shown")
+  let sets : Array[ui::WordsSet] = []
+  match e.passage { Some(p) => passage_marks(sets, p, e, de_line(e, 2)); None => abort("missing passages") }
+  debug_assert(sets.length() == 1 && sets[0].from == 5 && sets[0].to == 10, "marked where it is")
   t.dispose()
   doc_editing_close(id)
 }
 
-test "document passage: code and raw source offer Ask without inline formatting" {
-  for md in ["```\nexample\n```\n", "<details>example</details>\n"] {
-    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
-    let t = passage_page(m, md)
-    dft_pick(t, 0, 0, 4)
-    debug_assert(t.query(view::Role::Button, label=msg("file_preview_document_format_bold")) is None, "literal text has no marks")
-    dft_press(t, "file_preview_document_edit_ask")
-    debug_assert(t.query(view::Role::Group, label=msg("file_preview_document_edit")) is Some(_), "Ask opens for " + md)
-    t.dispose()
-    doc_editing_close("chat-doc:" + comma_app_state::doc_edit_key("home", "att:sample:0", "example.md"))
+test "document passage: a code selection keeps its literal delimiters and UTF-16 mark" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let w = "🚀 **a** + `b`"
+  let t = passage_page(m, "# Demo\n\n```\n" + w + "\n```\n")
+  let id = "chat-doc:" + comma_app_state::doc_edit_key("home", "att:sample:0", "example.md")
+  let e = match doc_editing(id) { Some(editor) => editor; None => abort("missing editor") }
+  let target = match e.passage { Some(p) => p; None => abort("missing passages") }
+  let marked = fn() {
+    let sets : Array[ui::WordsSet] = []
+    passage_marks(sets, target, e, de_line(e, 1))
+    sets
   }
+  dft_pick(e, t, 1, 3, 14)
+  t.key(1108, mods=ui::mod_cmd)
+  t.run_for(200.0)
+  let open = marked()
+  debug_assert(open.length() == 1 && open[0].from == 3 && open[0].to == 14 && open[0].ground != 0L && open[0].style == 0, "the one the window is about: its ground, no line under it")
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  let ps = m.passages_for("home")
+  debug_assert(ps.length() == 1 && ps[0].quote == "**a** + `b`" && ps[0].start == 7, "literal code after heading and emoji")
+  let sets = marked()
+  debug_assert(sets.length() == 1 && sets[0].from == 3 && sets[0].to == 14 && sets[0].ground != 0L && sets[0].style == ui::words_set_underline, "literal range marked")
+  de_tap(e, t, 1, 6)
+  t.type_text("z")
+  t.run_for(100.0)
+  debug_assert(marked().length() == 0, "stale quote gets no mark")
+  t.dispose()
+  doc_editing_close(id)
+}
+
+test "document passage: code offers Ask without inline formatting" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let t = passage_page(m, "```\nexample\n```\n")
+  let id = "chat-doc:" + comma_app_state::doc_edit_key("home", "att:sample:0", "example.md")
+  let e = match doc_editing(id) { Some(editor) => editor; None => abort("missing editor") }
+  dft_pick(e, t, 0, 0, 4)
+  debug_assert(t.get(view::Role::Button, label=msg("file_preview_document_format_bold")).disabled, "literal text takes no marks")
+  let bright = fn() -> Double {
+    for d in t.drawn() { if d.words == "⌘L" { return d.alpha } }
+    -1.0
+  }
+  t.click(view::Role::Button, label=msg("file_preview_document_edit_ask"))
+  t.run_for(comma_tokens::ms_menu_enter / 2.0)
+  let half = bright()
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label=msg("file_preview_document_edit")) is Some(_), "Ask opens")
+  debug_assert(half < 0.99 && bright() > 0.99, "it comes in by its opacity: \{half}, then \{bright()}")
+  t.dispose()
+  doc_editing_close(id)
 }

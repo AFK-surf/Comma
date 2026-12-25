@@ -104,6 +104,7 @@ test "Meeting recorder: detected width grows up to 480; mic selector and discard
   t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ListMeetingMics)), "mic menu requests device list")
   debug_assert(mr_shows(t, "USB Studio Mic"), "mic menu lists available device")
+  debug_assert(marks_lead(t, msg("ui_meeting_recorder_default_microphone"), "USB Studio Mic"), "the one chosen checked before its words")
   t.click(view::Role::MenuItem, label="USB Studio Mic")
   t.run_for(400.0)
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::SelectMeetingMic("USB Studio Mic"))), "selecting mic emits SelectMeetingMic")

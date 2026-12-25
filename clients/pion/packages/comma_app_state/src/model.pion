@@ -145,6 +145,8 @@ pub enum SessionGate {
   GateOpen
   GateSigningOut
   GateChecking
+  // The server not reached: tried again by itself, then given up.
+  GateConnecting
   GateOffline
   GateProblem(String)
 }
@@ -340,6 +342,10 @@ pub enum AppAction {
   SetTasksView(TasksView)
   SetTaskFilter(Option[TaskState])
   SelectTask(Option[String])
+  /// The Tasks page opens a Task: it, and the Tasks as the page lists them then, in reading order (`task_steps_of`).
+  OpenListedTask(String, Array[String])
+  /// Another of the Tasks the open one was opened among takes its place, in the same place of the history.
+  StepTask(String)
   SetScheme(Scheme)
   SetThemeChoice(ThemeChoice)
   SetStudio(Studio)
@@ -459,8 +465,13 @@ pub enum AppAction {
   // `workspace_local_drive`), as the host knows them from the account's workspaces (told at start and on every switch,
   // before any page reads its settings).
   WorkspaceKind(Bool, Bool)
-  // A request accepted in the Inbox became a Task (request, task): the Task opens in the request's place.
+  // Create task pressed on a waiting request in the Inbox's pane (request, where it runs), whose card leaves before the
+  // Task opens.
+  InboxRequestCreate(String, RequestPlace)
+  // A request accepted became a Task (request, task; "" no Task that opens): the Task opens in the request's place in
+  // the Inbox, once the card it was made on has left (`InboxRequestLaunched`).
   InboxRequestAccepted(String, String)
+  InboxRequestLaunched(String, String)
   OpenDriveSpace(String)
   OpenDrivePath(Array[String])
   SetDriveView(DriveView)
@@ -479,6 +490,8 @@ pub enum AppAction {
   SetAppsView(AppsView)
   RunApp(Option[String])
   OpenPerson(Option[String])
+  // People opened on someone (`/people?person=<id>`; "" no one chosen).
+  OpenPeopleAt(String)
   // People's Task together (people_state.pion).
   People(PeopleAct)
   // A link the system opened the app with (held until sign-in when it comes before).
@@ -692,8 +705,15 @@ pub struct AppModel {
   mut attachment_order_seq : Int
   route : signals::Signal[Route]
   settings : signals::Signal[Option[SettingsTab]]
-  back_stack : Array[Route]
-  forward_stack : Array[Route]
+  back_stack : Array[Visit]
+  forward_stack : Array[Visit]
+  // (the Tasks as the Tasks page listed them when the open one was opened from there, in reading order; empty for one
+  // opened anywhere else: taskSequence.tsx's `state.taskSequence`, kept with each place in the history)
+  task_opened : signals::Signal[Array[String]]
+  // (open Settings' own page history, said by the page that keeps it (`usePublishSettingsPageHistory`): whether it has
+  // a page before and after the one shown; and a step asked of it: how many so far, and the way of the last)
+  settings_ways : signals::Signal[(Bool, Bool)]
+  settings_step : signals::Signal[(Int, Int)]
   window : signals::Signal[(Double, Double)]
   folds : signals::Signal[RailFolds]
   right_sidebar_open : signals::Signal[Bool]
@@ -831,11 +851,19 @@ pub struct AppModel {
   local_hold : signals::Signal[(String, String, String)]
   prefs : signals::Signal[Array[(String, String)]]
   pref_by : Map[String, signals::Signal[Option[String]]]
+  // (the preferences the host keeps itself, `host_keeps_prefs`: the core's table neither sets nor clears them)
+  host_prefs : Array[String]
   settings_query : signals::Signal[String]
   settings_dialog : signals::Signal[SettingsDialog]
   shortcut_seq_state : signals::Signal[(String, Array[String])]
+  // (the chord held while a shortcut is recorded, by its target: kept once its key is let go)
+  shortcut_preview_state : signals::Signal[Option[(String, KeyPress)]]
   // Settings › Model & API's page (models_page.pion): its rows, or one of its second-level pages in their place.
   models_page : signals::Signal[ModelsPage]
+  // What went wrong there, by what was changed.
+  models_refusals : signals::Signal[ModelsRefusals]
+  // The profiles Check now asked about, each with the count of its quota reads then (the tray's own reads are not the page's).
+  models_checks : signals::Ref[Array[(String, Int)]]
   // A picture picked for the avatar was not one it can be (Settings › Profile's avatar row says so).
   avatar_refused : signals::Signal[Bool]
   // The Chat Sidebar's tabs of each conversation (sidebar.pion).
@@ -1012,7 +1040,10 @@ pub fn AppModel::new(
     route: signals::signal(route),
     settings: signals::signal(None),
     back_stack: [],
+    settings_ways: signals::signal((false, false)),
+    settings_step: signals::signal((0, 0)),
     forward_stack: [],
+    task_opened: signals::signal([]),
     window: signals::signal((w, h)),
     folds: signals::signal(rail_folds_open),
     right_sidebar_open: signals::signal(false),
@@ -1107,10 +1138,14 @@ pub fn AppModel::new(
     local_hold: signals::signal(("", "", "")),
     prefs: signals::signal([]),
     pref_by: Map::new(),
+    host_prefs: [],
     settings_query: signals::signal(""),
     settings_dialog: signals::signal(SettingsDialog::NoDialog),
     shortcut_seq_state: signals::signal(("", [])),
+    shortcut_preview_state: signals::signal(None),
     models_page: signals::signal(ModelsPage::ModelsRoot),
+    models_refusals: signals::signal(models_refusals_none),
+    models_checks: signals::ref_new([]),
     avatar_refused: signals::signal(false),
     rev: signals::signal(0),
     ui: SurfaceState::new(),
@@ -1370,28 +1405,31 @@ fn AppModel::refold(self : AppModel) -> Unit {
 }
 
 ///|
-/// Whether Back has somewhere to go.
+/// Whether Back has somewhere to go: open Settings steps through its own pages first (WindowBar.tsx `useWindowHistory`).
 pub fn AppModel::can_back(self : AppModel) -> Bool {
-  self.back_stack.length() > 0
+  self.settings_ways.get().0 || self.back_stack.length() > 0
 }
 
 ///|
 /// Whether Forward has somewhere to go.
 pub fn AppModel::can_forward(self : AppModel) -> Bool {
-  self.forward_stack.length() > 0
+  self.settings_ways.get().1 || self.forward_stack.length() > 0
 }
 
-fn AppModel::go(self : AppModel, r : Route) -> Unit {
-  let now = signals::untracked(fn() { self.route.get() })
-  if now == r {
-    return
+// (where the app is now, as the history keeps it)
+fn AppModel::visit_now(self : AppModel) -> Visit {
+  Visit::{ route: self.route.untracked(), tasks: self.task_opened.untracked() }
+}
+
+fn AppModel::show_visit(self : AppModel, v : Visit) -> Unit {
+  if self.task_opened.untracked() != v.tasks {
+    self.task_opened.set(v.tasks)
   }
-  self.back_stack.push(now)
-  self.forward_stack.clear()
-  self.route.set(r)
-  if r == Route::Home && signals::untracked(fn() { self.ui.router_open.get() }) {
-    self.ui.router_open.set(false)
-  }
+  self.route.set(v.route)
+}
+
+// (a Task waiting for review is read by being opened)
+fn AppModel::note_opened(self : AppModel, r : Route) -> Unit {
   match r {
     Route::Tasks(_, _, Some(id)) | Route::Chat(id) =>
       match find_task(signals::untracked(fn() { self.tasks.get() }), id) {
@@ -1400,6 +1438,21 @@ fn AppModel::go(self : AppModel, r : Route) -> Unit {
       }
     _ => ()
   }
+}
+
+// (`tasks`: the Tasks page's as it listed them, where it opens one: `task_opened`)
+fn AppModel::go(self : AppModel, r : Route, tasks~ : Array[String] = []) -> Unit {
+  let now = signals::untracked(fn() { self.route.get() })
+  if now == r {
+    return
+  }
+  self.back_stack.push(self.visit_now())
+  self.forward_stack.clear()
+  self.show_visit(Visit::{ route: r, tasks })
+  if r == Route::Home && signals::untracked(fn() { self.ui.router_open.get() }) {
+    self.ui.router_open.set(false)
+  }
+  self.note_opened(r)
   self.refold()
   self.note_route()
 }
@@ -1428,16 +1481,8 @@ pub fn AppModel::menu_shortcuts(self : AppModel) -> Array[Shortcut] {
   if self.route.get() == Route::Login {
     return out
   }
-  let guest = self.more.guest_session.get()
   for s in shortcuts() {
-    let on = match s {
-      Shortcut::GoSearch | Shortcut::NewTask | Shortcut::ToggleRightSidebar | Shortcut::ToggleCommaChat => !guest
-      // (the history moves with the route: read with it, so the menu follows)
-      Shortcut::HistoryBack => self.can_back()
-      Shortcut::HistoryForward => self.can_forward()
-      _ => true
-    }
-    if on {
+    if self.shortcut_on(s) {
       out.push(s)
     }
   }
@@ -1445,12 +1490,29 @@ pub fn AppModel::menu_shortcuts(self : AppModel) -> Array[Shortcut] {
 }
 
 ///|
+/// Whether `s` can be done now, from its keys, the application menu or the palette alike: a guest's Session has none of
+/// Search, New Task, the right sidebar or the floating Comma chat (`guestUnavailableShortcutIds`); New Task is for a
+/// Workspace (NewTaskDialogContext.tsx `available`); Back and Forward while there is somewhere to go.
+pub fn AppModel::shortcut_on(self : AppModel, s : Shortcut) -> Bool {
+  let guest = self.more.guest_session.get()
+  match s {
+    Shortcut::GoSearch | Shortcut::ToggleRightSidebar | Shortcut::ToggleCommaChat => !guest
+    Shortcut::NewTask => !guest && self.ui.workspace_id.get() != ""
+    // (the history moves with the route: read with it, so the menu follows)
+    Shortcut::HistoryBack => self.can_back()
+    Shortcut::HistoryForward => self.can_forward()
+    _ => true
+  }
+}
+
+///|
 /// The application menu's commands enabled now, in the palette's order (useEnabledApplicationMenuCommands): none
 /// where the host has no application menu (`app_menu`: the desktop app's). Each as its owner enables it: Check for
 /// Updates while no check is under way (AutomaticUpdates); the recorder's by its state (MeetingRecorderHost); Upload
-/// Files and Folder on Drive (DriveRoute); a new browser tab always, closing the Chat Sidebar's shown tab while it is
-/// open with one (ChatSidebar); Briefing, Keyboard Shortcuts and Recording Settings always. Add Local Folder (a
-/// device's own Drive node) and Download Selected Files (Drive's checked files, its list's own) are never enabled here.
+/// Files and Folder on Drive over a space that takes files, Add Local Folder there while this device's node is on,
+/// Download Selected Files there with files checked (DriveRoute.tsx `useApplicationMenuCommands`); a new browser tab
+/// always, closing the Chat Sidebar's shown tab while it is open with one (ChatSidebar); Briefing, Keyboard Shortcuts and
+/// Recording Settings always.
 pub fn AppModel::palette_menus(self : AppModel) -> Array[MenuCommand] {
   let out : Array[MenuCommand] = []
   if !self.more.abilities.get().contains(app_menu) {
@@ -1470,8 +1532,9 @@ pub fn AppModel::palette_menus(self : AppModel) -> Array[MenuCommand] {
       MenuCommand::RecordPause => recording && !paused && (match meeting { MeetingRecorder::Recording(_, _) => true; _ => false })
       MenuCommand::RecordResume => recording && paused && (match meeting { MeetingRecorder::Recording(_, _) => true; _ => false })
       MenuCommand::RecordStop => recording && (match meeting { MeetingRecorder::Recording(_, _) => true; _ => false })
-      MenuCommand::DriveUpload | MenuCommand::DriveUploadFolder => on_drive
-      MenuCommand::DriveAddFolder | MenuCommand::DriveDownload => false
+      MenuCommand::DriveUpload | MenuCommand::DriveUploadFolder => on_drive && drive_space_writable(self.drive_spaces.get(), self.drive.get().space)
+      MenuCommand::DriveAddFolder => on_drive && self.ui.drive_local.get().is_active()
+      MenuCommand::DriveDownload => on_drive && drive_selection(self.files.get(), self.drive.get().space, self.ui.drive_checked.get()).length() > 0
       MenuCommand::BrowserNewTab => true
       MenuCommand::BrowserCloseTab => side_open && tab_shown
       MenuCommand::GoRoutines | MenuCommand::GoShortcuts | MenuCommand::GoRecordingSettings => true
@@ -1506,14 +1569,30 @@ fn AppModel::dictation_dropped(self : AppModel, effects : Array[Effect]) -> Unit
   }
 }
 
-// (Settings › Voice left, for another category or Settings closed: the sample playing stops, as the page's unmounting
-// stops it (useVoicePreview.ts))
-fn AppModel::voice_sample_left(self : AppModel, to : Option[SettingsTab]) -> Array[Effect] {
-  if to != Some(SettingsTab::Voice) && signals::untracked(fn() { self.more.voice_sample.get() }) == VoiceSample::SamplePlaying {
-    [Effect::Settings(SettingsCmd::VoiceSampleStop)]
-  } else {
-    []
+// (Settings › Voice left, for another category or Settings closed: its dialog closes, a key just made is forgotten, and
+// the sample playing or still asked for stops (useVoiceSettingsCategory.tsx's effect of `enabled`))
+fn AppModel::voice_left(self : AppModel, to : Option[SettingsTab]) -> Array[Effect] {
+  let fx : Array[Effect] = []
+  if to == Some(SettingsTab::Voice) {
+    return fx
   }
+  let f = signals::untracked(fn() { self.settings_feed.get() })
+  if signals::untracked(fn() { self.more.voice_sample.get() }) == VoiceSample::SamplePlaying || f.busy.contains("voice:preview") {
+    fx.push(Effect::Settings(SettingsCmd::VoiceSampleStop))
+  }
+  if voice_dialog_write(signals::untracked(fn() { self.settings_dialog.get() })) is Some(_) {
+    self.settings_dialog.set(SettingsDialog::NoDialog)
+  }
+  match f.voice {
+    Some(v) =>
+      if v.created_key_secret != "" {
+        for e in self.apply_settings(SettingsAction::Do(SettingsCmd::ClearVoiceCreatedKey)) {
+          fx.push(e)
+        }
+      }
+    None => ()
+  }
+  fx
 }
 
 // (a menu command run as choosing it in the menu does: its owner's action)
@@ -1527,7 +1606,16 @@ fn AppModel::run_menu_command(self : AppModel, c : MenuCommand) -> Array[Effect]
     MenuCommand::RecordStop => self.apply_more(MoreAct::Meeting(MeetingEvent::StopRecording(now)))
     MenuCommand::DriveUpload => self.dispatch(AppAction::Surface(SurfaceAct::AskPick(PickFor::PickUpload)))
     MenuCommand::DriveUploadFolder => self.dispatch(AppAction::Surface(SurfaceAct::AskPick(PickFor::PickUploadFolder)))
-    MenuCommand::DriveAddFolder | MenuCommand::DriveDownload => []
+    MenuCommand::DriveAddFolder => self.dispatch(AppAction::Surface(SurfaceAct::DriveLocalAddSpace))
+    // (downloadSelected: the selection has done its job)
+    MenuCommand::DriveDownload => {
+      let ids : Array[String] = []
+      for f in signals::untracked(fn() { drive_selection(self.files.get(), self.drive.get().space, self.ui.drive_checked.get()) }) {
+        ids.push(f.id)
+      }
+      self.ui.drive_checked.set([])
+      self.dispatch(AppAction::Surface(SurfaceAct::DownloadFiles(ids)))
+    }
     MenuCommand::BrowserNewTab => {
       let fx = self.dispatch(AppAction::SetSidebarTab(SidebarTab::Browser))
       for x in self.dispatch(AppAction::Surface(SurfaceAct::OpenBrowserTab(""))) {
@@ -1536,7 +1624,11 @@ fn AppModel::run_menu_command(self : AppModel, c : MenuCommand) -> Array[Effect]
       fx
     }
     MenuCommand::BrowserCloseTab => self.sidebar_close([self.sidebar_now().active()])
-    MenuCommand::GoRoutines => self.dispatch(AppAction::Navigate(Route::Home))
+    MenuCommand::GoRoutines => {
+      // (useAppShortcutListener.ts: Home and its decisions, opened now or as soon as Home shows (`requestHomeDeckOpen`))
+      self.ui.deck_open_asked.set(true)
+      self.dispatch(AppAction::Navigate(Route::Home))
+    }
     MenuCommand::GoShortcuts => self.dispatch(AppAction::OpenSettings(SettingsTab::KeyboardShortcuts))
     MenuCommand::GoRecordingSettings => self.dispatch(AppAction::OpenSettings(SettingsTab::Meeting))
   }
@@ -1636,7 +1728,14 @@ pub fn AppModel::dispatch_said(self : AppModel, a : AppAction) -> (Array[Effect]
   let replying_here = self.reply_open_here()
   let replying_in = self.reply_conversation()
   let models_was = signals::untracked(fn() { self.models_page.get() })
+  let (route_was, settings_was) = signals::untracked(fn() { (self.route.get(), self.settings.get()) })
   let fx = self.apply(a)
+  // (Settings raised over one place does not follow the person to the next: settingsOverlay.tsx's effect on `pathname`)
+  if settings_was != None && signals::untracked(fn() { self.settings.get() }) == settings_was && !signals::untracked(fn() { self.route.get() }).same_place(route_was) {
+    for x in self.apply(AppAction::CloseSettings) {
+      fx.push(x)
+    }
+  }
   // (Model & API's page left, however it was: what it began lets go (models_page.pion))
   for x in self.models_page_follow(models_was) {
     fx.push(x)
@@ -1694,7 +1793,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::ReplaceRoute(r) => {
       // Replaces the active detail route without pushing history or firing Back (preserves pinned popover: D05).
       self.landing = false
-      self.route.set(r)
+      self.show_visit(Visit::{ route: r, tasks: [] })
   if r == Route::Home && signals::untracked(fn() { self.ui.router_open.get() }) {
     self.ui.router_open.set(false)
   }
@@ -1703,10 +1802,15 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::Back => {
+      if signals::untracked(fn() { self.settings_ways.get() }).0 {
+        self.settings_step.set((signals::untracked(fn() { self.settings_step.get() }).0 + 1, -1))
+        return none
+      }
       match self.back_stack.pop() {
-        Some(r) => {
-          self.forward_stack.push(signals::untracked(fn() { self.route.get() }))
-          self.route.set(r)
+        Some(v) => {
+          self.forward_stack.push(self.visit_now())
+          self.show_visit(v)
+          let r = v.route
   if r == Route::Home && signals::untracked(fn() { self.ui.router_open.get() }) {
     self.ui.router_open.set(false)
   }
@@ -1718,10 +1822,15 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
     }
     AppAction::Forward => {
+      if signals::untracked(fn() { self.settings_ways.get() }).1 {
+        self.settings_step.set((signals::untracked(fn() { self.settings_step.get() }).0 + 1, 1))
+        return none
+      }
       match self.forward_stack.pop() {
-        Some(r) => {
-          self.back_stack.push(signals::untracked(fn() { self.route.get() }))
-          self.route.set(r)
+        Some(v) => {
+          self.back_stack.push(self.visit_now())
+          self.show_visit(v)
+          let r = v.route
   if r == Route::Home && signals::untracked(fn() { self.ui.router_open.get() }) {
     self.ui.router_open.set(false)
   }
@@ -1763,7 +1872,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       let prev_tab = signals::untracked(fn() { self.settings.get() })
       self.set_settings_tab(Some(resolved))
       if prev_tab != Some(resolved) {
-        self.shortcut_seq_state.set(("", []))
+        self.clear_shortcut_seq()
         match signals::untracked(fn() { self.settings_dialog.get() }) {
           SettingsDialog::Recording(_) | SettingsDialog::ShortcutError(_, _) =>
             self.settings_dialog.set(SettingsDialog::NoDialog)
@@ -1774,7 +1883,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       if resolved != SettingsTab::General {
         let _ = self.new_task_choices(false)
       }
-      self.voice_sample_left(Some(resolved))
+      self.voice_left(Some(resolved))
     }
     AppAction::AppMenu(id) =>
       match shortcut_of_slug(id) {
@@ -1789,10 +1898,10 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
     AppAction::CloseSettings => {
       self.set_settings_tab(None)
-      self.shortcut_seq_state.set(("", []))
+      self.clear_shortcut_seq()
       self.settings_dialog.set(SettingsDialog::NoDialog)
       let _ = self.new_task_choices(false)
-      self.voice_sample_left(None)
+      self.voice_left(None)
     }
     AppAction::Settings(sa) => {
       let fx = self.apply_settings(sa)
@@ -1883,11 +1992,13 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
           }
         _ => ()
       }
-      let (hit, next) = key_step(signals::untracked(fn() { self.keys.get() }), press, at, self.platform, typing~, modal~, bindings=signals::untracked(fn() { self.shortcut_table() }))
+      // (a letter sequence runs over Settings and the New Task window too, while no field has the keys)
+      let palette = signals::untracked(fn() { self.palette.get() }) != None
+      let (hit, next) = key_step(signals::untracked(fn() { self.keys.get() }), press, at, self.platform, typing~, palette~, bindings=signals::untracked(fn() { self.shortcut_table() }))
       self.keys.set(next)
       match hit {
-        Some(s) => shortcut_effect(self, s)
-        None => none
+        Some(s) if signals::untracked(fn() { self.shortcut_on(s) }) => shortcut_effect(self, s)
+        _ => none
       }
     }
     AppAction::Resized(w, h, at) => {
@@ -1954,6 +2065,28 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         _ => ()
       }
       none
+    }
+    AppAction::OpenListedTask(id, tasks) => {
+      match self.route.untracked() {
+        Route::Tasks(v, f, _) => self.go(Route::Tasks(v, f, Some(id)), tasks~)
+        _ => ()
+      }
+      none
+    }
+    AppAction::StepTask(id) => {
+      let tasks = self.task_opened.untracked()
+      match self.route.untracked() {
+        Route::Tasks(v, f, Some(open)) if open != id && tasks.contains(id) => {
+          let r = Route::Tasks(v, f, Some(id))
+          self.landing = false
+          self.show_visit(Visit::{ route: r, tasks })
+          self.note_opened(r)
+          self.refold()
+          self.note_route()
+          self.more_thread_left()
+        }
+        _ => none
+      }
     }
     AppAction::SetScheme(s) => {
       self.scheme.set(s)
@@ -2171,7 +2304,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       // so reactive onboarding triggers observe onboarding == None for B.
       self.more.onboarding.set(None)
       self.quick_chat.forget()
-      self.shortcut_seq_state.set(("", []))
+      self.clear_shortcut_seq()
       match signals::untracked(fn() { self.settings_dialog.get() }) {
         SettingsDialog::Recording(_) | SettingsDialog::ShortcutError(_, _) =>
           self.settings_dialog.set(SettingsDialog::NoDialog)
@@ -2323,10 +2456,11 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.onboarding_name_active_req.v = 0
       self.google_retry.set(false)
       self.set_settings_tab(None)
-      self.shortcut_seq_state.set(("", []))
+      self.clear_shortcut_seq()
       self.settings_dialog.set(SettingsDialog::NoDialog)
       self.settings_query.set("")
       self.settings_feed.set(settings_feed_empty)
+      self.models_refusals.set(models_refusals_none)
       self.settings_net.set(settings_net_empty)
       self.palette.set(None)
       self.new_task.set(None)
@@ -2397,6 +2531,10 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.ui.screen_asked.set((0, 0, Bytes::new(0)))
       self.ui.sent_backfill_suppressed = []
       self.ui.request_arrivals_seen = None
+      self.ui.request_toasts_up = []
+      self.ui.request_accepting.set("")
+      self.ui.request_launch.set(None)
+      self.ui.request_launched.set("")
       self.ui.voice.set(VoiceState::VoiceIdle)
       self.keys.set(keys_idle)
       self.inbox_filters.set(inbox_unfiltered())
@@ -2412,6 +2550,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::WorkspaceSwitched => {
+      // (a trigger rule is one of this workspace's Tasks: the Inbox's filter lets go of it, its other choices stay
+      // (InboxFiltersState.tsx))
+      self.inbox_filters.set(signals::untracked(fn() { self.inbox_filters.get() }).put(inbox_by_loop_rule, None))
       // (before the state is let go: a dictation under way belongs to what is left)
       self.dictation_dropped(none)
       self.more.forget(false)
@@ -2456,7 +2597,13 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.person_open.set(None)
       self.together.set(None)
       self.settings_feed.set(settings_feed_empty)
+      self.models_refusals.set(models_refusals_none)
       self.settings_net.set(settings_net_empty)
+      // (useModelsCategory.tsx "Another workspace: its own page": what was renamed, reset or removed was the one before's)
+      match self.settings_dialog.untracked() {
+        SettingsDialog::RenameAgent | SettingsDialog::RenameProfile(_) | SettingsDialog::ResetQuota(_) | SettingsDialog::RemoveLocalModelConfirm(_) => self.settings_dialog.set(SettingsDialog::NoDialog)
+        _ => ()
+      }
       self.ui.attachments.set([])
       self.ui.transfers.set([])
       self.ui.transfers_open.set(false)
@@ -2652,6 +2799,22 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       let from_pref = signals::untracked(fn() { decode_revision_marks(self.pref(inbox_deleted_marks_pref, "")) })
       let next = merge_revision_marks(merge_revision_marks(from_pref, from_mem), items)
       self.inbox_hidden_sent.set(next)
+      // (the open one hidden closes too, Back never returning to it: InboxView.tsx `deleteItems` `replace: true`)
+      match signals::untracked(fn() { self.route.get() }) {
+        Route::InboxOpen(open) =>
+          match inbox_request_of(open) {
+            Some((true, rid)) => {
+              for x in items {
+                if x.0 == rid {
+                  let _ = self.apply(AppAction::ReplaceRoute(Route::Place(Nav::Inbox)))
+                  break
+                }
+              }
+            }
+            _ => ()
+          }
+        _ => ()
+      }
       self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(inbox_deleted_marks_pref, encode_revision_marks(next))))
     }
     AppAction::SetJoinedGrantTimes(times) => {
@@ -2812,13 +2975,41 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::Ask(act) => self.ask(act)
+    AppAction::InboxRequestCreate(request, place) => {
+      self.ui.request_launch.set(None)
+      self.ui.request_accepting.set(request)
+      self.apply_settings(SettingsAction::Do(SettingsCmd::AcceptTaskRequestOn(request, place)))
+    }
     AppAction::InboxRequestAccepted(request, task) => {
+      // (One answered while another page shows opens nothing)
+      let here = signals::untracked(fn() { self.route.get() }) == Route::InboxOpen(inbox_request_id(request))
+      if signals::untracked(fn() { self.ui.request_accepting.get() }) != request {
+        if here && task != "" {
+          self.route.set(Route::InboxOpen(task))
+          self.refold()
+        }
+        return none
+      }
+      if here && task != "" {
+        self.ui.request_launch.set(Some((request, task)))
+      } else {
+        self.ui.request_accepting.set("")
+        if here {
+          return self.apply(AppAction::ReplaceRoute(Route::Place(Nav::Inbox)))
+        }
+      }
+      none
+    }
+    AppAction::InboxRequestLaunched(request, task) => {
       // (the Task takes the request's place in the pane and in the history: Back does not return to a request that
-      // no longer waits. One answered while another page shows opens nothing)
+      // no longer waits)
       if signals::untracked(fn() { self.route.get() }) == Route::InboxOpen(inbox_request_id(request)) {
+        self.ui.request_launched.set(task)
         self.route.set(Route::InboxOpen(task))
         self.refold()
       }
+      self.ui.request_accepting.set("")
+      self.ui.request_launch.set(None)
       none
     }
     AppAction::CardPick(id, choice) => {
@@ -2979,6 +3170,13 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         None => ()
       }
       none
+    }
+    AppAction::OpenPeopleAt(id) => {
+      let out = self.apply(AppAction::Navigate(Route::Place(Nav::People)))
+      if id != "" && signals::untracked(fn() { self.route.get() }) == Route::Place(Nav::People) {
+        let _ = self.apply(AppAction::OpenPerson(Some(id)))
+      }
+      out
     }
     AppAction::People(pa) => self.people_act(pa)
     AppAction::OpenLink(l) =>
@@ -4007,7 +4205,8 @@ fn AppModel::show_drive(self : AppModel) -> Unit {
   self.drive_spaces.set(shown_spaces)
   self.files.set(shown_files)
   let at = signals::untracked(fn() { self.drive.get() })
-  let mut known = false
+  // (System Files opened by a link before they are listed: kept, listed as they come)
+  let mut known = at.space == drive_system_space
   for sp in shown_spaces {
     if sp.id == at.space {
       known = true

@@ -16,6 +16,7 @@ test "forward targets: a read that found none is told, the dialog not left Loadi
   more(r, comma_app_state::MoreCmd::ForwardTargets("m-1"))
   r.b.sync()
   debug_assert(signals::untracked(fn() { m.more.targets_state.get() }) == 1 && signals::untracked(fn() { m.more.targets.get() }).length() == 0, "told again: none")
+  r.b.assert_current()
 }
 
 test "slack: another workspace, or none read for this one, lets go of the `@` menu's Slack directory and its members" {
@@ -58,6 +59,7 @@ test "annotations: sent on their own, a file past 16,000 characters uploaded fir
     words_only.push(r.cmds[i])
   }
   debug_assert(words_only.contains("SendAfterUploads") && !words_only.contains("UploadGroupFile") && !words_only.contains("UploadGroupFileIn") && !words_only.contains("SetComposer") && !words_only.contains("Send"), "words alone: one send, nothing uploaded, the composer not written: \{words_only.join(",")}")
+  r.b.assert_current()
 }
 
 test "forward: a new Task's first message is the message's words as forwarded, no one mentioned in them" {
@@ -66,19 +68,83 @@ test "forward: a new Task's first message is the message's words as forwarded, n
   debug_assert(words == "＠kai see the brief and plan.pdf" && plain, "cut as forwardedText, `@` as `＠`: " + words)
 }
 
-test "forward: a Task this dialog started whose send after failed takes the message when asked again, never a second Task" {
-  let r = rp_home(demo_msg("u-1", 1, "user", "Please review the launch plan", "") + "," + demo_msg("a-1", 2, "agent", "Here is the plan.", ""))
-  r.b.wire.forward_started.push(("ws_team\u{0}u-2\u{0}a-1", "g_team", "t_team"))
-  let starts = sent(r, "StartCollaboration")
-  more(r, comma_app_state::MoreCmd::ForwardNew("ws_team", ["u-2"], "a-1", "fwd-again", true))
-  r.app.settle()
-  let mut into = ""
+// (the bodies POSTed to a path ending `tail`, oldest first)
+fn w45_posts(r : Run, tail : String) -> Array[String] {
+  let out : Array[String] = []
   for s in r.app.host.sent {
-    if s.req.method == "POST" && s.req.path.ends_with("/forwards") {
-      into = s.req.path
+    if s.req.method == "POST" && s.req.path.ends_with(tail) {
+      out.push(s.req.body.unwrap_or(""))
     }
   }
-  debug_assert(sent(r, "StartCollaboration") == starts && into.contains("t_team"), "into the Task it started: " + into)
-  more(r, comma_app_state::MoreCmd::ForwardTargets("a-1"))
-  debug_assert(r.b.wire.forward_started.length() == 0, "the dialog opened again starts afresh")
+  out
+}
+
+test "forward: a send whose answer was lost, pressed again, is the same send to the server; what it comes to is told again" {
+  let r = rp_home(demo_msg("u-1", 1, "user", "Please review the launch plan", "") + "," + demo_msg("a-1", 2, "agent", "Here is the plan.", ""))
+  let h = r.app.host
+  let key = comma_app_state::forward_key_in("fwd_a-1_1766600000000_1", "t_team")
+  let send = fn() {
+    more(r, comma_app_state::MoreCmd::Forward("g_team", "t_team", "a-1", key, true))
+    r.app.settle()
+  }
+  send()
+  debug_assert(h.fail("POST", "/v1/comma/collaborations/g_team/t_team/forwards", "timeout"), "the answer lost")
+  r.app.settle()
+  debug_assert(r.b.model.change_of(key).starts_with("failed:"), "said: " + r.b.model.change_of(key))
+  send()
+  debug_assert(r.b.model.change_of(key) == "sending", "under way again: " + r.b.model.change_of(key))
+  let bodies = w45_posts(r, "/forwards")
+  debug_assert(bodies.length() == 2 && bodies[0] == bodies[1] && bodies[0].contains("\"client_request_id\":\"" + key + "\""), "one client_request_id: " + bodies.join(" || "))
+  debug_assert(h.fail("POST", "/v1/comma/collaborations/g_team/t_team/forwards", "timeout"), "lost again")
+  r.app.settle()
+  debug_assert(r.b.model.change_of(key).starts_with("failed:"), "said again: " + r.b.model.change_of(key))
+  send()
+  debug_assert(h.respond("POST", "/v1/comma/collaborations/g_team/t_team/forwards", 200, "{}"), "answered")
+  r.app.settle()
+  debug_assert(r.b.model.change_of(key) == "sent", "in: " + r.b.model.change_of(key))
+  r.b.assert_current()
+}
+
+test "forward: a new Task whose start was lost is the same start asked again; its message after it has the dialog's key for that Task" {
+  let long = StringBuilder::new()
+  for _i in 0..<4000 {
+    long.write_string("plan ")
+  }
+  let r = rp_home(demo_msg("u-1", 1, "user", "Please review the launch plan", "") + "," + demo_msg("a-1", 2, "agent", long.to_string(), ""))
+  let h = r.app.host
+  // (a workspace the demo answers nothing of by itself)
+  let path = "/v1/comma/workspaces/ws_team/collaborations"
+  let start = fn() {
+    more(r, comma_app_state::MoreCmd::ForwardNew("ws_team", ["u_mia"], "a-1", "fwd_a-1_1766600000000_1_new1", "fwd_a-1_1766600000000_1", "Launch plan", true))
+  }
+  start()
+  debug_assert(h.respond("POST", path, 402, "{\"error\":\"billing_unavailable\",\"reason\":\"insufficient_credits\"}"), "refused")
+  r.app.settle()
+  debug_assert(r.b.model.change_of("fwd_a-1_1766600000000_1_new1").starts_with("failed:") && r.b.model.change_of("why:fwd_a-1_1766600000000_1_new1") == comma_app::msg("people_start_failed_credits"), "why, in words: " + r.b.model.change_of("why:fwd_a-1_1766600000000_1_new1"))
+  start()
+  let starts = w45_posts(r, path)
+  debug_assert(starts.length() == 2 && starts[0] == starts[1] && starts[0].contains("\"title\":\"Launch plan\""), "one start to the server: " + starts.join(" || "))
+  debug_assert(h.respond("POST", path, 200, "{\"task\":{\"id\":\"t_new\",\"group_id\":\"g_new\"}}"), "started")
+  r.app.settle()
+  let into = w45_posts(r, "/collaborations/g_new/t_new/forwards")
+  debug_assert(into.length() == 1 && into[0].contains("\"client_request_id\":\"" + comma_app_state::forward_key_in("fwd_a-1_1766600000000_1", "t_new") + "\""), "the message follows: " + into.join(" || "))
+  debug_assert(h.fail("POST", "/v1/comma/collaborations/g_new/t_new/forwards", "timeout"), "lost")
+  r.app.settle()
+  debug_assert(r.b.model.change_of("fwd_a-1_1766600000000_1_new1").starts_with("failed:") && r.b.model.change_of("opened:fwd_a-1_1766600000000_1_new1") == "g_new/t_new", "its Task known to the dialog")
+  r.b.assert_current()
+}
+
+test "forward: a new Task whose message is not there any more is not said to have failed for what the start before it did" {
+  let r = rp_home(demo_msg("u-1", 1, "user", "Please review the launch plan", "") + "," + demo_msg("a-1", 2, "agent", "Here is the plan.", ""))
+  let key = "fwd_a-1_1766600000000_1_new1"
+  let start = fn(message : String) {
+    more(r, comma_app_state::MoreCmd::ForwardNew("ws_team", ["u_mia"], message, key, "fwd_a-1_1766600000000_1", "Launch plan", true))
+    r.app.settle()
+  }
+  start("a-1")
+  debug_assert(r.app.host.respond("POST", "/v1/comma/workspaces/ws_team/collaborations", 402, "{\"error\":\"billing_unavailable\",\"reason\":\"insufficient_credits\"}"), "refused")
+  r.app.settle()
+  debug_assert(r.b.model.change_of("why:" + key) == comma_app::msg("people_start_failed_credits"), "why: " + r.b.model.change_of("why:" + key))
+  start("a-gone")
+  debug_assert(r.b.model.change_of(key) == "failed:invalid" && r.b.model.change_of("why:" + key) == "", "not that: \{r.b.model.change_of(key)} \{r.b.model.change_of("why:" + key)}")
 }

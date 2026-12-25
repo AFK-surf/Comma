@@ -136,37 +136,7 @@ defmodule SalixIM.GroupTriageRouterHandoffTest do
   for provider <- ~w(feishu lark) do
     @provider provider
 
-    test "#{provider}: a wake-up reaches the Router with no receipt reaction or progress card; an @mention gets both",
-         %{connects: connects, group_id: group_id} do
-      connect = connects[@provider]
-      at = Integer.to_string(SystemsClock.system_time(:millisecond))
-
-      deliver(@provider, connect, envelope("om_ambient", at: at))
-      [batch] = claim()
-
-      assert %{state: "applied", reason_code: "operator_wake"} =
-               GroupTriage.process_batch(batch, triage_opts(at, "om_ambient"))
-
-      source_id = "im_provider:#{@provider}:#{connect["connect_id"]}:triage:#{batch.id}"
-      assert [_input] = router_inputs(group_id, source_id)
-
-      # A person's @mention of the bot, after the wake-up: a request.
-      mention = [%{"key" => "@_user_1", "id" => %{"open_id" => @bot}, "name" => "研发助手"}]
-
-      deliver(
-        @provider,
-        connect,
-        envelope("om_mention", at: at, mentions: mention, text: "@_user_1 部署失败了")
-      )
-
-      assert settle_until(fn -> reactions_on("om_mention") != [] end)
-      assert settle_until(fn -> cards_on("om_mention") != [] end)
-
-      assert reactions_on("om_ambient") == []
-      assert cards_on("om_ambient") == []
-    end
-
-    test "#{provider}: :router hand_to_router reaches the Router with no receipt reaction or progress card",
+    test "#{provider}: :router hand_to_router reaches the Router with no receipt reaction or progress card; an @mention gets both",
          %{connects: connects, group_id: group_id} do
       connect = connects[@provider]
       at = Integer.to_string(SystemsClock.system_time(:millisecond))
@@ -183,12 +153,24 @@ defmodule SalixIM.GroupTriageRouterHandoffTest do
       source_id = "im_provider:#{@provider}:#{connect["connect_id"]}:triage:#{batch.id}"
       assert [_input] = router_inputs(group_id, source_id)
 
+      # A person's @mention of the bot, after the hand-off: a request.
+      mention = [%{"key" => "@_user_1", "id" => %{"open_id" => @bot}, "name" => "研发助手"}]
+
+      deliver(
+        @provider,
+        connect,
+        envelope("om_mention", at: at, mentions: mention, text: "@_user_1 部署失败了")
+      )
+
+      assert settle_until(fn -> reactions_on("om_mention") != [] end)
+      assert settle_until(fn -> cards_on("om_mention") != [] end)
+
       assert reactions_on("om_router_ambient") == []
       assert cards_on("om_router_ambient") == []
     end
   end
 
-  test "a retried wake-up reaches one Router session once, and a new session again",
+  test "a retried Router hand-off reaches one Router session once, and a new session again",
        %{connects: connects, group_id: group_id, agent_id: agent_id, tenant: tenant} do
     connect = connects["lark"]
     at = Integer.to_string(SystemsClock.system_time(:millisecond))
@@ -199,8 +181,11 @@ defmodule SalixIM.GroupTriageRouterHandoffTest do
     # The first hand-off was taken, but its outcome was not recorded: the
     # batch is processed again under the same claim.
     for _attempt <- 1..2 do
-      assert %{state: "applied", reason_code: "operator_wake"} =
-               GroupTriage.process_batch(batch, triage_opts(at, "om_ambient"))
+      assert %{state: "applied", reason_code: "cmft_router"} =
+               GroupTriage.process_batch(
+                 batch,
+                 Keyword.put(triage_opts(at, "om_ambient"), :voice_port, RouterVoice)
+               )
     end
 
     assert [_one] = router_inputs(group_id, source_id)
@@ -215,8 +200,11 @@ defmodule SalixIM.GroupTriageRouterHandoffTest do
                agent["router_session_id"]
              )
 
-    assert %{state: "applied", reason_code: "operator_wake"} =
-             GroupTriage.process_batch(batch, triage_opts(at, "om_ambient"))
+    assert %{state: "applied", reason_code: "cmft_router"} =
+             GroupTriage.process_batch(
+               batch,
+               Keyword.put(triage_opts(at, "om_ambient"), :voice_port, RouterVoice)
+             )
 
     assert [_first, _second] = router_inputs(group_id, source_id)
   end

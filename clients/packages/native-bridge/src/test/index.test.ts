@@ -1756,18 +1756,18 @@ describe("proactivity draft schemas (B1, S3)", () => {
     contributingSources: [],
   };
 
-  it("B1: accepts 80x 📊 (160 UTF-16 code units) and rejects 81x 📊 (162) in preview and listActiveDrafts schemas", () => {
-    const title80 = "📊".repeat(80);
-    const title81 = "📊".repeat(81);
-    expect(title80.length).toBe(160);
-    expect(title81.length).toBe(162);
+  it("B1: accepts 160x 📊 (160 Unicode code points) and rejects 161x 📊 in preview and listActiveDrafts schemas", () => {
+    const title160 = "📊".repeat(160);
+    const title161 = "📊".repeat(161);
+    expect([...title160].length).toBe(160);
+    expect([...title161].length).toBe(161);
 
     expect(
-      proactiveDraftPreviewSchema.safeParse({ ...baseDemoPreview, title: title80 })
+      proactiveDraftPreviewSchema.safeParse({ ...baseDemoPreview, title: title160 })
         .success
     ).toBe(true);
     expect(
-      proactiveDraftPreviewSchema.safeParse({ ...baseDemoPreview, title: title81 })
+      proactiveDraftPreviewSchema.safeParse({ ...baseDemoPreview, title: title161 })
         .success
     ).toBe(false);
 
@@ -1780,7 +1780,7 @@ describe("proactivity draft schemas (B1, S3)", () => {
             draftRev: 1,
             rootKey: "rk1:0123456789abcdef0123456789abcdef",
             mailKey: "mail-1",
-            title: title80,
+            title: title160,
             expiresAtMs: 2_000_000,
           },
         ],
@@ -1795,7 +1795,7 @@ describe("proactivity draft schemas (B1, S3)", () => {
             draftRev: 1,
             rootKey: "rk1:0123456789abcdef0123456789abcdef",
             mailKey: "mail-1",
-            title: title81,
+            title: title161,
             expiresAtMs: 2_000_000,
           },
         ],

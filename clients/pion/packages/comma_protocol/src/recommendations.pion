@@ -155,6 +155,8 @@ pub struct RecommendationItem {
   pub text : String
   pub action : Option[RecommendationAction]
   pub link : Option[RecommendationLink]
+  // Every inline link of the row, in order: its address and the source it names ("" none).
+  pub links : Array[(String, String)]
   // A media row's picture (credential-free https only).
   pub image_url : Option[String]
 }
@@ -199,6 +201,16 @@ pub struct RecommendationCard {
   pub footer_action : Option[RecommendationAction]
 }
 
+// An inline link of the summary: its place among the summary's parts, the link, and the words of the markdown right
+// before and right after it ("" where the part there is none).
+#derive(Eq)
+pub struct RecommendationSummaryLink {
+  pub index : Int
+  pub link : RecommendationLink
+  pub before : String
+  pub after : String
+}
+
 #derive(Eq)
 pub struct RecommendationSnapshot {
   pub generation : Int64
@@ -206,6 +218,8 @@ pub struct RecommendationSnapshot {
   pub cards : Array[RecommendationCard]
   // The summary's words (markdown and labels).
   pub summary : String
+  // Its inline links, in their order.
+  pub summary_links : Array[RecommendationSummaryLink]
   // The warnings' codes.
   pub warnings : Array[String]
 }
@@ -786,12 +800,29 @@ fn decode_action(v : json::Json, path : String, prompts : Map[String, Prompt], u
   })
 }
 
-// A document's words and its first inline link (`recommendationDocumentSchema`).
+// (the words of the part at `i` when it is markdown)
+fn markdown_at(parts : Array[json::Json], i : Int) -> String {
+  if i < 0 || i >= parts.length() || part_text(parts[i], "kind") != "markdown" {
+    return ""
+  }
+  part_text(parts[i], "text")
+}
+
+fn part_text(v : json::Json, key : String) -> String {
+  match opt_str(v, key, "") {
+    Ok(Some(s)) => s
+    _ => ""
+  }
+}
+
+// A document's words and its first inline link (`recommendationDocumentSchema`); each of its links told to `on_link`
+// with its place.
 fn decode_parts(
   parts : Array[json::Json],
   path : String,
   prompts : Map[String, Prompt],
   used : Map[String, Bool],
+  on_link~ : (Int, RecommendationLink) -> Unit = fn(_i : Int, _l : RecommendationLink) { () },
 ) -> Result[(String, Option[RecommendationLink], Int), DecodeError] {
   let sb = StringBuilder::new()
   let mut first : Option[RecommendationLink] = None
@@ -851,12 +882,14 @@ fn decode_parts(
           None => ()
         }
         sb.write_string(label)
+        let quote = match preview_text {
+          Some(t) if t != "" && first.is_none() => recommendation_source_quote(t, href)
+          _ => []
+        }
+        let link = RecommendationLink::{ label, href, source_id, objective, task_prompt, brief, origin, preview_text, quote }
+        on_link(i, link)
         if first.is_none() {
-          let quote = match preview_text {
-            Some(t) => if t != "" { recommendation_source_quote(t, href) } else { [] }
-            None => []
-          }
-          first = Some(RecommendationLink::{ label, href, source_id, objective, task_prompt, brief, origin, preview_text, quote })
+          first = Some(link)
         }
       }
       _ => {
@@ -914,7 +947,10 @@ fn decode_card(v : json::Json, path : String, prompts : Map[String, Prompt], use
         None => None
       }
       if template == "text-list@1" {
-        let (text, link, n) = decode_parts(req_array(r, "parts", rp)?, rp + ".parts", prompts, used)?
+        let links : Array[(String, String)] = []
+        let (text, link, n) = decode_parts(req_array(r, "parts", rp)?, rp + ".parts", prompts, used, on_link=fn(_index : Int, l : RecommendationLink) {
+          links.push((l.href, l.source_id.unwrap_or("")))
+        })?
         let title = match link {
           Some(l) =>
           match l.objective {
@@ -923,7 +959,7 @@ fn decode_card(v : json::Json, path : String, prompts : Map[String, Prompt], use
           }
           None => if text != "" { text } else { label_of(action) }
         }
-        items.push(RecommendationItem::{ id, title, text, action, link, image_url: None })
+        items.push(RecommendationItem::{ id, title, text, action, link, links, image_url: None })
       } else {
         let image = req_str(r, "imageUrl", rp)?
         if !credential_free_https(image) {
@@ -935,6 +971,7 @@ fn decode_card(v : json::Json, path : String, prompts : Map[String, Prompt], use
           text: opt_str(r, "description", rp)?.unwrap_or(""),
           action,
           link: None,
+          links: [],
           image_url: Some(image),
         })
       }
@@ -988,7 +1025,11 @@ pub fn decode_recommendation_snapshot(v : json::Json, path : String) -> Result[R
   if total > 18 {
     return Err(DecodeError::new(path + ".cards", "snapshot exceeds 18 total items"))
   }
-  let (summary, _, _) = decode_parts(req_array(v, "summary", path)?, path + ".summary", prompts, used)?
+  let summary_parts = req_array(v, "summary", path)?
+  let summary_links : Array[RecommendationSummaryLink] = []
+  let (summary, _, _) = decode_parts(summary_parts, path + ".summary", prompts, used, on_link=fn(index : Int, link : RecommendationLink) {
+    summary_links.push(RecommendationSummaryLink::{ index, link, before: markdown_at(summary_parts, index - 1), after: markdown_at(summary_parts, index + 1) })
+  })?
   if used.keys().length() != prompts.keys().length() {
     return Err(DecodeError::new(path + ".prompts", "unreferenced recommendation prompt"))
   }
@@ -1000,7 +1041,7 @@ pub fn decode_recommendation_snapshot(v : json::Json, path : String) -> Result[R
   if generation <= 0L {
     return Err(DecodeError::new(path + ".generation", "expected positive integer"))
   }
-  Ok(RecommendationSnapshot::{ generation, generated_at: req_int(v, "generatedAt", path)?, cards, summary, warnings })
+  Ok(RecommendationSnapshot::{ generation, generated_at: req_int(v, "generatedAt", path)?, cards, summary, summary_links, warnings })
 }
 
 pub fn decode_recommendation_envelope(v : json::Json, path : String) -> Result[RecommendationEnvelope, DecodeError] {

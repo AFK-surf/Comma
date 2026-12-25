@@ -84,7 +84,7 @@ test "shortcuts: chords on ⌘ (Ctrl elsewhere), G-sequences within a second, Es
   debug_assert(late == None, "past the 1000 ms timeout")
   let (typed, st) = key_step(keys_idle, key("KeyG"), 0.0, Platform::MacOS, typing=true)
   debug_assert(typed == None && st == keys_idle, "a G typed in a field starts nothing")
-  let (n, _) = key_step(keys_idle, key("KeyN", mods="cmd"), 0.0, Platform::MacOS, browser=true)
+  let (n, _) = key_step(keys_idle, key("KeyN", mods="cmd"), 0.0, Platform::MacOS, bindings=shortcut_bindings("", Platform::MacOS, browser=true))
   debug_assert(n == None, "⌘N stays the browser's")
   let (esc, _) = key_step(s1, key("Escape"), 0.0, Platform::MacOS)
   debug_assert(esc == Some(Shortcut::Escape), "Escape")
@@ -546,6 +546,7 @@ test "the security check's frame: the API's page by its origin, every value a sa
 
 test "new task: ⌘N opens the panel, Create asks once under its key, a refusal keeps it, the Task made opens" {
   let m = AppModel::new(route=Route::Tasks(TasksView::Board, None, None))
+  m.ui.workspace_id.set("ws")
   let _ = m.dispatch(AppAction::NewTaskModelsLoaded([
     NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
   ]))

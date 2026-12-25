@@ -29,4 +29,5 @@ test "models.moreProfiles: the next page is read on press, added without repeats
   debug_assert(r.says("First key") && r.says("Second key") && r.says("Third key") && !r.says("Second key renamed"), "added after, without repeats")
   debug_assert(r.t.query(view::Role::Button, label=more) is None, "no button after the last page")
   r.t.dispose()
+  r.b.assert_current()
 }

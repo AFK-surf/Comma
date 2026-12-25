@@ -233,36 +233,16 @@ defmodule BridgeForTeamsWeb.DashboardAPIBearerAuthTest do
             {:patch, "#{swarm}/operator", change},
             {:put, "#{swarm}/operator/docs/plan", doc},
             {:patch, "#{swarm}/%6Fperator", change},
-            {:put, "#{swarm}/operator/%64ocs/plan", doc}
+            {:put, "#{swarm}/operator/%64ocs/plan", doc},
+            {:post, "#{swarm}/operator/pause", %{"paused" => true}}
           ] do
         # Retired: no session writes them any more.
         conn = bearer(token) |> dispatch(@endpoint, method, path, body)
         assert response(conn, 404), "#{method} #{path}"
       end
 
-      assert [%{operator_role_template: nil}] =
-               Repo.all(from(p in BridgeForTeams.Schema.Project, where: p.org_id == ^org.id))
-
       # Retired: GET /operator is closed (404).
       assert bearer(token) |> get("#{swarm}/operator") |> response(404)
-
-      # Reached, not refused: this Swarm is no AI colleague.
-      assert %{"error" => %{"code" => "operator_not_found"}} =
-               bearer(token)
-               |> post("#{swarm}/operator/pause", %{"paused" => true})
-               |> json_response(404)
-
-      # On an existing AI colleague pause answers (with the real Salix:
-      # DashboardAPIOperatorsTest), while GET /operator stays 404.
-      existing = BridgeForTeams.TestSupport.OperatorFixture.existing!(org, user, hire)
-      existing_swarm = "#{base}/projects/#{existing.id}"
-
-      assert bearer(token) |> get("#{existing_swarm}/operator") |> response(404)
-
-      assert %{"data" => %{"paused" => false}} =
-               bearer(token)
-               |> post("#{existing_swarm}/operator/pause", %{"paused" => false})
-               |> json_response(200)
     end
 
     test "the org-scoped onboarding checklist stays open", %{org: org, token: token} do

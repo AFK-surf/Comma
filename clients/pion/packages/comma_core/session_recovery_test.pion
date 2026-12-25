@@ -1,0 +1,188 @@
+// A connection finds itself again (lifecycle.ts `CONNECTION_RECOVERY_MS`, AuthGate.tsx ConnectionRecovery): five tries by
+// themselves, each its wait after the answer before, then given up until the person or the network asks for more.
+
+import "comma_protocol"
+
+let SR_PATH : String = "/v1/comma/auth/session"
+
+let SR_LOGOUT : String = "/v1/comma/auth/logout"
+
+fn sr_web() -> HostInfo {
+  HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "web", platform: "linux", version: Some("0.1.0-pion") },
+    client_kind: comma_protocol::ClientKind::Web,
+    seed: 99L,
+    google: false,
+    timezone: None,
+  }
+}
+
+// (a page opened where no server answers: its first ask failed)
+fn sr_unreached() -> FakeHost {
+  let h = FakeHost::new(sr_web())
+  h.start()
+  debug_assert(h.fail("GET", SR_PATH, "offline") && phase(h) == "indeterminate", "the first ask failed")
+  h
+}
+
+// (the one wait under way)
+fn sr_timer(h : FakeHost) -> Int {
+  debug_assert(h.timers.length() == 1, "one wait: \{h.timers.length()}")
+  h.timers.keys()[0]
+}
+
+fn sr_waits(h : FakeHost, waits : Array[Int64]) -> Unit {
+  for w in waits {
+    if w > 0L {
+      h.advance(w - 1L)
+      debug_assert(!h.has_request("GET", SR_PATH) && !h.core.session_recovery_exhausted(), "not before \{w} ms")
+      h.advance(1L)
+    } else {
+      h.advance(0L)
+    }
+    debug_assert(h.has_request("GET", SR_PATH), "asked at \{w} ms")
+    // (its answer awaited: no other ask meanwhile)
+    let asked = sa_count(h, "GET", SR_PATH)
+    h.advance(4000L)
+    debug_assert(sa_count(h, "GET", SR_PATH) == asked && phase(h) == "indeterminate" && !h.core.session_recovery_exhausted(), "one at a time")
+    debug_assert(h.fail("GET", SR_PATH, "offline"), "no server")
+  }
+}
+
+test "session recovery: a server not reached is asked again by itself after 0, 1, 3, 10 and 30 s, then no more" {
+  let h = sr_unreached()
+  sr_waits(h, [0L, 1000L, 3000L, 10000L, 30000L])
+  debug_assert(h.core.session_recovery_exhausted(), "given up")
+  h.advance(600000L)
+  debug_assert(sa_count(h, "GET", SR_PATH) == 6, "no more by itself: \{sa_count(h, "GET", SR_PATH)}")
+  // (Try again: at once, and the waits from the start)
+  h.cmd(CoreCmd::RetrySession)
+  debug_assert(!h.core.session_recovery_exhausted() && phase(h) == "indeterminate" && h.has_request("GET", SR_PATH), "at once, still connecting")
+  debug_assert(h.fail("GET", SR_PATH, "offline"), "still none")
+  sr_waits(h, [1000L, 3000L])
+  h.advance(10000L)
+  debug_assert(h.respond("GET", SR_PATH, 200, probe_json("s_1")), "the server back")
+  debug_assert(phase(h) == "signed_in" && h.gate() is Some(_) && !h.core.session_recovery_exhausted(), "signed in")
+  let asked = sa_count(h, "GET", SR_PATH)
+  h.advance(600000L)
+  debug_assert(sa_count(h, "GET", SR_PATH) == asked, "nothing left to ask")
+}
+
+test "session recovery: the network back starts it again once it gave up, and only then" {
+  let h = sr_unreached()
+  h.cmd(CoreCmd::NetworkBack)
+  debug_assert(!h.has_request("GET", SR_PATH), "under way already: nothing of it moved")
+  sr_waits(h, [0L, 1000L, 3000L, 10000L, 30000L])
+  h.cmd(CoreCmd::NetworkBack)
+  debug_assert(h.has_request("GET", SR_PATH) && !h.core.session_recovery_exhausted(), "asked again")
+  debug_assert(h.respond("GET", SR_PATH, 401, "{\"error\":\"unauthorized\"}") && phase(h) == "signed_out", "no session: the sign-in")
+  let asked = sa_count(h, "GET", SR_PATH)
+  h.cmd(CoreCmd::NetworkBack)
+  h.advance(600000L)
+  debug_assert(sa_count(h, "GET", SR_PATH) == asked, "nothing to recover")
+}
+
+test "session recovery: an answer not Comma's, or a sign-out that failed, is never tried again by itself" {
+  let h = FakeHost::new(sr_web())
+  h.start()
+  debug_assert(h.respond("GET", SR_PATH, 302, "") && phase(h) == "indeterminate", "not the server's answer")
+  h.advance(600000L)
+  debug_assert(sa_count(h, "GET", SR_PATH) == 1, "the person asked")
+  let ends : Array[(String, (FakeHost) -> Bool)] = [
+    ("no network", fn(h : FakeHost) { h.fail("POST", SR_LOGOUT, "offline") }),
+    ("refused", fn(h : FakeHost) { h.respond("POST", SR_LOGOUT, 503, "{\"error\":\"unavailable\"}") }),
+    ("no sign-out said", fn(h : FakeHost) { h.respond("POST", SR_LOGOUT, 200, "{}") }),
+  ]
+  for e in ends {
+    let (why, end) = e
+    let h = FakeHost::new(sr_web())
+    h.start()
+    debug_assert(h.respond("GET", SR_PATH, 200, probe_json("s_1")) && phase(h) == "signed_in", why + ": signed in")
+    h.cmd(CoreCmd::SignOut)
+    debug_assert(end(h) && phase(h) == "indeterminate", why + ": the sign-out failed")
+    // (whatever is asked meanwhile fails too; then the server and the network are back)
+    let _ = h.fail("GET", SR_PATH, "offline")
+    h.advance(1000L)
+    let _ = h.fail("GET", SR_PATH, "offline")
+    h.cmd(CoreCmd::NetworkBack)
+    for _ in 0..<8 {
+      h.advance(30000L)
+      let _ = h.respond("GET", SR_PATH, 200, probe_json("s_1"))
+    }
+    debug_assert(phase(h) == "indeterminate" && h.gate() is None, why + ": not signed back in: " + phase(h))
+    // (the person asks: once, at once)
+    h.cmd(CoreCmd::RetrySession)
+    debug_assert(h.respond("GET", SR_PATH, 200, probe_json("s_1")) && phase(h) == "signed_in", why + ": Try again finds the session")
+  }
+}
+
+test "session recovery: signing out with no session known, not reached, is a failed sign-out too" {
+  let h = sr_unreached()
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(phase(h) == "signing_out" && h.fail("GET", SR_PATH, "offline") && phase(h) == "indeterminate", "not reached")
+  let asked = sa_count(h, "GET", SR_PATH)
+  h.advance(600000L)
+  debug_assert(sa_count(h, "GET", SR_PATH) == asked, "the person asked: \{sa_count(h, "GET", SR_PATH) - asked}")
+}
+
+test "session recovery: Try again lets the ask and the wait before it go" {
+  let h = sr_unreached()
+  h.advance(0L)
+  // (pressed while a try is out: its late answer is not the session's any more)
+  h.cmd(CoreCmd::RetrySession)
+  debug_assert(h.waiting().length() == 2, "asked again at once")
+  debug_assert(h.respond("GET", SR_PATH, 401, "{\"error\":\"unauthorized\"}") && phase(h) == "indeterminate", "the older answer: " + phase(h))
+  debug_assert(h.fail("GET", SR_PATH, "offline"), "the newer's")
+  let old = sr_timer(h)
+  // (pressed while it waits: the wait is over, and fired late all the same it asks nothing)
+  h.cmd(CoreCmd::RetrySession)
+  debug_assert(h.fail("GET", SR_PATH, "offline"), "asked at once")
+  debug_assert(sr_timer(h) != old, "a wait of its own")
+  let asked = sa_count(h, "GET", SR_PATH)
+  h.inputs.push(Input::TimerFired(old))
+  h.pump()
+  h.advance(999L)
+  debug_assert(sa_count(h, "GET", SR_PATH) == asked, "not before its own 1 s: \{sa_count(h, "GET", SR_PATH) - asked}")
+  h.advance(1L)
+  debug_assert(sa_count(h, "GET", SR_PATH) == asked + 1, "then once")
+}
+
+test "session recovery: a session already being asked for is not asked for twice; its answer is that try's" {
+  let h = FakeHost::new(sr_web())
+  h.start()
+  debug_assert(h.respond("GET", SR_PATH, 200, probe_json("s_1")) && phase(h) == "signed_in", "signed in")
+  // (asked for again, not reached: still signed in, then asked for once more as the page says it is connecting)
+  h.cmd(CoreCmd::RetrySession)
+  debug_assert(h.fail("GET", SR_PATH, "offline") && phase(h) == "signed_in", "not reached")
+  let asked = sa_count(h, "GET", SR_PATH)
+  h.advance(1000L)
+  debug_assert(phase(h) == "indeterminate" && h.has_request("GET", SR_PATH), "asked for: " + phase(h))
+  h.advance(4000L)
+  debug_assert(sa_count(h, "GET", SR_PATH) == asked + 1, "once: \{sa_count(h, "GET", SR_PATH) - asked}")
+  debug_assert(h.fail("GET", SR_PATH, "offline"), "not reached")
+  sr_waits(h, [1000L, 3000L])
+}
+
+test "session recovery: an answer before a wait is over starts the next one, and the one before asks nothing any more" {
+  let h = FakeHost::new(sr_web())
+  h.start()
+  debug_assert(h.respond("GET", SR_PATH, 200, probe_json("s_1")) && phase(h) == "signed_in", "signed in")
+  h.cmd(CoreCmd::RetrySession)
+  let before = h.timers.keys()
+  debug_assert(h.fail("GET", SR_PATH, "offline") && phase(h) == "signed_in", "not reached")
+  // (the wait to ask in the background, over: asked, and the answer here before the first wait's timer is told)
+  for id in h.timers.keys() {
+    if !before.contains(id) {
+      h.timers.remove(id)
+      h.inputs.push(Input::TimerFired(id))
+    }
+  }
+  h.pump()
+  debug_assert(phase(h) == "indeterminate" && h.fail("GET", SR_PATH, "offline"), "asked, not reached: " + phase(h))
+  let asked = sa_count(h, "GET", SR_PATH)
+  h.advance(999L)
+  debug_assert(sa_count(h, "GET", SR_PATH) == asked, "not before 1 s: \{sa_count(h, "GET", SR_PATH) - asked}")
+  h.advance(1L)
+  debug_assert(sa_count(h, "GET", SR_PATH) == asked + 1, "then once")
+}

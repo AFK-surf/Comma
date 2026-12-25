@@ -157,6 +157,7 @@ export function cardEngine(env: CardEnv): CardEngine {
   };
   const markup = (node: Element, source: string) => {
     const template = document.createElement("template");
+    // nosem: javascript.browser.security.insecure-document-method, javascript.browser.security.insecure-innerhtml -- markup of the host app's own icons; a card gives only the icon's name
     template.innerHTML = source;
     node.replaceChildren(template.content.cloneNode(true));
   };

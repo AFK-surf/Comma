@@ -366,7 +366,7 @@ defmodule CommaWeb.ProactiveSelfClosingTest do
                  "cost" => "1.0.7 blocked",
                  "due" => nil,
                  "reversible" => true,
-                 "decision" => "signal",
+                 "decision" => "interrupt",
                  "reason" => "Newer release 1.0.7 (28) has an export compliance blocker.",
                  "message" => "Comma 1.0.7 (28) 缺少出口合规声明，被 Apple 拦截。"
                },
@@ -375,7 +375,7 @@ defmodule CommaWeb.ProactiveSelfClosingTest do
                known_1309
              )
 
-    assert handed["decision"] == "signal"
+    assert handed["decision"] == "interrupt"
     assert DateTime.compare(t_1206, t_1241) == :lt
   end
 

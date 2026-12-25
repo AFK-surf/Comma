@@ -28,6 +28,7 @@ test "analytics consent: a new install's read reaches the model, the toggle is k
   b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(false))))
   b.sync()
   debug_assert(app.host.core.device_pref(comma_app_state::usage_analytics_pref) == Some("false") && b.model.analytics_consent() == comma_app_state::AnalyticsConsent::ConsentOff, "kept on the device: off")
+  b.assert_current()
 }
 
 // (the reviewer's 1) Old: the consent's row with a JSON boolean was skipped, read as none kept: a new install's default,
@@ -35,6 +36,7 @@ test "analytics consent: a new install's read reaches the model, the toggle is k
 test "analytics consent: the consent's row kept as other than a string is silent, never none kept" {
   let (_, b) = consent_after_start(Some("[[\"usageAnalyticsEnabled\",false]]"))
   debug_assert(b.model.analytics_consent() == comma_app_state::AnalyticsConsent::ConsentSilent, "silent")
+  b.assert_current()
 }
 
 test "analytics consent: a value kept is the consent; a store not read whole is silent" {
@@ -42,6 +44,8 @@ test "analytics consent: a value kept is the consent; a store not read whole is 
   debug_assert(b.model.analytics_consent() == comma_app_state::AnalyticsConsent::ConsentOff, "kept off")
   let (_, c) = consent_after_start(None, unread=true)
   debug_assert(c.model.analytics_consent() == comma_app_state::AnalyticsConsent::ConsentSilent, "not read whole: silent")
+  b.assert_current()
+  c.assert_current()
 }
 
 // Two starts on the same device: the first's consent, a write of another setting (font size) through the core, and
@@ -171,6 +175,8 @@ test "analytics consent: an import with nothing to take, its record after the re
   app2.start()
   b2.sync()
   debug_assert(b2.model.analytics_consent() == comma_app_state::AnalyticsConsent::ConsentSilent, "the next start: silent at once")
+  b.assert_current()
+  b2.assert_current()
 }
 
 test "a newer Electron profile keeps its opt-out through staging and the first saved preferences" {
@@ -186,4 +192,5 @@ test "a newer Electron profile keeps its opt-out through staging and the first s
   }
   debug_assert(cold.host.core.device_pref("quickControlComputerEngine") == Some("skydive") && cold.host.core.device_pref("theme") == Some("dark"), "known values")
   debug_assert(cold.host.core.device_pref("futureFeature2027") is None, "unknown option ignored")
+  b.assert_current()
 }

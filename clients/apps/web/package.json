@@ -26,6 +26,6 @@
     "@comma/core-client": "workspace:*"
   },
   "devDependencies": {
-    "wrangler": "^4.77.0"
+    "wrangler": "^4.177.0"
   }
 }

@@ -52,6 +52,7 @@ pub fn ControlSize::metrics(self : ControlSize, flat~ : Bool = false) -> Control
 /// Comma's input in `parent` editing `field`, of `size` (sm `min-h-7 px-2.5 py-1 rounded-sm`, md `min-h-8 px-3 py-1.5
 /// rounded-md`, aligned with the compact button ladder; its words text-sm `text-primary`, `placeholder:text-placeholder`);
 /// `leading` / `trailing` icons (`text-quaternary`, sm 14 at `left-2.5` with `pl-[30px]`, md 16 at `left-3` with `pl-9`);
+/// `lead`: made in the leading icon's place instead, taking presses (InputBase's `iconClassName="pointer-events-auto"`);
 /// `lines` > 1 a text area of that many lines keeping `py-2`; `min_height`: optional floor above the control size height;
 /// `read_only`: keeps normal readable surface and selectable text while blocking edits, IME composition, submissions, and
 /// Cut/Paste menu items; `placeholder_by`: reactive placeholder replacing `placeholder`; Enter gives its words to
@@ -61,7 +62,8 @@ pub fn ControlSize::metrics(self : ControlSize, flat~ : Bool = false) -> Control
 /// clipboard (`type="password"`). `flat`: the filter field a searchable surface opens with (keeps 36/40px flush row
 /// geometry, menu/styles.ts menuFilterFieldClasses: `rounded-none border-0 border-b-0-5 border-primary bg-transparent
 /// shadow-none ring-0`, no focus ring). `quiet`: focused by a press it keeps its resting edge, its focused edge and ring
-/// shown only for focus by the keyboard (InputBase's `suppressFocusRing`, `data-[focus-visible]`). The field's node.
+/// shown only for focus by the keyboard (InputBase's `suppressFocusRing`, `data-[focus-visible]`). `autofocus`: it takes
+/// the focus as it is made (InputField's `autoFocus`), in a `dialog_node` as that opens. The field's node.
 pub fn input_node(
   parent : view::View,
   field : ui::Field,
@@ -71,18 +73,22 @@ pub fn input_node(
   size~ : ControlSize = ControlSize::ControlMd,
   min_height~ : Double = 0.0,
   leading? : comma_icons::Icon,
+  lead? : (view::View) -> Unit,
   trailing? : comma_icons::Icon,
   lines~ : Int = 1,
   invalid~ : () -> Bool = fn() { false },
   disabled~ : () -> Bool = fn() { false },
   read_only~ : () -> Bool = fn() { false },
   edited~ : (String) -> Unit = fn(_s : String) { () },
+  // (told the words a paste put in, once they are in: InputField's `onPaste`)
+  pasted? : (String) -> Unit,
   max_length? : Int,
   submitted? : (String) -> Unit,
   secret~ : Bool = false,
   flat~ : Bool = false,
   divider~ : Bool = true,
   quiet~ : Bool = false,
+  autofocus~ : Bool = false,
 ) -> view::View {
   let in_dialog = match dialog_enters.try_untracked(parent) { Some(d) => d; None => None }
   let m = size.metrics(flat=flat)
@@ -170,11 +176,20 @@ pub fn input_node(
       Some(i) => side_icon(i, true)
       None => ()
     }
+    match lead {
+      Some(make) => {
+        let _ = f.box(fn(s : view::View) -> Unit {
+          let _ = s.over(view::Live::Is(true), edges=(Some(px), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(icon_side))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          make(s)
+        })
+      }
+      None => ()
+    }
     match trailing {
       Some(i) => side_icon(i, false)
       None => ()
     }
-    let pl = match leading { Some(_) => icon_room; None => px }
+    let pl = if leading is Some(_) || lead is Some(_) { icon_room } else { px }
     let pr = match trailing { Some(_) => icon_room; None => px }
     let _ = f.box(fn(inner : view::View) -> Unit {
       let _ = inner
@@ -207,6 +222,18 @@ pub fn input_node(
           } else if !field.composing() {
             clean_text.v = e.now
             clean_sel.v = signals::untracked(fn() { field.selection() })
+          }
+          if e.by == ui::FieldEditBy::Pasted && !disabled() && !read_only() {
+            match pasted {
+              Some(f) => {
+                let from = if e.was_selection.0 < e.was_selection.1 { e.was_selection.0 } else { e.was_selection.1 }
+                let to = if e.selection.0 > e.selection.1 { e.selection.0 } else { e.selection.1 }
+                if from < to && to <= e.now.length() {
+                  f(e.now.slice(from, to).to_string())
+                }
+              }
+              None => ()
+            }
           }
         },
         submitted=fn(s : String) {
@@ -243,7 +270,15 @@ pub fn input_node(
     })
   })
   match typed.v {
-    Some(t) => t
+    Some(t) => {
+      if autofocus {
+        match in_dialog {
+          Some(d) if d.opening => d.first = Some(t)
+          _ => { let _ = t.ask_focus() }
+        }
+      }
+      t
+    }
     None => halt::saying("comma_ui.input_node: its field was not made")
   }
 }
@@ -257,8 +292,12 @@ pub fn text_area_node(parent : view::View, field : ui::Field, placeholder~ : Str
 ///|
 /// Comma's InputField (components/input/InputField.tsx) in `parent`: `flex w-80 max-w-full flex-col gap-1.5`, its
 /// `label` shown over the input (form/label.tsx `text-sm font-medium text-secondary`) and its `hint` under it
-/// (form/hint-text.tsx `text-sm text-tertiary`), `width` wide. The input's node.
-pub fn input_field_node(parent : view::View, field : ui::Field, label~ : String = "", hint~ : String = "", placeholder~ : String = "", width~ : Double = tw(80.0), disabled~ : () -> Bool = fn() { false }, invalid~ : () -> Bool = fn() { false }) -> view::View {
+/// (form/hint-text.tsx `text-sm text-tertiary`), `width` wide; `autofocus`, `max_length`, `secret` and `edited` as
+/// `input_node`'s. `hint_by`: a hint that follows what is typed; `error_by`: why it was refused, in the hint's place in
+/// `text-error-primary` and the input invalid while it says something (`errorMessage`). The input's node.
+pub fn input_field_node(parent : view::View, field : ui::Field, label~ : String = "", hint~ : String = "", placeholder~ : String = "", width~ : Double = tw(80.0), disabled~ : () -> Bool = fn() { false }, invalid~ : () -> Bool = fn() { false }, autofocus~ : Bool = false, hint_by? : () -> String, error_by? : () -> String, max_length? : Int, secret~ : Bool = false, edited~ : (String) -> Unit = fn(_s : String) { () }) -> view::View {
+  let refused = fn() -> String { match error_by { Some(e) => e(); None => "" } }
+  let wrong = fn() { invalid() || refused() != "" }
   let made : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let _ = parent.box(fn(c : view::View) -> Unit {
     let _ = c.width(view::Live::Is(Some(width))).gap(view::Live::Is(tw(1.5)))
@@ -267,14 +306,18 @@ pub fn input_field_node(parent : view::View, field : ui::Field, label~ : String 
         let _ = l.words(view::Live::Is(label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { colors().text_secondary }))
       })
     }
-    made.v = Some(input_node(c, field, placeholder~, label~, disabled~, invalid~))
-    if hint != "" {
-      let _ = c.box(fn(h : view::View) -> Unit {
+    made.v = Some(input_node(c, field, placeholder~, label~, disabled~, invalid=wrong, autofocus~, max_length?=max_length, secret~, edited~))
+    let said = fn() -> String {
+      let e = refused()
+      if e != "" { e } else { match hint_by { Some(h) => h(); None => hint } }
+    }
+    if hint != "" || hint_by is Some(_) || error_by is Some(_) {
+      c.show(fn() { said() != "" }, fn(h : view::View) -> Unit {
         let _ = h
         .shrink(view::Live::Is(1.0))
         .min_width(view::Live::Is(Some(0.0)))
-        .words(view::Live::Is(hint), look=words_in(comma_tokens::type_small, wrap=true))
-        .ink(view::Live::By(fn() { let k = colors(); if invalid() { k.text_error_primary } else { k.text_tertiary } }))
+        .words(view::Live::By(said), look=words_in(comma_tokens::type_small, wrap=true))
+        .ink(view::Live::By(fn() { let k = colors(); if wrong() { k.text_error_primary } else { k.text_tertiary } }))
       })
     }
   })

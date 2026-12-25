@@ -1,0 +1,417 @@
+///| What a team's people may do and work with: each role's rights and the models allowed, the plugins, the MCP servers.
+
+import "comma_app"
+import "comma_app_state"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+// --- Permissions ------------------------------------------------------------------------------------------------------
+
+let team_roles : Array[String] = ["owner", "admin", "member"]
+
+fn team_permissions_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let admin = fn() { comma_app::team_admin_now(m) }
+  let mine = fn() { comma_app::team_effective_role(m) }
+  team_page(col, phone, fn(s : view::View) {
+    let shown = signals::signal(signals::untracked(fn() { let mut at = 2; for i, r in team_roles { if r == mine() { at = i } }; at }))
+    let _ = mobile_ui::GroupHeader(s, title=said("team_settings_roles"))
+    let _ = mobile_ui::PageInset(s, above=mobile_tokens::Spacing::Xs.pt(), below=mobile_tokens::Spacing::Md.pt(), children=fn(p : view::View) -> Unit {
+      let _ = mobile_ui::Segmented(p, labels=fn() { [role_name("owner"), role_name("admin"), role_name("member")] }, selected=fn() { shown.get() }, on_select=fn(i) { shown.set(i) }, label=said("team_settings_roles"), fill=true)
+    })
+    // (what the server says of the person's own role goes before what the role has in general)
+    let right = fn(key : String, general : Array[Bool], live : () -> Option[Bool]) {
+      let _ = mobile_ui::ValueRow(s, title=said(key), value=fn() {
+        let at = shown.get()
+        let own = admin().loaded && team_roles[at] == mine()
+        let may = match live() { Some(v) if own => v; _ => general[at] }
+        comma_app::msg(if may { "team_settings_allowed" } else { "team_settings_not_allowed" })
+      })
+    }
+    right("team_settings_cap_read_org", [true, true, true], fn() { None })
+    right("team_settings_can_update_org", [true, true, false], fn() { Some(admin().can_update_org) })
+    right("team_settings_can_manage_members", [true, true, false], fn() { Some(admin().can_manage_members) })
+    right("team_settings_cap_appoint_admins", [true, false, false], fn() { None })
+    right("team_settings_can_manage_models", [true, true, false], fn() { Some(admin().can_manage_models) })
+    right("team_settings_can_leave_org", [false, true, true], fn() { Some(admin().can_leave_org) })
+    about(s, fn() {
+      let role = comma_app::msg("team_settings_role_you", args=[("role", role_name(mine()))])
+      if comma_app::team_is_sole_owner(m) { role + "\n" + comma_app::msg("team_settings_sole_owner_hint") } else { role }
+    })
+    s.switch_by(fn() { (admin().policy, admin().can_manage_models) }, fn(p : view::View, k : (Option[(Array[comma_app_state::TeamModelOption], Option[comma_app_state::TeamModelOption], Option[comma_app_state::TeamModelOption])], Bool)) -> Unit {
+      match k.0 {
+        None => {
+          let _ = mobile_ui::GroupHeader(p, title=said("team_settings_model_policy"))
+          let _ = mobile_ui::ListRow(p, title=said("team_settings_model_policy_hidden"), icon="lock")
+          about(p, said("team_settings_model_policy_hidden_hint"))
+        }
+        Some((allowed, router, task)) => if k.1 { team_policy_editor(p, phone, allowed, router, task) } else { team_policy_told(p, allowed, router, task) }
+      }
+    })
+  })
+}
+
+fn team_model_row(col : view::View, o : comma_app_state::TeamModelOption) -> Unit {
+  let _ = mobile_ui::ValueRow(col, title=fn() { comma_app::team_model_label(Some(o)) }, value=fn() { if o.paid { comma_app::msg("team_settings_model_paid") } else { "" } })
+}
+
+// The models allowed, to whom may not change them.
+fn team_policy_told(p : view::View, allowed : Array[comma_app_state::TeamModelOption], router : Option[comma_app_state::TeamModelOption], task : Option[comma_app_state::TeamModelOption]) -> Unit {
+  let _ = mobile_ui::GroupHeader(p, title=said("team_settings_model_policy"))
+  let _ = mobile_ui::ValueRow(p, title=said("team_settings_allowed_models"), value=said(if allowed.length() == 0 { "team_settings_models_scope_all" } else { "team_settings_models_scope_list" }))
+  for o in allowed {
+    team_model_row(p, o)
+  }
+  let _ = mobile_ui::ValueRow(p, title=said("team_settings_default_router_model"), value=fn() { comma_app::team_model_label(router) })
+  let _ = mobile_ui::ValueRow(p, title=said("team_settings_default_task_model"), value=fn() { comma_app::team_model_label(task) })
+}
+
+let team_builtin_id : String = "__builtin__"
+
+fn team_choice_id(o : Option[comma_app_state::TeamModelOption]) -> String {
+  match o { Some(x) => x.id(); None => team_builtin_id }
+}
+
+// The models allowed and the ones a new chat starts on, changed here and saved together.
+fn team_policy_editor(p : view::View, phone : Phone, allowed : Array[comma_app_state::TeamModelOption], router : Option[comma_app_state::TeamModelOption], task : Option[comma_app_state::TeamModelOption]) -> Unit {
+  let m = phone.model
+  let draft = signals::signal(comma_app_state::team_draft_of(allowed, router, task))
+  let now = fn() { signals::untracked(fn() { draft.get() }) }
+  let catalog = fn() {
+    let out : Array[comma_app_state::TeamModelOption] = []
+    for x in m.settings_feed.get().catalog.unwrap_or([]) {
+      if x.listed {
+        out.push(comma_app_state::team_catalog_choice(x.id, x.name))
+      }
+    }
+    out
+  }
+  let addable = fn() {
+    let out : Array[comma_app_state::TeamModelOption] = []
+    for c in catalog() {
+      let mut there = false
+      for a in draft.get().allowed {
+        there = there || a.id() == c.id() || (a.model != "" && a.model == c.model)
+      }
+      if !there {
+        out.push(c)
+      }
+    }
+    out
+  }
+  let _ = mobile_ui::GroupHeader(p, title=said("team_settings_model_policy"))
+  choice_row(p, phone, said("team_settings_allowed_models"), fn() { [("all", comma_app::msg("team_settings_models_scope_all")), ("list", comma_app::msg("team_settings_models_scope_list"))] }, fn() { if draft.get().all { "all" } else { "list" } }, fn(id) { draft.set(comma_app_state::team_choose_scope(now(), id == "all")) })
+  p.switch_by(fn() { let d = draft.get(); if d.all { None } else { Some(d.allowed) } }, fn(list : view::View, k : Option[Array[comma_app_state::TeamModelOption]]) -> Unit {
+    match k {
+      None => ()
+      Some(rows) => {
+        if rows.length() == 0 {
+          nothing_yet(list, said("team_settings_models_empty"))
+        }
+        for row in rows {
+          let o = row
+          let name = comma_app::team_model_label(Some(o))
+          manage_row(list, phone, fn() { name }, fn() {
+            let known = match m.settings_feed.get().catalog {
+              Some(all) => { let mut k = false; for x in all { k = k || x.id == o.model }; k }
+              None => true
+            }
+            if !known { comma_app::msg("team_settings_model_outside_catalog") } else if o.paid { comma_app::msg("team_settings_model_paid") } else { "" }
+          }, said("browser_more_actions"), fn() {
+            let items : Array[mobile_ui::MenuItem] = []
+            if o.model != "" {
+              items.push(mobile_ui::MenuItem::new(comma_app::msg(if o.paid { "team_settings_model_subscription_only" } else { "team_settings_model_allow_paid" }), icon="credit-card", on_press=fn() { draft.set(comma_app_state::team_toggle_paid(now(), o, !o.paid)) }))
+            }
+            items.push(mobile_ui::MenuItem::new(comma_app::msg("common_remove"), icon="trash", destructive=true, on_press=fn() { draft.set(comma_app_state::team_remove_allowed(now(), o)) }))
+            items
+          })
+        }
+        let at = anchor()
+        at.v = Some(mobile_ui::ListRow(list, title=said("team_settings_models_add"), icon="plus", disabled=fn() { addable().length() == 0 }, on_press=fn() {
+          menu_from(phone, at, fn() {
+            let items : Array[mobile_ui::MenuItem] = []
+            for model in signals::untracked(addable) {
+              let c = model
+              items.push(mobile_ui::MenuItem::new(comma_app::team_model_label(Some(c)), on_press=fn() {
+                let d = now()
+                let next = d.allowed.copy()
+                next.push(c)
+                draft.set(comma_app_state::TeamPolicyDraft::{ ..d, allowed: next })
+              }))
+            }
+            items
+          })
+        }))
+      }
+    }
+  })
+  about(p, fn() { comma_app::msg(if draft.get().all { "team_settings_models_scope_all_hint" } else { "team_settings_models_scope_list_hint" }) })
+  // (a default no longer among the allowed is still listed, so it is seen what it was)
+  let pool = fn(own : Option[comma_app_state::TeamModelOption]) {
+    let d = draft.get()
+    let out = if d.all { catalog() } else { d.allowed.copy() }
+    match own {
+      Some(x) => {
+        let mut there = false
+        for o in out {
+          there = there || o.id() == x.id()
+        }
+        if !there {
+          out.push(x)
+        }
+      }
+      None => ()
+    }
+    out
+  }
+  let named = fn(own : Option[comma_app_state::TeamModelOption]) {
+    let out = [(team_builtin_id, comma_app::msg("settings_providers_builtin"))]
+    for o in pool(own) {
+      out.push((o.id(), comma_app::team_model_label(Some(o))))
+    }
+    out
+  }
+  let of_id = fn(id : String, own : Option[comma_app_state::TeamModelOption]) -> Option[comma_app_state::TeamModelOption] {
+    for o in signals::untracked(fn() { pool(own) }) {
+      if o.id() == id {
+        return Some(o)
+      }
+    }
+    None
+  }
+  let refused = fn(own : Option[comma_app_state::TeamModelOption]) { comma_app::msg("team_settings_default_not_allowed", args=[("model", comma_app::team_model_label(own))]) }
+  let _ = mobile_ui::GroupHeader(p, title=said("team_settings_default_models"))
+  choice_row(p, phone, said("team_settings_default_router_model"), fn() { named(draft.get().router) }, fn() { team_choice_id(draft.get().router) }, fn(id) { let d = now(); draft.set(comma_app_state::TeamPolicyDraft::{ ..d, router: of_id(id, d.router) }) })
+  about(p, fn() { let d = draft.get(); if comma_app_state::team_policy_problems(d).1 { refused(d.router) } else { comma_app::msg("team_settings_default_router_hint") } })
+  choice_row(p, phone, said("team_settings_default_task_model"), fn() { named(draft.get().task) }, fn() { team_choice_id(draft.get().task) }, fn(id) { let d = now(); draft.set(comma_app_state::TeamPolicyDraft::{ ..d, task: of_id(id, d.task) }) })
+  about(p, fn() { let d = draft.get(); if comma_app_state::team_policy_problems(d).2 { refused(d.task) } else { comma_app::msg("team_settings_default_task_hint") } })
+  let changes = fn() { comma_app_state::team_policy_changes(allowed, router, task, draft.get()) }
+  p.show(fn() { let (a, b, c) = changes(); a || b || c }, fn(e : view::View) -> Unit {
+    let _ = mobile_ui::PageInset(e, children=fn(b : view::View) -> Unit {
+      team_send_button(b, phone, said("settings_profile_save"), fn() { "models" }, comma_app::team_policy_error, said("team_settings_models_saved"), fn() { let (x, y, z) = comma_app_state::team_policy_problems(draft.get()); !(x || y || z) }, fn() {
+        let d = now()
+        let (a, r, t) = signals::untracked(changes)
+        set_do(m, comma_app_state::SettingsCmd::SaveTeamModels(if a { Some(d.saved_allowed()) } else { None }, if r { Some(d.router) } else { None }, if t { Some(d.task) } else { None }))
+      }, leave=false)
+      gap(b, mobile_tokens::Spacing::Md)
+      let _ = mobile_ui::Button(b, label=said("settings_profile_cancel"), kind=mobile_ui::ButtonKind::Text, fill=true, on_press=fn() { draft.set(comma_app_state::team_draft_of(allowed, router, task)) })
+    })
+  })
+}
+
+// --- Plugins ----------------------------------------------------------------------------------------------------------
+
+fn team_workspace(m : comma_app_state::AppModel) -> String {
+  signals::untracked(fn() { comma_app::team_admin_now(m).workspace })
+}
+
+fn plugin_row(row : view::View, p : signals::Signal[comma_app_state::Plugin], trailing? : (view::View) -> Unit, on_press? : () -> Unit) -> Unit {
+  let first = signals::untracked(fn() { p.get() })
+  let _ = mobile_ui::ListRow(row, title=fn() { p.get().name }, subtitle=fn() { p.get().summary }, leading=fn(l) { let _ = PluginMark(l, icon=first.icon, title=first.name, side=mobile_tokens::g_20) }, trailing?=trailing, on_press?=on_press)
+}
+
+fn team_plugins_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let read = fn() { comma_app::team_admin_now(m).plugins_read }
+  col.switch_by(fn() { if m.plugins.get().length() > 0 || read() == "ready" || read() == "" { "" } else { read() } }, fn(s : view::View, k : String) -> Unit {
+    if k != "" {
+      reading(s, if k == "loading" { "" } else { comma_app::msg("plugins_load_failed") }, fn() { set_do(m, comma_app_state::SettingsCmd::RefreshTeamPlugins) })
+      return
+    }
+    let these = fn(installed : Bool) {
+      let out : Array[comma_app_state::Plugin] = []
+      for p in m.plugins.get() {
+        if p.installed == installed {
+          out.push(p)
+        }
+      }
+      out
+    }
+    let _ = mobile_ui::GroupHeader(s, title=said("team_settings_plugins_workspace"))
+    s.each(fn() { these(true) }, fn(p : comma_app_state::Plugin) -> String { p.id }, fn(row : view::View, p : signals::Signal[comma_app_state::Plugin]) -> Unit {
+      let id = signals::untracked(fn() { p.get().id })
+      plugin_row(row, p, on_press=fn() { phone.push("teamplugin:" + id) })
+    }, at_once=true)
+    s.show(fn() { these(true).length() == 0 }, fn(e : view::View) -> Unit { nothing_yet(e, said("team_settings_plugins_none")) }, at_once=true)
+    let _ = mobile_ui::GroupHeader(s, title=said("team_settings_plugins_catalog"))
+    s.each(fn() { these(false) }, fn(p : comma_app_state::Plugin) -> String { p.id }, fn(row : view::View, p : signals::Signal[comma_app_state::Plugin]) -> Unit {
+      let id = signals::untracked(fn() { p.get().id })
+      plugin_row(row, p, trailing=fn(e) {
+        let _ = mobile_ui::Button(e, label=said("team_settings_plugins_install"), said_by=fn() { comma_app::msg("team_settings_plugins_install") + ": " + p.get().name }, kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, on_press=fn() { m.act(comma_app_state::AppAction::InstallPlugin(id, "plugins", team_workspace(m))) })
+      })
+    }, at_once=true)
+    s.show(fn() { these(false).length() == 0 }, fn(e : view::View) -> Unit { nothing_yet(e, fn() { comma_app::msg(if these(true).length() > 0 { "team_settings_plugins_catalog_empty" } else { "team_settings_plugins_catalog_none" }) }) }, at_once=true)
+  })
+}
+
+///| A plugin the workspace has: what it gives, the account it signs in with, and taking it away.
+fn team_plugin_page(v : view::View, phone : Phone, id : String) -> Unit {
+  let m = phone.model
+  let found = fn() -> Option[comma_app_state::Plugin] {
+    for p in m.plugins.get() {
+      if p.id == id {
+        return Some(p)
+      }
+    }
+    None
+  }
+  pushed_page(v, phone, fn() { match found() { Some(p) => p.name; None => "" } }, fn(col : view::View) {
+    col.switch_by(found, fn(s : view::View, k : Option[comma_app_state::Plugin]) -> Unit {
+      match k {
+        None => nothing_yet(s, said("team_settings_plugins_none"))
+        Some(p) => {
+          let words = if p.description != "" { p.description } else { p.summary }
+          let _ = mobile_ui::PageInset(s, above=mobile_tokens::Spacing::Md.pt(), children=fn(b : view::View) -> Unit { let _ = mobile_ui::Body(b, text=fn() { words }, ink=mobile_ui::Ink::Secondary) })
+          for group in [("plugins_mcps", p.tools, "link"), ("plugins_skills", p.skills, "sparkles")] {
+            let (title, names, icon) = group
+            if names.length() > 0 {
+              let _ = mobile_ui::GroupHeader(s, title=said(title))
+              for one in names {
+                let n = one
+                let _ = mobile_ui::ListRow(s, title=fn() { n }, icon~)
+              }
+            }
+          }
+          if p.credential != "" {
+            gap(s, mobile_tokens::Spacing::Xl)
+            let _ = mobile_ui::SettingRow(s, title=fn() { p.credential }, icon="key", control=fn(e) {
+              let _ = mobile_ui::Button(e, label=said("plugins_credentials_update"), kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, on_press=fn() { m.act(comma_app_state::AppAction::InstallPlugin(id, "plugins", team_workspace(m))) })
+            })
+          }
+          if !p.locked {
+            gap(s, mobile_tokens::Spacing::Xl)
+            let _ = mobile_ui::DestructiveRow(s, title=said("plugins_uninstall"), on_press=fn() {
+              let colab = id == "google-colab"
+              ask_first(phone, fn() { if colab { comma_app::msg("plugins_colab_uninstall_title") } else { comma_app::msg("plugins_uninstall") + " " + p.name } }, fn() { if colab { comma_app::msg("plugins_colab_uninstall_description") + "\n\n" + comma_app::msg("plugins_colab_uninstall_revoke_hint") } else { p.summary } }, said("plugins_uninstall"), fn() {
+                m.act(comma_app_state::AppAction::UninstallPlugin(id, team_workspace(m)))
+                let _ = phone.back()
+              })
+            })
+          }
+        }
+      }
+    })
+  })
+}
+
+// --- MCP --------------------------------------------------------------------------------------------------------------
+
+fn team_mcp_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let defs = fn() { m.more.channels.get().definitions }
+  let servers = fn() { m.mcp_servers.get() }
+  let read = fn() { comma_app::team_admin_now(m).mcp_read }
+  let failed = fn() { let r = read(); r != "" && r != "ready" && r != "loading" }
+  let again = fn() { set_do(m, comma_app_state::SettingsCmd::ReadTeamMcp) }
+  let manages = fn() { comma_app::team_admin_now(m).admin() || team_of(phone).can_manage }
+  col.switch_by(fn() { let none = defs().length() == 0 && servers().length() == 0; (none && failed(), none && read() == "loading") }, fn(s : view::View, k : (Bool, Bool)) -> Unit {
+    if k.0 || k.1 {
+      reading(s, if k.0 { comma_app::msg("plugins_mcp_load_failed") } else { "" }, again)
+      return
+    }
+    s.show(failed, fn(e : view::View) -> Unit { reading(e, comma_app::msg("plugins_mcp_load_failed"), again) }, at_once=true)
+    s.switch_by(manages, fn(g : view::View, runs : Bool) -> Unit {
+      let title = said("team_settings_mcp_organization")
+      if runs {
+        let _ = mobile_ui::GroupHeader(g, title~, on_add=fn() { phone.push("teammcp:") })
+      } else {
+        let _ = mobile_ui::GroupHeader(g, title~)
+      }
+      g.each(defs, fn(d : comma_app_state::McpDefinition) -> String { d.id }, fn(row : view::View, d : signals::Signal[comma_app_state::McpDefinition]) -> Unit { mcp_definition_row(row, phone, d, runs) }, at_once=true)
+      g.show(fn() { defs().length() == 0 }, fn(e : view::View) -> Unit { nothing_yet(e, said("team_settings_mcp_organization_empty")) }, at_once=true)
+      about(g, fn() { if runs { "" } else { comma_app::msg("team_settings_mcp_organization_read_only") } })
+    })
+    let _ = mobile_ui::GroupHeader(s, title=said("team_settings_mcp_workspace"))
+    s.each(servers, fn(x : comma_app_state::McpServerItem) -> String { x.id }, fn(row : view::View, x : signals::Signal[comma_app_state::McpServerItem]) -> Unit {
+      let id = signals::untracked(fn() { x.get().id })
+      manage_row(row, phone, fn() { x.get().name }, fn() {
+        let v = x.get()
+        match v.status {
+          "connected" => comma_app::msg("team_settings_mcp_tools", args=[("count", v.tools.to_string())])
+          "needs_authorization" => comma_app::msg("team_settings_mcp_needs_authorization")
+          _ => comma_app::msg("team_settings_mcp_failed")
+        }
+      }, said("browser_more_actions"), fn() {
+        let status = signals::untracked(fn() { x.get().status })
+        let items : Array[mobile_ui::MenuItem] = []
+        if status != "connected" {
+          items.push(mobile_ui::MenuItem::new(comma_app::msg(if status == "needs_authorization" { "plugins_mcp_sign_in" } else { "plugins_mcp_reconnect" }), icon="refresh", on_press=fn() { more_do(m, comma_app_state::MoreCmd::ConnectMcp(id)) }))
+        }
+        items.push(mobile_ui::MenuItem::new(comma_app::msg("team_settings_mcp_disconnect"), icon="close", destructive=true, on_press=fn() { more_do(m, comma_app_state::MoreCmd::RemoveMcp(id)) }))
+        items
+      }, icon="link")
+    }, at_once=true)
+    s.show(fn() { servers().length() == 0 }, fn(e : view::View) -> Unit { nothing_yet(e, said("team_settings_mcp_none")) }, at_once=true)
+  })
+}
+
+// (one Comma can reach itself, not one a computer runs)
+fn mcp_remote(d : comma_app_state::McpDefinition) -> Bool {
+  d.url != "" && (d.transport == "" || d.transport == "streamable-http" || d.transport == "sse")
+}
+
+fn mcp_definition_row(row : view::View, phone : Phone, d : signals::Signal[comma_app_state::McpDefinition], runs : Bool) -> Unit {
+  let m = phone.model
+  let id = signals::untracked(fn() { d.get().id })
+  let items = fn() {
+    let x = signals::untracked(fn() { d.get() })
+    let out : Array[mobile_ui::MenuItem] = []
+    if mcp_remote(x) && !x.bound {
+      out.push(mobile_ui::MenuItem::new(comma_app::msg("team_settings_mcp_enable"), icon="play", on_press=fn() { more_do(m, comma_app_state::MoreCmd::BindMcp(id)) }))
+    }
+    if runs && mcp_remote(x) {
+      out.push(mobile_ui::MenuItem::new(comma_app::msg("team_settings_mcp_edit"), icon="edit", on_press=fn() { phone.push("teammcp:" + id) }))
+    }
+    if runs {
+      out.push(mobile_ui::MenuItem::new(comma_app::msg("team_settings_mcp_delete"), icon="trash", destructive=true, on_press=fn() {
+        ask_first(phone, said("team_settings_mcp_delete_organization"), fn() {
+          if x.groups == 0 { comma_app::msg("team_settings_mcp_delete_unused", args=[("name", x.name)]) } else if x.groups == 1 { comma_app::msg("team_settings_mcp_delete_used_one", args=[("name", x.name)]) } else { comma_app::msg("team_settings_mcp_delete_used", args=[("name", x.name), ("count", x.groups.to_string())]) }
+        }, said("team_settings_mcp_delete_confirm"), fn() { more_do(m, comma_app_state::MoreCmd::RemoveMcpDefinition(id, m.mcp_ticket())) })
+      }))
+    }
+    out
+  }
+  let state = fn() { comma_app::msg(if d.get().bound { "team_settings_mcp_enabled" } else { "team_settings_mcp_not_enabled" }) }
+  let line = fn() { let host = comma_app::team_url_host(d.get().url); if host == "" { state() } else { host + "\n" + state() } }
+  row.switch_by(fn() { let x = d.get(); runs || (mcp_remote(x) && !x.bound) }, fn(r : view::View, acts : Bool) -> Unit {
+    if acts {
+      manage_row(r, phone, fn() { d.get().name }, line, said("browser_more_actions"), items, icon="layers")
+    } else {
+      let _ = mobile_ui::ListRow(r, title=fn() { d.get().name }, subtitle=line, icon="layers")
+    }
+  })
+}
+
+///| An organization's server added (`id` is `""`), or changed.
+fn team_mcp_page(v : view::View, phone : Phone, id : String) -> Unit {
+  let m = phone.model
+  let mut was : Option[comma_app_state::McpDefinition] = None
+  for d in signals::untracked(fn() { m.more.channels.get().definitions }) {
+    if d.id == id {
+      was = Some(d)
+    }
+  }
+  let (name0, url0, sse0) = match was { Some(d) => (d.name, d.url, d.transport == "sse"); None => ("", "", false) }
+  let name = ui::Field::new(text=name0)
+  let url = ui::Field::new(text=url0)
+  let sse = signals::signal(sse0)
+  let adds = id == ""
+  form_page(v, phone, said(if adds { "team_settings_mcp_add_organization" } else { "team_settings_mcp_edit_organization" }), said(if adds { "team_settings_mcp_add_organization_description" } else { "team_settings_mcp_edit_organization_description" }), fn(p : view::View) {
+    named_field(p, field=name, label=said("team_settings_name"), placeholder=said("team_settings_mcp_example"))
+    gap(p, mobile_tokens::Spacing::Xl)
+    named_field(p, field=url, label=said("plugins_mcp_url"), placeholder=fn() { "https://mcp.example.com/sse" })
+    if !adds {
+      gap(p, mobile_tokens::Spacing::Xl)
+      let _ = mobile_ui::Segmented(p, labels=fn() { ["Streamable HTTP", "SSE"] }, selected=fn() { if sse.get() { 1 } else { 0 } }, on_select=fn(i) { sse.set(i == 1) }, label=said("team_settings_mcp_transport"), fill=true)
+    }
+    gap(p, mobile_tokens::Spacing::Xl)
+    let _ = mobile_ui::Button(p, label=said(if adds { "team_settings_mcp_add" } else { "settings_profile_save" }), fill=true, disabled=fn() { trimmed(name) == "" || trimmed(url) == "" }, on_press=fn() {
+      more_do(m, if adds { comma_app_state::MoreCmd::AddMcp(trimmed(url), trimmed(name), m.mcp_ticket()) } else { comma_app_state::MoreCmd::EditMcp(id, trimmed(name), trimmed(url), if sse.untracked() { "sse" } else { "streamable-http" }, m.mcp_ticket()) })
+      let _ = phone.back()
+    })
+  })
+  focus_on(v, name)
+}

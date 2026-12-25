@@ -97,7 +97,7 @@ pub fn ProactivityHost::settings_runtime(self : ProactivityHost) -> comma_app_st
     pausing: false,
     picking: self.settings_picking,
     local_cli: self.local_cli_view(),
-    drafts: if self.drafts_ws != "" && self.drafts_ws == self.service.cfg.workspace_id { self.ready_drafts.to_imm() } else { [].to_imm() },
+    drafts: if self.drafts_ws != "" && self.drafts_ws == self.service.cfg.workspace_id { self.ready_drafts.to_imm() } else { ImmArray::new() },
     // (the live trigger diagnostics, #7536: `#snapshot`'s `diagnostics`)
     diagnostics: self.diagnostics(),
   }

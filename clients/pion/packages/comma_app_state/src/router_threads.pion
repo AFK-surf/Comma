@@ -444,7 +444,7 @@ pub fn AppModel::rt_can_send(self : AppModel, words : String) -> Bool {
     Some(p) => p.root_id == root && p.root is Some(_)
     None => false
   }
-  root != "" && has_root && words.trim(" \t\r\n").to_string() != "" && !self.rt.sending.get().contains(root)
+  root != "" && has_root && comma_protocol::trim_es_whitespace(words) != "" && !self.rt.sending.get().contains(root)
 }
 
 ///|
@@ -757,7 +757,7 @@ fn AppModel::apply_rt(self : AppModel, a : RtAct) -> Array[Effect] {
       if !signals::untracked(fn() { self.rt_can_send(words) }) {
         return none
       }
-      let body = words.trim(" \t\r\n").to_string()
+      let body = comma_protocol::trim_es_whitespace(words)
       match self.rt.pane.untracked() {
         Some(p) => self.rt.pane.set(Some(ThreadPane::{ ..p, draft: "" }))
         None => ()

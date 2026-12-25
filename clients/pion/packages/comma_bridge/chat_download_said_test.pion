@@ -74,6 +74,7 @@ test "a station's file refused at once is said at once, its button told, and sai
   dl_press(b, key2, "clip.mp4")
   let again = sf_failed_said(b)
   debug_assert(again is Some(_) && again != first, "said again at the second press")
+  b.assert_current()
 }
 
 test "a streamed download is said begun at the press and saved in the same notice, with Show in Folder and Open" {
@@ -105,6 +106,7 @@ test "a streamed download is said begun at the press and saved in the same notic
   b.on_shell(fn(e : comma_app_state::Effect) { shell.push(e) })
   b.act(done.actions[1].1)
   debug_assert(shell.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::OpenPath(path))), "the host asked to open it")
+  b.assert_current()
 }
 
 test "a saved file's notice names Finder on macOS and the folder elsewhere, its path as it is" {
@@ -128,6 +130,7 @@ test "a download the network fails is said failed, its button told, and a press 
   dl_press(b, key, "clip.mp4")
   debug_assert(host.sent.length() == asked + 1, "asked again")
   debug_assert(b.model.chat_download_of(key) == comma_app_state::ChatDownload::DownloadBusy, "under way again")
+  b.assert_current()
 }
 
 test "another account sees none of the downloads asked before it" {
@@ -142,6 +145,7 @@ test "another account sees none of the downloads asked before it" {
   settle()
   debug_assert(b.model.chat_download_of(key) == comma_app_state::ChatDownload::DownloadIdle, "let go of at the sign-out")
   debug_assert(b.wire.streaming.length() == 0, "nothing followed")
+  b.assert_current()
 }
 
 test "a streamed download says how far it got in the same notice: of its whole size with its bar, or its bytes alone" {
@@ -175,4 +179,5 @@ test "a streamed download says how far it got in the same notice: of its whole s
   host.download_progress(id, 30000000L, 67318579L)
   settle()
   debug_assert(dl_notice(b).serial == done.serial, "the saved notice stays")
+  b.assert_current()
 }

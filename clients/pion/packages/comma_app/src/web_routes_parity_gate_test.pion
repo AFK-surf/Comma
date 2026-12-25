@@ -114,6 +114,26 @@ test "P2-077 share: at 1440 the person's words are a bubble at the end, the Agen
   t.dispose()
 }
 
+test "share: a file's card in the thread, pressed, is downloaded" {
+  let fx : Array[comma_app_state::MoreCmd] = []
+  let (m, t) = wr_share(1440.0, 900.0, fx)
+  wr_feed(m, comma_app_state::PublicShareState::PublicShareTask(
+    "Quarterly numbers",
+    1720000000000L,
+    1,
+    [comma_app_state::PublicShareMessageRow::{ seq: 1L, role: "assistant", created_ms: 1720000000000L, text: "Here are the numbers.", has_task_ref: false, attachments: [(0, "revenue.csv", "text/csv", 512L)] }],
+    None,
+    false,
+    [],
+    false,
+  ))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("ui_file_preview", args=[("fileName", "revenue.csv")]))
+  t.run_for(200.0)
+  debug_assert(fx.contains(comma_app_state::MoreCmd::DownloadPublicAttachment(wr_token, 1L, 0)), "the card pressed is downloaded")
+  t.dispose()
+}
+
 test "P2-077 share: on a narrow page the details column folds and the files follow the thread" {
   let fx : Array[comma_app_state::MoreCmd] = []
   let (m, t) = wr_share(900.0, 900.0, fx)
@@ -168,7 +188,7 @@ test "P2-315 document window: the conversation's document by its Task Files id, 
   }, w=900.0, h=700.0, theme=comma_ui::ui_theme, platform=0)
   t.run_for(400.0)
   debug_assert(wr_words(t, "This document isn't available here.").0 < 0.0, "not said missing")
-  debug_assert(wr_words(t, "task:c_1:m_9:0").0 >= 0.0, "the newest version's text shown")
+  debug_assert(t.query(view::Role::Heading, label="task:c_1:m_9:0") is Some(_), "the newest version's text shown")
   t.dispose()
 }
 
@@ -361,5 +381,18 @@ test "P-416 share theme & locale: dark surface tokens and Zh catalog labels" {
   debug_assert(t.all(view::Role::Button, label=msg("common_close")).length() == 1, "Zh single Close button")
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
+  t.dispose()
+}
+
+test "shared document, task file card: a text that starts with a byte order mark is read without it" {
+  let fx : Array[comma_app_state::MoreCmd] = []
+  let (m, t) = wr_share_direct(900.0, 800.0, fx)
+  wr_feed(m, comma_app_state::PublicShareState::PublicShareDocument("spec.md", 12L, 0L, "\u{FEFF}# Spec page\n\nWords\n".to_bytes(), "text/markdown", false))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Heading, label="Spec page") is Some(_), "a heading, not its mark")
+  wr_feed(m, comma_app_state::PublicShareState::PublicShareDocument("spec.txt", 12L, 0L, "\u{FEFF}First line\n".to_bytes(), "text/plain", false))
+  t.run_for(300.0)
+  debug_assert(wr_words(t, "First line").0 >= 0.0 && wr_words(t, "\u{FEFF}").0 < 0.0, "a text's first line alone")
+  debug_assert(text_head("\u{FEFF}First line\n".to_bytes()) == text_head("First line\n".to_bytes()), "a task file's card")
   t.dispose()
 }

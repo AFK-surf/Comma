@@ -49,11 +49,11 @@ test "thread notices: Home's read says the scope it read in, as the request sent
   h2.start()
   h2.cmd(CoreCmd::OpenHomeChat)
   debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/router-notifications", 200, "{\"conversation_id\":\"r_1\",\"unread_count\":2,\"latest_message_id\":\"m_9\",\"latest_seq\":9}"), "unread")
-  h2.cmd(CoreCmd::MarkHomeRead)
+  h2.cmd(CoreCmd::MarkHomeRead("m_9"))
   debug_assert(lv_body(h2, "POST", "/v1/comma/groups/g_1/router-notifications/read") == "{\"message_id\":\"m_9\"}", "without threads: no scope")
   debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/router-notifications/read", 200, "{\"conversation_id\":\"r_1\",\"unread_count\":2,\"latest_message_id\":\"m_9\",\"latest_seq\":9}"), "answered")
   h2.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::SetChatScope("r_1", Some(comma_protocol::ThreadScope::Main))))
-  h2.cmd(CoreCmd::MarkHomeRead)
+  h2.cmd(CoreCmd::MarkHomeRead("m_9"))
   debug_assert(lv_body(h2, "POST", "/v1/comma/groups/g_1/router-notifications/read") == "{\"message_id\":\"m_9\",\"scope\":\"main\"}", "folded: the main chat's read")
 }
 

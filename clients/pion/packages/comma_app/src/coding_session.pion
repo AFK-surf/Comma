@@ -61,10 +61,19 @@ fn more_button(parent : view::View, icon : String, label : () -> String, press :
   }, disabled~)
 }
 
-// (a `…` button with its menu, `rows` made as it opens)
-fn more_menu(parent : view::View, layer : comma_ui::Layer, label : () -> String, rows : () -> Array[comma_ui::MenuRow], disabled~ : () -> Bool = fn() { false }) -> view::View {
+// (a `…` button with its menu, `rows` made as it opens. `of`: the row or card it is in, where it waits for the pointer
+// or the focus to reach that, and stays while its menu is open; a finger has no pointer to wait for)
+fn more_menu(parent : view::View, layer : comma_ui::Layer, label : () -> String, rows : () -> Array[comma_ui::MenuRow], disabled~ : () -> Bool = fn() { false }, of? : view::View) -> view::View {
   let open = signals::signal(false)
-  let b = more_button(parent, "MoreHorizontalIcon", label, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, on=fn() { open.get() }, disabled~)
+  let slot = match of {
+    Some(row) =>
+      parent.box(fn(s : view::View) -> Unit {
+        let seen = comma_ui::eased_by(s, fn() { open.get() || row.pointer_within() || row.focus_within() || ui::pointing() == ui::Pointing::Finger }, comma_tokens::ms_state_change, comma_tokens::ease_calm_out)
+        let _ = s.shrink(view::Live::Is(0.0)).alpha(view::Live::By(fn() { seen.shown(s) }))
+      })
+    None => parent
+  }
+  let b = more_button(slot, "MoreHorizontalIcon", label, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, on=fn() { open.get() }, disabled~)
   comma_ui::menu_node(layer, b, open, rows, label=signals::untracked(label), width=comma_ui::tw(56.0), along=view::Along::End, ground_first=true)
   b
 }
@@ -86,6 +95,48 @@ fn coding_action(parent : view::View, layer : comma_ui::Layer, words : () -> Str
     comma_ui::tooltip_node(layer, b, blocked)
   })
   b
+}
+
+// (`.comma-chat-pr-prompt-split`: one chip (`coding_action`'s outline and pill) round two borderless parts: the action,
+// and past a hairline the chevron whose menu `open` switches it. Each part fills under the pointer inside its own end of
+// the pill, the chevron's also while `open`; the focus ring of either is the chip's, and the chip presses as one. The
+// chevron's node, what its menu stands under)
+fn split_action(parent : view::View, layer : comma_ui::Layer, words : () -> String, press : () -> Unit, blocked : () -> String, menu_label : () -> String, open : signals::Signal[Bool]) -> view::View {
+  let made : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let chip = parent.box(fn(chip : view::View) -> Unit {
+    // (its parts are inside its outline)
+    let line = fn() { comma_ui::default_border_width(chip) }
+    let _ = chip.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::By(fn() { let w = line(); (w, w, w, w) }))
+    comma_ui::face(chip, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().fg_button }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    let _ = chip.ring(view::Live::By(fn() { if chip.focus_shown_within() { (comma_ui::focus_ring_width(), 0.0, comma_ui::focus_ink_gray()) } else { (0.0, 0.0, 0L) } }))
+    comma_ui::press_scale(chip, comma_tokens::motion_scale_tactile_pressed, within=true)
+    // (half of a part's height: its own end of the pill)
+    let round = comma_tokens::type_small.line / 2.0 + comma_tokens::space_xxs
+    let fills = fn(b : view::View, on : () -> Bool) {
+      let hand = comma_ui::eased_by(b, on, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+      let _ = b.focus_ring(view::Live::Is(None)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_quaternary_hover, hand.shown(b)) }))
+    }
+    let main = plain_button(chip, words, fn() { if signals::untracked(blocked) == "" { press() } }, fn(b : view::View) {
+      let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs)))
+      .corners(view::Live::Is(Some((round, 0.0, 0.0, round))))
+      .alpha(view::Live::By(fn() { if blocked() != "" { comma_tokens::opacity_disabled } else { 1.0 } }))
+      let _ = words_node(b, words, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+    }, hover_ground=false)
+    fills(main, fn() { comma_ui::lit(main, fn() { blocked() == "" }) })
+    main.show(fn() { blocked() != "" }, at_once=true, fn(t : view::View) -> Unit {
+      let _ = t.over(view::Live::Is(true)).points(view::Live::Is(false))
+      comma_ui::tooltip_node(layer, main, blocked)
+    })
+    let _ = chip.box(fn(rule : view::View) -> Unit { let _ = rule.width(view::Live::By(fn() { Some(line()) })).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_primary })) })
+    let caret = plain_button(chip, menu_label, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(b : view::View) {
+      let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
+      .corners(view::Live::Is(Some((0.0, round, round, 0.0))))
+      let _ = comma_ui::icon_node(b, ic("ChevronDownSmallIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_quaternary })
+    }, hover_ground=false)
+    fills(caret, fn() { open.get() || comma_ui::lit(caret, fn() { true }) })
+    made.v = Some(caret)
+  })
+  made.v.unwrap_or(chip)
 }
 
 // (`.comma-task-coding-counts`: `+n` in success, `−n` in error, `gap-xs`)
@@ -502,22 +553,42 @@ fn pull_dialogs(owner : view::View, layer : comma_ui::Layer, m : comma_app_state
       ask_work(m, comma_app_state::WorkCmd::UpdatePull(task, t.0.trim(" ").to_string(), Some(t.1), false))
     }
   }
-  comma_ui::dialog_node(layer, d.editing, fn() { msg("coding_pr_edit_title") }, body=fn(b : view::View) {
-    let _ = b.gap(view::Live::Is(comma_tokens::space_md)).on_key(fn(k : view::Key) -> Bool {
-      // (⌘↵ saves from either field)
-      if k.code == ui::key_enter && (k.mods == ui::mod_cmd || k.mods == ui::mod_ctrl) {
-        save()
-        true
-      } else {
-        false
-      }
+  // (`.comma-coding-pr-dialog-ref`: the pull request's glyph and its number, before the title; the one it was opened on
+  // while it leaves)
+  let ref_ = signals::signal(("", 0L))
+  owner.reacts(fn() { match m.coding_task(task) { Some(c) => match c.pull { Some(p) => Some((p.state, p.number)); None => None }; None => None } }, fn(now : Option[(String, Int64)]) { match now { Some(r) => ref_.set(r); None => () } })
+  let reference = fn(head : view::View) {
+    let _ = head.box(fn(r : view::View) -> Unit {
+      let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_xs))
+      let _ = comma_ui::icon_node(r, ic("PullRequestIcon"), comma_tokens::space_xl, fn() { let c = comma_ui::colors(); if ref_.get().0 == "draft" { c.fg_quaternary } else { c.fg_success_primary } })
+      r.show(fn() { ref_.get().1 > 0L }, at_once=true, fn(n : view::View) -> Unit { let _ = words_node(n, fn() { "#" + ref_.get().1.to_string() }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, tabular=true) })
     })
-    let _ = comma_ui::input_node(b, title, placeholder=msg("coding_pr_field_title"), label=msg("coding_pr_field_title"), disabled=busy, edited=fn(s : String) { typed.set((s, signals::untracked(fn() { typed.get() }).1)) })
-    let _ = comma_ui::input_node(b, body, placeholder=msg("coding_pr_body_placeholder"), label=msg("coding_pr_field_body"), lines=8, disabled=busy, edited=fn(s : String) { typed.set((signals::untracked(fn() { typed.get() }).0, s)) })
+  }
+  // (`.comma-coding-pr-dialog-title`, `-body`: written on the dialog's own ground, no box round either; read only while
+  // it saves; Enter in the title does nothing)
+  let written = fn(b : view::View, field : ui::Field, label : String, placeholder : String, role : comma_tokens::TypeRole, weight : Int, lines : Int, most : Int, edited : (String) -> Unit) {
+    let t = ui::field(b, field, placeholder~, label~, size_by=fn() { role.size }, line=role.line, weight~, min_lines=lines, max_lines=lines, enter_sends=lines == 1, max_length=most, submitted=fn(_s : String) { () }, edited~, read_only_by=busy, colors_by=fn() { let c = comma_ui::colors(); (c.text_primary, c.text_placeholder, c.fg_brand_primary) })
+    comma_ui::field_edit_menu_on(t, field, read_only=busy)
+  }
+  comma_ui::dialog_node(layer, d.editing, fn() { msg("coding_pr_edit_title") }, close_button=true, close_label=fn() { msg("common_close") }, compose=reference, body=fn(group : view::View) {
+    let _ = group.box(fn(b : view::View) -> Unit {
+      let _ = b.gap(view::Live::Is(comma_tokens::space_md)).on_key_first(fn(k : view::Key) -> Bool {
+        // (⌘↵ saves from either field, before the title takes it for its own Enter; never asked while words are being composed)
+        if k.code == ui::key_enter && (k.mods == ui::mod_cmd || k.mods == ui::mod_ctrl) {
+          save()
+          true
+        } else {
+          false
+        }
+      })
+      // (GitHub's own bound on a title: `maxLength={256}`)
+      written(b, title, msg("coding_pr_field_title"), msg("coding_pr_field_title"), comma_tokens::type_large, comma_tokens::weight_semibold, 1, 256, fn(s : String) { typed.set((s, signals::untracked(fn() { typed.get() }).1)) })
+      written(b, body, msg("coding_pr_field_body"), msg("coding_pr_body_placeholder"), comma_tokens::type_small, comma_tokens::weight_regular, 8, 0, fn(s : String) { typed.set((signals::untracked(fn() { typed.get() }).0, s)) })
+    })
   }, actions=fn(a : view::View) {
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("coding_pr_cancel") }, fn() { comma_ui::cause(fn() { d.editing.set(false) }) })
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("coding_pr_save") }, save, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { !savable() })
-  }, width=comma_tokens::dialog_width_wide)
+    let _ = comma_ui::button_node(a, fn() { msg("coding_pr_cancel") }, fn() { comma_ui::cause(fn() { d.editing.set(false) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
+    let _ = comma_ui::button_node(a, fn() { msg("coding_pr_save") }, save, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, disabled=fn() { !savable() })
+  })
   comma_ui::dialog_node(layer, d.merging, fn() {
     match d.target.get() {
       Some(p) if p.number > 0L => msg("coding_pr_merge_confirm", args=[("number", p.number.to_string())])
@@ -758,7 +829,24 @@ fn checks_chip(parent : view::View, f : Frame, p : comma_app_state::PullView) ->
       })
     }
     let words = if standing == "failed" { msg("coding_pr_checks_failing", args=[("failed", c.failed.to_string())]) } else { "\{c.passed}/\{c.total}" }
-    let _ = words_node(b, fn() { words }, comma_tokens::type_small, fn() { let k = comma_ui::colors(); if standing == "failed" { k.text_error_primary } else { comma_ui::mix(k.text_secondary, hand.shown(b), k.text_tertiary) } })
+    let _ = b.box(fn(n : view::View) -> Unit {
+      // (while they run, the count carries `.comma-shiny-text`, from tertiary toward primary (`shine_share`), at the
+      // resident clock's steps; still while motion is reduced)
+      let ink = fn() {
+        let k = comma_ui::colors()
+        if standing == "failed" {
+          k.text_error_primary
+        } else if standing != "pending" {
+          comma_ui::mix(k.text_secondary, hand.shown(b), k.text_tertiary)
+        } else if ui::reduced_motion() {
+          k.text_tertiary
+        } else {
+          let period = comma_tokens::ms_loading_shine
+          comma_ui::mix(k.text_primary, comma_ui::shine_share(n.cycle_resident(period, wake_from=0.4 * period) - 0.2), k.text_tertiary)
+        }
+      }
+      let _ = words_node(n, fn() { words }, comma_tokens::type_small, ink, tabular=true)
+    })
   })
   comma_ui::hover_card_node(f.layer, chip, fn(card : view::View) { checks_card(card, f.model, p, c) }, label=msg("coding_pr_checks_title"), end=true, width=comma_tokens::width_xxs - comma_tokens::space_6xl)
 }
@@ -839,7 +927,7 @@ pub fn coding_changes_section(p : view::View, f : Frame, id : String) -> Unit {
             let _ = coding_action(row, f.layer, fn() { msg("coding_create_pr") }, fn() { ask_work(m, comma_app_state::WorkCmd::OpenPull(id, false)) }, blocked=fn() { pull_blocked(m, id) })
           }
         }
-        let menu = fn(row : view::View) { let _ = more_menu(row, f.layer, fn() { msg("coding_changes_menu") }, rows) }
+        let menu = fn(row : view::View, of : view::View) { let _ = more_menu(row, f.layer, fn() { msg("coding_changes_menu") }, rows, of~) }
         let line = fn(row : view::View) { let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_height(view::Live::Is(Some(comma_tokens::space_3xl))) }
         let card = body.box(fn(c : view::View) -> Unit {
           match pull {
@@ -855,7 +943,7 @@ pub fn coding_changes_section(p : view::View, f : Frame, id : String) -> Unit {
                   let pill = panel_pill(t, fn(g : view::View) { let _ = comma_ui::icon_node(g, ic(pull_glyph_name(p)), comma_tokens::space_xl, fn() { pull_ink(p) }) }, fn() { if p.title != "" { p.title } else { name } }, press=fn() { open_outside(m, p.url) }, label=joined_by_dots([p.title, name, standing, checks]))
                   comma_ui::tooltip_node(f.layer, pill, fn() { joined_by_dots([standing, checks]) }, side=view::Side::Bottom)
                 })
-                menu(head)
+                menu(head, c)
               })
               let _ = c.box(fn(meta : view::View) -> Unit {
                 line(meta)
@@ -878,7 +966,7 @@ pub fn coding_changes_section(p : view::View, f : Frame, id : String) -> Unit {
                 let _ = row.gap(view::Live::Is(comma_tokens::space_sm))
                 counts(row, true)
                 let _ = spring_node(row)
-                menu(row)
+                menu(row, row)
                 propose(row)
               })
             }
@@ -1128,7 +1216,7 @@ pub fn coding_changes_panel(parent : view::View, f : Frame, page : () -> comma_a
             }
             comma_ui::cause(fn() { folded.set(every) })
           }, disabled=all.length() == 0 || folded.get().length() == all.length()))
-          out.push(comma_ui::menu_item(msg("coding_changes_wrap"), fn() { comma_ui::cause(fn() { wrap.set(!signals::untracked(fn() { wrap.get() })) }) }, divided=true, checked=wrap.get()))
+          out.push(comma_ui::menu_item(msg("coding_changes_wrap"), fn() { comma_ui::cause(fn() { wrap.set(!signals::untracked(fn() { wrap.get() })) }) }, divided=true, checked=wrap.get(), mark=comma_ui::menu_mark_end(comma_ui::tw(6.0))))
           out.push(comma_ui::menu_item(msg("coding_changes_refresh"), fn() { ask_work(m, comma_app_state::WorkCmd::ReadChanges(id, signals::untracked(fn() { of.get() }))) }, divided=true))
           out
         })
@@ -1312,12 +1400,11 @@ pub fn coding_pull_prompt(parent : view::View, f : Frame, id : String) -> Unit {
           let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
           let _ = words_node(w, words, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
         })
-        let _ = coding_action(card, f.layer, fn() { msg(if draft.get() { "coding_create_draft_pr" } else { "coding_create_pr" }) }, fn() { ask_work(m, comma_app_state::WorkCmd::OpenPull(id, signals::untracked(fn() { draft.get() }))) }, blocked=fn() { pull_blocked(m, id) })
         let open = signals::signal(false)
-        let caret = more_button(card, "ChevronDownSmallIcon", fn() { msg("coding_pr_prompt_menu") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, on=fn() { open.get() })
+        let caret = split_action(card, f.layer, fn() { msg(if draft.get() { "coding_create_draft_pr" } else { "coding_create_pr" }) }, fn() { ask_work(m, comma_app_state::WorkCmd::OpenPull(id, signals::untracked(fn() { draft.get() }))) }, fn() { pull_blocked(m, id) }, fn() { msg("coding_pr_prompt_menu") }, open)
         comma_ui::menu_node(f.layer, caret, open, fn() {
           let on = signals::untracked(fn() { draft.get() })
-          [comma_ui::menu_item(msg("coding_create_pr"), fn() { comma_ui::cause(fn() { draft.set(false) }) }, checked=!on), comma_ui::menu_item(msg("coding_create_draft_pr"), fn() { comma_ui::cause(fn() { draft.set(true) }) }, checked=on)]
+          [comma_ui::menu_item(msg("coding_create_pr"), fn() { comma_ui::cause(fn() { draft.set(false) }) }, mark=comma_ui::MenuMark::MarkCheck, checked=!on), comma_ui::menu_item(msg("coding_create_draft_pr"), fn() { comma_ui::cause(fn() { draft.set(true) }) }, mark=comma_ui::MenuMark::MarkCheck, checked=on)]
         }, label=msg("coding_pr_prompt_menu"), width=comma_ui::tw(56.0), along=view::Along::End, ground_first=true)
         let _ = more_button(card, "XIcon", fn() { msg("coding_pr_prompt_dismiss") }, fn() {
           let now = signals::untracked(fn() { prompts_closed(m) })

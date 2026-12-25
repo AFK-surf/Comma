@@ -47,7 +47,7 @@ fn ss_rig(w : World) -> SsRig {
 // (the space's sync set as the Drive page asks it; the notice it left)
 fn ss_set(w : World, r : SsRig, space : String, on : Bool) -> comma_app_state::Notice {
   r.m.ui.notice.set(None)
-  synch_worker_step(w, r.st, SynchCmd::SetSpacesSynced([(space, on)].to_imm()), fn(ev : SynchEv) { r.host.on_event(ev) })
+  synch_worker_step(w, r.st, SynchCmd::SetSpacesSynced([(space, on)].to_imm(), true, None), fn(ev : SynchEv) { r.host.on_event(ev) })
   match signals::untracked(fn() { r.m.ui.notice.get() }) {
     Some(n) => n
     None => abort("no notice")
@@ -151,5 +151,52 @@ test "Drive space sync: a refusal is said as the sync failing, with the node's w
   let n = ss_set(w, r, "notes", true)
   debug_assert(n.said == "drive_sync_failed_title" && n.tone == comma_app_state::NoticeTone::NoticeFailed, "failed: " + n.said)
   debug_assert(n.detail.contains("no such source"), "the node's words: " + n.detail)
+  ss_done(w, r)
+}
+
+// (the folders picked in the sync picker turned on; every notice said, in turn)
+fn ss_pick(w : World, r : SsRig, spaces : Array[String]) -> Array[comma_app_state::Notice] {
+  let changes : Array[(String, Bool)] = []
+  for s in spaces {
+    changes.push((s, true))
+  }
+  let said : Array[comma_app_state::Notice] = []
+  r.m.ui.drive_sync_pick.set(comma_app_state::DriveSyncPick::PickWorking)
+  synch_worker_step(w, r.st, SynchCmd::SetSpacesSynced(changes.to_imm(), false, Some(spaces.to_imm())), fn(ev : SynchEv) {
+    r.m.ui.notice.set(None)
+    r.host.on_event(ev)
+    match signals::untracked(fn() { r.m.ui.notice.get() }) { Some(n) => said.push(n); None => () }
+  })
+  said
+}
+
+test "D-10 Drive space sync: several folders picked are said once, how many and where each is, and the picker is done" (w : World) {
+  let r = ss_rig(w)
+  r.st.spaces.push(("docs", "Docs", "", false))
+  let said = ss_pick(w, r, ["team", "docs"])
+  let root = drive_spaces_root(r.dir + "/root")
+  debug_assert(said.length() == 1 && said[0].said == "drive_sync_started_title", "one summary: \{said.length()}")
+  debug_assert(said[0].detail == comma_app::msg("drive_sync_started_description", args=[("count", "2"), ("path", root + "/team, " + root + "/docs")]), "both and where: " + said[0].detail)
+  debug_assert(r.m.ui.drive_sync_pick.get() == comma_app_state::DriveSyncPick::PickDone, "the picker done")
+  ss_done(w, r)
+}
+
+test "D-10 Drive space sync: folders picked the node refuses are said once, with its words, the picker left for another try" (w : World) {
+  let r = ss_rig(w)
+  r.st.spaces.push(("docs", "Docs", "", false))
+  let _ = fs_write(w, r.dir + "/refuse", "1")
+  let said = ss_pick(w, r, ["team", "docs"])
+  debug_assert(said.length() == 1 && said[0].said == "drive_sync_failed_title" && said[0].detail.contains("no such source"), "one refusal: \{said.length()}")
+  debug_assert(r.m.ui.drive_sync_pick.get() == comma_app_state::DriveSyncPick::PickIdle, "the picker as it was")
+  ss_done(w, r)
+}
+
+test "D-10 Drive space sync: every folder turned off by the master switch says nothing" (w : World) {
+  let r = ss_rig(w)
+  r.st.spaces.push(("docs", "Docs", "", true))
+  r.st.spaces[1] = ("team", "Team", "", true)
+  r.m.ui.notice.set(None)
+  synch_worker_step(w, r.st, SynchCmd::SetSpacesSynced([("team", false), ("docs", false)].to_imm(), false, None), fn(ev : SynchEv) { r.host.on_event(ev) })
+  debug_assert(signals::untracked(fn() { r.m.ui.notice.get() }) is None && !r.st.spaces[1].3 && !r.st.spaces[2].3, "off, nothing said")
   ss_done(w, r)
 }

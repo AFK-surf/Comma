@@ -5,6 +5,7 @@
 import "base64"
 import "comma_app_state"
 import "comma_bridge"
+import "comma_host"
 import "comma_protocol"
 import "signals"
 import "ui"
@@ -188,4 +189,56 @@ test "voice sample: the system's player is named the sample's media type, its pa
   debug_assert(sample_mime("audio/mpeg") == "audio/mpeg" && sample_mime("Audio/MPEG; charset=binary") == "audio/mpeg" && sample_mime("audio/mp3") == "audio/mpeg", "MPEG")
   debug_assert(sample_mime("audio/x-wav") == "audio/wav" && sample_mime("audio/aac") == "audio/aac" && sample_mime("audio/x-m4a") == "audio/mp4" && sample_mime("audio/mp4") == "audio/mp4" && sample_mime("audio/opus") == "audio/ogg", "the others")
   debug_assert(sample_mime("audio/flac") == "audio/flac", "one it does not know kept")
+}
+
+// (the same in the app's own shell, following its main window; `mac`: played by afplay's worker instead, none behind it)
+fn vs_shell_rig(mac : Bool) -> (comma_bridge::Bridge, ui::Tester, VoiceSampleHost) {
+  let channel = comma_protocol::CommaChannel::Staging
+  let app = comma_bridge::DemoApp::new(host_info(channel, 7L), fn(_settings) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_url : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let (player, _player_ctx) : (ui::Worker[SampleCmd, SampleEv], ui::WorkerCtx[SampleCmd, SampleEv]) = ui::Worker::pair()
+  let (stopper, _stopper_ctx) : (ui::Worker[SampleStopCmd, SampleEv], ui::WorkerCtx[SampleStopCmd, SampleEv]) = ui::Worker::pair()
+  let made : Array[VoiceSampleHost] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let sh = install_shell(bridge, channel, "", updates, comma_host::install_mini_app_host(bridge, windows=false))
+    let h = if mac { VoiceSampleHost::new(bridge, player, stopper, "/home/lin/.comma") } else { VoiceSampleHost::native(bridge) }
+    sh.voice_sample = Some(h)
+    sh.follow(root)
+    made.push(h)
+  })
+  t.frame(ms=16.0)
+  (bridge, t, made[0])
+}
+
+test "voice sample: the main window closed stops the one playing, and one whose audio comes after is not played; minimized or hidden it plays on" {
+  let (b, t, h) = vs_shell_rig(false)
+  h.play("audio/mpeg", base64::encode(vs_audio()))
+  t.frame(ms=16.0)
+  let id = vs_opened(t)[0]
+  t.set_window_state(0, false, false)
+  debug_assert(vs_said(b) == comma_app_state::VoiceSample::SamplePlaying && !vs_closed(t, id), "minimized or hidden: it plays on")
+  t.set_window_state(0, true, true)
+  t.set_window_state(0, false, false, put_away=true)
+  debug_assert(vs_said(b) == comma_app_state::VoiceSample::SampleIdle && vs_closed(t, id), "closed: stopped at once: " + t.views().join(" | "))
+  h.play("audio/mpeg", base64::encode(vs_audio()))
+  debug_assert(vs_opened(t).length() == 1 && vs_said(b) == comma_app_state::VoiceSample::SampleIdle, "its audio come late: not played")
+  t.set_window_state(0, true, true)
+  h.play("audio/mpeg", base64::encode(vs_audio()))
+  t.frame(ms=16.0)
+  debug_assert(vs_opened(t).length() == 2 && vs_said(b) == comma_app_state::VoiceSample::SamplePlaying, "the window back: the next one plays")
+  h.stop()
+  t.dispose()
+}
+
+test "voice sample (macOS): the main window closed asks the player's process to end" {
+  let (b, t, h) = vs_shell_rig(true)
+  h.play("audio/mpeg", base64::encode(vs_audio()))
+  h.said(SampleEv::Playing(h.serial))
+  debug_assert(vs_said(b) == comma_app_state::VoiceSample::SamplePlaying, "it plays")
+  t.set_window_state(0, false, false, put_away=true)
+  debug_assert(h.stopped && vs_said(b) == comma_app_state::VoiceSample::SampleIdle, "closed: stopped at once")
+  t.dispose()
 }

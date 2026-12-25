@@ -54,7 +54,7 @@ fn w30_tok(token : String, device_id : String) -> comma_protocol::ConnectorToken
     access_scope: Some(""),
     expires_at: Some(2000000000L),
     station_device_cutover: false,
-    env: [].to_imm(),
+    env: ImmArray::new(),
   }
 }
 

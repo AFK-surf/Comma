@@ -3,6 +3,7 @@
 
 test "menu shortcuts: a guest's Session has no Search, New Task, right sidebar or floating Comma chat; chosen anyway, nothing runs" {
   let m = AppModel::new(tasks=[])
+  m.ui.workspace_id.set("ws")
   let all = signals::untracked(fn() { m.menu_shortcuts() })
   debug_assert(all.contains(Shortcut::GoSearch) && all.contains(Shortcut::NewTask) && all.contains(Shortcut::ToggleCommaChat) && !all.contains(Shortcut::HistoryBack) && !all.contains(Shortcut::Escape), "a member's")
   m.more.guest_session.set(true)
@@ -11,4 +12,110 @@ test "menu shortcuts: a guest's Session has no Search, New Task, right sidebar o
   let _ = m.dispatch(AppAction::AppMenu("new-task"))
   debug_assert(signals::untracked(fn() { m.new_task.get() }) == None, "New Task greyed, never run")
   debug_assert(shortcut_of_slug("toggle-comma-chat") == Some(Shortcut::ToggleCommaChat) && shortcut_of_slug("escape") == None && shortcut_of_slug("reset") == None, "ids")
+}
+
+fn ms_key(m : AppModel, code : String, mods : String) -> Unit {
+  let _ = m.dispatch(AppAction::Key(key(code, mods~), 0.0, false))
+}
+
+test "a guest's Session: the keys of Search, New Task, the right sidebar and the floating Comma chat do nothing, the others run" {
+  for guest in [false, true] {
+    let m = AppModel::new(tasks=[], route=Route::Place(Nav::Inbox))
+    m.ui.workspace_id.set("ws")
+    m.more.guest_session.set(guest)
+    ms_key(m, "KeyK", "cmd")
+    debug_assert((m.palette.get() is None) == guest, "Search: \{guest}")
+    let _ = m.dispatch(AppAction::ClosePalette)
+    ms_key(m, "KeyN", "cmd")
+    debug_assert((m.new_task.get() is None) == guest, "New Task: \{guest}")
+    let _ = m.dispatch(AppAction::CloseNewTask)
+    ms_key(m, "KeyB", "cmd+alt")
+    debug_assert(m.right_sidebar_open.get() == !guest, "right sidebar: \{guest}")
+    ms_key(m, "KeyJ", "cmd")
+    debug_assert(m.ui.router_open.get() == !guest && m.floating_router_visible() == !guest, "floating Comma chat: \{guest}")
+    ms_key(m, "KeyG", "")
+    ms_key(m, "KeyD", "")
+    debug_assert(m.route.get() == Route::Place(Nav::Drive), "Drive: \{guest}")
+  }
+}
+
+test "New Task is a Workspace's: with none its key, menu row and palette row are off" {
+  let m = AppModel::new(tasks=[])
+  debug_assert(!m.menu_shortcuts().contains(Shortcut::NewTask), "greyed")
+  ms_key(m, "KeyN", "cmd")
+  let _ = m.dispatch(AppAction::AppMenu("new-task"))
+  debug_assert(m.new_task.get() is None, "not opened")
+  m.ui.workspace_id.set("ws")
+  ms_key(m, "KeyN", "cmd")
+  debug_assert(m.menu_shortcuts().contains(Shortcut::NewTask) && m.new_task.get() is Some(_), "in a Workspace")
+}
+
+test "in a browser New Task has no default keys, takes others, and Open Comma's keys are no conflict" {
+  let m = AppModel::new(tasks=[])
+  m.ui.workspace_id.set("ws")
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Abilities([web_sign_in]))))
+  debug_assert(binding_in(m.shortcut_table(), Shortcut::NewTask) == Binding::Unbound && m.shortcuts_are_default(), "none, and that is the default")
+  ms_key(m, "KeyN", "cmd")
+  debug_assert(m.new_task.get() is None, "\u{2318}N is the browser's")
+  let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::KeyboardShortcuts))
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::Recording("app:new-task"))))
+  ms_key(m, "Comma", "alt")
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::ShortcutKeyUp("Comma")))
+  debug_assert(m.pref(shortcuts_pref, "") == "new-task=chord:alt:Comma" && !m.shortcuts_are_default(), "kept: \{m.pref(shortcuts_pref, "")}")
+  let _ = m.dispatch(AppAction::CloseSettings)
+  ms_key(m, "Comma", "alt")
+  debug_assert(m.new_task.get() is Some(_), "its own keys open it")
+}
+
+test "an app shortcut on Open Comma's keys has none, and is kept so" {
+  let m = AppModel::new(tasks=[])
+  let fx = m.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([(open_comma_pref, "Cmd+K")])))
+  debug_assert(binding_in(m.shortcut_table(), Shortcut::GoSearch) == Binding::Unbound && binding_in(m.shortcut_table(), Shortcut::GoSettings) == default_binding(Shortcut::GoSettings, Platform::MacOS), "Search alone has none")
+  debug_assert(fx.contains(Effect::Settings(SettingsCmd::SetPref(shortcuts_pref, "go-search=-"))) && !m.shortcuts_are_default(), "saved")
+  ms_key(m, "KeyK", "cmd")
+  debug_assert(m.palette.get() is None, "its old keys do nothing")
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(open_comma_pref, "Alt+,"))))
+  debug_assert(binding_in(m.shortcut_table(), Shortcut::GoSearch) == Binding::Unbound, "still none once Open Comma has other keys")
+  let calm = AppModel::new(tasks=[])
+  let none = calm.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([(open_comma_pref, "Alt+,")])))
+  let mut saved = false
+  for e in none {
+    if e is Effect::Settings(SettingsCmd::SetPref(_, _)) { saved = true }
+  }
+  debug_assert(!saved, "nothing saved without a clash")
+}
+
+test "letters over Settings: G I goes to the Inbox and Settings closes; the place it is over already keeps it open" {
+  let m = AppModel::new(tasks=[], route=Route::Tasks(TasksView::Board, None, None))
+  let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::General))
+  ms_key(m, "KeyG", "")
+  ms_key(m, "KeyT", "")
+  debug_assert(m.settings.get() != None, "Tasks already")
+  let _ = m.dispatch(AppAction::Navigate(Route::Tasks(TasksView::List, None, None)))
+  debug_assert(m.settings.get() != None, "another view of Tasks is the same place")
+  ms_key(m, "KeyG", "")
+  ms_key(m, "KeyI", "")
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox) && m.settings.get() == None, "the Inbox, Settings gone")
+  m.ui.workspace_id.set("ws")
+  let _ = m.dispatch(AppAction::OpenNewTask)
+  ms_key(m, "KeyG", "")
+  ms_key(m, "KeyD", "")
+  debug_assert(m.route.get() == Route::Place(Nav::Drive) && m.new_task.get() is Some(_), "over the New Task window, which stays")
+  let _ = m.dispatch(AppAction::OpenPalette)
+  ms_key(m, "KeyG", "")
+  debug_assert(m.keys.get() == keys_idle, "never over the palette")
+}
+
+test "Back and Forward step Settings' own pages before the window's" {
+  let m = AppModel::new(tasks=[], route=Route::Home)
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Inbox)))
+  let _ = m.dispatch(AppAction::OpenSettings(SettingsTab::General))
+  m.settings_ways.set((true, true))
+  ms_key(m, "BracketLeft", "cmd")
+  debug_assert(m.settings_step.get() == (1, -1) && m.route.get() == Route::Place(Nav::Inbox) && m.settings.get() != None, "a page back in Settings")
+  ms_key(m, "BracketRight", "cmd")
+  debug_assert(m.settings_step.get() == (2, 1), "a page ahead")
+  m.settings_ways.set((false, false))
+  ms_key(m, "BracketLeft", "cmd")
+  debug_assert(m.route.get() == Route::Home && m.settings.get() == None, "past its first page, the window's")
 }

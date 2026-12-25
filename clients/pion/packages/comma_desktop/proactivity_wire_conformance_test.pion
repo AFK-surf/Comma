@@ -412,7 +412,7 @@ fn pwc_draft(did : String, rev : Int) -> ProactiveDraftPreview {
     expires_at_ms: 0L,
     stale_unverified: false,
     discussion_updated: false,
-    contributing_sources: [].to_imm(),
+    contributing_sources: ImmArray::new(),
   }
 }
 

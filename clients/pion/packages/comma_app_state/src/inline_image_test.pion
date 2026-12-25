@@ -38,9 +38,21 @@ test "attachment image responses require bytes and a trustworthy type" {
   debug_assert(!chat_image_response_valid("scan.png", 4, "image/gif"), "conflict")
 }
 
-test "attachment image responses check the literal final filename as Core does" {
-  debug_assert(!chat_image_response_valid(".svg", 4, "image/png"), "a leading dot also introduces a suffix")
-  debug_assert(chat_image_response_valid(".png", 4, ""), "an allowed suffix")
+test "attachment image responses read the name as the attachment did: its last segment, its ends trimmed, no query" {
+  debug_assert(chat_image_response_valid(".svg", 4, "image/png") && !chat_image_response_valid(".png", 4, ""), "a leading dot is no suffix")
   debug_assert(chat_image_response_valid("path.v1/scan", 4, "image/png"), "a directory dot is not a suffix")
-  debug_assert(!chat_image_response_valid("scan.png?download", 4, "image/png"), "the response checks the literal filename")
+  debug_assert(chat_image_response_valid("scan.png?download", 4, "image/png"), "a query is not the name")
+  debug_assert(chat_image_response_valid("scan.png\u{3000}", 4, "image/png"), "trailing white space")
+}
+
+test "P-477: a remote picture's name ending in any JavaScript white space is still an inline picture" {
+  let f = ChatFile::{ message: "m", index: 0, name: "", mime: "image/png", kind: "image", path: "/uploads/scan.png", size: 4L, local: false, hosted: false }
+  for w in ["\u{3000}", "\u{2003}", "\u{1680}", "\u{2028}", "\u{202f}", " \t\n", "\u{a0}\u{3000}"] {
+    let name = "\u{3000}scan.png" + w
+    debug_assert(chat_file_previews_as_image(ChatFile::{ ..f, name }) && chat_image_response_valid(name, 4, "image/png"), "an inline picture before and after its bytes: [" + name + "]")
+    debug_assert(inline_image_type(name, "") == "image/png", "by its name alone: [" + name + "]")
+    debug_assert(inline_image_type("scan", w + "image/png" + w + "; charset=binary") == "image/png", "its type's ends trimmed the same")
+  }
+  debug_assert(inline_image_type("scan.png\u{200b}", "image/png") == "", "a zero-width space is no white space there")
+  debug_assert(inline_image_type("scan.pdf\u{3000}", "image/png") == "", "a conflict stays a file card")
 }

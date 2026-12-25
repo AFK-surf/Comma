@@ -1,0 +1,83 @@
+// What Settings › Model & API says went wrong and says once (useModelsCategory.tsx `agentErrors`, `taskModelError`,
+// `actionError`, `confirmFirstProfile`), and where its forms lead.
+
+fn mrf_feed(profiles~ : Array[String] = [], busy~ : Array[String] = [], failed~ : Option[(String, String)] = None, quota~ : Array[ProfileResultRow] = []) -> SettingsFeed {
+  let rows : Array[ProfileRow] = []
+  for id in profiles {
+    rows.push(ProfileRow::{ ..profile_row_empty, id, name: id, source: "codex", subscription: true })
+  }
+  SettingsFeed::{ ..settings_feed_empty, models: Some(ModelsView::{ ..models_view_empty, listed: true, profiles: rows }), busy, failed, quota_results: quota }
+}
+
+fn mrf_model(profiles : Array[String]) -> AppModel {
+  let m = AppModel::new(tasks=[])
+  m.act(AppAction::OpenSettings(SettingsTab::Models))
+  m.act(AppAction::Settings(SettingsAction::Loaded(mrf_feed(profiles~))))
+  m
+}
+
+fn mrf_go(m : AppModel, p : ModelsPage) -> Unit {
+  m.act(AppAction::Settings(SettingsAction::ModelsPage(p)))
+}
+
+fn mrf_firsts(m : AppModel) -> Int {
+  let mut n = 0
+  for x in m.ui.notice_queue.get() {
+    if x.said == "settings_providers_first_added" {
+      n += 1
+    }
+  }
+  n
+}
+
+test "models: Check now's failure is the page's, the tray's own quota read is not; the next success clears it" {
+  let m = mrf_model(["p1"])
+  let row = fn(seq : Int, ok : Bool) { ProfileResultRow::{ id: "p1", seq, ok, err: if ok { "" } else { "http_503" } } }
+  m.act(AppAction::Settings(SettingsAction::Loaded(mrf_feed(profiles=["p1"], quota=[row(1, false)]))))
+  debug_assert(m.models_refusals.get() == models_refusals_none, "nobody asked for it on the page")
+  m.act(AppAction::Settings(SettingsAction::Do(SettingsCmd::CheckProfile("p1"))))
+  m.act(AppAction::Settings(SettingsAction::Loaded(mrf_feed(profiles=["p1"], quota=[row(1, false)]))))
+  debug_assert(m.models_refusals.get().action == "", "its own read is still out")
+  m.act(AppAction::Settings(SettingsAction::Loaded(mrf_feed(profiles=["p1"], quota=[row(2, false)]))))
+  debug_assert(m.models_refusals.get().action == "http_503", "refused")
+  m.act(AppAction::Settings(SettingsAction::Do(SettingsCmd::CheckProfile("p1"))))
+  m.act(AppAction::Settings(SettingsAction::Loaded(mrf_feed(profiles=["p1"], quota=[row(3, true)]))))
+  debug_assert(m.models_refusals.get().action == "", "went through")
+}
+
+test "models: a key replaced leads to the rows; its refusal stays the form's own" {
+  let m = mrf_model(["p1"])
+  mrf_go(m, ModelsPage::ModelsReplaceKey("p1"))
+  m.act(AppAction::Settings(SettingsAction::Loaded(mrf_feed(profiles=["p1"], busy=["account:p1"]))))
+  m.act(AppAction::Settings(SettingsAction::Loaded(mrf_feed(profiles=["p1"], failed=Some(("account:p1", "key_rejected"))))))
+  debug_assert(m.models_page.get() == ModelsPage::ModelsReplaceKey("p1") && m.models_refusals.get().action == "", "said in the form alone")
+  m.act(AppAction::Settings(SettingsAction::Loaded(mrf_feed(profiles=["p1"], busy=["account:p1"]))))
+  m.act(AppAction::Settings(SettingsAction::Loaded(mrf_feed(profiles=["p1"]))))
+  debug_assert(m.models_page.get() == ModelsPage::ModelsRoot, "saved: the rows")
+}
+
+test "models: the first profile added is said once; a second, or a plan signed in again, is not" {
+  let m = mrf_model([])
+  let add = fn(before : Array[String], after : Array[String]) {
+    mrf_go(m, ModelsPage::ModelsConnect("openai", "api_key"))
+    m.act(AppAction::Settings(SettingsAction::Loaded(mrf_feed(profiles=before, busy=["model:profile"]))))
+    m.act(AppAction::Settings(SettingsAction::Loaded(mrf_feed(profiles=after))))
+    debug_assert(m.models_page.get() == ModelsPage::ModelsRoot, "added: the rows")
+  }
+  add([], ["p1"])
+  debug_assert(mrf_firsts(m) == 1, "the first")
+  add(["p1"], ["p1", "p2"])
+  debug_assert(mrf_firsts(m) == 1, "not the second")
+}
+
+test "models: a refusal goes with its workspace and with Settings put away" {
+  let m = mrf_model(["p1"])
+  let refuse = fn() {
+    m.act(AppAction::Settings(SettingsAction::Loaded(mrf_feed(profiles=["p1"], busy=["account:p1"]))))
+    m.act(AppAction::Settings(SettingsAction::Loaded(mrf_feed(profiles=["p1"], failed=Some(("account:p1", "conflict"))))))
+    debug_assert(m.models_refusals.get().action == "conflict", "refused")
+  }
+  refuse()
+  m.act(AppAction::CloseSettings)
+  debug_assert(m.models_refusals.get() == models_refusals_none, "Settings put away")
+}

@@ -16,7 +16,7 @@ test "D-17: Windows Debug QCC defaults to Skydive, disables Live Control, and al
   debug_assert(t.query(view::Role::Button, label=eng_label) is Some(_), "Windows defaults fallback engine to Skydive")
   t.act(view::Role::Button, view::Action::Activate, label=eng_label)
   t.run_for(200.0)
-  debug_assert(t.query(view::Role::MenuItem, label=msg("settings_debug_quick_control_computer_engine_live_control"), disabled=true) is Some(_), "Live Control disabled on Windows")
+  debug_assert(t.query(view::Role::Option, label=msg("settings_debug_quick_control_computer_engine_live_control"), disabled=true) is Some(_), "Live Control disabled on Windows")
   // Close engine menu
   t.key(ui::key_escape)
   t.run_for(200.0)

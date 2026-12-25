@@ -399,6 +399,47 @@ test "declarative UI line chart keeps latest label intact and CJK bar labels wra
   set_web_views(None)
 }
 
+test "declarative UI metric captions go under a pill they do not fit beside, and table heads and figures stay whole" {
+  let metric = fn(label : String, value : String) { "{\"type\":\"metric\",\"label\":\"" + label + "\",\"value\":\"" + value + "\",\"delta\":{\"value\":\"38.5%\",\"direction\":\"down\"},\"caption\":\"Dec 23: 179\"}" }
+  let table = fn(name : String, path : String) { "{\"type\":\"table\",\"columns\":[\"" + name + "\",\"Visitors\",\"Pageviews\"],\"rows\":[[\"" + path + "\",1234,5678]]}" }
+  let payload = "{\"version\":4,\"summary\":\"Traffic\",\"view\":{\"type\":\"surface\",\"title\":\"Traffic\",\"children\":[{\"type\":\"grid\",\"cols\":4,\"children\":[" + metric("One", "110") + "," + metric("Two", "169") + "," + metric("Three", "118") + "," + metric("Four", "30") + "]},{\"type\":\"grid\",\"cols\":2,\"children\":[" + table("Source", "/pricing") + "," + table("Route", "/a-long-enough-page-path-to-wrap") + "]}]}}"
+  let (_, t, _, _) = du_open(true, widget=comma_app_state::UiWidget::{ ..du_widget, payload_json: payload, summary: "Traffic" })
+  let one_line = fn(words : String, line : Double) -> (Double, Double, Double, Double) {
+    match ux_word_rect(t, words) {
+      Some(r) => {
+        debug_assert(r.3 <= line * 1.3, "\{words} on one line: \{r.3}")
+        r
+      }
+      None => {
+        debug_assert(false, "\{words} shown")
+        (0.0, 0.0, 0.0, 0.0)
+      }
+    }
+  }
+  let pill = one_line("↓ 38.5%", comma_tokens::type_mini.line)
+  let caption = one_line("Dec 23: 179", comma_tokens::type_mini.line)
+  debug_assert(caption.1 >= pill.1 + pill.3, "the caption under its pill: \{caption.1}, pill to \{pill.1 + pill.3}")
+  let left = one_line("Traffic", comma_tokens::type_title3.line).0
+  let _ = one_line("/pricing", comma_tokens::type_small.line)
+  let next = one_line("Route", comma_tokens::type_mini.line)
+  for words in ["Visitors", "Pageviews", "1234", "5678"] {
+    let r = one_line(words, comma_tokens::type_small.line)
+    let (whole, _) = ui::host_words_measure(words, comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium), -1.0, 1.0)
+    debug_assert(r.2 >= whole - 0.5, "\{words} whole: \{r.2} of \{whole}")
+    debug_assert(r.0 >= left && r.0 + r.2 <= next.0, "\{words} of the first table before the second: \{r.0} + \{r.2}, next from \{next.0}")
+  }
+  t.dispose()
+  set_web_views(None)
+}
+
+test "declarative UI table columns share their room: whole, then words whole, then heads and figures, then past it" {
+  let widths = fn(room : Double) { duv_column_widths([30.0, 40.0], [60.0, 40.0], [120.0, 40.0], room) }
+  debug_assert(widths(200.0) == [150.0, 50.0], "all whole, the rest by their widths")
+  debug_assert(widths(130.0) == [90.0, 40.0], "words whole, the rest to the column that wraps")
+  debug_assert(widths(90.0) == [50.0, 40.0], "a long word broken, the figures not")
+  debug_assert(widths(50.0) == [30.0, 40.0], "past the room, no head or figure cut")
+}
+
 test "declarative UI tabs and segmented options wider than the card go on to a next line inside it" {
   let labels = ["14-day trend of visitors", "Sources and landing pages", "Conversions by channel", "7-day comparison"]
   let tabs = "{\"type\":\"tabs\",\"id\":\"report\",\"items\":[{\"id\":\"a\",\"label\":\"14-day trend of visitors\",\"body\":[]},{\"id\":\"b\",\"label\":\"Sources and landing pages\",\"body\":[]},{\"id\":\"c\",\"label\":\"Conversions by channel\",\"body\":[]},{\"id\":\"d\",\"label\":\"7-day comparison\",\"body\":[{\"type\":\"text\",\"text\":\"Week on week\"}]}]}"

@@ -6,6 +6,7 @@ import "comma_app"
 import "comma_host"
 import "comma_protocol"
 import "json"
+import "signals"
 import "ui"
 import "view"
 
@@ -85,4 +86,22 @@ test "client control reads, writes and clears the Quick Control Computer shortcu
     debug_assert(b.model.pref(field, "missing") == chord, "stored chord")
     debug_assert(comma_protocol::encode(cc_client_state(b).get(field).unwrap_or(json::Json::str("missing"))) == comma_protocol::encode(value), "settings readback")
   }
+}
+
+test "AirDrop's name: 64 characters of any script are kept whole; one past them leaves the name in effect; none is the account's" {
+  let (desk_worker, _ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let b = signed_in_bridge()
+  let desk = DeskHost::new(b, desk_worker, "", script_book([], []))
+  let kept = fn() { signals::untracked(fn() { desk.prefs.get() }).airdrop_name }
+  let of = fn(n : Int) {
+    let sb = StringBuilder::new()
+    for _i in 0..<n { sb.write_string("林") }
+    sb.to_string()
+  }
+  desk.set_airdrop_name("  " + of(64) + " ")
+  debug_assert(kept() == of(64), "kept whole: " + kept())
+  desk.set_airdrop_name(of(65))
+  debug_assert(kept() == of(64), "too long: not kept, not cut: " + kept())
+  desk.set_airdrop_name("  ")
+  debug_assert(kept() == "", "the account's own")
 }

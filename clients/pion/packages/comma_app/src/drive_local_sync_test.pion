@@ -18,7 +18,8 @@ fn drive_local_setup(sync_on~ : Bool = true) -> (comma_app_state::AppModel, Arra
     comma_app_state::DriveSpace::{ id: "s-smoke", name: "Comma Drive", remote: false, synced: sync_on, writable: true },
     comma_app_state::DriveSpace::{ id: "s-docs", name: "Documents", remote: false, synced: false, writable: true },
   ]
-  let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(spaces, comma_app_state::fixture_files()))
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded([], []))
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLocalSpacesLoaded(spaces, comma_app_state::fixture_files(), []))
   let loc = comma_app_state::DriveLocalState::{ ..comma_app_state::fixture_drive_local(), local_sync_enabled: sync_on }
   let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(loc)))
   let fx = effects_of(m)
@@ -79,7 +80,7 @@ test "drive sync folders dialog turns local sync on and emits LocalDriveSync" {
   let mut emitted_sync = false
   for e in fx {
     match e {
-      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveSync(changes)) =>
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveSync(changes, comma_app_state::DriveSyncSay::SayPicked(_))) =>
         if changes.length() == 2 { emitted_sync = true }
       _ => ()
     }
@@ -100,20 +101,10 @@ test "drive versions panel shows multi-device versions and emits LocalDriveKeepV
   )
 }
 
-test "drive local CRUD actions dispatch exact host effects" {
+test "keeping a file offline reaches the host" {
   let (m, _, _) = drive_local_setup(sync_on=true)
-  let f1 = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalNewFile("s-smoke", ["docs"], "plan.md", "# Plan")))
-  debug_assert(dl_has(f1, comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveNewFile("s-smoke", ["docs"], "plan.md", "# Plan"))), "new file effect")
-  let f2 = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalNewFolder("s-smoke", [], "notes")))
-  debug_assert(dl_has(f2, comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveNewFolder("s-smoke", [], "notes"))), "new folder effect")
-  let f3 = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalRename("f-brief", "brief-v2.md")))
-  debug_assert(dl_has(f3, comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveRename("f-brief", "brief-v2.md"))), "rename effect")
-  let f4 = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalMove(["f-brief"], ["reports"])))
-  debug_assert(dl_has(f4, comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveMove(["f-brief"], ["reports"]))), "move effect")
   let f5 = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalKeepOffline(["f-brief"], true)))
   debug_assert(dl_has(f5, comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveKeepOffline(["f-brief"], true))), "keep offline effect")
-  let f6 = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalDelete(["f-brief"])))
-  debug_assert(dl_has(f6, comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveDelete(["f-brief"]))), "delete effect")
 }
 
 test "drive local snapshot merge preserves loaded remote spaces and remote files" {
@@ -363,9 +354,9 @@ test "a sync panel open when the node stops being ready is gone closed, and the 
 
 test "System Files shows the node's state as any space does: its files kept under the bar, Try again restarting the node once" {
   let (m, fx, t) = drive_node_setup(comma_app_state::DriveNodeStatus::NodeStarting)
-  t.tap_text(msg("drive_system_files_space"))
+  dg_sys_list(m, ["/Instructions.md"])
   t.run_for(300.0)
-  dg_sys_feed(m, comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [dg_sys_row("/Instructions.md")] })
+  t.tap_text(msg("drive_system_files_space"))
   t.run_for(300.0)
   debug_assert(dg_drawn(t, "Instructions.md") is Some(_), "its files kept")
   debug_assert(dg_drawn(t, msg("drive_node_starting_description")) is Some(_) && dn_count(t, msg("drive_node_retry")) == 0, "the starting bar, no Try again")

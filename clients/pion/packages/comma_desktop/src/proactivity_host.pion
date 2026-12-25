@@ -3253,7 +3253,7 @@ pub fn ProactivityChildLink::new(initial : Array[String]) -> ProactivityChildLin
   ProactivityChildLink::{
     stdin: Mutex::new(initial.copy()),
     stop: AtomicInt::new(0),
-    pastes: Mutex::new(pastes),
+    pastes: Mutex::new(move pastes),
     paste_cancel: AtomicInt::new(0),
   }
 }
@@ -3824,7 +3824,8 @@ pub let LOCAL_DOCS_DEADLINE_MS : Int64 = 200L
 /// query or post a trigger (`#breakpointAbort`, the auth fence, `allowed()`): the account's auth epoch, the privacy
 /// vetoes so far, the workspace, whether suggestions may be asked, the document folders that may be read with a
 /// generation every change of them moves (a folder taken back and given again included), the Spotlight query still
-/// wanted (0: none), and whether the host is gone.
+/// wanted (0: none), the warm-up wanted and whether files may enter the pool (proactivity_prewarm.pion), and whether the
+/// host is gone.
 pub struct ProactivityLiveGate {
   mut auth_epoch : Int
   mut privacy_epoch : Int
@@ -3837,6 +3838,8 @@ pub struct ProactivityLiveGate {
   mut roots_gen : Int
   roots : Array[String]
   mut spotlight_id : Int
+  mut prewarm_id : Int
+  mut prewarm_open : Bool
   mut closed : Bool
   // (the local run's station calls: their generation, moved when the scope moves or the host ends, and those whose
   // `canSend` no longer stands: `ProactivityHost::cli_ask`)
@@ -3878,7 +3881,7 @@ fn ProactivityLiveGate::cut_moved(self : ProactivityLiveGate) -> Unit {
 
 ///|
 pub fn proactivity_live_gate() -> Mutex[ProactivityLiveGate] {
-  Mutex::new(ProactivityLiveGate::{ auth_epoch: 0, privacy_epoch: 0, workspace_id: "", proposals_enabled: false, preferences_enabled: false, sse_enabled: false, roots_gen: 0, roots: [], spotlight_id: 0, closed: false, cli_gen: 0, cli_vetoed: [], api_call: None, inline_call: None, preview_cut: 0, preview_keep: [] })
+  Mutex::new(ProactivityLiveGate::{ auth_epoch: 0, privacy_epoch: 0, workspace_id: "", proposals_enabled: false, preferences_enabled: false, sse_enabled: false, roots_gen: 0, roots: [], spotlight_id: 0, prewarm_id: 0, prewarm_open: false, closed: false, cli_gen: 0, cli_vetoed: [], api_call: None, inline_call: None, preview_cut: 0, preview_keep: [] })
 }
 
 ///|
@@ -4039,7 +4042,8 @@ pub fn proactivity_fs_step(st : ProactivityFsState, cmd : ProactivityFsCmd, emit
   }
 }
 
-pub fn proactivity_fs_prod_step(w : World, st : ProactivityFsState, cmd : ProactivityFsCmd, emit : (ProactivityFsEv) -> Unit) -> Unit { proactivity_fs_step(st, cmd, emit, stat_probe=fn(p) { proactivity_stat(w, p) }, thumbnail_probe=ls_proactivity_thumbnail_png, watch_start=ls_proactivity_watch_start, watch_stop=ls_proactivity_watch_stop, watch_drain=ls_proactivity_watch_drain, screencapture=fn(k) { macos_read_screencapture_default(w, k) }, is_dir=fn(p) { ls_fs_kind(p) == "dir" }, doc_fs=Some(ls_local_doc_fs_port()), spotlight=fn(h, q) { macos_spotlight_probe(w, h, q) }, realpath=ls_realpath) }
+// (`realpath_ms`: `createRealpathProbe`'s time for each path)
+pub fn proactivity_fs_prod_step(w : World, st : ProactivityFsState, cmd : ProactivityFsCmd, emit : (ProactivityFsEv) -> Unit, realpath_ms~ : Int64 = STAT_PROBE_TIMEOUT_MS) -> Unit { proactivity_fs_step(st, cmd, emit, stat_probe=fn(p) { proactivity_stat(w, p) }, thumbnail_probe=ls_proactivity_thumbnail_png, watch_start=ls_proactivity_watch_start, watch_stop=ls_proactivity_watch_stop, watch_drain=ls_proactivity_watch_drain, screencapture=fn(k) { macos_read_screencapture_default(w, k) }, is_dir=fn(p) { ls_fs_kind(p) == "dir" }, doc_fs=Some(ls_local_doc_fs_port()), spotlight=fn(h, q) { macos_spotlight_probe(w, h, q) }, realpath=fn(p) { ls_realpath_within(p, realpath_ms) }) }
 pub fn proactivity_fs_worker_run(w : World, ctx : ui::WorkerCtx[ProactivityFsCmd, ProactivityFsEv], live : Mutex[ProactivityLiveGate]) -> Unit { let st = ProactivityFsState::new(home=user_home(w), live~); ctx.run_loop(fn(cmd, emit) { proactivity_fs_prod_step(w, st, cmd, emit) }) }
 
 // --- Off-UI-Thread Proactivity HTTP API Worker (`proactive-api.ts`) ---------------------------------------------
@@ -4926,7 +4930,7 @@ pub fn interpret_proactivity_api_response(cmd : ProactivityApiCmd, status : Int,
     ProactivityApiCmd::ListDrafts(ws_id, auth_epoch) =>
       match parse_ready_drafts(status, body) {
         Some(drafts) => Some(ProactivityApiEv::DraftsListed(ws_id, auth_epoch, true, drafts.to_imm()))
-        None => Some(ProactivityApiEv::DraftsListed(ws_id, auth_epoch, false, [].to_imm()))
+        None => Some(ProactivityApiEv::DraftsListed(ws_id, auth_epoch, false, ImmArray::new()))
       }
     ProactivityApiCmd::RequestAccessibility(_) => None
     ProactivityApiCmd::StreamDraft(id, _, _, _, _) => {
@@ -5583,6 +5587,7 @@ pub struct ProactivityHost {
   sensor_worker : Option[ui::Worker[SensorWorkerCmd, SensorWorkerEv]]
   api_worker : Option[ui::Worker[ProactivityApiCmd, ProactivityApiEv]]
   fs_worker : Option[ui::Worker[ProactivityFsCmd, ProactivityFsEv]]
+  prewarm : PrewarmState
   sse_worker : Option[ui::Worker[ProactivitySseCmd, ProactivitySseEv]]
   sse_interrupt : Mutex[ProactivitySseInterruptSlot]
   mut sse_conn_gen : Int
@@ -5729,12 +5734,14 @@ pub fn ProactivityHost::new(
   presenter~ : Option[FileCardPresenter] = None,
   api_worker~ : Option[ui::Worker[ProactivityApiCmd, ProactivityApiEv]] = None,
   fs_worker~ : Option[ui::Worker[ProactivityFsCmd, ProactivityFsEv]] = None,
+  prewarm_worker~ : Option[ui::Worker[PrewarmCmd, PrewarmEv]] = None,
   supported~ : Bool = desktop_os() == DesktopOs::MacOS,
   now_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L },
   wall_ms~ : Option[() -> Int64] = None,
   mono_ms~ : Option[() -> Int64] = None,
   random_hex~ : (Int) -> String = os_random_hex,
   home_directory~ : String = "/Users/default",
+  tmp_directories~ : Array[String] = [],
   downloads_dir~ : String = "",
   screenshot_dir~ : String = "",
   watch_has_events~ : () -> Bool = fn() { false },
@@ -5762,8 +5769,8 @@ pub fn ProactivityHost::new(
     arbiter=Some(file_card_presenter.arbiter),
     file_card_host=Some(file_card_presenter.host_state),
   )
-  let hot_pool = HotFilePool::new(wall, home_directory)
-  let recall_pool = HotFilePool::new(wall, home_directory, max_entries=RECALL_POOL_MAX_ENTRIES, max_bytes=RECALL_POOL_MAX_BYTES)
+  let hot_pool = HotFilePool::new(wall, home_directory, tmp_directories~)
+  let recall_pool = HotFilePool::new(wall, home_directory, tmp_directories~, max_entries=RECALL_POOL_MAX_ENTRIES, max_bytes=RECALL_POOL_MAX_BYTES)
   let working_set = WorkingSet::new(wall)
   // (the host itself, for the deps below: set once it is made)
   let me : signals::Ref[Option[ProactivityHost]] = signals::ref_new(None)
@@ -5895,6 +5902,7 @@ pub fn ProactivityHost::new(
     sensor_worker: if supported { sensor_worker } else { None },
     api_worker: if supported { api_worker } else { None },
     fs_worker: active_fs_worker,
+    prewarm: PrewarmState::new(prewarm_worker, tmp_directories),
     sse_worker: if supported { sse_worker } else { None },
     sse_interrupt,
     sse_conn_gen: 0,
@@ -6009,6 +6017,7 @@ fn ProactivityHost::reset_wave3b_state(self : ProactivityHost) -> Unit {
   self.admission_gate.invalidate_all()
   self.hot_pool.clear()
   self.recall_pool.clear()
+  self.cut_prewarm()
   self.working_set.clear()
   self.lane_f.reset()
   self.downloads_tracker.reset()
@@ -6105,6 +6114,7 @@ fn ProactivityHost::sync_live(self : ProactivityHost) -> Unit {
   let roots = self.doc_roots_now()
   let (auth, privacy, ws, on, sse_on) = (s.governance.auth_epoch, s.privacy_epoch, s.cfg.workspace_id, s.proposals_enabled() && !s.privacy_vetoed, s.want_sse())
   let prefs_on = s.proposals_configured_enabled()
+  let prewarm_open = self.prewarm_open()
   let (call_id, gen, req) = self.inline_ask
   let inline_call = match s.inline_preview() { Some(p) if p.preview_gen == gen && p.request_id == req => call_id; _ => 0 }
   let last = self.preview_calls.next_id
@@ -6112,7 +6122,7 @@ fn ProactivityHost::sync_live(self : ProactivityHost) -> Unit {
     // (another account or workspace: the preview calls asked so far are wanted no more, queued or kept ones too)
     if g.auth_epoch != auth || g.workspace_id != ws { g.preview_cut = last; g.preview_keep.clear() }
     g.auth_epoch = auth; g.privacy_epoch = privacy; g.workspace_id = ws; g.proposals_enabled = on; g.sse_enabled = sse_on
-    g.preferences_enabled = prefs_on
+    g.preferences_enabled = prefs_on; g.prewarm_open = prewarm_open
     if g.roots != roots { g.roots_gen += 1; g.roots.clear(); for r in roots { g.roots.push(r) } }
     g.inline_call = Some(inline_call)
     g.cut_moved()
@@ -6343,6 +6353,7 @@ fn ProactivityHost::sync_auth_epoch_if_changed(self : ProactivityHost) -> Unit {
     self.reset_wave3c_state()
     // (Settings' ready drafts belong to the old account: let go, and asked again for this one while the page is open)
     if self.drafts_ws != "" { self.list_drafts(self.drafts_ws) }
+    self.prewarm_if_due()
   }
 }
 
@@ -6394,6 +6405,7 @@ pub fn ProactivityHost::handle_sensor_admitted(self : ProactivityHost, pid : Int
   self.admission_gate.invalidate_all()
   self.apply_service_effects(self.service.on_sensor_admitted((self.now_ms)()))
   self.sync_file_watch_gate()
+  self.prewarm_if_due()
 }
 
 ///|
@@ -6408,7 +6420,6 @@ pub fn ProactivityHost::handle_sensor_event(self : ProactivityHost, ev : SensorT
       let prev = self.service.environment
       let changed = locked != prev.locked || session_active != prev.session_active || screen_sharing != prev.screen_sharing
       if locked || !session_active || screen_sharing {
-        self.recall_pool.clear()
         self.companion_history.clear()
         self.desktop_note.cancel(clear_anchor=true)
         self.service.set_active_local_writing_anchor(None)
@@ -6427,6 +6438,7 @@ pub fn ProactivityHost::handle_sensor_event(self : ProactivityHost, ev : SensorT
       if !self.lane_f_policy_allows(preview=self.card is Some(card) && card.preview) {
         self.hide_card("environment")
       }
+      self.prewarm_if_due()
     }
     SensorToMain::Focus(f) => {
       if self.service.is_ime_pause_focus(f) {
@@ -6553,6 +6565,7 @@ pub fn ProactivityHost::handle_sensor_event(self : ProactivityHost, ev : SensorT
       }
       if self.last_focus_eligible && !self.service.last_focus_eligible { self.admission_gate.invalidate_policy_only() }
       self.last_focus_eligible = self.service.last_focus_eligible
+      self.prewarm_front(f)
       self.lane_f_take_focus(now_ms)
     }
     SensorToMain::FocusMoved(epoch) => {
@@ -7047,6 +7060,7 @@ pub fn ProactivityHost::dispose(self : ProactivityHost) -> Unit {
     None => ()
   }
   if self.fs_worker is Some(w) { w.close() }
+  if self.prewarm.worker is Some(w) { w.close() }
   if self.sse_worker is Some(w) { w.close() }
   self.end_local_cli()
   if self.cli_worker is Some(w) { w.close() }
@@ -7416,6 +7430,7 @@ pub fn ProactivityHost::drain(self : ProactivityHost) -> Unit {
     }
     None => ()
   }
+  self.drain_prewarm()
   if self.fs_worker is Some(worker) {
     let _ = worker.drain(fn(ev : ProactivityFsEv) {
       match ev {

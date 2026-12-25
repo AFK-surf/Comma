@@ -348,8 +348,6 @@ defmodule BridgeForTeamsWeb.MCPServerTest do
                "#{method} #{path}"
       end
 
-      assert %{operator_role_template: nil} = Repo.get!(BridgeForTeams.Schema.Project, project.id)
-
       assert [_only] = Repo.get_by(BridgeForTeams.Schema.Project, org_id: org.id) |> List.wrap()
 
       assert %{"status" => 404} =
@@ -358,28 +356,11 @@ defmodule BridgeForTeamsWeb.MCPServerTest do
                  "path" => "#{swarm}/operator"
                })
 
-      assert %{"status" => 404, "code" => "operator_not_found"} =
+      assert %{"status" => 404} =
                error!(token, "cft_api_call", %{
                  "method" => "POST",
                  "path" => "#{swarm}/operator/pause",
                  "body" => %{"paused" => true}
-               })
-
-      # On an existing AI colleague pause answers while GET /operator stays 404.
-      existing = BridgeForTeams.TestSupport.OperatorFixture.existing!(org, user, hire)
-      existing_swarm = "#{base}/projects/#{existing.id}"
-
-      assert %{"status" => 404} =
-               error!(token, "cft_api_call", %{
-                 "method" => "GET",
-                 "path" => "#{existing_swarm}/operator"
-               })
-
-      assert %{"paused" => false} =
-               ok!(token, "cft_api_call", %{
-                 "method" => "POST",
-                 "path" => "#{existing_swarm}/operator/pause",
-                 "body" => %{"paused" => false}
                })
     end
 

@@ -3,11 +3,9 @@
 // trust store and hostname verification, always on. Plain HTTP is allowed only to a loopback host (the dev channel's
 // local API); a bearer never crosses a network unencrypted.
 //
-// Through the proxy proxy.pion picks, as Chromium does for Electron's Main: HTTPS in a CONNECT tunnel (TLS end to end
-// with the server, the proxy seeing only the host and port), HTTP in absolute form; `proxy-authorization` when the
-// proxy's URL names a user. A proxy that does not answer at all leaves the request direct, as the station's
-// connection to Salix does (systems/station/src/connector/sockets.ts): a proxy that went away never keeps the app
-// offline. A proxy that answers and refuses (407, 403, 502) fails the request with its status.
+// Through the proxy proxy.pion picks, as Chromium does for Electron's Main: HTTPS in a tunnel (TLS end to end with
+// the server, the proxy seeing only the host and port), HTTP in absolute form to an HTTP proxy, with
+// `proxy-authorization` when its URL names a user, and as it is through a SOCKS5 one (proxy_dial.pion).
 
 import "comma_tls"
 
@@ -20,199 +18,48 @@ enum Conn {
   Secure(comma_tls::SecureConn)
 }
 
+// The connection, and the HTTP proxy it ends at when the request goes to that in absolute form.
 fn conn_open(
   w : World,
   o : Origin,
-  proxy : Option[ProxyServer],
+  route : ImmArray[ProxyChoice],
   intr : comma_tls::Interrupt,
   verify_cert~ : Bool = true,
   connect_timeout_ms~ : Int = 0,
-) -> Result[(Conn, Bool), String] {
+) -> Result[(Conn, Option[ProxyServer]), String] {
   if o.scheme != "https" && !is_loopback_host(o.host) {
     return Err("plain http is only for a loopback API, not " + o.host)
   }
-  // The proxy, direct fallback, CONNECT and TLS share one budget. Zero
+  // The proxies, direct fallback, tunnel and TLS share one budget. Zero
   // retains the default connect behavior for existing callers.
-  let deadline_us = clock_monotonic_us() + connect_timeout_ms.to_int64() * 1000L
-  let remaining = fn() { ((deadline_us - clock_monotonic_us()) / 1000L).to_int() }
-  let connect = fn(host : String, port : Int) -> Result[Int, String] {
-    if connect_timeout_ms <= 0 { return comma_tls::plain_connect(w, host, port, intr) }
-    let left = remaining()
-    if left <= 0 { return Err("connect timed out") }
-    comma_tls::plain_connect_timeout(w, host, port, left, intr)
+  let deadline_us = if connect_timeout_ms > 0 { clock_monotonic_us() + connect_timeout_ms.to_int64() * 1000L } else { 0L }
+  let (fd, absolute) = match dial_route(w, o, route, deadline_us, intr) {
+    Ok(x) => x
+    Err(DialFail::Cancelled) => return Err("cancelled")
+    Err(DialFail::TimedOut) => return Err("connect timed out")
+    Err(DialFail::TunnelTimedOut) => return Err("proxy tunnel timed out")
+    Err(DialFail::Failed(e)) => return Err(e)
   }
-  let via = match proxy {
-    Some(p) =>
-    match connect(p.host, p.port) {
-      Ok(fd) => Some((p, fd))
-      Err(_) => if intr.fired() { return Err("cancelled") } else { None }
-    }
-    None => None
-  }
-  let fd = match via {
-    Some((_, sock)) => sock
-    None => connect(o.host, o.port)?
-  }
-  let left = remaining()
-  if connect_timeout_ms > 0 && left <= 0 {
+  let left = deadline_left_ms(deadline_us)
+  if left < 0 {
     comma_tls::plain_close(w, fd, intr)
     return Err("connect timed out")
   }
   if o.scheme != "https" {
-    return Ok((Conn::Plain(fd, intr), via.is_some()))
+    return Ok((Conn::Plain(fd, intr), absolute))
   }
-  // Keep the same watchdog armed through the tunnel and TLS. On TLS
-  // failure secure_over_with_deadline disarms it before closing the socket.
+  // On TLS failure secure_over_with_deadline disarms the watchdog before closing the socket.
   let dl = if connect_timeout_ms > 0 {
     comma_tls::SockDeadline::arm(fd, left)
   } else {
     comma_tls::SockDeadline::none()
-  }
-  if via is Some((p, _)) {
-    if tunnel_through(w, fd, p, o) is Err(e) {
-      let expired = dl.disarm()
-      comma_tls::plain_close(w, fd, intr)
-      return Err(if intr.fired() { "cancelled" } else if expired { "proxy tunnel timed out" } else { e })
-    }
   }
   let tls = comma_tls::secure_over_with_deadline(w, fd, o.host, intr, dl, verify_cert=verify_cert || !is_loopback_host(o.host))?
   if dl.disarm() {
     comma_tls::secure_close(w, tls)
     return Err("tls handshake timed out")
   }
-  Ok((Conn::Secure(tls), false))
-}
-
-// `host:port` as a request target or Host header names it (an IPv6 address in brackets).
-fn authority(host : String, port : Int) -> String {
-  (if host.contains(":") && !host.starts_with("[") { "[" + host + "]" } else { host }) + ":" + port.to_string()
-}
-
-// The CONNECT request that asks `proxy` for a tunnel to `o`.
-pub fn connect_request(proxy : ProxyServer, o : Origin) -> String {
-  let target = authority(o.host, o.port)
-  let auth = match proxy.authorization {
-    Some(a) => "proxy-authorization: " + a + "\r\n"
-    None => ""
-  }
-  "CONNECT " + target + " HTTP/1.1\r\nhost: " + target + "\r\n" + auth + "\r\n"
-}
-
-// Asks the proxy on `fd` for a tunnel to `o` and reads its answer's head: Ok once it says 2xx (the bytes after are
-// the server's), else why not.
-pub fn tunnel_through(w : World, fd : Int, proxy : ProxyServer, o : Origin) -> Result[Unit, String] {
-  if tcp_write(w, fd, connect_request(proxy, o)) < 0 {
-    return Err("the proxy closed the connection")
-  }
-  let head = StringBuilder::new()
-  let mut seen = ""
-  while true {
-    let got = tcp_read(w, fd, 1)
-    if got.length() == 0 {
-      return Err("the proxy closed the connection before it answered CONNECT")
-    }
-    head.write_string(got)
-    seen = head.to_string()
-    if seen.ends_with("\r\n\r\n") {
-      break
-    }
-    if seen.length() > 16384 {
-      return Err("the proxy's answer to CONNECT is too large")
-    }
-  }
-  let line_end = seen.index_of("\r\n")
-  let parts = seen.slice(0, line_end).split(" ")
-  let status = if parts.length() >= 2 { parts[1].to_int().unwrap_or(0) } else { 0 }
-  if status >= 200 && status < 300 {
-    Ok(())
-  } else if status == 407 {
-    Err("the proxy asks for credentials (407)")
-  } else {
-    Err("the proxy refused the tunnel to " + o.host + " (" + status.to_string() + ")")
-  }
-}
-
-// Same as `tunnel_through`, enforcing an absolute monotonic deadline (`deadline_us`) across both the CONNECT
-// write and header read so a stalled proxy can never exceed the voice handshake budget.
-pub fn tunnel_through_deadline(
-  w : World,
-  fd : Int,
-  proxy : ProxyServer,
-  o : Origin,
-  deadline_us : Int64,
-  intr : comma_tls::Interrupt,
-) -> Result[Unit, String] {
-  let rem_ms = fn() -> Int {
-    let diff = deadline_us - clock_monotonic_us()
-    if diff <= 0L {
-      0
-    } else {
-      let r = (diff + 999L) / 1000L
-      if r > 60000L { 60000 } else { r.to_int() }
-    }
-  }
-  let r0 = rem_ms()
-  if r0 <= 0 {
-    return Err("handshake_timeout")
-  }
-  // Pad SO_SNDTIMEO/SO_RCVTIMEO by 15 ms to cover coarse OS jiffy timers (e.g. Linux HZ=250 = 4 ms) so a
-  // timeout wakeup never fires slightly before `deadline_us` and gets misclassified as peer EOF.
-  comma_tls::sock_set_timeout(fd, r0 + 15)
-  if tcp_write(w, fd, connect_request(proxy, o)) < 0 {
-    comma_tls::sock_set_timeout(fd, 0)
-    if intr.fired() {
-      return Err("cancelled")
-    }
-    if clock_monotonic_us() >= deadline_us {
-      return Err("handshake_timeout")
-    }
-    return Err("the proxy closed the connection")
-  }
-  let head = StringBuilder::new()
-  let mut seen = ""
-  while true {
-    if intr.fired() {
-      comma_tls::sock_set_timeout(fd, 0)
-      return Err("cancelled")
-    }
-    let r = rem_ms()
-    if r <= 0 {
-      comma_tls::sock_set_timeout(fd, 0)
-      return Err("handshake_timeout")
-    }
-    comma_tls::sock_set_timeout(fd, r + 15)
-    let got = tcp_read(w, fd, 1)
-    if got.length() == 0 {
-      comma_tls::sock_set_timeout(fd, 0)
-      if intr.fired() {
-        return Err("cancelled")
-      }
-      if clock_monotonic_us() >= deadline_us {
-        return Err("handshake_timeout")
-      }
-      return Err("the proxy closed the connection before it answered CONNECT")
-    }
-    head.write_string(got)
-    seen = head.to_string()
-    if seen.ends_with("\r\n\r\n") {
-      break
-    }
-    if seen.length() > 16384 {
-      comma_tls::sock_set_timeout(fd, 0)
-      return Err("the proxy's answer to CONNECT is too large")
-    }
-  }
-  comma_tls::sock_set_timeout(fd, 0)
-  let line_end = seen.index_of("\r\n")
-  let parts = seen.slice(0, line_end).split(" ")
-  let status = if parts.length() >= 2 { parts[1].to_int().unwrap_or(0) } else { 0 }
-  if status >= 200 && status < 300 {
-    Ok(())
-  } else if status == 407 {
-    Err("the proxy asks for credentials (407)")
-  } else {
-    Err("the proxy refused the tunnel to " + o.host + " (" + status.to_string() + ")")
-  }
+  Ok((Conn::Secure(tls), None))
 }
 
 // `request` (origin form) as an HTTP proxy takes it: its target absolute, and `proxy-authorization` when it has one.
@@ -301,12 +148,24 @@ struct PooledConn {
 
 let http_conn_pool : Mutex[Array[PooledConn]] = Mutex::new([])
 
-fn pool_key(o : Origin, proxy : Option[ProxyServer]) -> String {
-  let base = o.scheme + "://" + o.host + ":" + o.port.to_string()
-  match proxy {
-    None => base
-    Some(p) => base + "|p=" + p.host + ":" + p.port.to_string() + "|" + p.authorization.unwrap_or("")
+// (a connection is reused only by a request that would go the same way: the proxies, what they speak and who asks)
+fn pool_key(o : Origin, route : ImmArray[ProxyChoice]) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string(o.scheme + "://" + o.host + ":" + o.port.to_string())
+  for c in route {
+    match c {
+      ProxyChoice::Direct => sb.write_string("|direct")
+      ProxyChoice::Via(p) => {
+        let who = match p.kind {
+          ProxyKind::Http => "http|" + p.authorization.unwrap_or("")
+          ProxyKind::Socks5(user, pass) => "socks5|" + user.length().to_string() + ":" + user + pass
+        }
+        sb.write_string("|p=" + p.host + ":" + p.port.to_string() + "|" + who)
+      }
+      ProxyChoice::Secure(_) => ()
+    }
   }
+  sb.to_string()
 }
 
 fn pool_checkout(w : World, key : String, intr : comma_tls::Interrupt) -> Option[Conn] {
@@ -404,15 +263,6 @@ fn pool_park(w : World, key : String, c : Conn) -> Unit {
   }
 }
 
-fn resolve_proxy_for_origin(w : World, o : Origin) -> Option[ProxyServer] {
-  // Loopback hosts never traverse a proxy (`proxy.pion:379`); bypass OS proxy subprocess discovery completely.
-  if is_loopback_name(o.host) {
-    None
-  } else {
-    current_proxy_settings(w).for_origin(o)
-  }
-}
-
 // Sends `request` (its encoded bytes) and reads the answer, telling `on_event` each part as it arrives; `on_event`
 // answers false to stop (the core closed the stream or gave the request up). Firing `intr` from another thread ends a
 // connect, write or read under way at once (the socket is shut down), so a cancelled stream stops now rather than at
@@ -425,7 +275,17 @@ pub fn exchange(
   on_event : (ResponseEvent) -> Bool,
   connect_timeout_ms~ : Int = 0,
 ) -> Result[Unit, String] {
-  exchange_via(w, o, resolve_proxy_for_origin(w, o), request, intr, on_event, connect_timeout_ms~)
+  // (finding the way, a proxy script's answer included, is part of the connect's budget)
+  let started = clock_monotonic_us()
+  let route = proxy_route(w, o, connect_timeout_ms)
+  if connect_timeout_ms <= 0 {
+    return exchange_routed(w, o, route, request, intr, on_event, false)
+  }
+  let left = connect_timeout_ms - ((clock_monotonic_us() - started) / 1000L).to_int()
+  if left <= 0 {
+    return Err("connect timed out")
+  }
+  exchange_routed(w, o, route, request, intr, on_event, false, connect_timeout_ms=left)
 }
 
 ///|
@@ -438,7 +298,7 @@ pub fn exchange_pooled(
   intr : comma_tls::Interrupt,
   on_event : (ResponseEvent) -> Bool,
 ) -> Result[Unit, String] {
-  exchange_via_inner(w, o, resolve_proxy_for_origin(w, o), request, intr, on_event, true)
+  exchange_routed(w, o, proxy_route(w, o, 0), request, intr, on_event, true)
 }
 
 // `exchange` through `proxy` (None: direct).
@@ -451,7 +311,11 @@ pub fn exchange_via(
   on_event : (ResponseEvent) -> Bool,
   connect_timeout_ms~ : Int = 0,
 ) -> Result[Unit, String] {
-  exchange_via_inner(w, o, proxy, request, intr, on_event, false, connect_timeout_ms~)
+  let route : ImmArray[ProxyChoice] = match proxy {
+    Some(p) => [ProxyChoice::Via(p)]
+    None => [ProxyChoice::Direct]
+  }
+  exchange_routed(w, o, route, request, intr, on_event, false, connect_timeout_ms~)
 }
 
 ///|
@@ -466,13 +330,13 @@ pub fn exchange_pooled_insecure_for_test(
   if !is_loopback_host(o.host) {
     return Err("insecure_tls_for_test is only allowed for loopback hosts")
   }
-  exchange_via_inner(w, o, None, request, intr, on_event, true, verify_cert=false)
+  exchange_routed(w, o, [ProxyChoice::Direct], request, intr, on_event, true, verify_cert=false)
 }
 
-fn exchange_via_inner(
+fn exchange_routed(
   w : World,
   o : Origin,
-  proxy : Option[ProxyServer],
+  route : ImmArray[ProxyChoice],
   request : String,
   intr : comma_tls::Interrupt,
   on_event : (ResponseEvent) -> Bool,
@@ -480,7 +344,7 @@ fn exchange_via_inner(
   verify_cert~ : Bool = true,
   connect_timeout_ms~ : Int = 0,
 ) -> Result[Unit, String] {
-  let key = if pool { pool_key(o, proxy) + (if verify_cert { "" } else { "|insecure_test" }) } else { "" }
+  let key = if pool { pool_key(o, route) + (if verify_cert { "" } else { "|insecure_test" }) } else { "" }
   let mut attempt = 0
   while attempt < 2 {
     let mut from_pool = false
@@ -488,16 +352,16 @@ fn exchange_via_inner(
       match pool_checkout(w, key, intr) {
         Some(reused) => {
           from_pool = true
-          (reused, false)
+          (reused, None)
         }
-        None => conn_open(w, o, proxy, intr, verify_cert~, connect_timeout_ms~)?
+        None => conn_open(w, o, route, intr, verify_cert~, connect_timeout_ms~)?
       }
     } else {
-      conn_open(w, o, proxy, intr, verify_cert~, connect_timeout_ms~)?
+      conn_open(w, o, route, intr, verify_cert~, connect_timeout_ms~)?
     }
-    let wire = match proxy {
-      Some(p) if absolute => absolute_request(request, o, p)
-      _ => request
+    let wire = match absolute {
+      Some(p) => absolute_request(request, o, p)
+      None => request
     }
     match conn_write(w, c, wire) {
       Ok(_) => ()
@@ -547,7 +411,7 @@ fn exchange_via_inner(
         }
         match e {
           ResponseEvent::End => {
-            if pool && !absolute && reader.can_reuse() && !intr.fired() {
+            if pool && absolute is None && reader.can_reuse() && !intr.fired() {
               pool_park(w, key, c)
             } else {
               conn_close(w, c)

@@ -247,13 +247,14 @@ pub fn shine_share(share : Double) -> Double {
 /// and with motion reduced the words change in place. `shine`: the line shimmers while work runs (styles.css
 /// `.comma-shiny-text`): its ink goes toward `text-primary` and back as the shine's band would cross it, each
 /// `--motion-duration-loading-shine`, on the resident clock's steps (never at the display's rate, as the CSS steps
-/// its band) and asleep while the band is off the line; its own ink alone where motion is reduced. The node.
-pub fn task_progress_text_node(parent : view::View, words : () -> String, role : comma_tokens::TypeRole, ink : () -> Int64, shine~ : Bool = false) -> view::View {
+/// its band) and asleep while the band is off the line; its own ink alone where motion is reduced. `weight`: its
+/// words' weight. The node.
+pub fn task_progress_text_node(parent : view::View, words : () -> String, role : comma_tokens::TypeRole, ink : () -> Int64, shine~ : Bool = false, weight~ : Int = comma_tokens::weight_regular) -> view::View {
   parent.box(fn(cell : view::View) -> Unit {
     let _ = cell.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
     let now = signals::signal(signals::untracked(words))
     let rise = comma_tokens::motion_distance_reveal_item
-    let look = words_in(role, max_lines=1)
+    let look = words_in(role, weight~, max_lines=1)
     let line = cell.box(fn(line : view::View) -> Unit {
       let _ = line
       .words(view::Live::By(fn() { now.get() }), look=look)

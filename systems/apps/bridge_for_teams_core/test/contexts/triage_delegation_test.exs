@@ -56,45 +56,6 @@ defmodule BridgeForTeams.TriageDelegationTest do
     assert {:error, :cft_unavailable} = TriageDelegation.triage_voice(nil)
   end
 
-  # A colleague hired before the probation was retired still has a probation
-  # end in its row: it speaks as any other AI colleague.
-  test "an AI colleague speaks as :operator, whatever its stored probation end, and not while paused",
-       %{project: project} do
-    group_id = project.salix_group_id
-
-    set = fn fields ->
-      BridgeForTeams.Repo.update_all(
-        Ecto.Query.from(p in BridgeForTeams.Schema.Project, where: p.id == ^project.id),
-        set: fields
-      )
-    end
-
-    set.(
-      operator_role_template: "customer_support",
-      operator_charter: "Answer tickets.",
-      operator_probation_days: 7,
-      operator_probation_ends_at: DateTime.add(SystemsClock.utc_now(), 7 * 86_400, :second)
-    )
-
-    assert {:ok, :operator} = TriageDelegation.triage_voice(group_id)
-    assert {:ok, false} = TriageDelegation.swarm_paused?(group_id)
-
-    set.(operator_probation_days: 0, operator_probation_ends_at: nil)
-    assert {:ok, :operator} = TriageDelegation.triage_voice(group_id)
-
-    # Its Router on the CMFT machine is the voice, as for any Swarm.
-    project = cmft!(project, nil)
-    assert {:ok, :router} = TriageDelegation.triage_voice(group_id)
-    assert {:ok, false} = TriageDelegation.swarm_paused?(group_id)
-
-    # Paused by its lead: silent, whoever would speak.
-    set.(operator_paused_at: SystemsClock.utc_now())
-    assert {:ok, :paused} = TriageDelegation.triage_voice(group_id)
-    assert {:ok, true} = TriageDelegation.swarm_paused?(group_id)
-    cmft!(project, "workers_only")
-    assert {:ok, :paused} = TriageDelegation.triage_voice(group_id)
-  end
-
   defp cmft!(project, workspace_mode) do
     Repo.update!(
       Ecto.Changeset.change(project,

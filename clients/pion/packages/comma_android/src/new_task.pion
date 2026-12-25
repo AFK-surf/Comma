@@ -1,0 +1,231 @@
+///| New task: a sheet with what it is to do, where it runs (the cloud, a repository and its branch, a computer) and on
+///| what model; made, its page opens. A New task card in a chat takes the same choices.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_phone"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn draft_target(m : comma_app_state::AppModel) -> comma_app_state::NewTaskTarget {
+  match m.new_task.get() {
+    Some(d) => d.target
+    None => comma_app_state::NewTaskTarget::TargetCloud
+  }
+}
+
+// The repository chosen: (owner, name, branch), None where the task runs elsewhere.
+fn draft_repo(m : comma_app_state::AppModel) -> Option[(String, String, String)] {
+  match draft_target(m) {
+    comma_app_state::NewTaskTarget::TargetRepo(o, n, b) => Some((o, n, b))
+    _ => None
+  }
+}
+
+fn draft_branches(m : comma_app_state::AppModel) -> Array[String] {
+  match draft_repo(m) {
+    Some((o, n, _)) if o != "" && n != "" =>
+      match comma_app::new_task_branches(o, n) {
+        Some(bs) => bs
+        None => []
+      }
+    _ => []
+  }
+}
+
+fn draft_starting(m : comma_app_state::AppModel) -> Bool {
+  match m.new_task.get() {
+    Some(d) => d.stage == comma_app_state::NewTaskStage::NewTaskStarting
+    None => false
+  }
+}
+
+///| Whether what is written is asked of another person, for their Comma to do.
+fn draft_asks(m : comma_app_state::AppModel) -> Bool {
+  match m.new_task.get() {
+    Some(d) => d.asking
+    None => false
+  }
+}
+
+///| Why the task cannot be made, or was not ("" nothing).
+fn draft_problem(m : comma_app_state::AppModel) -> String {
+  let refused = match m.new_task.get() {
+    Some(d) => match d.stage { comma_app_state::NewTaskStage::NewTaskRefused(w) => w; _ => "" }
+    None => return ""
+  }
+  if refused != "" || draft_asks(m) { refused } else { comma_app::new_task_place_problem(m) }
+}
+
+fn draft_ready(m : comma_app_state::AppModel) -> Bool {
+  match m.new_task.get() {
+    Some(d) => {
+      let placed = if d.asking { d.recipient != "" && !m.target_full(d.recipient) } else { comma_app::new_task_place_ready(m) }
+      d.text.trim(" \n").to_string() != "" && !draft_starting(m) && placed
+    }
+    None => false
+  }
+}
+
+///| The sheet, open while the model has a New task of its own.
+fn new_task_sheet(root : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let host = phone.new_task
+  let field = ui::Field::new()
+  root.reacts(fn() { m.new_task.get() != None && m.new_task_for.get() == "" }, fn(on : Bool) {
+    if on {
+      field.set(match m.new_task.untracked() { Some(d) => d.text; None => "" })
+      host.open()
+    } else {
+      host.close()
+    }
+  })
+  root.reacts(fn() { field.text() }, fn(words : String) {
+    if m.new_task.untracked() != None && m.new_task_for.untracked() == "" {
+      m.act(comma_app_state::AppAction::NewTaskType(words))
+    }
+  }, at_start=false)
+  let _ = mobile_ui::Sheet(
+    root,
+    host~,
+    presence=phone.presence,
+    on_closed=fn() {
+      if m.new_task.untracked() != None && m.new_task_for.untracked() == "" {
+        phone.requested.set(false)
+        m.act(comma_app_state::AppAction::CloseNewTask)
+      }
+    },
+    head=fn(hd) { let _ = mobile_ui::SheetHead(hd, title=fn() { comma_app::msg(if draft_asks(m) { "station_task_new_request" } else { "tasks_create_new" }) }, on_close=fn() { host.close() }) },
+    foot=fn(f : view::View) -> Unit {
+      let _ = mobile_ui::PageInset(f, side=mobile_ui::InsetSide::SheetSide, children=fn(p : view::View) -> Unit {
+        let _ = mobile_ui::Button(p, label=fn() { comma_app::msg(if draft_asks(m) { "task_requests_send" } else { "task_requests_accept" }) }, fill=true, loading=fn() { draft_starting(m) }, disabled=fn() { !draft_ready(m) }, on_press=fn() {
+          // (a task made opens; a request is another's, and said to be sent)
+          phone.requested.set(!signals::untracked(fn() { draft_asks(m) }))
+          m.act(comma_app_state::AppAction::NewTaskSubmit)
+        })
+      })
+    },
+    content=fn(c) {
+      let _ = mobile_ui::PageInset(c, side=mobile_ui::InsetSide::SheetSide, below=mobile_tokens::sp_16, children=fn(p : view::View) -> Unit {
+        let _ = mobile_ui::TextArea(p, field~, placeholder=said("phone_what_would_you_like_it_to_do"), label=said("phone_task_instructions"))
+      })
+      c.show(fn() { draft_problem(m) != "" }, fn(e : view::View) -> Unit {
+        let _ = mobile_ui::PageInset(e, side=mobile_ui::InsetSide::SheetSide, below=mobile_tokens::sp_16, children=fn(p : view::View) -> Unit {
+          let _ = mobile_ui::InlineNotice(p, text=fn() { draft_problem(m) }, tone=mobile_ui::NoticeTone::Danger)
+        })
+      })
+      let _ = mobile_ui::SheetGroups(c, children=fn(g : view::View) -> Unit {
+        g.switch_by(fn() { draft_asks(m) }, fn(w : view::View, asks : Bool) -> Unit { if asks { recipient_choice(w, phone) } else { run_choices(w, phone) } })
+      })
+    },
+  )
+}
+
+// Whom the request goes to, of those who take the person's.
+fn recipient_choice(parent : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let _ = mobile_ui::WellGroup(parent, label=said("task_requests_recipient"), children=fn(w) {
+    let _ = mobile_ui::MenuRow(w, title=said("task_requests_recipient"), icon="user", value=fn() { match m.new_task.get() { Some(d) => d.recipient_name; None => "" } }, on_open=fn(from) {
+      phone.menu.show(from, fn() {
+        let now = match m.new_task.get() { Some(d) => d.recipient; None => "" }
+        let out : Array[mobile_ui::MenuItem] = []
+        for t in m.settings_feed.get().targets {
+          let (grant, name) = (t.grant, t.owner)
+          let sent = comma_app::msg("task_requests_sent_today", args=[("count", t.sent_today.to_string()), ("limit", t.daily_limit.to_string())])
+          out.push(mobile_ui::MenuItem::new(name, detail=sent, checked=grant == now, on_press=fn() { m.act(comma_app_state::AppAction::NewTaskRecipient(grant, name)) }))
+        }
+        out
+      })
+    })
+  })
+}
+
+///| Where the task being made runs and on what model, a row each opening its choices.
+fn run_choices(parent : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let _ = mobile_ui::WellGroup(parent, label=said("phone_run_in"), children=fn(w) {
+    let _ = mobile_ui::MenuRow(w, title=said("phone_run_in"), icon="devices", value=fn() { comma_phone::mobile_env_label(m) }, on_open=fn(from) { phone.menu.show(from, fn() { place_items(m) }) })
+    w.show(fn() { draft_repo(m) != None }, fn(r : view::View) -> Unit {
+      let _ = mobile_ui::MenuRow(r, title=said("coding_repo"), icon="folder", value=fn() {
+        match draft_repo(m) { Some((o, n, _)) if o != "" && n != "" => o + "/" + n; _ => "" }
+      }, on_open=fn(from) { phone.menu.show(from, fn() { repo_items(m) }) })
+    })
+    w.show(fn() { draft_branches(m).length() > 0 }, fn(r : view::View) -> Unit {
+      let _ = mobile_ui::MenuRow(r, title=said("coding_base_branch"), icon="git-branch", value=fn() { match draft_repo(m) { Some((_, _, b)) => b; None => "" } }, on_open=fn(from) { phone.menu.show(from, fn() { branch_items(m) }) })
+    })
+    let _ = mobile_ui::MenuRow(w, title=said("station_task_model"), icon="sparkles", value=fn() { let name = comma_phone::mobile_model_label(m); if name == "" { comma_app::msg("settings_providers_picker_auto") } else { name } }, on_open=fn(from) { phone.menu.show(from, fn() { model_items(m) }) })
+  })
+}
+
+fn place_items(m : comma_app_state::AppModel) -> Array[mobile_ui::MenuItem] {
+  let now = draft_target(m)
+  let out : Array[mobile_ui::MenuItem] = []
+  for c in comma_phone::mobile_env_choices(m) {
+    let (name, target) = c
+    let checked = match (now, target) {
+      (comma_app_state::NewTaskTarget::TargetRepo(_, _, _), comma_app_state::NewTaskTarget::TargetRepo(_, _, _)) => true
+      _ => now == target
+    }
+    out.push(mobile_ui::MenuItem::new(name, checked~, on_press=fn() { m.act(comma_app_state::AppAction::NewTaskSetTarget(target)) }))
+  }
+  out
+}
+
+fn repo_items(m : comma_app_state::AppModel) -> Array[mobile_ui::MenuItem] {
+  let now = draft_repo(m)
+  let out : Array[mobile_ui::MenuItem] = []
+  match comma_app::new_task_repos().list {
+    Some(list) => {
+      for r in list {
+        let (owner, name, branch) = (r.owner, r.name, r.default_branch)
+        let checked = match now { Some((o, n, _)) => o == owner && n == name; None => false }
+        out.push(mobile_ui::MenuItem::new(owner + "/" + name, checked~, on_press=fn() { m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo(owner, name, branch))) }))
+      }
+    }
+    None => ()
+  }
+  if out.length() == 0 {
+    out.push(mobile_ui::MenuItem::new(comma_app::msg("phone_no_repositories_yet"), on_press=fn() { () }))
+  }
+  out
+}
+
+fn branch_items(m : comma_app_state::AppModel) -> Array[mobile_ui::MenuItem] {
+  let out : Array[mobile_ui::MenuItem] = []
+  match draft_repo(m) {
+    Some((o, n, now)) => {
+      for b in draft_branches(m) {
+        let branch = b
+        out.push(mobile_ui::MenuItem::new(branch, checked=branch == now, on_press=fn() { m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo(o, n, branch))) }))
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+fn model_items(m : comma_app_state::AppModel) -> Array[mobile_ui::MenuItem] {
+  let out : Array[mobile_ui::MenuItem] = []
+  let now = match m.new_task.get() { Some(d) => d.model; None => None }
+  if draft_repo(m) != None {
+    let chosen = comma_app::new_task_run_chosen()
+    for r in comma_app::new_task_runs() {
+      let id = r.0
+      out.push(mobile_ui::MenuItem::new(r.1, checked=chosen == id || (chosen == "" && now == Some(id)), on_press=fn() {
+        comma_app::new_task_choose_run(id)
+        m.act(comma_app_state::AppAction::NewTaskModel(id))
+      }))
+    }
+    if out.length() > 0 {
+      return out
+    }
+  }
+  for x in m.new_task_models.get() {
+    let id = x.id
+    out.push(mobile_ui::MenuItem::new(x.name, checked=match now { Some(c) => c == id; None => x.default }, on_press=fn() { m.act(comma_app_state::AppAction::NewTaskModel(id)) }))
+  }
+  out
+}

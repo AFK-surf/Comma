@@ -198,9 +198,6 @@ pub fn selection_reply_bar(frame : view::View, lane : view::View, m : comma_app_
                 return
               }
               let th = target_thread()
-              if th == "home" {
-                m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterInteract))
-              }
               // (on its own, apart from the composer: the thread's draft, its staged files and the reply it answers
               // stay as they are (`consumeDraft: false`))
               quick_ask_sends.v = quick_ask_sends.v + 1

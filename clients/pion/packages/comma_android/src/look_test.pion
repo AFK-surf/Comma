@@ -1,0 +1,54 @@
+import "comma_app"
+import "comma_i18n"
+import "comma_ui"
+import "mobile_audit"
+import "ui"
+import "view"
+
+///| Holds the page `page` to the phone's rules as drawn at `w` by `scale`: targets, one scroll, no glass, words uncut,
+///| edges aligned, and nothing drawn while nothing moves.
+fn holds(page : String, w : Double, dark : Bool, scale : Double) -> Unit {
+  let d = drive(page, w~, dark~, scale~)
+  let label = "\{page} \{w.to_int()} dark=\{dark} x\{scale}"
+  mobile_audit::assert_mobile_native(d.t, label~, android=true)
+  mobile_audit::assert_aligned(d.t, label~)
+  mobile_audit::walk_on(d.t, 60)
+  mobile_audit::assert_idle_quiet(d.t, ms=2000.0, most=mobile_audit::caret_blink_frames(d.t, 2000.0), label~)
+  d.done()
+}
+
+fn holds_all(pages : Array[String]) -> Unit {
+  for page in pages {
+    holds(page, 411.0, false, 1.0)
+    holds(page, 320.0, true, 1.0)
+    holds(page, 430.0, false, 1.3)
+  }
+}
+
+test "the phone's rules: sign-in, the tabs, and Home's search" {
+  holds_all(["login", "home", "tasks", "inbox", "people", "more", "search"])
+}
+
+test "the phone's rules: conversations and what is made" {
+  holds_all(["chat", "task", "newtask", "inbox-filter", "apps", "drive", "plugins"])
+}
+
+test "the phone's rules: Settings and its account" {
+  holds_all(["settings", "profile", "workspaces", "sessions", "email", "delete", "general", "prompt", "appearance", "privacy", "permissions", "notifications", "usage"])
+}
+
+test "the phone's rules: Settings' work and devices" {
+  holds_all(["briefing", "channels", "channel-wechat", "labels", "label", "meeting", "models", "shared", "archived", "devices"])
+}
+
+test "the phone's rules: Settings' voice, requests and ways in" {
+  holds_all(["voice", "voicekey", "task-requests", "request", "sendrequest", "inbound-api", "tailscale", "tailnet", "debug", "condensed-workspace"])
+}
+
+test "the phone's rules: a team's Settings" {
+  holds_all(["team-settings", "team-general", "teamname", "team-members", "teaminvite", "teamcap", "team-usage"])
+}
+
+test "the phone's rules: what a team may do and work with" {
+  holds_all(["team-permissions", "team-security", "team-plugins", "teamplugin", "team-mcp", "teammcp"])
+}

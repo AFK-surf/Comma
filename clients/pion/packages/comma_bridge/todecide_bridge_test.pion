@@ -64,6 +64,7 @@ test "to decide bridge: Mark as done accepts the review at its version; accepted
   debug_assert(!m.ui.accepting.get().contains("t-rev2") && !m.ui.review_done.get().contains("t-rev2"), "not done")
   debug_assert(match m.route.get() { comma_app_state::Route::Tasks(_, _, Some(id)) => id == "t-rev2"; _ => false }, "the Task opens")
   debug_assert(match m.ui.settled.get() { Some(s) => s.id != "t-rev2"; None => true }, "never said done")
+  r.b.assert_current()
 }
 
 test "to decide bridge: a dismissed row is sent when its Undo window ends, or at once when Home is left" {
@@ -88,4 +89,18 @@ test "to decide bridge: a dismissed row is sent when its Undo window ends, or at
   debug_assert(asked(r, "POST", path) == 1, "the second waits")
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
   debug_assert(asked(r, "POST", path) == 2 && td_body(r, "POST", path).contains("\"sourceId\":\"slack:demo:2\""), "sent when Home was left")
+  r.b.assert_current()
+}
+
+test "to decide bridge: a dismissed row still in its Undo window is sent when the app is about to quit, once" {
+  let r = signed_in()
+  let path = "/v1/comma/workspaces/ws_demo/recommendations/dismissals"
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  r.b.act(comma_app_state::AppAction::RefreshRecommendations)
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DismissDeck("r-launch", "Answer Kai about the launch date")))
+  debug_assert(asked(r, "POST", path) == 0, "held")
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FlushDeck))
+  debug_assert(asked(r, "POST", path) == 1 && td_body(r, "POST", path).contains("\"reason\":\"dismissed\""), "sent")
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FlushDeck))
+  debug_assert(asked(r, "POST", path) == 1, "once")
 }

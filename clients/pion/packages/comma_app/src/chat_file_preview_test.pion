@@ -1,0 +1,167 @@
+// A chat's file in the Chat Sidebar is laid out as FilePreviewPanel.tsx lays out any file: a table and a tree from the
+// panel's edges, anything else `p-xl` in from them, and the shown kind's own controls in the toolbar beside Download.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+let cfp_wide : Double = 720.0
+
+// (the sidebar's panel at its widest, on the file `name` of a reply, its bytes here)
+fn cfp_open(name : String, mime : String, bytes : Bytes, route~ : comma_app_state::Route = comma_app_state::Route::Home) -> (comma_app_state::AppModel, ui::Tester) {
+  let m = comma_app_state::AppModel::new(tasks=[], route~)
+  m.act(comma_app_state::AppAction::ResizeSidebar(cfp_wide))
+  let file = comma_app_state::ChatFile::{ message: "a1", index: 0, name, mime, kind: if mime.starts_with("image/") { "image" } else { "file" }, path: "", size: bytes.length().to_int64(), local: false, hosted: false }
+  let key = comma_app_state::chat_file_key(file)
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([file]))
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(b : view::View) -> Unit {
+      let _ = b.fill()
+      preview_tab_panel(b, m, key, layer)
+    })
+  }, w=cfp_wide, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("file_preview_expand_all")) is None, "nothing to expand before the file is here")
+  more_fed(m, comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaHere(bytes, mime)))
+  t.run_for(400.0)
+  (m, t)
+}
+
+// (the panel's scroller: right under the toolbar, `min-h-11`)
+fn cfp_area(t : ui::Tester, name : String) -> (Double, Double, Double, Double) {
+  let area = t.get(view::Role::ScrollArea, label=name).rect
+  debug_assert(dpg_near(area.0, 0.0) && dpg_near(area.1, comma_ui::tw(11.0)) && dpg_near(area.2, cfp_wide), "right under the toolbar: \{area.0} \{area.1}, \{area.2} wide")
+  area
+}
+
+// (the toolbar's buttons `labels` in their order, `gap-xs` apart, the last at the toolbar's end)
+fn cfp_tools(t : ui::Tester, labels : Array[String]) -> Unit {
+  let mut end = -1.0
+  for l in labels {
+    let (x, y, w, h) = t.get(view::Role::Button, label=l).rect
+    debug_assert(y >= 0.0 && y + h <= comma_ui::tw(11.0), "\{l} in the toolbar: \{y}")
+    debug_assert(end < 0.0 || dpg_near(x - end, comma_tokens::space_xs), "\{l} after the one before it: \{x - end}")
+    end = x + w
+  }
+  debug_assert(dpg_near(end, cfp_wide - comma_ui::tw(2.5)), "Download last: \{end}")
+}
+
+fn cfp_download(name : String) -> String {
+  msg("drive_preview_download", args=[("fileName", name)])
+}
+
+test "a chat's table in the sidebar goes from edge to edge, right under the toolbar" {
+  let (_, t) = cfp_open("teams.csv", "text/csv", "name,team\nLin,desktop".to_bytes())
+  let area = cfp_area(t, "teams.csv")
+  let table = t.get(view::Role::Table, label="teams.csv").rect
+  debug_assert(dpg_near(table.0, area.0) && dpg_near(table.1, area.1) && dpg_near(table.2, area.2), "\{table.0} \{table.1}, \{table.2} wide")
+  cfp_tools(t, [cfp_download("teams.csv")])
+  t.dispose()
+}
+
+test "a chat's JSON file in the sidebar: its tree right under the toolbar, its controls in the toolbar before Download" {
+  let (_, t) = cfp_open("export.json", "application/json", "{\"team\":{\"name\":\"acme\"},\"list\":[1]}".to_bytes())
+  let area = cfp_area(t, "export.json")
+  let here = dpg_at(t, "team:")
+  let all = msg("file_preview_collapse_all")
+  let (x, _, w, _) = t.get(view::Role::Button, label=all).rect
+  let (dx, dy, dw, dh) = t.get(view::Role::Button, label=cfp_download("export.json")).rect
+  let (ex, ey, ew, eh) = t.get(view::Role::Button, label=msg("file_preview_expand_all")).rect
+  debug_assert(ey >= 0.0 && ey + eh <= area.1 && dpg_near(x - ex - ew, comma_tokens::space_xs) && x + w < dx, "in the toolbar, before Download: \{ex} \{ey}, \{x}, \{dx}")
+  debug_assert(dpg_near(dx + dw, cfp_wide - comma_ui::tw(2.5)) && dy + dh <= area.1, "Download last: \{dx + dw}")
+  debug_assert(shows(t, "name:"), "open to its second level")
+  t.click(view::Role::Button, label=all)
+  t.run_for(400.0)
+  debug_assert(!shows(t, "name:"), "the toolbar's Collapse all is this tree's")
+  t.dispose()
+  // (the same file from Drive, in this panel)
+  let drive = dpg_sidebar([("own.json", "{\"team\":{\"name\":\"acme\"},\"list\":[1]}")])
+  drive.0.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen("own.json")))
+  drive.1.run_for(600.0)
+  let beside = drive.1.get(view::Role::ScrollArea, label="own.json").rect
+  let own = dpg_at(drive.1, "team:")
+  debug_assert(dpg_near(here.0 - area.0, own.0 - beside.0) && dpg_near(here.1 - area.1, own.1 - beside.1), "as a Drive file's: \{here.0 - area.0} \{here.1 - area.1}, \{own.0 - beside.0} \{own.1 - beside.1}")
+  debug_assert(drive.1.query(view::Role::Button, label=msg("file_preview_expand_all")) is Some(_), "a Drive file's controls in this panel too")
+  drive.1.dispose()
+  set_file_reader(None)
+}
+
+test "a chat's archive in the sidebar: its tree right under the toolbar, Collapse all then Download" {
+  let (_, t) = cfp_open("release.zip", "application/zip", dpp_zip([("docs/readme.md", "# hi"), ("notes.txt", "x")]))
+  let area = cfp_area(t, "release.zip")
+  debug_assert(t.query(view::Role::TreeItem, label="docs/readme.md") is Some(_), "its folder open")
+  let mut top = 9999.0
+  for r in t.all(view::Role::TreeItem) {
+    if r.rect.1 < top {
+      top = r.rect.1
+    }
+  }
+  debug_assert(dpg_near(top - area.1, comma_tokens::space_xs), "`py-xs` alone over its first row: \{top - area.1}")
+  cfp_tools(t, [msg("file_preview_collapse_all"), cfp_download("release.zip")])
+  t.click(view::Role::Button, label=msg("file_preview_collapse_all"))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::TreeItem, label="docs/readme.md") is None, "closed from the toolbar")
+  t.dispose()
+}
+
+test "a chat's text, picture and workbook in the sidebar stand `xl` in from the panel's edges" {
+  let inset = fn(name : String, mime : String, bytes : Bytes) -> (Double, Double) {
+    let (_, t) = cfp_open(name, mime, bytes)
+    let area = cfp_area(t, name)
+    let mut left = 9999.0
+    let mut top = 9999.0
+    for d in t.drawn() {
+      // (what is drawn in the panel, but its own grounds across it)
+      if d.alpha > 0.0 && d.w > 1.0 && d.w < area.2 - 1.0 && d.x >= area.0 && d.y >= area.1 + 1.0 {
+        if d.x < left { left = d.x }
+        if d.y < top { top = d.y }
+      }
+    }
+    t.dispose()
+    (left - area.0, top - area.1)
+  }
+  let xl = comma_tokens::space_xl
+  let (tx, ty) = inset("notes.txt", "text/plain", "First words.".to_bytes())
+  debug_assert(dpg_near(tx, xl) && dpg_near(ty, xl), "text: \{tx} \{ty}")
+  let (px, _) = inset("wide.png", "image/png", png_of(800, 600, fn(_x : Int, _y : Int) { 0x3366CC }))
+  debug_assert(dpg_near(px, xl), "a picture, in the middle of the panel's height: \{px}")
+  let (wx, wy) = inset("revenue.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", sample_xlsx())
+  debug_assert(dpg_near(wx, xl) && dpg_near(wy, xl), "a workbook: \{wx} \{wy}")
+  debug_assert(sidebar_picture_width(cfp_wide, 1600.0) == cfp_wide - 2.0 * xl, "a wide picture across what is left")
+}
+
+test "a tree closed in the sidebar is open again when its file is opened anew, a chat's as a Drive file's" {
+  let json = "{\"team\":{\"name\":\"acme\"},\"list\":[1]}"
+  let close = fn(t : ui::Tester) {
+    debug_assert(shows(t, "name:"), "open to its second level at first")
+    t.click(view::Role::Button, label=msg("file_preview_collapse_all"))
+    t.run_for(400.0)
+    debug_assert(!shows(t, "name:"), "closed by hand")
+  }
+  let (_, t) = cfp_open("again.json", "application/json", json.to_bytes())
+  close(t)
+  t.dispose()
+  let (_, t) = cfp_open("again.json", "application/json", json.to_bytes())
+  debug_assert(shows(t, "name:"), "a chat's file opened anew")
+  t.dispose()
+  let (m, t) = dpg_sidebar([("mine.json", json), ("other.txt", "Other words.")])
+  let open = fn(id : String) {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen(id)))
+    t.run_for(600.0)
+  }
+  open("mine.json")
+  close(t)
+  open("other.txt")
+  debug_assert(shows(t, "Other words."), "another file's tab")
+  open("mine.json")
+  debug_assert(shows(t, "name:"), "a Drive file's tab come back to")
+  t.dispose()
+  set_file_reader(None)
+}

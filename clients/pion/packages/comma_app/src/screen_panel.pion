@@ -404,7 +404,7 @@ fn screen_quality_menu(g : view::View, layer : comma_ui::Layer, q : ScreenQualit
     for key in ["auto", "smooth", "hd", "original"] {
       rows.push(comma_ui::menu_item(msg("remote_screen_quality_" + key), fn() {
         if key != (q.read)() { (q.choose)(key) }
-      }, checked=key == (q.read)(), note=msg("remote_screen_quality_hint_" + key), key~))
+      }, mark=comma_ui::MenuMark::MarkCheck, checked=key == (q.read)(), note=msg("remote_screen_quality_hint_" + key), key~))
     }
     rows
   }, label=msg("remote_screen_quality"), live=true, along=view::Along::End)

@@ -41,6 +41,7 @@ test "Router reply: a reply streaming into Home's open, read chat is notified" {
   // (the Router's reply arrives on the stream)
   reply_snapshot(r, [asked, demo_msg("a-1", 2, "agent", "Test reply", "")])
   debug_assert(router_batches(shell) == [["reply:a-1 Comma: Test reply"]], "the reply notified once, titled Comma, with its words")
+  r.b.assert_current()
 }
 
 test "Router reply: two replies one read brings are one batch, a later one its own" {
@@ -62,6 +63,7 @@ test "Router reply: two replies one read brings are one batch, a later one its o
     _ => ""
   }
   debug_assert(comma_app_state::router_notice_workspace(opens) is Some(_), "it opens the Router's chat")
+  r.b.assert_current()
 }
 
 test "committed local files: a user message's local files reach the host once, to bind their snapshots" {
@@ -73,4 +75,5 @@ test "committed local files: a user message's local files reach the host once, t
   reply_snapshot(r, [sent])
   reply_snapshot(r, [sent])
   debug_assert(told.length() == 1 && told[0] == [ref_id], "told once: " + told.length().to_string())
+  r.b.assert_current()
 }

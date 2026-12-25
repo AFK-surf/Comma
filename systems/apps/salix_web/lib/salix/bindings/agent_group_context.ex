@@ -27,16 +27,4 @@ defmodule Salix.Bindings.AgentGroupContext do
         error
     end
   end
-
-  # The same read CFT's chat intake uses (`projects.operator_paused_at`). The
-  # module is CFT's, bound by name as `Salix.App` binds it for chat intake: a
-  # node without it cannot read the pause.
-  @impl true
-  def swarm_paused(group_id) do
-    mod = :"Elixir.BridgeForTeams.TriageDelegation"
-
-    if Code.ensure_loaded?(mod) and function_exported?(mod, :swarm_paused?, 1),
-      do: mod.swarm_paused?(group_id),
-      else: {:error, :cft_unavailable}
-  end
 end

@@ -59,7 +59,7 @@ fn Core::start_task(self : Core, key : String, text : String) -> Unit {
   self.bump_starts()
 }
 
-fn Core::start_collaboration(self : Core, key : String, workspace : String, people : Array[String], text : String, emails~ : Array[String] = []) -> Unit {
+fn Core::start_collaboration(self : Core, key : String, workspace : String, people : Array[String], text : String, emails~ : Array[String] = [], title~ : String = "") -> Unit {
   if key.length() < comma_protocol::START_TASK_KEY_MIN || key.length() > comma_protocol::START_TASK_KEY_MAX {
     return
   }
@@ -95,7 +95,7 @@ fn Core::start_collaboration(self : Core, key : String, workspace : String, peop
   let sent = self.live_request(
     "POST",
     comma_protocol::workspace_collaborations_path(ws),
-    Some(comma_protocol::start_collaboration_body(crid, people, text, emails~)),
+    Some(comma_protocol::start_collaboration_body(crid, people, text, emails~, title~)),
     LiveReq::StartCollaboration(key),
   )
   self.live.starts.set(key, if sent { StartState::Starting } else { StartState::StartFailed("signed_out", "") })
@@ -104,7 +104,8 @@ fn Core::start_collaboration(self : Core, key : String, workspace : String, peop
 
 // What a refusal says beyond its code: a `refused` or `machine_offline` refusal's words (`refusedWithWhy`,
 // chat/index.ts:1417: its `message`), a billing refusal's reason (`billingFailureReason`, billingError.ts:13: its
-// `reason`); "" otherwise.
+// `reason`), then a Team Workspace's `exhaustion_scope` after a `:` where it names one (`start_billing_said`); ""
+// otherwise.
 fn refusal_detail(r : HttpResult, code : String) -> String {
   let key = if code == "refused" || code == "machine_offline" {
     "message"
@@ -116,15 +117,25 @@ fn refusal_detail(r : HttpResult, code : String) -> String {
   match r {
     HttpResult::Answered(_, _, body) =>
     match comma_protocol::parse_body(body) {
-      Some(v) =>
-      match v.get(key) {
-        Some(json::Json::Str(why)) => why
-        _ => ""
+      Some(v) => {
+        let why = v.get_str(key).unwrap_or("")
+        let of = if key == "reason" { v.get_str("exhaustion_scope").unwrap_or("") } else { "" }
+        if of != "" { why + ":" + of } else { why }
       }
       None => ""
     }
     HttpResult::Failed(_) => ""
   }
+}
+
+///|
+/// What a refused start's detail says of billing: its reason (`budget_exhausted` is short of credits), and what of a Team
+/// Workspace ran out (`exhaustion_scope`: `team_member_cap` | `team_pool_exhausted` | `org_spend_cap_exceeded`; "" none).
+pub fn start_billing_said(code : String, detail : String) -> (String, String) {
+  let at = detail.index_of(":")
+  let reason = if at >= 0 { detail.slice(0, at).to_string() } else { detail }
+  let of = if at >= 0 { detail.slice(at + 1, detail.length()).to_string() } else { "" }
+  (if code == "budget_exhausted" { "insufficient_credits" } else { reason }, of)
 }
 
 // A billing refusal (`billingFailureReason`: a 402, `billing_unavailable` or `budget_exhausted`).

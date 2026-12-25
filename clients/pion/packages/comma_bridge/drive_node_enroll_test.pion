@@ -101,6 +101,7 @@ test "drive node enroll: shown and ready under its key, the node is enrolled onc
   app.settle()
   b.sync()
   debug_assert(dne_count(h, "GET", DNE_STATUS) == 1 && dne_count(h, "PUT", DNE_DEVICE) == 1 && dne_set(fx).length() == 1, "never again for this account")
+  b.assert_current()
 }
 
 test "drive node enroll: a node named by a zone already (taken over from the Electron app) asks nothing and is never restarted" {
@@ -118,6 +119,7 @@ test "drive node enroll: a node named by a zone already (taken over from the Ele
   dne_said(b, app, dne_node(comma_app_state::DriveNodeStatus::NodeError("x"), "", "key:abc123"))
   b.sync()
   debug_assert(dne_count(h, "GET", DNE_STATUS) == 0, "not while it is not ready")
+  b.assert_current()
 }
 
 test "drive node enroll: a network not ready puts nothing and sets no zone on the node" {
@@ -130,6 +132,7 @@ test "drive node enroll: a network not ready puts nothing and sets no zone on th
   b.sync()
   debug_assert(dne_count(h, "GET", DNE_STATUS) == 1 && dne_count(h, "PUT", DNE_DEVICE) == 0, "read, nothing put")
   debug_assert(dne_set(fx).length() == 0, "no domain set")
+  b.assert_current()
 }
 
 
@@ -141,6 +144,7 @@ test "review enroll: first ready node already named consumes the attempt" {
   dne_said(b,app,dne_node(comma_app_state::DriveNodeStatus::NodeReady,"w1.sync.test","studio@w1.sync.test"))
   dne_said(b,app,dne_node(comma_app_state::DriveNodeStatus::NodeReady,"","key:abc123"))
   debug_assert(dne_count(app.host,"PUT",DNE_DEVICE)==0,"registered after first ready node already had a domain")
+  b.assert_current()
 }
 test "review enroll: same account signs out and back in after network becomes ready" {
   let fx : Array[comma_app_state::SurfaceFx] = []
@@ -157,4 +161,5 @@ test "review enroll: same account signs out and back in after network becomes re
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
   dne_said(b,app,dne_node(comma_app_state::DriveNodeStatus::NodeReady,"","key:abc123"))
   debug_assert(dne_count(app.host,"PUT",DNE_DEVICE)==1,"no registration after login again")
+  b.assert_current()
 }

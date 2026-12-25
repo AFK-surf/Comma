@@ -45,6 +45,7 @@ defmodule SalixAgent.LoopCapabilitiesPolicyTest do
   test "non-worker agent Loop in a collaboration group resolves to :sandbox_restricted and group errors fail closed" do
     FakeGroupContext.put("grp_collab", {:ok, %{"purpose" => "collaboration"}})
     FakeGroupContext.put("grp_error", {:error, :timeout})
+    FakeGroupContext.put("grp_gone", {:error, :not_found})
 
     agent = %{"role" => "router", "purpose" => "comma_workspace_router"}
 
@@ -57,15 +58,17 @@ defmodule SalixAgent.LoopCapabilitiesPolicyTest do
     assert collab_policies.collaboration_policy == :sandbox_restricted
     refute CollaborationPolicy.allowed_tool?(collab_policies, "env.exec")
 
-    err_policies =
-      Capabilities.loop_round_policies(
-        %{agent_id: "agt_3", tenant_id: "ten_1", group_id: "grp_error"},
-        agent
-      )
+    for group_id <- ["grp_error", "grp_gone"] do
+      err_policies =
+        Capabilities.loop_round_policies(
+          %{agent_id: "agt_3", tenant_id: "ten_1", group_id: group_id},
+          agent
+        )
 
-    assert err_policies.collaboration_policy == :unresolved
-    assert err_policies.privacy_cft_policy == :unresolved
-    refute CollaborationPolicy.allowed_tool?(err_policies, "web.search")
-    refute PrivacyCftPolicy.allowed_tool?(err_policies, "web.search")
+      assert err_policies.collaboration_policy == :unresolved
+      assert err_policies.privacy_cft_policy == :unresolved
+      refute CollaborationPolicy.allowed_tool?(err_policies, "web.search")
+      refute PrivacyCftPolicy.allowed_tool?(err_policies, "web.search")
+    end
   end
 end

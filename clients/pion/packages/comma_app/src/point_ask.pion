@@ -753,23 +753,38 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
       None => ()
     }
   }
-  let start_voice = fn() -> Unit {
+  let start_voice = fn() -> Bool {
     match model {
       Some(m) => {
         if state.untracked().bridge_owned || state.untracked().awaiting || !on_voice_guard() {
-          return
+          return false
         }
         voice_error.set("")
-        if signals::untracked(fn() { dictation_face(m) }) == 0 {
-          dictation_owner_view.v = Some((me, root))
-          m.more.dictation_for.set(me)
-          dictation_levels.set([])
-          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Start)))
+        if signals::untracked(fn() { dictation_face(m) }) != 0 {
+          return false
         }
+        dictation_owner_view.v = Some((me, root))
+        m.more.dictation_for.set(me)
+        dictation_levels.set([])
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Start)))
+        true
       }
+      None => false
+    }
+  }
+  let recording = fn() -> Bool {
+    match model {
+      Some(m) => ours() && dictation_face(m) == 1
+      None => false
+    }
+  }
+  let confirm_voice = fn() -> Unit {
+    match model {
+      Some(m) => m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Stop)))
       None => ()
     }
   }
+  let hold = VoiceHold::new(root, voice_busy, recording~, start=start_voice, confirm=confirm_voice)
   match model {
     Some(m) => {
       let _ = root.reacts(fn() { m.more.dictated.get() }, fn(d : (Int, String)) -> Unit {
@@ -841,12 +856,14 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
       close_wrapped()
       true
     } else if ev.code == ui::key_enter && !field.composing() && signals::untracked(voice_busy) {
-      match model {
-        Some(m) =>
-          if signals::untracked(fn() { dictation_face(m) }) == 1 {
-            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Stop)))
-          }
-        None => ()
+      if signals::untracked(recording) {
+        confirm_voice()
+      }
+      true
+    } else if ev.code == key_d && ev.mods == ui::mod_ctrl && model.is_some() && field.focused() && !field.composing() {
+      // (usePromptKeyboard.ts: taken while dictating, else it starts)
+      if !signals::untracked(voice_busy) {
+        hold.keys_down()
       }
       true
     } else {
@@ -925,7 +942,7 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
       let _ = content.box(fn(row) {
         // (the row's middle is the surface's)
         let _ = row.offset(.By(fn() { let (_, h, _, still) = c.shape(); if still { (0.0, 0.0) } else { (0.0, (h - c.laid.get().1) * 0.5) } }))
-        point_composer(row,state,field,voice_error,model,voice_busy,start_voice,submit_wrapped,auto_focus,true,PointBarLook::{
+        point_composer(row,state,field,voice_error,model,voice_busy,hold,submit_wrapped,auto_focus,true,PointBarLook::{
           logo: fn(l) {
             let _ = l.offset(.By(fn() {
                 let less = 1.0 - open()
@@ -1127,7 +1144,7 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
       let _ = slot.padding(.Is((pad,0.0,pad,0.0)))
       // (the pill's row becomes the card's, at the foot of the card as it is drawn)
       let _ = slot.offset(.By(fn() { (0.0, (gap - (compact_h.v - point_card_bar) * 0.5) * (1.0 - travel()) - c.short()) }))
-      point_composer(slot,state,field,voice_error,model,voice_busy,start_voice,submit_wrapped,auto_focus,false,PointBarLook::{
+      point_composer(slot,state,field,voice_error,model,voice_busy,hold,submit_wrapped,auto_focus,false,PointBarLook::{
         logo: fn(_) { () },
         field: fn() { c.of_turn(fn(t) { t.field }) },
         end: fn(e) { let _ = e.offset(.By(fn() { ((pad + comma_tokens::space_xs - comma_tokens::space_md) * (1.0 - travel()), 0.0) })) },
@@ -1142,12 +1159,13 @@ let point_card_bar : Double = comma_ui::tw(9.5)
 
 fn point_composer(slot : view::View, state : signals::Signal[PointAskUiState], field : ui::Field,
   voice_error : signals::Signal[String], model : Option[comma_app_state::AppModel],
-  voice_busy : () -> Bool, start_voice : () -> Unit, on_submit : (String) -> Unit, auto_focus : Bool, first : Bool, look : PointBarLook) -> Unit {
+  voice_busy : () -> Bool, hold : VoiceHold, on_submit : (String) -> Unit, auto_focus : Bool, first : Bool, look : PointBarLook) -> Unit {
   let waiting = fn() { state.get().awaiting }
   let filled = fn() { field.text().trim() != "" }
   let disabled = fn() { waiting() || !filled() }
   let send = fn() { if !field.composing() && !disabled() && state.untracked().notice.is_none() { on_submit(field.text().trim()) } }
   let voice_enabled = model.is_some()
+  let click_voice = fn() { let _ = (hold.start)() }
   slot.reacts(fn() { (waiting(),state.get().failed) },fn(status) {
     if status.0 { field.set("") } else if status.1 { field.set(state.untracked().question) }
   })
@@ -1186,25 +1204,31 @@ fn point_composer(slot : view::View, state : signals::Signal[PointAskUiState], f
         }
       })
       if voice_enabled {
-        let _ = bar.show(fn() { !voice_busy() }, fn(ctrls) {
-          (look.end)(ctrls)
-          let _ = ctrls.row(.Is(true)).lines_up(.Is(Some(.Middle))).gap(.Is(comma_tokens::space_md)).shrink(.Is(0.0))
+        // (while dictating only a microphone still held is left here, unseen under the strip)
+        let _ = bar.show(fn() { !voice_busy() || hold.by.get() == VoiceHeld::HeldMain || hold.by.get() == VoiceHeld::HeldBeside }, fn(slot) {
+          let _ = slot.shrink(.Is(0.0)).alpha(.By(fn() { if voice_busy() { 0.0 } else { 1.0 } }))
+          let ctrls = slot.box(fn(ctrls) {
+            (look.end)(ctrls)
+            let _ = ctrls.row(.Is(true)).lines_up(.Is(Some(.Middle))).gap(.Is(comma_tokens::space_md)).shrink(.Is(0.0))
+          })
           let _ = ctrls.show(filled, fn(v) {
-            let _ = round_button(v, ic("MicrophoneFilledIcon"), fn() { msg("ui_ai_voice_input") }, start_voice,
+            let b = round_button(v, ic("MicrophoneFilledIcon"), fn() { msg("ui_ai_voice_input") }, click_voice,
               fn() { comma_ui::alpha(comma_ui::colors().bg_quaternary, 0.0) },
               fn() { comma_ui::colors().bg_quaternary },
               fn() { comma_ui::colors().ai_input_panel_icon_primary },
               disabled=waiting)
+            hold.on(b, VoiceHeld::HeldBeside, disabled=waiting)
           })
           ctrls.switch_by(filled, fn(v, has_text) {
             if has_text {
               composer_send(v, fn() { msg("common_send") }, send, disabled)
             } else {
-              let _ = round_button(v, ic("MicrophoneFilledIcon"), fn() { msg("ui_ai_voice_input") }, start_voice,
+              let b = round_button(v, ic("MicrophoneFilledIcon"), fn() { msg("ui_ai_voice_input") }, click_voice,
                 fn() { let c = comma_ui::colors(); if waiting() { c.ai_input_panel_bg_disabled } else { c.button_primary_bg } },
                 fn() { let c = comma_ui::colors(); if waiting() { c.ai_input_panel_bg_disabled } else { c.button_primary_bg_hover } },
                 fn() { let c = comma_ui::colors(); if waiting() { c.ai_input_panel_icon_disabled } else { c.ai_input_panel_icon_fg } },
                 disabled=waiting)
+              hold.on(b, VoiceHeld::HeldMain, disabled=waiting)
             }
           })
         })

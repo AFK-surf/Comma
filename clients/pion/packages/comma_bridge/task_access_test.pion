@@ -37,6 +37,7 @@ test "outside: a refused roster (403, guest workspace) is removal (collaboration
   settle()
   settle()
   debug_assert(joined_role(b, "t_x") == "outside", "403: role " + joined_role(b, "t_x") + " asked again " + host.has_request("GET", JOINED_ROSTER).to_string())
+  b.assert_current()
 }
 
 test "outside: a refused roster (404) is removal" {
@@ -44,6 +45,7 @@ test "outside: a refused roster (404) is removal" {
   debug_assert(host.respond("GET", JOINED_ROSTER, 404, "{\"error\":\"not_found\"}"), "roster read")
   settle()
   debug_assert(joined_role(b, "t_x") == "outside", "404: role " + joined_role(b, "t_x"))
+  b.assert_current()
 }
 
 test "outside: removed while viewing is learnt from the member route's 404 (memberRouteGone)" {
@@ -59,6 +61,7 @@ test "outside: removed while viewing is learnt from the member route's 404 (memb
   debug_assert(host.respond("GET", JOINED_ROSTER, 404, "{}"), "check the roster")
   settle()
   debug_assert(joined_role(b, "t_x") == "outside", "removed from the open Task")
+  b.assert_current()
 }
 
 test "A transient roster failure does not establish removal" {
@@ -66,6 +69,7 @@ test "A transient roster failure does not establish removal" {
   debug_assert(host.respond("GET", JOINED_ROSTER, 503, "{}"), "roster read")
   settle()
   debug_assert(joined_role(b, "t_x") != "outside", "still unknown")
+  b.assert_current()
 }
 
 test "A Team Workspace cannot accept an Inbox request with a stale computer selection" {
@@ -81,6 +85,7 @@ test "A Team Workspace cannot accept an Inbox request with a stale computer sele
   debug_assert(!host.has_request("POST", path), "the computer belongs to a different workspace")
   accept(comma_app_state::RequestPlace::RequestDefault)
   debug_assert(host.has_request("POST", path), "workspace default still works")
+  b.assert_current()
 }
 
 fn cold_bridge_with_kept(kept : Array[(String, String)]) -> (comma_core::FakeHost, Bridge, () -> Unit) {
@@ -162,4 +167,5 @@ test "cold snapshot bridge: cached non-live memberships still triggers ReadMembe
   joined_reread(host2, settle2, JOINED_PAGE)
   debug_assert(host2.core.memberships_live(), "memberships now live")
   debug_assert(b2.outside_candidate("t_other"), "outside_candidate becomes true once live memberships exclude t_other")
+  b2.assert_current()
 }

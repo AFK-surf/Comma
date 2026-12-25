@@ -5,8 +5,10 @@
 
 import "json"
 
-// `HOSTED_SPACE` (drive/index.ts:80) and `TASK_FILES_SPACE` (drive/task-files.ts:13).
+// `HOSTED_SPACE` (drive/index.ts:80), `SYSTEM_SPACE` (drive/system-files.ts:28) and `TASK_FILES_SPACE`
+// (drive/task-files.ts:13).
 pub let DRIVE_HOSTED_SPACE : String = "comma-drive"
+pub let DRIVE_SYSTEM_FILES_SPACE : String = "comma-system-files"
 pub let DRIVE_TASK_FILES_SPACE : String = "comma-task-files"
 // `HOSTED_READ_MAX` and `HOSTED_UPLOAD_MAX` (drive/index.ts:86-87): 50 MiB cap for hosted / Organization Drive reads and uploads.
 pub let DRIVE_HOSTED_READ_MAX : Int = 52428800

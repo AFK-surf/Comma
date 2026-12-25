@@ -70,7 +70,7 @@ test "screen debug: an answer says only what each field may say; an empty appear
 test "screen debug: each action for the instance shown; answers, refusals, a picture over its bound; the view opened again asks that instance" (w : World) {
   let rw = rs_way()
   rw.listed = rd_listed()
-  let (port, t) = rs_start(rw, signals::signal(true), screen="simulator:A1", files=Some(rd_files(w, rd_dir(w))))
+  let (port, t) = rs_start(rw, signals::signal(true), screen="simulator:A1", files=Some(fn() { rd_files(w, rd_dir(w)) }))
   let dp = rd_debug(port)
   debug_assert((dp.caps)("dev_1") is None, "nothing listed before it shows")
   let _ = rs_live(rw, t, port)
@@ -113,7 +113,7 @@ test "screen debug: an app read a part at a time as it is sent; a read that fail
   let rw = rs_way()
   rw.listed = rd_listed()
   let picked : Array[String] = []
-  let (port, t) = rs_start(rw, signals::signal(true), screen="simulator:A1", files=Some(rd_files(w, dir)), pick=fn(ends : Array[String], chosen : (Option[(String, Int64, String)]) -> Unit) {
+  let (port, t) = rs_start(rw, signals::signal(true), screen="simulator:A1", files=Some(fn() { rd_files(w, dir) }), pick=fn(ends : Array[String], chosen : (Option[(String, Int64, String)]) -> Unit) {
     picked.push(ends.join(","))
     chosen(Some(("My.ipa", data.length().to_int64(), app)))
   })
@@ -160,7 +160,7 @@ test "screen debug: a recording written into Downloads as it comes, named whole;
   let rw = rs_way()
   rw.listed = rd_listed()
   let shown = signals::signal(true)
-  let (port, t) = rs_start(rw, shown, screen="simulator:A1", files=Some(rd_files(w, dir)))
+  let (port, t) = rs_start(rw, shown, screen="simulator:A1", files=Some(fn() { rd_files(w, dir) }))
   let dp = rd_debug(port)
   let _ = rs_live(rw, t, port)
   let told : Array[Result[comma_app::ScreenDebugAnswer, String]] = []
@@ -201,7 +201,7 @@ test "screen debug: a recording written into Downloads as it comes, named whole;
 test "screen debug: a computer's own screen is debugged nowhere; a lease and a phone are said to the app" (w : World) {
   let rw = rs_way()
   rw.listed = rd_listed()
-  let (port, t) = rs_start(rw, signals::signal(true), files=Some(rd_files(w, rd_dir(w))))
+  let (port, t) = rs_start(rw, signals::signal(true), files=Some(fn() { rd_files(w, rd_dir(w)) }))
   let dp = rd_debug(port)
   let _ = rs_live(rw, t, port)
   debug_assert((dp.caps)("dev_1") is None, "no caps")
@@ -211,7 +211,7 @@ test "screen debug: a computer's own screen is debugged nowhere; a lease and a p
   t.dispose()
   let pw = rs_way()
   pw.listed = match json::parse("{\"id\":\"android:R5\",\"phone\":true}") { Ok(v) => v; Err(_) => abort("json") }
-  let (pp, pt) = rs_start(pw, signals::signal(true), screen="android:R5", files=Some(rd_files(w, rd_dir(w))))
+  let (pp, pt) = rs_start(pw, signals::signal(true), screen="android:R5", files=Some(fn() { rd_files(w, rd_dir(w)) }))
   let _ = rs_live(pw, pt, pp)
   debug_assert((pp.facts)("dev_1") == comma_app::ScreenFacts::{ ..comma_app::screen_facts_none(), agent: None, phone: true, can_control: false }, "a phone, no instance listed: not driven")
   let ptold : Array[Result[comma_app::ScreenDebugAnswer, String]] = []
@@ -354,7 +354,7 @@ test "screen debug: a recording's mark goes to whichever comes first, given up o
 test "screen control: between Watch and Control said back, nothing drives: no input, no paste, no debugging" (w : World) {
   let rw = rs_way()
   rw.listed = rd_listed()
-  let (port, t) = rs_start(rw, signals::signal(true), screen="simulator:A1", files=Some(rd_files(w, rd_dir(w))))
+  let (port, t) = rs_start(rw, signals::signal(true), screen="simulator:A1", files=Some(fn() { rd_files(w, rd_dir(w)) }))
   let dp = rd_debug(port)
   let _ = rs_live(rw, t, port)
   (port.choose)("dev_1", true)

@@ -752,6 +752,96 @@ fn lfs_ttl(state : String) -> Int64 {
 }
 
 ///|
+/// Whether a record is past its state's time at `now_ms` (compared so nothing overflows: a time in the future is never
+/// past; a state never aged out never is).
+pub fn lfs_expired(e : LocalFileSnapshotEntry, now_ms : Int64) -> Bool {
+  let ttl = lfs_ttl(e.state)
+  ttl >= 0L && now_ms >= e.created_at_ms && now_ms - e.created_at_ms >= ttl
+}
+
+///|
+/// The names in the store's records folder (none where the store or the folder is not there); None when they cannot all
+/// be read, or something else is where a folder would be.
+pub fn LocalFileSnapshotStore::record_names(self : LocalFileSnapshotStore) -> Option[Array[String]] {
+  match self.managed_dir("entries") {
+    LfsDir::Managed(_) => ls_fs_list_dir_whole(self.root + "/entries")
+    LfsDir::Missing => Some([])
+    _ => None
+  }
+}
+
+///|
+/// What became of one snapshot asked of another store (`take_from`): copied here with its bytes, passed over (nothing to
+/// take, or one of this name is here already), or not told now (tried again another launch).
+#derive(Eq)
+pub enum LfsTaken {
+  Copied(Int64)
+  Passed
+  Later
+}
+
+///|
+/// The snapshot whose record is named `name` in `from` (the Electron app's store: the same layout and records) copied
+/// here as it is, its ref, owner, state and time kept: only a valid record (`read_strict_at`), not revoked, not past its
+/// time, whose object is a plain file of the record's size and SHA-256. Never over a record that is here; `from` is only
+/// read. The object goes in first and the record last, so a copy cut short is an orphan the startup repair takes.
+pub fn LocalFileSnapshotStore::take_from(self : LocalFileSnapshotStore, from : LocalFileSnapshotStore, name : String, now_ms : Int64) -> LfsTaken {
+  if !lfs_entry_name(name) {
+    return LfsTaken::Passed
+  }
+  let object_id = name.slice(0, 43).to_string()
+  let entry_path = self.root + "/entries/" + name
+  match ls_fs_kind(entry_path) {
+    "none" => ()
+    "unknown" => return LfsTaken::Later
+    _ => return LfsTaken::Passed
+  }
+  let e = match from.read_strict_at(object_id) {
+    LfsRead::Valid(e, _) => e
+    LfsRead::Unknown => return LfsTaken::Later
+    _ => return LfsTaken::Passed
+  }
+  if e.state == "revoked" || lfs_expired(e, now_ms) {
+    return LfsTaken::Passed
+  }
+  let src = from.root + "/objects/" + object_id
+  match ls_fs_kind(src) {
+    "unknown" => return LfsTaken::Later
+    k => if !k.starts_with("file:") { return LfsTaken::Passed }
+  }
+  let (kind, size) = ls_fs_open_check(src)
+  if kind == 0 {
+    return LfsTaken::Later
+  }
+  if kind != 1 || size != e.size {
+    return LfsTaken::Passed
+  }
+  let bytes = match ls_fs_read_bytes(src) {
+    Some(b) => b
+    None => return LfsTaken::Later
+  }
+  if bytes.length().to_int64() != e.size || bytes_to_hex(crypto::sha256(bytes)) != e.sha256 {
+    return LfsTaken::Passed
+  }
+  if !self.ensure_dirs() {
+    return LfsTaken::Later
+  }
+  match (self.managed_dir("entries"), self.managed_dir("objects")) {
+    (LfsDir::Managed(_), LfsDir::Managed(_)) => ()
+    _ => return LfsTaken::Later
+  }
+  let tmp = self.root + "/tmp/" + object_id + "." + comma_net::os_random_i64().to_string()
+  if !native_write_private(tmp, bytes) || !ls_fs_rename(tmp, self.root + "/objects/" + object_id) {
+    let _ = ls_fs_remove(tmp)
+    return LfsTaken::Later
+  }
+  if !fs_write_atomic(entry_path, encode_snapshot_entry(e), mode_0600=true) {
+    return LfsTaken::Later
+  }
+  LfsTaken::Copied(e.size)
+}
+
+///|
 /// One bounded pass of retention cleanup (`cleanupExpiredSnapshots`): the next `limit` names of the entries' pass; a
 /// record goes only when it is valid as read strictly (`read_record_strict`), named as its file, and past its state's
 /// time, read again just before and the same; the record is removed first, and its object only once the record is gone
@@ -778,9 +868,7 @@ pub fn LocalFileSnapshotStore::cleanup_expired(self : LocalFileSnapshotStore, no
       LfsRead::Valid(e, k) => (e, k)
       _ => continue
     }
-    // (past its time, compared so nothing overflows: a time in the future is never past)
-    let ttl = lfs_ttl(e.state)
-    if ttl < 0L || now_ms < e.created_at_ms || now_ms - e.created_at_ms < ttl {
+    if !lfs_expired(e, now_ms) {
       continue
     }
     match self.read_strict_at(object_id) {

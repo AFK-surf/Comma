@@ -237,7 +237,7 @@ test "channels P1-141, P1-259, P2-225: Linear's account apart from its organizat
   cg_feed(m, t, [on])
   debug_assert(shows(t, "Lin") && shows(t, "Acme") && shows(t, msg("settings_linear_installed_note")) && shows(t, msg("settings_linear_completion_in_review")), "both, its note, its policy")
   cg_press(t, ln, msg("settings_linear_completion") + ": " + msg("settings_linear_completion_in_review"))
-  t.act(view::Role::MenuItem, view::Action::Activate, label=msg("settings_linear_completion_done"))
+  t.act(view::Role::Option, view::Action::Activate, label=msg("settings_linear_completion_done"))
   t.run_for(400.0)
   debug_assert(cg_asked(fx, comma_app_state::MoreCmd::SetLinearPolicy("done")) == 1, "the policy written")
   cg_feed(m, t, [on])

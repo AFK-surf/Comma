@@ -153,6 +153,7 @@ test "devices bridge e2e: shown, read; real blur/focus refreshes once; access, r
   app.settle()
   debug_assert(sdb_count(h, "GET", SDB_WS + "?limit=20") == reads, "not read once left")
   t.dispose()
+  b.assert_current()
 }
 
 test "P1-2 devices bridge e2e: offline local computer rejects Off, routes Read/Full to local Connector setScope (0 remote PUT), surfaces honest local error when unavailable" {
@@ -215,6 +216,7 @@ test "P1-2 devices bridge e2e: offline local computer rejects Off, routes Read/F
   app.settle()
   debug_assert(scopes == [("ws_demo", ""), ("ws_demo", "local_file_read")] && !b.model.devices.get().access_failed && sdb_count(h, "PUT", SDB_WS + "/mac-1/access") == 0, "Read -> local setScope(\"local_file_read\"), 0 remote PUT")
   debug_assert((match b.model.devices.get().row("mac-1") { Some(r) => r.access; None => "" }) == "read", "updated to read")
+  b.assert_current()
 }
 
 test "P1-3 & P2-1 devices bridge e2e: late write from workspace A never closes B's open dialog; 200 removed:false keeps row and dialog open" {
@@ -276,4 +278,5 @@ test "P1-3 & P2-1 devices bridge e2e: late write from workspace A never closes B
   app.settle()
   debug_assert(b.model.settings_dialog.get() == comma_app_state::SettingsDialog::RemoveDevice("b-1"), "dialog stays open on removed:false")
   debug_assert(b.model.devices.get().manage_error == "failed" && b.model.devices.get().row("b-1") is Some(_), "row kept and error surfaced")
+  b.assert_current()
 }

@@ -52,6 +52,7 @@ test "channels P1-256, P1-258: opened, all are read; a code waiting is read agai
   r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
   (r.settle)()
   debug_assert(r.asks("GET", "/v1/comma/workspaces/ws_2/integrations/line") == 1 && r.b.model.channel("line").is_none(), "another workspace's, from nothing")
+  r.b.assert_current()
 }
 
 test "channels P1-256: Inbound API and Tailscale are read as their pages open" {
@@ -62,6 +63,7 @@ test "channels P1-256: Inbound API and Tailscale are read as their pages open" {
   debug_assert(r.b.model.more.channels.get().keys_failed, "a failure said")
   cb_open(r, comma_app_state::SettingsTab::Tailscale)
   debug_assert(r.asks("GET", CB_WS + "/integrations/tailnet") == 1, "Tailscale's")
+  r.b.assert_current()
 }
 
 test "channels P1-257, P1-259, P2-349, P2-351: what the server says, as the rows" {
@@ -89,4 +91,5 @@ test "channels P1-257, P1-259, P2-349, P2-351: what the server says, as the rows
   r.answer("GET", CB_WS + "/integrations/line", 200, "{\"configured\":true,\"connection_active\":true,\"pending_claim\":null,\"link\":{\"line_user_id\":\"U1\",\"connection_id\":\"c\",\"connected_at\":1}}")
   debug_assert(cb_row(r, "line").issue == "failed", "a disconnect refused is said, past the read after it")
   debug_assert(!r.b.model.more_busy("channel:line"), "and waits on nothing")
+  r.b.assert_current()
 }

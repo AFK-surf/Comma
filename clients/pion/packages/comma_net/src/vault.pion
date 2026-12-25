@@ -17,16 +17,35 @@ pub struct CredentialVault {
 
 pub let VAULT_KEY : String = "comma.bearer-vault"
 
-// Opens the store from the secret store: an unreadable document makes the vault indeterminate (the core shows it as
-// `credential_store_unreadable`), never silently empty.
-pub fn CredentialVault::open(secrets : dyn SecretStore) -> CredentialVault {
-  let (book, readable) = match secrets.get(VAULT_KEY) {
-    Err(_) => (comma_core::VaultBook::new(), false)
-    Ok(None) => (comma_core::VaultBook::new(), true)
+// Opens the store from the secret store (secure-store.ts `initializeFromDisk`). A document that does not open or is no
+// book never will: it is deleted, and the vault starts empty (signed out). One that cannot be read now, or cannot be
+// deleted, makes the vault indeterminate (the core shows it as `credential_store_unreadable`) and stays where it is.
+pub fn CredentialVault::open(secrets : dyn SecretStore, log~ : (String) -> Unit = fn(_line : String) { () }) -> CredentialVault {
+  let found = match secrets.get(VAULT_KEY) {
+    Ok(None) => Ok(comma_core::VaultBook::new())
     Ok(Some(text)) =>
     match comma_core::VaultBook::from_document(text) {
-      Some(b) => (b, true)
-      None => (comma_core::VaultBook::new(), false)
+      Some(b) => Ok(b)
+      None => Err(SecretFault::Unusable("not a credential book"))
+    }
+    Err(e) => Err(e)
+  }
+  let (book, readable) = match found {
+    Ok(b) => (b, true)
+    Err(SecretFault::Unusable(_)) =>
+    match secrets.delete(VAULT_KEY) {
+      Ok(_) => {
+        log("vault: removed an unusable stored session")
+        (comma_core::VaultBook::new(), true)
+      }
+      Err(_) => {
+        log("vault: could not remove an unusable stored session")
+        (comma_core::VaultBook::new(), false)
+      }
+    }
+    Err(SecretFault::Unreadable(why)) => {
+      log("vault: " + why)
+      (comma_core::VaultBook::new(), false)
     }
   }
   CredentialVault::{ secrets, key: VAULT_KEY, book, gate: None, readable }

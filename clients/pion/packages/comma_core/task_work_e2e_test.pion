@@ -354,3 +354,60 @@ test "task work e2e: a Task's file stored for a message; an email's and a still.
   debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/recommendations/link-preview?href=https%3A%2F%2Fexample.com%2F&sourceId=src_1", 200, "{\"kind\":\"web_page\",\"href\":\"https://example.com/\",\"title\":\"E\",\"description\":null,\"siteName\":\"e\",\"image\":null,\"icon\":null}"), "answered")
   debug_assert(h.core.link_tab("https://example.com/", "src_1") == Some(LinkTabState::LinkMissing), "nothing a tab shows")
 }
+
+let TW_UPLOADS : String = "/v1/comma/collaborations/g_h/t9/files?name="
+
+test "P-513: a joined Task's file goes whole into the Task's own folder, its bytes the body or read from its path; the message names where it is" {
+  let h = tw_host()
+  h.cmd(CoreCmd::OpenTaskIn("g_h", "t9"))
+  debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, TW_MEMBERSHIPS), "the memberships read first")
+  debug_assert(h.answer_detail("g_h", "t9", "{\"data\":[],\"has_more\":false}"), "read as a member")
+  debug_assert(h.core.task_together("t9") == Some(("g_h", "t9")) && h.core.task_together("t1") is None, "a Task together, and one that is not")
+  h.cmd(CoreCmd::UploadTaskFile("k1", "g_h", "t9", "notes & plan.txt", "", 5L, imm_str("hello")))
+  match h.find("POST", TW_UPLOADS) {
+    Some(r) => {
+      debug_assert(r.req.path == TW_UPLOADS + "notes%20%26%20plan.txt" && r.req.body == Some("hello"), "the raw bytes, named in the query: " + r.req.path)
+      debug_assert(r.req.headers.contains(("content-type", "application/octet-stream")), "their type")
+    }
+    None => debug_assert(false, "no file sent into the Task's folder")
+  }
+  h.cmd(CoreCmd::SendAfterUploads("t9", "the plan", [("notes & plan.txt", "k1")].to_imm()))
+  // (refused, then sent again: into the same folder)
+  debug_assert(h.respond("POST", TW_UPLOADS, 503, "{}"), "refused")
+  let c = match h.core.chats.get("t9") { Some(x) => x; None => panic("missing chat") }
+  h.cmd(CoreCmd::RetrySend("t9", c.sends[0].client_request_id))
+  debug_assert(h.respond("POST", TW_UPLOADS, 201, "{\"path\":\"/task/t9/uploads/1-notes.txt\",\"name\":\"notes & plan.txt\",\"size\":5}"), "sent again to the Task's folder")
+  debug_assert(tw_sent(h, "POST", "/v1/comma/collaborations/g_h/t9/messages").1.contains("/task/t9/uploads/1-notes.txt"), "the message names it")
+  // (a file on this device: whole, never in parts, whatever its size and kind)
+  h.files.set("/fixture/build.tar.gz", 12000000L)
+  h.cmd(CoreCmd::UploadTaskFile("k2", "g_h", "t9", "build.tar.gz", "/fixture/build.tar.gz", 12000000L, ImmArray::new()))
+  match h.find("POST", TW_UPLOADS + "build.tar.gz") {
+    Some(r) =>
+      match h.slices.get(r.id) {
+        Some(s) => debug_assert(s.path == "/fixture/build.tar.gz" && s.offset == 0L && s.length == 12000000 && s.size == 12000000L, "the whole file")
+        None => debug_assert(false, "read from its path")
+      }
+    None => debug_assert(false, "no local file sent into the Task's folder")
+  }
+  // (30 s, and a second more for every 32 KiB: a slow uplink still finishes)
+  h.advance(396999L)
+  debug_assert(h.core.group_upload("k2") == Some(GroupUpload::Uploading), "still on its way at 396.999 s")
+  debug_assert(h.respond("POST", TW_UPLOADS + "build.tar.gz", 201, "{\"path\":\"/task/t9/uploads/2-build.tar.gz\",\"name\":\"build.tar.gz\",\"size\":12000000}"), "taken")
+  debug_assert(h.core.group_upload("k2") == Some(GroupUpload::Uploaded("/task/t9/uploads/2-build.tar.gz")), "where it is")
+  debug_assert(!h.has_request("POST", "/v1/comma/groups/"), "nothing sent to the workspace's files")
+}
+
+test "P-513: a Task together the account hosts keeps its files in its own folder too" {
+  let h = tw_together()
+  debug_assert(h.core.task_together("t1") == Some(("g_c", "t1")), "the collaboration's Group, not the workspace's")
+}
+
+test "P-513: a Task's file that never answers is given up at its own bound" {
+  let h = tw_together()
+  h.files.set("/fixture/a.bin", 65537L)
+  h.cmd(CoreCmd::UploadTaskFile("k1", "g_c", "t1", "a.bin", "/fixture/a.bin", 65537L, ImmArray::new()))
+  h.advance(32999L)
+  debug_assert(h.core.group_upload("k1") == Some(GroupUpload::Uploading), "30 s and one for each 32 KiB begun")
+  h.advance(1L)
+  debug_assert(h.core.group_upload("k1") == Some(GroupUpload::UploadFailed("timeout")), "given up at 33 s")
+}

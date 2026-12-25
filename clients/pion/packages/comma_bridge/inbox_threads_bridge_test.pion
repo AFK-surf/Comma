@@ -74,6 +74,8 @@ test "inbox threads e2e: off, the Inbox reads no thread; on, it reads the Router
   r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxPlatform("slack")))
   r.app.settle()
   debug_assert(itb_asked(r, "GET", "platform=slack") > 0, "read by its platform")
+  off.b.assert_current()
+  r.b.assert_current()
 }
 
 test "inbox threads e2e: Mark all as read and the next page go to the server as it expects them" {
@@ -99,6 +101,7 @@ test "inbox threads e2e: Mark all as read and the next page go to the server as 
   r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::RowRead("u-1", 4L)))
   r.app.settle()
   debug_assert(itb_asked(r, "POST", "/u-1/read") + itb_asked(r, "PUT", "/u-1/read") + itb_asked(r, "PATCH", "/u-1") > 0, "the thread's read position written")
+  r.b.assert_current()
 }
 
 test "inbox threads e2e: signed out, nothing of the threads is kept; signed in again, they are read afresh" {
@@ -114,6 +117,7 @@ test "inbox threads e2e: signed out, nothing of the threads is kept; signed in a
   r.app.settle()
   debug_assert(m.rt.inbox_list.get() == comma_app_state::inbox_threads_none && m.rt.held.get() == None && !m.rt_inbox_unread(), "nothing of them kept")
   debug_assert(m.rt_open_root() == "" && m.rt.inbox_section.get() == comma_app_state::InboxSection::InboxAll, "none open, All again")
+  r.b.assert_current()
 }
 
 test "inbox threads e2e: the window's keys on the Inbox's thread: M and K step through the list, R its composer, Escape left to its composer, then back to the list; each taken" {
@@ -150,6 +154,7 @@ test "inbox threads e2e: the window's keys on the Inbox's thread: M and K step t
   debug_assert(handle_window_key(root, r.b, ui::key_escape, 0), "the next Escape taken")
   debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "back to the list alone")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "inbox threads e2e R2: signed in, out and back in to the same account, the Inbox reads the threads afresh, nothing of before asked or shown" {
@@ -178,6 +183,7 @@ test "inbox threads e2e R2: signed in, out and back in to the same account, the 
   debug_assert(m.rt_inbox_rows().length() == 1 && m.rt_inbox_rows()[0].bar.root == "u-9", "the account's threads as read now")
   r.app.settle()
   debug_assert(itb_asked(r, "GET", "/u-1/messages") == reads_before, "the thread of before never read again, its list and chat now here")
+  r.b.assert_current()
 }
 
 test "inbox threads e2e R2: straight to another account (signed in beside the first): nothing of the first's threads shown, held or asked again" {
@@ -226,6 +232,7 @@ test "inbox threads e2e R2: straight to another account (signed in beside the fi
   debug_assert(m.rt.target.get() != "", "the new account's Router chat known: \{r.app.host.core.home_chat().conversation_id.unwrap_or("-")} ws \{m.rt.workspace.get()} enabled \{m.rt_enabled()}")
   debug_assert(m.rt_inbox_rows().length() == 1 && m.rt_inbox_rows()[0].bar.root == "u-8", "its threads as read now")
   debug_assert(itb_asked(r, "GET", "/u-1/messages") == reads_before, "the first's thread never asked again")
+  r.b.assert_current()
 }
 
 test "inbox threads e2e R2: Home's thread A, the Inbox's thread B, then View in Home B: the pane shows B at once, with nothing new from the server, and sends" {
@@ -258,6 +265,7 @@ test "inbox threads e2e R2: Home's thread A, the Inbox's thread B, then View in 
   }
   debug_assert(reads == 0, "nothing new read")
   debug_assert(m.rt.pane.get() is Some(p) && p.root_id == "u-3" && p.status == "ready" && m.rt_can_send("Thanks"), "B shown, ready, and its composer sends")
+  r.b.assert_current()
 }
 
 test "inbox threads e2e R2: the rail's Inbox dot: an unread thread counted while threads are on, the Inbox shown or not; off, nothing of threads read" {
@@ -270,4 +278,6 @@ test "inbox threads e2e R2: the rail's Inbox dot: an unread thread counted while
   debug_assert(itb_asked(r, "GET", "?") > 0, "the chat's threads read")
   let _ = itb_answer(r, "", itb_page([itb_sum("u-1", "Plan", "Ready", 1720000200, unread=true)], 1))
   debug_assert(m.inbox_tab_unread(), "the Inbox's dot")
+  off.b.assert_current()
+  r.b.assert_current()
 }

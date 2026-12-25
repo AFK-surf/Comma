@@ -9,7 +9,7 @@
 // anything that cannot be told (a file that does not read, a kind that is neither): nothing handed on this launch, so
 // the core records nothing and the next launch tries again. An Electron app with no preferences file is one with every
 // default: nothing to add, handed on as such, recorded done. Logs say how many were found and which keys were left,
-// never a value. The desktop's own keys (the menu bar, AirDrop, the Notch, the lid) are not taken yet.
+// never a value. The desktop's own keys (the menu bar, AirDrop, the Notch, the lid) are legacy_config_take.pion's.
 
 import "comma_app_state"
 import "comma_protocol"
@@ -66,9 +66,6 @@ pub fn legacy_settings_take(profile : LegacyProfile, sep : String, log~ : (Strin
   let left : Array[String] = []
   for k in s.skipped {
     left.push(k)
-  }
-  for kv in s.desk {
-    left.push(kv.0)
   }
   log(
     "settings import: " + (if s.valid { s.prefs.length().to_string() + " found" } else { "nothing to take" }) +

@@ -29,16 +29,17 @@ pub let router_compact_size : (Double, Double) = (420.0, 620.0)
 pub let router_expanded_size : (Double, Double) = (740.0, 860.0)
 
 ///|
-/// Whether the floating Router capability is active for this session (signed in).
+/// Whether the floating Router capability is active for this session: signed in, and no guest's (FloatingRouterChat's
+/// `enabled`).
 pub fn AppModel::floating_router_on(self : AppModel) -> Bool {
-  self.login.get() == LoginStage::SignedIn
+  self.login.get() == LoginStage::SignedIn && !self.more.guest_session.get()
 }
 
 ///|
 /// Whether the bottom-right floating Router launcher/window is shown on the current route:
-/// signed in and NOT on Home (Home embeds Router Chat directly in its center column).
+/// `floating_router_on` and NOT on Home (Home embeds Router Chat directly in its center column).
 pub fn AppModel::floating_router_visible(self : AppModel) -> Bool {
-  self.login.get() == LoginStage::SignedIn && self.route.get() != Route::Home
+  self.floating_router_on() && self.route.get() != Route::Home
 }
 
 ///|
@@ -86,6 +87,30 @@ pub fn AppModel::router_chat_shown(self : AppModel) -> Bool {
 }
 
 ///|
+/// A key goes down in the window, before anything takes it, or a letter goes into a field (which takes it as text, not as
+/// a key): what holds the keyboard hears it (`on_key_down`).
+pub fn AppModel::key_went_down(self : AppModel) -> Unit {
+  for h in self.ui.key_hands.v.copy() {
+    (h.1)()
+  }
+}
+
+///|
+/// `f` as a key goes down (`key_went_down`), until what is given back is called.
+pub fn AppModel::on_key_down(self : AppModel, f : () -> Unit) -> () -> Unit {
+  let held = self.ui.key_hands
+  let n = if held.v.length() == 0 { 1 } else { held.v[held.v.length() - 1].0 + 1 }
+  held.v.push((n, f))
+  fn() {
+    let kept : Array[(Int, () -> Unit)] = []
+    for h in held.v {
+      if h.0 != n { kept.push(h) }
+    }
+    held.v = kept
+  }
+}
+
+///|
 /// The window's size for `expanded` in a route `room_w` × `room_h` (router-floating.css: `min(<size>, 100% - inset * 2)`).
 pub fn router_window_size(expanded : Bool, room_w : Double, room_h : Double, inset : Double) -> (Double, Double) {
   let (w, h) = if expanded { router_expanded_size } else { router_compact_size }
@@ -124,7 +149,6 @@ fn AppModel::set_router_open(self : AppModel, on : Bool) -> Unit {
   if on && signed_in {
     // (re-focus the composer on Home or in the floating window, and clear the local unread badge synchronously)
     self.ui.router_focus_req.set(signals::untracked(fn() { self.ui.router_focus_req.get() }) + 1)
-    self.ui.router_interact_rev.set(signals::untracked(fn() { self.ui.router_interact_rev.get() }) + 1)
     if signals::untracked(fn() { self.settings.get() }) == None && signals::untracked(fn() { self.router_unread.get() }) > 0L {
       self.router_unread.set(0L)
     }

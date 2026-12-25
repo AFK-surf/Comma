@@ -1,0 +1,193 @@
+// The windows' zoom and full screen: the Electron app's zoomIn, zoomOut, resetZoom and togglefullscreen menu roles
+// (application-menu.ts, View), by the menu bar on the Mac and by their keys everywhere.
+//
+// The zoom is a level, as Chromium keeps it: each step is 0.5, and what the window shows is 1.2 to the level times its
+// size. One level for the device, among its preferences (`window_zoom_pref`), and every window that shows the app's
+// pages follows it, as Electron's do (one session, one host); the windows a native helper drew there (Quick Chat, the
+// notch, the tray's menu) and the draft preview's never zoom. Point to Ask's and the meeting recorder's stay at their
+// own size too: both stand on places and sizes of the screen, which a zoom would put them beside.
+//
+// Invar draws from 0.5 to 3 times (Chromium from 0.25 to 5) and has no zoom on Linux (`ui::window_zoom_supported`):
+// there the zoom's keys are left to the page and only full screen is taken.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// This device's preference that keeps the zoom's level ("" its own size).
+pub let window_zoom_pref : String = "windowZoomLevel"
+
+// (electron_api_menu_roles.cc: `SetZoomLevel(GetZoomLevel() + 0.5)`; Chromium's factor is 1.2 to the level)
+let window_zoom_step : Double = 0.5
+let window_zoom_base : Double = 1.2
+// (the levels of Invar's least and largest zoom, 0.5 and 3: a step past one stops at it, and the next goes on from
+// there, as Chromium's at its own)
+let window_zoom_least : Double = -3.8017840169239308
+let window_zoom_most : Double = 6.025685102665476
+
+///|
+/// What View's last commands do to the windows.
+#derive(Eq)
+pub enum WindowViewAct {
+  ZoomIn
+  ZoomOut
+  ZoomReset
+  FullScreen
+}
+
+///|
+/// The menu bar's action of a command (`Shell::menu`); full screen's item is the system's own there.
+pub fn WindowViewAct::menu_action(self : WindowViewAct) -> String {
+  "window:" + (match self {
+    WindowViewAct::ZoomIn => "zoom-in"
+    WindowViewAct::ZoomOut => "zoom-out"
+    WindowViewAct::ZoomReset => "actual-size"
+    WindowViewAct::FullScreen => "full-screen"
+  })
+}
+
+///|
+/// The command of a menu bar's action.
+pub fn window_view_act_of(action : String) -> Option[WindowViewAct] {
+  for act in [WindowViewAct::ZoomIn, WindowViewAct::ZoomOut, WindowViewAct::ZoomReset, WindowViewAct::FullScreen] {
+    if act.menu_action() == action {
+      return Some(act)
+    }
+  }
+  None
+}
+
+///|
+/// The command of a key going down (`mac`: the Mac's keys). As Electron takes them: Zoom In is ⌘ or Ctrl with +, the
+/// character, so = with Shift and never = alone; on the Mac the number pad's keys too, by their characters. On Windows
+/// the host says the number pad's − and 0 as the main keys', so its + zooms as well there (Electron takes none of the
+/// three).
+pub fn window_view_act_of_key(code : Int, mods : Int, mac : Bool) -> Option[WindowViewAct] {
+  if mac && mods == ui::mod_cmd + ui::mod_ctrl && code == ui::key_of_char('f') {
+    return Some(WindowViewAct::FullScreen)
+  }
+  if !mac && mods == 0 && code == ui::key_code_f11 {
+    return Some(WindowViewAct::FullScreen)
+  }
+  let primary = if mac { ui::mod_cmd } else { ui::mod_ctrl }
+  let shifted = mods == primary + ui::mod_shift_key
+  if mods != primary && !shifted {
+    return None
+  }
+  // (a key with Shift: the Mac says the character it types, Windows the key's own)
+  if code == ui::key_of_char('+') || (!mac && shifted && code == ui::key_of_char('=')) {
+    return Some(WindowViewAct::ZoomIn)
+  }
+  if shifted {
+    return None
+  }
+  if code == ui::key_of_char('-') {
+    Some(WindowViewAct::ZoomOut)
+  } else if code == ui::key_of_char('0') {
+    Some(WindowViewAct::ZoomReset)
+  } else {
+    None
+  }
+}
+
+fn window_zoom_within(level : Double) -> Double {
+  if level < window_zoom_least {
+    window_zoom_least
+  } else if level > window_zoom_most {
+    window_zoom_most
+  } else {
+    level
+  }
+}
+
+///|
+/// The level after `act` at `level`.
+pub fn window_zoom_after(level : Double, act : WindowViewAct) -> Double {
+  match act {
+    WindowViewAct::ZoomIn => window_zoom_within(level + window_zoom_step)
+    WindowViewAct::ZoomOut => window_zoom_within(level - window_zoom_step)
+    WindowViewAct::ZoomReset => 0.0
+    WindowViewAct::FullScreen => level
+  }
+}
+
+///|
+/// The level this device keeps (0 where none, or none that reads as one).
+pub fn window_zoom_level(m : comma_app_state::AppModel) -> Double {
+  match m.pref(window_zoom_pref, "").to_double() {
+    Some(v) if v.is_finite() => window_zoom_within(v)
+    _ => 0.0
+  }
+}
+
+///|
+/// How many times their own size the windows show the app at (1 where the host cannot zoom).
+pub fn window_zoom_factor(m : comma_app_state::AppModel) -> Double {
+  if ui::window_zoom_supported() { window_zoom_base.pow(window_zoom_level(m)) } else { 1.0 }
+}
+
+///|
+/// The window's size in the host's points, whatever its zoom: `ui::window_size_now` is what its content is laid out in,
+/// smaller as the zoom grows while the window stays as it is.
+pub fn window_size_unzoomed() -> (Double, Double) {
+  let (w, h) = ui::window_size_now()
+  let content = ui::window_points_to_content_now(1.0)
+  (w / content, h / content)
+}
+
+///|
+/// `act` done: the zoom for every window and the next run, full screen for the window in place. False where the host
+/// cannot.
+pub fn run_window_view_act(b : comma_bridge::Bridge, act : WindowViewAct) -> Bool {
+  if act == WindowViewAct::FullScreen {
+    hostapi::set_full_screen(!hostapi::full_screen())
+    return true
+  }
+  if !ui::window_zoom_supported() {
+    return false
+  }
+  let now = signals::untracked(fn() { window_zoom_level(b.model) })
+  let next = window_zoom_after(now, act)
+  if next != now {
+    b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(window_zoom_pref, if next == 0.0 { "" } else { "\{next}" }))))
+  }
+  true
+}
+
+///|
+/// A window's key no shortcut took: true where it was the zoom's or full screen's (`full_screen`: the window can fill
+/// the screen). Never while a shortcut is recorded or a remote screen has the keyboard, which take every key.
+pub fn window_view_key_down(b : comma_bridge::Bridge, code : Int, mods : Int, mac~ : Bool, full_screen~ : Bool = true) -> Bool {
+  guard window_view_act_of_key(code, mods, mac) is Some(act) else { return false }
+  if ui::key_catching() || comma_bridge::shortcut_recording(b.model) || (act == WindowViewAct::FullScreen && !full_screen) {
+    return false
+  }
+  run_window_view_act(b, act)
+}
+
+// (the window of `root` at the device's zoom from its first frame on, whichever window's key changed it: a node's
+// reaction runs in its own window)
+fn follow_window_zoom(root : view::View, m : comma_app_state::AppModel) -> Unit {
+  root.reacts(fn() { window_zoom_factor(m) }, fn(zoom : Double) { ui::set_window_zoom(zoom) })
+}
+
+///|
+/// The main window (`root`) and each window of the app's pages opened beside it at the device's zoom, those with the
+/// zoom's and full screen's keys (the main window's come with its shortcuts: keys.pion). The onboarding's sheet stands
+/// over the whole display already: no full screen.
+pub fn install_window_view(root : view::View, b : comma_bridge::Bridge, mac~ : Bool) -> Unit {
+  follow_window_zoom(root, b.model)
+  comma_host::each_window(fn(r : view::View, kind : String) {
+    if ["document", "screen", "mini-app", "onboarding"].contains(kind) {
+      follow_window_zoom(r, b.model)
+      ui::set_window_key_handler(fn(code : Int, mods : Int) -> Bool {
+        window_view_key_down(b, code, mods, mac~, full_screen=kind != "onboarding")
+      })
+    }
+  })
+}

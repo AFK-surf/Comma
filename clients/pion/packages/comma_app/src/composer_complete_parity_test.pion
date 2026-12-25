@@ -104,7 +104,7 @@ test "P2-170 `@` People: both ways behind a chevron, one way put in at once, non
     }
   }
   debug_assert(entry_labels(people) == ["Ada", "Ben", "Cy"], "Dee can be neither shared with nor asked (old behavior: everyone the app knew): \{entry_labels(people).join(" | ")}")
-  debug_assert(people[0].steps && !people[1].steps && !people[2].steps, "a chevron only where there are two ways")
+  debug_assert(people[0].into != "" && people[1].into == "" && people[2].into == "", "a chevron only where there are two ways")
   (people[1].press)()
   (people[2].press)()
   debug_assert(picked == ["[Ben](comma:share/u-b)", "[Cy](comma:request/g-c)"], "one way put in at once: \{picked.join(" | ")}")

@@ -1,0 +1,9 @@
+// The body that starts a Task together (task-requests.ts `collaborations.start`).
+
+test "P-516: a new Task together's title is said trimmed as JavaScript trims, and left out when nothing is left" {
+  let of = fn(text : String, title : String) { encode(start_collaboration_body("k1", ["u_mia"], text, title~)) }
+  debug_assert(of("\u{3000}Go\n", "\u{3000}Launch plan\u{2003}") == "{\"client_request_id\":\"k1\",\"people\":[\"u_mia\"],\"content\":\"Go\",\"title\":\"Launch plan\"}", "titled: " + of("\u{3000}Go\n", "\u{3000}Launch plan\u{2003}"))
+  for none in ["", "  ", "\u{3000}"] {
+    debug_assert(!of("Go", none).contains("title"), "no title: " + of("Go", none))
+  }
+}

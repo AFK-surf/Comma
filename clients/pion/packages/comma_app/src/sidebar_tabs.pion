@@ -22,13 +22,21 @@ pub fn side_tab_name(m : comma_app_state::AppModel, t : comma_app_state::SideTab
   let first = fn(a : String, b : String) -> String { if a.trim(" ").to_string() != "" { a } else { b } }
   match t {
     comma_app_state::SideTab::Task(x) => chat_task_ref(m, x.task, x.title).title
-    comma_app_state::SideTab::Drive(id) => match comma_app_state::find_file(m.files.get(), id) { Some(fl) => fl.name; None => "" }
+    comma_app_state::SideTab::Drive(id) => drive_tab_file_name(m, id)
     comma_app_state::SideTab::Asc(_, name) => asc_title(name)
     comma_app_state::SideTab::App(a) => first(a.name, app_name(m, a.app))
     comma_app_state::SideTab::Screen(_) => msg("remote_screen_tab")
     comma_app_state::SideTab::Changes(c) => if c.branch != "" { msg("coding_changes") + " · " + c.branch } else { msg("coding_changes") }
     comma_app_state::SideTab::Link(l) => first(l.title, if l.kind == "stillfail" { "still.fail" } else { comma_app_state::mail_provider(l.href).1 })
     comma_app_state::SideTab::AgentBrowser(_) => msg("chat_browser_panel")
+  }
+}
+
+// (a Drive tab's file by its name; a System File opened before its space is listed by its path's (DrivePreviewPanel.tsx))
+fn drive_tab_file_name(m : comma_app_state::AppModel, id : String) -> String {
+  match comma_app_state::find_file(m.files.get(), id) {
+    Some(fl) => fl.name
+    None => match comma_app_state::system_file_path(id) { Some(path) => system_file_name(path); None => "" }
   }
 }
 
@@ -49,7 +57,7 @@ fn side_tab_icon(g : view::View, m : comma_app_state::AppModel, t : comma_app_st
         }
       })
     comma_app_state::SideTab::Drive(id) =>
-      g.switch_by(fn() { match comma_app_state::find_file(m.files.get(), id) { Some(fl) => fl.name; None => "" } }, fn(v : view::View, name : String) -> Unit {
+      g.switch_by(fn() { drive_tab_file_name(m, id) }, fn(v : view::View, name : String) -> Unit {
         let _ = file_type_icon_node(v, name, size=side)
       })
     comma_app_state::SideTab::Asc(_, name) => { let _ = comma_ui::icon_node(g, ic(asc_icon(name)), side, ink) }
@@ -78,15 +86,23 @@ fn side_tab_named(t : comma_app_state::SideTab) -> comma_app_state::SideTab {
 /// The panel of tab `t` of `host`'s sidebar (`now` the tab as it is: its title and what it shows first change under it).
 pub fn side_tab_panel(p : view::View, f : Frame, t : comma_app_state::SideTab, now : () -> comma_app_state::SideTab) -> Unit {
   match t {
-    comma_app_state::SideTab::Task(x) => side_task_panel(p, f, x.task)
-    comma_app_state::SideTab::Drive(id) => drive_preview_tab(p, f.model, id, Some(f.layer))
+    // (Open task over its top end: its own page, its tab closed)
+    comma_app_state::SideTab::Task(x) => task_rail_chat(p, f, x.task, fn() { "chat-sidebar-conversation-" + x.task }, acts=fn(v : view::View) {
+      let m = f.model
+      let _ = browser_tool_button(v, fn() { ic("Expand45Icon") }, fn() { msg("chat_task_open") }, fn() { m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::ExpandTask(x.task))) })
+    })
+    comma_app_state::SideTab::Drive(id) =>
+      match comma_app_state::system_file_path(id) {
+        Some(path) => system_file_panel(p, f, path)
+        None => drive_preview_tab(p, f.model, id, Some(f.layer))
+      }
     comma_app_state::SideTab::Asc(ws, name) => asc_panel(p, f, ws, name, fn() { "" })
     comma_app_state::SideTab::App(a) => side_app_panel(p, f, a)
     comma_app_state::SideTab::Screen(s) => side_screen_place(p, f, s)
     comma_app_state::SideTab::Changes(c) => coding_changes_panel(p, f, fn() { match now() { comma_app_state::SideTab::Changes(x) => x; _ => c } })
     comma_app_state::SideTab::Link(l) => {
       let title = fn() { match now() { comma_app_state::SideTab::Link(x) => x.title; _ => l.title } }
-      if l.kind == "stillfail" { stillfail_panel(p, f.model, l.href, title) } else { mail_panel(p, f.model, l.href, title) }
+      if l.kind == "stillfail" { stillfail_panel(p, f.model, l.href, title) } else { mail_panel(p, f.model, l.href, l.source, title) }
     }
     comma_app_state::SideTab::AgentBrowser(_) => agent_browser_panel_node(p, f, comma_app_state::AgentBrowserPlace::Docked)
   }
@@ -94,9 +110,11 @@ pub fn side_tab_panel(p : view::View, f : Frame, t : comma_app_state::SideTab, n
 
 // --- A Task's conversation ----------------------------------------------------------------------------------------------
 
-// (ConversationView `rail`: the conversation and its composer, a reply sent from here; over its top end Open task (its own
-// page, its tab closed) and Show task details (TaskPanelBody's `floatingTrigger`))
-fn side_task_panel(p : view::View, f : Frame, id : String) -> Unit {
+// (ConversationView `rail`, as the Chat Sidebar and a column of the Feed (FeedColumnTaskChat.tsx) hold it: the
+// conversation and its composer, a reply sent from here; over its top end what `acts` puts there and Show task details
+// (TaskPanelBody's `floatingActions`, `floatingTrigger`). Read out as `label`. The host keeps the Task open while it is
+// one of `AppModel::side_tasks`)
+fn task_rail_chat(p : view::View, f : Frame, id : String, label : () -> String, acts~ : (view::View) -> Unit = fn(_v : view::View) { () }) -> Unit {
   let m = f.model
   let thread = fn() { m.thread_messages(id) }
   let ts = thread_scroll()
@@ -110,12 +128,12 @@ fn side_task_panel(p : view::View, f : Frame, id : String) -> Unit {
       comma_ui::cause(fn() { sw.set(true) })
     })))
     task_run_dialog(page, f, fn() { id }, sw)
-    let _ = page.fill().says(view::Live::By(fn() { Some(view::said(view::Role::Group, label="chat-sidebar-conversation-" + id)) }))
+    let _ = page.fill().says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=label())) }))
     let _ = drop_on_surface(page, m, id, held)
     let _ = page.at_moment(0.0, fn() { m.ask_work(comma_app_state::WorkCmd::ReadTask(id)) })
     let _ = page.box(fn(conv : view::View) -> Unit {
       let _ = conv.fill()
-      conv.switch_by(fn() { thread().length() == 0 && m.more.work.side_loading.get() }, fn(tv : view::View, loading : Bool) -> Unit {
+      conv.switch_by(fn() { thread().length() == 0 && m.more.work.side_loading.get().contains(id) }, fn(tv : view::View, loading : Bool) -> Unit {
         let _ = tv.fill()
         if loading {
           let _ = thread_loading(tv)
@@ -125,6 +143,7 @@ fn side_task_panel(p : view::View, f : Frame, id : String) -> Unit {
       })
     })
     task_run_blocked_card(page, f, id)
+    task_review_action(page, m, id)
     let _ = composer_zone(page, fn(s : String) {
       follow_send(ts)
       m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SendTask(id, s)))
@@ -133,13 +152,16 @@ fn side_task_panel(p : view::View, f : Frame, id : String) -> Unit {
       doc_import_prompt(v, f, id)
     }, model=m, thread=id)
     // (`task-details.css .comma-task-panel-float`, over the conversation)
-    let _ = page.box(fn(acts : view::View) -> Unit {
-      let _ = acts.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_md - comma_tokens::space_xxs), Some(comma_tokens::space_lg - comma_tokens::space_xxs), None)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
-      .padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs)))
-      comma_ui::face(acts, fn() { comma_tokens::radius_sm + comma_tokens::space_xxs + comma_tokens::border_width_default }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
-      chat_sync_paused_node(acts, m, id, words=false)
-      let _ = browser_tool_button(acts, fn() { ic("Expand45Icon") }, fn() { msg("chat_task_open") }, fn() { m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::ExpandTask(id))) })
-      task_details_toggle(acts, f, id)
+    let _ = page.box(fn(top : view::View) -> Unit {
+      // (`p-xxs` inside `border: 1px solid`, one on every screen)
+      let inset = comma_tokens::space_xxs + comma_tokens::border_width_default
+      let _ = top.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_md - comma_tokens::space_xxs), Some(comma_tokens::space_lg - comma_tokens::space_xxs), None)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+      .padding(view::Live::Is((inset, inset, inset, inset)))
+      comma_ui::face(top, fn() { comma_tokens::radius_sm + inset }, fn() { comma_ui::colors().bg_primary }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+      let _ = top.edge(view::Live::By(fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }))
+      chat_sync_paused_node(top, m, id, words=false)
+      acts(top)
+      task_details_toggle_floating(top, f, id)
     })
     let _ = page.box(fn(ov : view::View) -> Unit {
       let _ = ov.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
@@ -821,15 +843,16 @@ fn link_inset(s : view::View, top : Double, side : Double, foot : Double, gap : 
 }
 
 // (MailPreviewPanel: the email's subject, who sent it to whom and when, and its words, its links opened outside)
-fn mail_panel(p : view::View, m : comma_app_state::AppModel, href : String, title : () -> String) -> Unit {
+// (`source`: the connection it was found through, read with first)
+fn mail_panel(p : view::View, m : comma_app_state::AppModel, href : String, source : String, title : () -> String) -> Unit {
   let provider = comma_app_state::mail_provider(href).1
   let out_label = fn() { msg("mail_preview_open_in", args=[("provider", provider)]) }
   let read = fn() { m.link_view(href) }
-  let _ = p.at_moment(0.0, fn() { m.ask_work(comma_app_state::WorkCmd::ReadLink(href, "", false)) })
+  let _ = p.at_moment(0.0, fn() { m.ask_work(comma_app_state::WorkCmd::ReadLink(href, source, false)) })
   let _ = p.box(fn(v : view::View) -> Unit {
     let _ = v.fill().says(view::Live::Is(Some(view::said(view::Role::Group, label="mail-preview-panel"))))
     let shown_title = fn() { match read() { Some(comma_app_state::LinkView::LinkMail(x)) => x.title; _ => if title() != "" { title() } else { provider } } }
-    link_head(v, "mail", href, shown_title, fn(w : view::View) { link_station(w, provider) }, fn() { m.ask_work(comma_app_state::WorkCmd::ReadLink(href, "", true)) }, out_label, fn() {
+    link_head(v, "mail", href, shown_title, fn(w : view::View) { link_station(w, provider) }, fn() { m.ask_work(comma_app_state::WorkCmd::ReadLink(href, source, true)) }, out_label, fn() {
       open_outside(m, match signals::untracked(read) { Some(comma_app_state::LinkView::LinkMail(x)) if x.href != "" => x.href; _ => href })
     })
     let _ = comma_ui::scroll_area_node(v, fn(s : view::View) {

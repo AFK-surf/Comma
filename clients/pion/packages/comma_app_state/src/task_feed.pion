@@ -174,29 +174,14 @@ pub fn ordered_board_columns(tasks : Array[TaskItem], orders : Array[(String, Ar
 }
 
 ///|
-/// The Tasks a Task's page steps through with K and M and its arrows (taskSequence.tsx `taskSequence`: the Tasks page's
-/// cards as the reader sees them, in reading order): the board's columns in turn, each in its saved order, as the
-/// status filter and the facets let them through.
+/// The Tasks the open one steps through with K and M and its header's arrows (taskSequence.tsx `useTaskSequence`): as
+/// the Tasks page listed them when it was opened there, whatever they became since; empty for one opened anywhere else
+/// (the Feed, the palette, a notification, a link), which has no steps.
 pub fn AppModel::task_sequence(self : AppModel) -> Array[String] {
-  let filter = match self.route.get() {
-    Route::Tasks(_, f, _) => f
-    _ => None
+  match self.route.get() {
+    Route::Tasks(_, _, Some(_)) => self.task_opened.get()
+    _ => []
   }
-  let hits = self.task_facet_hits.get()
-  let listed : Array[TaskItem] = []
-  for t in filter_tasks(self.tasks.get(), filter) {
-    match hits {
-      Some(h) => if h.contains(t.id) { listed.push(t) }
-      None => listed.push(t)
-    }
-  }
-  let out : Array[String] = []
-  for col in ordered_board_columns(listed, self.more.task_orders.get()) {
-    for t in col.1 {
-      out.push(t.id)
-    }
-  }
-  out
 }
 
 ///|

@@ -203,6 +203,7 @@ test "P1-056 New task: the Machine menu floats over the field; its first row pic
   nt_key(t, root, r, ui::key_escape)
   debug_assert(nt_draft(m) is None, "a second Escape closes the window")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "P1-057 New task: the title's chip offers Task, Request and Together; a request goes to the recipient's grant with content, client_request_id and sender_workspace_id" {
@@ -234,6 +235,7 @@ test "P1-057 New task: the title's chip offers Task, Request and Together; a req
   debug_assert(nt_draft(m) is None, "sent: the window closes")
   debug_assert(nt_drawn(t, comma_app::msg("task_requests_sent_to", args=[("name", "Mia")])), "its toast names whom it went to: \{nt_drawn_list(t)}")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "P1-122 New task: the paperclip's file is a tile with its picture that can be taken off; the Task's message lists it; files held over the window show the drop's overlay" {
@@ -306,6 +308,7 @@ test "P1-122 New task: the paperclip's file is a tile with its picture that can 
   t.hold_files(None)
   t.dispose()
   let _ = m
+  r.b.assert_current()
 }
 
 let nt_catalog : String = "{\"sources\":{\"anthropic\":{\"name\":\"Anthropic\",\"kind\":\"api_key\"}},\"models\":[" +
@@ -344,6 +347,7 @@ test "P1-239 New task: the cloud model chip lists cloudTaskModels in a menu (not
   let bodies = nt_bodies(r, "POST", ws_tasks)
   debug_assert(bodies.length() == 1 && bodies[0].contains("\"model\":{\"id\":\"claude-opus-5-5\"}"), "window_tasks.ex `model: {id}`: \{bodies.length()}")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "P2-121 New task: ⌘↵ makes the Task, ↵ alone is a new line, Create wears its ⌘↵ keys" {
@@ -365,6 +369,7 @@ test "P2-121 New task: ⌘↵ makes the Task, ↵ alone is a new line, Create we
   let bodies = nt_bodies(r, "POST", ws_tasks)
   debug_assert(bodies.length() == 1 && bodies[0].contains("\"text\":\"First line\\nsecond line\""), "⌘↵ made it: \{bodies.length()}")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "P2-211 New task: a sandbox's Create closes the window at once with a creating toast; a 500 says so with Retry (the same key) and Edit (its words again)" {
@@ -407,6 +412,7 @@ test "P2-211 New task: a sandbox's Create closes the window at once with a creat
     None => debug_assert(false, "Edit opens the window again")
   }
   t.dispose()
+  r.b.assert_current()
 }
 
 test "P2-329 New task: the place chosen is kept for the workspace and put back next time, a Bridge made again included" {
@@ -435,6 +441,8 @@ test "P2-329 New task: the place chosen is kept for the workspace and put back n
   b2.act(comma_app_state::AppAction::OpenNewTask)
   b2.sync()
   debug_assert(match nt_target(b2.model) { Some(comma_app_state::NewTaskTarget::TargetStation(d, _)) => d == "dev_demo"; _ => false }, "a Bridge made again puts it back")
+  r.b.assert_current()
+  b2.assert_current()
 }
 
 test "P2-330 New task: made from Home with ⌘N, the page stays Home and a toast's Open goes to the Task" {
@@ -457,6 +465,7 @@ test "P2-330 New task: made from Home with ⌘N, the page stays Home and a toast
   t.run_shown(400.0)
   debug_assert(match m.route.get() { comma_app_state::Route::Tasks(_, _, Some(id)) => id == "t-new"; _ => false }, "Open goes to the Task")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "first-time personal meeting bot enables settings before POST join; mobile Claude selection sends provider=claude" {
@@ -492,6 +501,7 @@ test "first-time personal meeting bot enables settings before POST join; mobile 
   debug_assert(bs.length() == 1, "one coding session request")
   let provider = nt_field(bs[0], "provider")
   debug_assert(provider == "claude", "selected claude runtime reaches POST /coding/sessions: \{provider}")
+  r.b.assert_current()
 }
 
 fn nt_drawn_has(t : ui::Tester, needle : String) -> Bool {
@@ -614,6 +624,8 @@ test "personal meeting bot enforces pref+workspace gating, normalizes provisioni
   t2.click(view::Role::Button, label=comma_app::msg("personal_meeting_bot_view_task"))
   debug_assert(match m2.route.get() { comma_app_state::Route::Tasks(_, _, Some(id)) => id == "t-smoke"; _ => false }, "provisioning View task opens t-smoke")
   t2.dispose()
+  r.b.assert_current()
+  r2.b.assert_current()
 }
 
 test "personal meeting bot: failed leave 503 re-enables retry, stale list GET cannot overwrite join, and disabling pref stops 30s polling" {
@@ -700,6 +712,9 @@ test "personal meeting bot: failed leave 503 re-enables retry, stale list GET ca
     if req.method == "GET" && req.path == prefix + "?limit=20" { polled_list = polled_list + 1 }
   }
   debug_assert(polled_settings == 0 && polled_list == 0, "disabling pref cancels 30s poll: settings=\{polled_settings}, list=\{polled_list}")
+  r.b.assert_current()
+  r2.b.assert_current()
+  r3.b.assert_current()
 }
 
 test "personal meeting bot: recorder survives reminder unsubscribe, stale GET releases in-flight, leaving rejects stale list, late already_in_meeting respects 0 subs, and settings revision is monotonic" {
@@ -824,6 +839,11 @@ test "personal meeting bot: recorder survives reminder unsubscribe, stale GET re
   let puts_after = nt_bodies(r5, "PUT", prefix + "/settings").length()
   debug_assert(puts_after == puts_before, "stale rev 6 did not regress rev 7 enabled=true (0 PUT /settings)")
   debug_assert(r5.app.host.respond("POST", prefix + "/join", 200, "{\"meeting_id\":\"mtg-r7\",\"status\":\"joining\"}"), "direct POST /join succeeded")
+  r1.b.assert_current()
+  r2.b.assert_current()
+  r3.b.assert_current()
+  r4.b.assert_current()
+  r5.b.assert_current()
 }
 
 test "personal meeting bot: poll survives dual stale GETs, 409 recovery enforces monotonic revision, send disables local record, and team/dismiss unsubscribe" {
@@ -952,6 +972,11 @@ test "personal meeting bot: poll survives dual stale GETs, 409 recovery enforces
   r5.app.host.advance(30000L)
   r5.b.sync()
   debug_assert(nt_bodies(r5, "GET", prefix + "?limit=20").length() == mark_team, "switching to Team workspace stops 30s list polling")
+  r1.b.assert_current()
+  r2b.b.assert_current()
+  r3.b.assert_current()
+  r4.b.assert_current()
+  r5.b.assert_current()
 }
 
 test "reminder card local recording shows duration with pause/resume/stop, and join success while dismissed shows named toast with View task" {
@@ -1072,6 +1097,8 @@ test "reminder card local recording shows duration with pause/resume/stop, and j
     _ => debug_assert(false, "View task must navigate to task t-toast")
   }
   t2.dispose()
+  r1.b.assert_current()
+  r2.b.assert_current()
 }
 
 test "local recording warning yields started meetings to upcoming reminder B, Join opens B, and clearing warning restores A with single Stop" {
@@ -1165,6 +1192,7 @@ test "local recording warning yields started meetings to upcoming reminder B, Jo
   debug_assert(t.all(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_block_stop")).length() == 1, "in-card Stop remains single during ordinary silence")
   comma_app::meeting_level_unwired()
   t.dispose()
+  r.b.assert_current()
 }
 
 test "meetingHideRecorder still surfaces in-app Open Settings and Stop when suspected_denied yields reminder card" {
@@ -1236,4 +1264,5 @@ test "meetingHideRecorder still surfaces in-app Open Settings and Stop when susp
   debug_assert(match m.more.meeting.get() { comma_app_state::MeetingRecorder::Uploading(_) => true; _ => false }, "Stop transitioned recording to Uploading")
   comma_app::meeting_level_unwired()
   t.dispose()
+  r.b.assert_current()
 }

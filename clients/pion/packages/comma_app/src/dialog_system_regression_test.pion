@@ -1,6 +1,6 @@
 // Dialog system regressions (Wave P-UI-SYS):
 // - A local model server's page: Remove asked again in its own dialog, localized models label, no Codex flash on close
-// - Close-fade latching (40ms mid-exit) on Devices, Compute Workloads, Compute Confirm, VoiceNewKey
+// - Close-fade latching (40ms mid-exit) on Devices, Compute Workloads, Compute Confirm, VoiceAddNumber
 // - Shortcut hygiene: VoiceSetPin has Cancel + no ESC on Clear PIN; login local compute has a single ESC
 // - CreateTeamWorkspace submits on Enter
 // - LeaveTeam resets blocked/error state when reopened via Escape
@@ -163,13 +163,13 @@ test "Compute confirm dialog: closing fades with its title and action intact" {
   comma_app_state::set_act_within(fn(f : () -> Unit) { f() })
 }
 
-test "VoiceSetPin has Cancel and single ESC; VoiceNewKey Done fades without flashing input" {
+test "VoiceSetPin has Cancel and single ESC; VoiceAddNumber leaves on the step it was on" {
   comma_app_state::set_act_within(fn(f : () -> Unit) { view::transition(f) })
   let vf = comma_app_state::VoiceView::{
     ..comma_app_state::voice_view_empty,
     lines: ["+14155550100"],
-    numbers: [("+14155550199", true, false)],
-    keys: [("vk-1", "Desk phone", "cvk_1", true)],
+    numbers: [comma_app_state::VoiceNumberRow::{ e164: "+14155550199", pin_set: false, verified_ms: 1719950000000L, locked_until_ms: 0L }],
+    keys: [comma_app_state::VoiceKeyRow::{ id: "vk-1", name: "Desk phone", prefix: "cvk_1", active: true, created_ms: 1719950000000L, used_ms: 0L }],
     voice_kind: "preset",
     voice_name: "nova",
     voices: ["alloy", "nova"],
@@ -188,30 +188,17 @@ test "VoiceSetPin has Cancel and single ESC; VoiceNewKey Done fades without flas
   debug_assert(dsr_count_word(t, "ESC") == 1, "Set PIN dialog has exactly 1 ESC keycap (on Cancel)")
   t.click(view::Role::Button, label=msg("settings_profile_cancel"))
   t.run_for(300.0)
-  // 2) VoiceNewKey: clicking Done clears secret in state but mid-exit fade keeps created-key view
-  t.click(view::Role::Button, label=msg("settings_voice_new_key"))
+  // 2) VoiceAddNumber at its code: Cancel lets the number go at once, the dialog leaves on the code's step
+  t.click(view::Role::Button, label=msg("settings_voice_add_number"))
   t.run_for(300.0)
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
-    ..feed,
-    voice: Some(comma_app_state::VoiceView::{
-      ..vf,
-      created_key_secret: "cvk_live_secret_99",
-      created_key_readiness_url: "https://api.comma.surf/v1/agent-groups/g_9/voice",
-    }),
-  })))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, voice: Some(comma_app_state::VoiceView::{ ..vf, verify_sent_e164: "+14155550177" }) })))
   t.run_for(250.0)
-  debug_assert(shows(t, msg("settings_voice_key_created_title")) && shows(t, "cvk_live_secret_99"), "created key shown")
-  t.click(view::Role::Button, label=msg("settings_inbound_api_done"))
-  // Simulate immediate state clearing of created_key_secret right after Done
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
+  debug_assert(shows(t, msg("settings_voice_code_title")), "the code's step")
+  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
   t.run_for(40.0)
-  debug_assert(sent(fx, comma_app_state::SettingsCmd::ClearVoiceCreatedKey), "Done emits ClearVoiceCreatedKey")
-  debug_assert(shows(t, msg("settings_voice_key_created_title")) && shows(t, "cvk_live_secret_99"), "mid-exit fade keeps created key title and secret")
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::ClearVoiceVerify), "Cancel lets the number go")
+  debug_assert(shows(t, msg("settings_voice_code_title")) && !shows(t, msg("settings_voice_add_number_title")), "leaving, it is still the code's step")
   t.run_for(400.0)
-  // Reopening VoiceNewKey starts fresh on the input step
-  t.click(view::Role::Button, label=msg("settings_voice_new_key"))
-  t.run_for(300.0)
-  debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_new_key")) is Some(_) && !shows(t, "cvk_live_secret_99"), "reopening VoiceNewKey clears old snapshot")
   t.dispose()
   comma_app_state::set_act_within(fn(f : () -> Unit) { f() })
 }

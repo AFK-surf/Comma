@@ -97,8 +97,8 @@ fn mesh_said(id : Int, o : comma_mesh::MeshOutcome) -> NetEvent {
     comma_mesh::MeshOutcome::Carried => NetEvent::MeshCarried(id, true, "")
     comma_mesh::MeshOutcome::Uncarried => NetEvent::MeshCarryEnded(id)
     comma_mesh::MeshOutcome::Answered(status, headers, body) => NetEvent::MeshDone(id, 0, status, headers.to_imm(), body.to_string(), "", "")
-    comma_mesh::MeshOutcome::Refused(code, message) => NetEvent::MeshDone(id, 1, 0, [].to_imm(), "", code, message)
-    comma_mesh::MeshOutcome::Failed(code, message) => NetEvent::MeshDone(id, 2, 0, [].to_imm(), "", code, message)
+    comma_mesh::MeshOutcome::Refused(code, message) => NetEvent::MeshDone(id, 1, 0, ImmArray::new(), "", code, message)
+    comma_mesh::MeshOutcome::Failed(code, message) => NetEvent::MeshDone(id, 2, 0, ImmArray::new(), "", code, message)
     comma_mesh::MeshOutcome::Head(status, headers) => NetEvent::MeshHead(id, status, headers.to_imm())
     comma_mesh::MeshOutcome::Chunk(b) => NetEvent::MeshData(id, b.to_string())
     comma_mesh::MeshOutcome::Wrote(n) => NetEvent::MeshWrote(id, n)
@@ -112,7 +112,7 @@ fn mesh_said(id : Int, o : comma_mesh::MeshOutcome) -> NetEvent {
 /// answer of the mesh's, or a request's deadline; never on a fixed tick. It takes one job, then the mesh's answers and
 /// deadlines, in turn, so steady jobs do not hold back an answer or a timeout. `wakes` counts its waits that ended,
 /// `answers` those that ended with an answer of the mesh's. The mesh's own threads are `s`'s, and end before this does.
-pub fn run_mesh(w : World, s : Scope, on : Bool, jobs : Channel[MeshJob], events : Channel[NetEvent], peers~ : ImmArray[(String, ImmArray[String])] = [].to_imm(), wakes~ : AtomicInt = AtomicInt::new(0), answers~ : AtomicInt = AtomicInt::new(0)) -> Unit {
+pub fn run_mesh(w : World, s : Scope, on : Bool, jobs : Channel[MeshJob], events : Channel[NetEvent], peers~ : ImmArray[(String, ImmArray[String])] = ImmArray::new(), wakes~ : AtomicInt = AtomicInt::new(0), answers~ : AtomicInt = AtomicInt::new(0)) -> Unit {
   let loaded = on && comma_mesh::mesh_open(w, s)
   let c = comma_mesh::MeshCaller::new()
   let mut hub : Option[comma_mesh::MeshHub] = None

@@ -150,13 +150,167 @@ test "vault: keeping or switching accounts closes the gate; a request of the lea
   }
 }
 
-test "vault: an unreadable store is indeterminate, never empty; a failed write is reported" {
-  let secrets = MemorySecretStore::new()
-  let _ = secrets.set(VAULT_KEY, "{not json")
-  match CredentialVault::open(secrets).read() {
-    comma_core::BearerVault::Indeterminate(c) => debug_assert(c.name() == "credential_store_unreadable", "unreadable")
-    _ => debug_assert(false, "indeterminate")
+// A device store whose secret does not read, and may not delete.
+struct FaultyStore {
+  mut fault : Option[SecretFault]
+  held : MemorySecretStore
+  stuck : Bool
+  mut deletes : Int
+}
+
+fn faulty(fault : SecretFault, stuck~ : Bool = false) -> FaultyStore {
+  FaultyStore::{ fault: Some(fault), held: MemorySecretStore::new(), stuck, deletes: 0 }
+}
+
+impl SecretStore for FaultyStore {
+  fn get(self : FaultyStore, key : String) -> Result[Option[String], SecretFault] {
+    match self.fault {
+      Some(e) => Err(e)
+      None => self.held.get(key)
+    }
   }
+
+  fn set(self : FaultyStore, key : String, value : String) -> Result[Unit, String] {
+    self.fault = None
+    self.held.set(key, value)
+  }
+
+  fn delete(self : FaultyStore, key : String) -> Result[Unit, String] {
+    self.deletes = self.deletes + 1
+    if self.stuck {
+      return Err("in use")
+    }
+    self.fault = None
+    self.held.delete(key)
+  }
+}
+
+fn vault_is_empty(v : CredentialVault) -> Bool {
+  match v.read() {
+    comma_core::BearerVault::Readable(None, pending, kept) => pending.length() == 0 && kept.length() == 0
+    _ => false
+  }
+}
+
+fn vault_is_unreadable(v : CredentialVault) -> Bool {
+  match v.read() {
+    comma_core::BearerVault::Indeterminate(c) => c.name() == "credential_store_unreadable"
+    _ => false
+  }
+}
+
+// Signs in on `v`; whether the session was kept.
+fn vault_signs_in(v : CredentialVault) -> Bool {
+  let _ = v.strip_issued("https://salix.comma.surf", "{\"expires_at\":2000000000,\"session_id\":\"s1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\"}}".to_bytes())
+  v.change(comma_core::VaultChange::Commit("cred_1")) is comma_core::VaultAnswer::Vault(comma_core::BearerVault::Readable(Some(_), _, _))
+}
+
+test "vault: a stored document that is no credential book is deleted, and signing in starts anew" {
+  for bad in ["{not json", "", "[]", "{\"version\":2,\"next_ref\":1,\"active\":null,\"pending\":[]}", "{\"version\":1,\"next_ref\":1,\"active\":{\"ref\":\"cred_1\"},\"pending\":[]}"] {
+    let secrets = MemorySecretStore::new()
+    let _ = secrets.set(VAULT_KEY, bad)
+    let v = CredentialVault::open(secrets)
+    debug_assert(vault_is_empty(v), "signed out, not stuck: " + bad)
+    debug_assert(secrets.get(VAULT_KEY) == Ok(None), "the bad document gone: " + bad)
+    debug_assert(vault_signs_in(v), "a sign-in is kept: " + bad)
+    debug_assert(!vault_is_empty(CredentialVault::open(secrets)) && !vault_is_unreadable(CredentialVault::open(secrets)), "and read after a restart: " + bad)
+  }
+}
+
+test "vault: a stored secret that does not open is deleted, and signing in starts anew" {
+  let secrets = faulty(SecretFault::Unusable("another machine's"))
+  let v = CredentialVault::open(secrets)
+  debug_assert(vault_is_empty(v) && secrets.deletes == 1, "deleted, signed out")
+  debug_assert(vault_signs_in(v) && !vault_is_empty(CredentialVault::open(secrets)), "a sign-in is kept")
+}
+
+// (a start of the app on what the device holds: its cache `store`, and the vault `v` as it opened)
+fn vault_cold_start(store : Map[String, String], v : CredentialVault) -> comma_core::FakeHost {
+  let h = comma_core::FakeHost::new(comma_core::test_host_info())
+  for k in store.keys() {
+    h.store.set(k, store.get(k).unwrap_or(""))
+  }
+  h.book.active = v.book.active
+  h.book.kept = v.book.kept
+  h.book.pending = v.book.pending
+  h.book.next_ref = v.book.next_ref
+  h.start()
+  h
+}
+
+fn vault_draft(h : comma_core::FakeHost) -> String {
+  for d in h.core.drafts() {
+    if d.0 == "t_run" {
+      return d.1
+    }
+  }
+  ""
+}
+
+test "vault: a stored session that does not open signs every account out at a cold start, and none loses its drafts" {
+  let audience = comma_core::FakeHost::new(comma_core::test_host_info()).core.config().api_base_url
+  let cred = fn(n : String, email : String) {
+    comma_core::BookCred::{ ref_: "cred_" + n, bearer: "bearer-" + n, session_id: "s_" + n, user_id: "u_" + n, email, expires_at: 2000000000L, audience }
+  }
+  let book = comma_core::VaultBook::new()
+  book.next_ref = 3L
+  book.active = Some(cred("2", "kai@example.com"))
+  book.kept = [cred("1", "lin@example.com")]
+  let doc = book.to_document()
+  let kept = [("acct:u_1:draft:t_run", "words of one"), ("acct:u_1:sends:cnv_1", "[[\"r_1\",\"never taken\",5]]"), ("acct:u_2:draft:t_run", "words of two")]
+  let device : Map[String, String] = Map::new()
+  for kv in kept {
+    device.set(kv.0, kv.1)
+  }
+  // (whole: the one in use opens with its own words, the other set aside)
+  let whole = MemorySecretStore::new()
+  let _ = whole.set(VAULT_KEY, doc)
+  let good = vault_cold_start(device, CredentialVault::open(whole))
+  debug_assert(good.core.account_key() == "u_2" && good.core.extra().accounts == [("u_1", "lin@example.com")] && vault_draft(good) == "words of two", "as it was left")
+  // (cut short, as a write the power went in leaves it; or sealed by a key that is gone)
+  let torn = MemorySecretStore::new()
+  let _ = torn.set(VAULT_KEY, doc.slice(0, doc.length() / 2).to_string())
+  for v in [CredentialVault::open(torn), CredentialVault::open(faulty(SecretFault::Unusable("its key is gone")))] {
+    let h = vault_cold_start(device, v)
+    h.advance(60000L)
+    debug_assert(h.core.session().phase_name() == "signed_out" && h.core.extra().accounts.length() == 0, "at sign-in, no account left on it")
+    debug_assert(vault_draft(h) == "" && h.core.account_key() == "", "nobody's words shown")
+    // (started once more before anyone signs in)
+    let n = vault_cold_start(h.store, v)
+    n.advance(60000L)
+    for kv in kept {
+      debug_assert(n.store.get(kv.0) == Some(kv.1), "still on the device: " + kv.0)
+    }
+    n.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+    debug_assert(n.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+    n.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+    debug_assert(n.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_9\",\"token\":\"bearer-9\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "verify asked")
+    debug_assert(n.core.account_key() == "u_1" && vault_draft(n) == "words of one", "signed in again: its own words back")
+    for kv in kept {
+      debug_assert(n.store.get(kv.0) is Some(_), "the other's untouched, its own still kept: " + kv.0)
+    }
+  }
+}
+
+test "vault: a bad secret that cannot be deleted leaves the vault unreadable" {
+  let secrets = faulty(SecretFault::Unusable("damaged"), stuck=true)
+  let v = CredentialVault::open(secrets)
+  debug_assert(vault_is_unreadable(v) && secrets.deletes == 1, "tried, and not taken for empty")
+  debug_assert(!vault_signs_in(v), "nothing is written over it")
+}
+
+test "vault: a secret that cannot be read now is kept, and the vault is unreadable" {
+  let secrets = faulty(SecretFault::Unreadable("the disk"))
+  let _ = secrets.held.set(VAULT_KEY, "{\"version\":1,\"next_ref\":1,\"active\":null,\"pending\":[]}")
+  let v = CredentialVault::open(secrets)
+  debug_assert(vault_is_unreadable(v) && !vault_signs_in(v), "not taken for empty")
+  debug_assert(secrets.deletes == 0 && secrets.fault is Some(_), "never deleted nor written over")
+  // (it reads again at the next start)
+  secrets.fault = None
+  debug_assert(vault_is_empty(CredentialVault::open(secrets)), "whole once it reads")
+}
+
+test "vault: a failed write is reported" {
   let s2 = MemorySecretStore::new()
   let v = CredentialVault::open(s2)
   let _ = v.strip_issued("https://salix.comma.surf", "{\"expires_at\":1,\"session_id\":\"s\",\"token\":\"t\",\"user\":{\"id\":\"u\",\"email\":\"a@b.c\"}}".to_bytes())
@@ -261,9 +415,11 @@ test "secret: the device store seals its file, or keeps nothing on disk, and rea
       }
       _ => debug_assert(false, "on disk")
     }
-    // A damaged file does not open: an error (the vault is indeterminate), never an empty store; a new write mends it.
+    // A damaged file does not open, and says it never will (the vault deletes it); a new write mends it.
     debug_assert(fs.put_on_disk(key, "not a dpapi blob").is_ok(), "damaged")
-    debug_assert(fs.get(key).is_err(), "damaged reads as an error")
+    debug_assert(fs.get(key) is Err(SecretFault::Unusable(_)), "damaged reads as damaged")
+    debug_assert(fs.put_on_disk(VAULT_KEY, "not a dpapi blob").is_ok(), "a damaged vault")
+    debug_assert(vault_is_empty(CredentialVault::open(fs)) && fs.mode(VAULT_KEY) == -1, "opens empty, its file gone")
     debug_assert(fs.set(key, doc).is_ok() && fs.get(key) == Ok(Some(doc)), "rewritten")
   } else {
     // Linux: the Secret Service, or this process's memory; never a file in the data directory.
@@ -275,6 +431,42 @@ test "secret: the device store seals its file, or keeps nothing on disk, and rea
   debug_assert(fs.delete(key).is_ok(), "deleting what is gone")
   let _ = remove_scratch_dir(dir)
   ignore(json::Json::Null)
+}
+
+test "secret: a key no system takes as a file's name is kept in a file of its own; the vault's file keeps its name" {
+  let dir = scratch_dir("comma_net_keys")
+  let fs = FileSecretStore::new(dir)
+  debug_assert(fs.path(VAULT_KEY) == dir + "/comma.bearer-vault.secret", "an earlier build's vault is found")
+  // (as the desktop names an owner's paired devices: another case, another workspace)
+  let keys = [
+    "comma-paired-devices:[\"https://salix.example.com\",\"u_lin\",\"ws_1\"]", "comma-paired-devices:[\"https://salix.example.com\",\"u_Lin\",\"ws_1\"]",
+    "comma-paired-devices:[\"https://salix.example.com\",\"u_lin\",\"ws_2\"]",
+  ]
+  for k in keys {
+    debug_assert(fs.set(k, "kept for " + k).is_ok(), "kept: " + k)
+  }
+  let again = FileSecretStore::new(dir)
+  for k in keys {
+    // (memory alone keeps nothing for another store)
+    if fs.custody() != Custody::Memory {
+      debug_assert(again.get(k) == Ok(Some("kept for " + k)), "read by the next launch: " + k)
+    }
+    debug_assert(fs.delete(k).is_ok() && fs.get(k) == Ok(None), "deleted: " + k)
+  }
+  // (the files themselves, on the systems whose store keeps none too)
+  for k in keys {
+    debug_assert(fs.put_on_disk(k, "bytes of " + k).is_ok(), "a file can have the name: " + k)
+  }
+  for k in keys {
+    match fs.on_disk(k) {
+      Ok(Some(b)) => debug_assert(b == ("bytes of " + k).to_bytes(), "its own file: " + k)
+      _ => debug_assert(false, "on disk: " + k)
+    }
+    let p = fs.path(k)
+    debug_assert(comma_secret_unlink(p.as_cstr()) == 0, "removed")
+    let _ = p.length()
+  }
+  debug_assert(remove_scratch_dir(dir), "nothing else was written")
 }
 
 test "secret: a plain file an older build left is moved into the store and deleted" {

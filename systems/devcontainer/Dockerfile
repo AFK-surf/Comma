@@ -68,5 +68,7 @@ COPY systems/devcontainer/entrypoint.sh /usr/local/bin/comma-devcontainer-entryp
 RUN chmod 0755 /usr/local/bin/comma-devcontainer-entrypoint
 
 WORKDIR /workspace/Comma
+# nosem: dockerfile.security.missing-user-entrypoint -- a local development image, never deployed
 ENTRYPOINT ["/usr/local/bin/comma-devcontainer-entrypoint"]
+# nosem: dockerfile.security.missing-user -- a local development image, never deployed
 CMD ["bash", "/workspace/Comma/systems/devcontainer/backend.sh"]

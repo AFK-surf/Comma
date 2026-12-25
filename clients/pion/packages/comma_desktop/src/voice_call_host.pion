@@ -1423,7 +1423,7 @@ fn run_voice_capture(
     },
     rate: fn(h : Int) -> Int { comma_audio_rate(h) },
     channels: fn(h : Int) -> Int { comma_audio_channels(h) },
-    read: fn(h : Int, buf : Ptr, req : Int, timeout_ms : Int) -> Int { comma_audio_read(h, buf, req, timeout_ms) },
+    read: fn(h : Int, buf : MicSamples, req : Int, timeout_ms : Int) -> Int { comma_audio_read(h, buf.at, req, timeout_ms) },
     close: fn(h : Int) -> Unit { comma_audio_close(h) },
     is_revoked: fn() -> Bool { media.is_revoked() },
     send_pcm: fn(frame : Bytes) -> Bool { media.send_pcm(frame) },
@@ -1437,7 +1437,7 @@ struct VoiceMicOps {
   open : (String) -> Int
   rate : (Int) -> Int
   channels : (Int) -> Int
-  read : (Int, Ptr, Int, Int) -> Int
+  read : (Int, MicSamples, Int, Int) -> Int
   close : (Int) -> Unit
   is_revoked : () -> Bool
   send_pcm : (Bytes) -> Bool
@@ -1528,7 +1528,7 @@ fn run_voice_capture_with_ops(
     let want = if rate >= 50 { rate / 50 } else { 480 }
     let max_f = buf_cap / (if channels > 0 { channels } else { 1 })
     let req = if want < max_f { want } else { max_f }
-    let got = (ops.read)(h, buf, req, 40)
+    let got = (ops.read)(h, MicSamples::{ at: buf }, req, 40)
     // Re-check stop/revoked AFTER blocking read returns so a trailing frame can NEVER escape into a new call!
     if stop_flag.load() != 0 || (ops.is_revoked)() {
       break
@@ -2283,7 +2283,7 @@ test "voice capture mic switch aborts cleanly on hangup without fallback open/re
       },
       rate: fn(_h : Int) -> Int { 48000 },
       channels: fn(_h : Int) -> Int { 1 },
-      read: fn(_h : Int, _b : Ptr, _r : Int, _t : Int) -> Int {
+      read: fn(_h : Int, _b : MicSamples, _r : Int, _t : Int) -> Int {
         reads1 = reads1 + 1
         0
       },
@@ -2330,7 +2330,7 @@ test "voice capture mic switch aborts cleanly on hangup without fallback open/re
       },
       rate: fn(_h : Int) -> Int { 48000 },
       channels: fn(_h : Int) -> Int { 1 },
-      read: fn(_h : Int, _b : Ptr, _r : Int, _t : Int) -> Int {
+      read: fn(_h : Int, _b : MicSamples, _r : Int, _t : Int) -> Int {
         reads2 = reads2 + 1
         0
       },
@@ -2370,7 +2370,7 @@ test "voice capture mic switch aborts cleanly on hangup without fallback open/re
       },
       rate: fn(_h : Int) -> Int { 48000 },
       channels: fn(_h : Int) -> Int { 1 },
-      read: fn(h : Int, _b : Ptr, _r : Int, _t : Int) -> Int {
+      read: fn(h : Int, _b : MicSamples, _r : Int, _t : Int) -> Int {
         reads3 = reads3 + 1
         read_h3 = h
         stop3.store(1)

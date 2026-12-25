@@ -58,6 +58,7 @@ test "analytics wire: on, the first resolved session opens the reporting; a sign
     }
   }
   debug_assert(identified, "events after the sign-in under the user")
+  b.assert_current()
 }
 
 test "analytics wire: off, nothing is made; turned on, a first start; off again, a stop with the next generation" {
@@ -85,6 +86,7 @@ test "analytics wire: off, nothing is made; turned on, a first start; off again,
   for r in again {
     debug_assert(r.generation == 1, "made in the new generation")
   }
+  b.assert_current()
 }
 
 fn wired_of(got : Array[comma_app_state::AnalyticsRecord], name : String) -> Array[comma_app_state::AnalyticsRecord] {
@@ -156,6 +158,7 @@ test "analytics wire: two submissions, the first refused before it is a request,
     more.push(got[i])
   }
   debug_assert(wired_of(more, "comma_message_send_requested").length() == 1, "a submission with files waiting: asked: " + wired_names(more))
+  b.assert_current()
 }
 
 fn wired_signed_in() -> (DemoApp, Bridge, Array[comma_app_state::AnalyticsRecord], Array[Int]) {
@@ -178,6 +181,7 @@ test "analytics wire: two submissions both taken, each accepted exactly once" {
   debug_assert(wired_of(got, "comma_message_send_requested").length() == 2, "two asked: " + wired_names(got))
   debug_assert(wired_of(got, "comma_message_send_accepted").length() == 2 && wired_of(got, "comma_message_send_failed").length() == 0, "each accepted once: " + wired_names(got))
   debug_assert(b.analytics_waiting() == 0, "nothing left waiting")
+  b.assert_current()
 }
 
 // (the reviewer's) A local file's snapshot that fails gives its files back and says so; its submission ends there.
@@ -198,6 +202,7 @@ test "analytics wire: a local file snapshot that fails ends its submission once"
   debug_assert(b.analytics_waiting() == 0, "nothing left waiting")
   b.local_files_failed(ids[0].0, ids[0].1, "snapshot_read_error")
   debug_assert(wired_of(got, "comma_message_send_failed").length() == 1, "told twice: still once")
+  b.assert_current()
 }
 
 // Turned off while a submission waits: let go at once; turned on again, its late end is not counted.
@@ -217,6 +222,7 @@ test "analytics wire: an attempt waiting when the consent turns off is let go, i
   b.local_files_failed(ids[0].0, ids[0].1, "snapshot_read_error")
   b.sync()
   debug_assert(wired_of(got, "comma_message_send_failed").length() == 0, "its late end not counted: " + wired_names(got))
+  b.assert_current()
 }
 
 // The person identified is kept in this device's preferences and read back at the next start, as posthog-js keeps its
@@ -241,13 +247,15 @@ test "analytics wire: the person identified is kept and read back at the next st
   // (this start resolves signed out: let go, as the SDK's reset, and written so)
   debug_assert(next.host.core.device_pref(comma_app_state::analytics_identified_pref) == Some(""), "signed out: let go and written")
   let _ = b
+  b.assert_current()
+  nb.assert_current()
 }
 
 // Where a submission was made, as client.ts's `ChatSurface`: Home, the Chat Sidebar's Task (`rail`), the route.
 test "analytics wire: a submission's surface" {
-  debug_assert(analytics_surface("home", "") == "home" && analytics_surface("home", "t_1") == "home", "Home")
-  debug_assert(analytics_surface("t_1", "t_1") == "rail", "the sidebar's Task: rail")
-  debug_assert(analytics_surface("t_2", "t_1") == "route" && analytics_surface("t_2", "") == "route", "the route's")
+  debug_assert(analytics_surface("home", []) == "home" && analytics_surface("home", [("t_1", "")]) == "home", "Home")
+  debug_assert(analytics_surface("t_1", [("t_1", "")]) == "rail" && analytics_surface("t_1", [("t_2", ""), ("t_1", "")]) == "rail", "the sidebar's Task, and one open in the Feed: rail")
+  debug_assert(analytics_surface("t_2", [("t_1", "")]) == "route" && analytics_surface("t_2", []) == "route", "the route's")
 }
 
 // A reply is a submission: asked once, its result its own.
@@ -258,6 +266,7 @@ test "analytics wire: a reply is counted as a submission" {
   b.sync()
   debug_assert(wired_of(got, "comma_message_send_requested").length() == 1, "asked once: " + wired_names(got))
   debug_assert(wired_of(got, "comma_message_send_accepted").length() + wired_of(got, "comma_message_send_failed").length() == 1, "one result: " + wired_names(got))
+  b.assert_current()
 }
 
 // As the desktop app counts a submission (CoreConversationChannel.ts `accepted`: once the core holds it pending): the
@@ -334,6 +343,7 @@ test "analytics wire: a submission's result is the core's taking it, as the desk
   for r in got {
     debug_assert(wired_prop(r, "boundary") != "dispatch", "never dispatch")
   }
+  b.assert_current()
 }
 
 // (the reviewer's) Old: another workspace's Home resolving accepted a submission held for the first. New: let go.
@@ -402,4 +412,5 @@ test "analytics wire: another workspace's Home never settles a submission held f
     settle()
   }
   debug_assert(results() == "accepted/runtime", "its own Home: once: " + results())
+  b.assert_current()
 }

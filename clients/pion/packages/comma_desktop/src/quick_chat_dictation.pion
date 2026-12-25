@@ -602,7 +602,7 @@ pub struct QcMicIo {
   channels : (Int) -> Int
   // (handle, buffer, frames at most, wait ms) -> frames read (0 too while a route change settles), -2 when the
   // permission was withdrawn, another < 0 when no input is left
-  read : (Int, Ptr, Int, Int) -> Int
+  read : (Int, MicSamples, Int, Int) -> Int
   close : (Int) -> Unit
   sleep : (Int) -> Unit
 }
@@ -612,7 +612,7 @@ pub fn qc_mic_io(w : World) -> QcMicIo {
     open: fn(device : String, rate : Int, channels : Int) { comma_audio_open(device.as_cstr(), rate, channels) },
     rate: fn(h : Int) { comma_audio_rate(h) },
     channels: fn(h : Int) { comma_audio_channels(h) },
-    read: fn(h : Int, buf : Ptr, frames : Int, wait_ms : Int) { comma_audio_read(h, buf, frames, wait_ms) },
+    read: fn(h : Int, buf : MicSamples, frames : Int, wait_ms : Int) { comma_audio_read(h, buf.at, frames, wait_ms) },
     close: fn(h : Int) { comma_audio_close(h) },
     sleep: fn(ms : Int) { sleep_ms(w, ms) },
   }
@@ -861,7 +861,7 @@ fn qc_run_dictation(
       }
     } else {
       let max_f = buf_cap / (if cur_channels > 0 { cur_channels } else { 1 })
-      let got = (io.read)(h, raw_buf, max_f, 40)
+      let got = (io.read)(h, MicSamples::{ at: raw_buf }, max_f, 40)
       if got < 0 {
         lost = got
         break

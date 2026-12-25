@@ -120,6 +120,7 @@ test "plugins P1-245: an install refused and an uninstall failed are said in a f
   r.answer("DELETE", PCB_AT + "/linear", 500, "{\"error\":\"internal\"}")
   debug_assert(r.toast().0 == comma_app::msg("plugins_uninstall_failed") && r.toast().2, "the uninstall: " + r.toast().0)
   debug_assert(r.status("linear") == Some(comma_app_state::PluginStatus::Connected), "still connected")
+  r.b.assert_current()
 }
 
 test "plugins P1-246: the page opens once, the sign-in is checked within 2 s, and the plugin is Connected once it is done" {
@@ -148,6 +149,8 @@ test "plugins P1-246: the page opens once, the sign-in is checked within 2 s, an
   g.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", false) + ",\"authorization\":{\"authorizationUrl\":\"https://github.example/auth\",\"state\":\"st_1\"}}")
   g.wait(121000L)
   debug_assert(g.toast() == (comma_app::msg("plugins_install_authorization_timed_out"), "", true) && g.status("github") == Some(comma_app_state::PluginStatus::Available), "given up: " + g.toast().0)
+  r.b.assert_current()
+  g.b.assert_current()
 }
 
 test "plugins P1-246: a sign-in waited on goes on in its own workspace after the app moves to another" {
@@ -163,6 +166,7 @@ test "plugins P1-246: a sign-in waited on goes on in its own workspace after the
   debug_assert(r.asks("POST", PCB_AT + "/github/install") == 2, "checked in ws_1")
   r.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", true) + ",\"authorization\":null}")
   debug_assert(r.h.core.plugin_attempt().is_none() && r.toast().0 == "", "done, nothing said")
+  r.b.assert_current()
 }
 
 test "plugins P1-247: WeChat and Signal connected are no plugins: the list is the catalog's" {
@@ -178,6 +182,7 @@ test "plugins P1-247: WeChat and Signal connected are no plugins: the list is th
     ids.push(p.id)
   }
   debug_assert(ids == ["github", "linear"], "the catalog's own: " + ids.join(","))
+  r.b.assert_current()
 }
 
 test "plugins P1-248: the window shows the read, its failure and Retry, which asks again and brings the list" {
@@ -206,6 +211,7 @@ test "plugins P1-248: the window shows the read, its failure and Retry, which as
   t.run_shown(300.0)
   debug_assert(shown("github") && shown("linear") && !shown(comma_app::msg("plugins_load_failed")), "the list")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "plugins P1-249: a plugin stays where it is while asked, then moves once, added or taken out" {
@@ -235,4 +241,5 @@ test "plugins P1-249: a plugin stays where it is while asked, then moves once, a
   r.answer("DELETE", PCB_AT + "/linear", 200, pcb_plugin("linear", false))
   debug_assert(seen == ["linear", "github+linear", "github"], "taken out once: " + seen.join(" "))
   held()
+  r.b.assert_current()
 }

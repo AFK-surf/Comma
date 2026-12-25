@@ -1906,6 +1906,12 @@ defmodule SalixIM.MailInteraction do
       not String.starts_with?(value["message_id"] || "", "left:")
   end
 
+  @doc false
+  def command_witness(%{"action" => _} = command), do: compact_command(command)
+
+  def command_witness(entry),
+    do: compact_command(entry["pending"]["command"] || entry["last_command"])
+
   # Compact idempotency witness for `last_command`: preserves the small fields
   # read by Home/Notebook (`action`, `generation`, `request_id`) plus a
   # deterministic canonical JSON SHA-256 digest of the full command for exact

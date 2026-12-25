@@ -80,7 +80,7 @@ pub fn analytics_checks(world : World, failures : Array[String]) -> Unit {
   io_println("analytics: the sender against a local receiver")
   let lfd = tcp_listen(world, "127.0.0.1", 0)
   let none : Array[String] = []
-  let r = PhReceiver::{ fd: lfd, port: tcp_local_port(world, lfd), bodies: Mutex::new(none), hold: AtomicInt::new(1), fail_first: AtomicInt::new(0), stop: AtomicInt::new(0) }
+  let r = PhReceiver::{ fd: lfd, port: tcp_local_port(world, lfd), bodies: Mutex::new(move none), hold: AtomicInt::new(1), fail_first: AtomicInt::new(0), stop: AtomicInt::new(0) }
   let o = comma_net::Origin::{ scheme: "http", host: "127.0.0.1", port: r.port }
   let a = comma_net::AnalyticsSends::new()
   let ends : Mutex[Array[(Int, Int)]] = Mutex::new([])

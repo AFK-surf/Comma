@@ -1,0 +1,479 @@
+// A file's preview laid out as FilePreviewPanel.tsx lays out each kind: a Markdown file as a document's page with its
+// facts right under it, a table and a tree to the panel's edges, a JSON line's value beside its key.
+// The page a document is on (document_page.pion): read and edited it is one layout, so no word moves as editing begins or
+// ends; its margins go by its panel's width; what is read takes no edit, is selected, and its links open.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "utf16"
+import "view"
+
+// (the words `s` as drawn, or the page's line that says them: left, top, width, height)
+fn dpg_at(t : ui::Tester, s : String) -> (Double, Double, Double, Double) {
+  for d in t.drawn() {
+    if d.words == s && d.alpha > 0.4 {
+      return (d.x, d.y, d.w, d.h)
+    }
+  }
+  for role in [view::Role::Text, view::Role::Heading] {
+    if t.query(role, label=s) is Some(n) {
+      return n.rect
+    }
+  }
+  debug_assert(false, "not drawn: " + s)
+  (0.0, 0.0, 0.0, 0.0)
+}
+
+fn dpg_near(a : Double, b : Double) -> Bool {
+  (a - b).abs() < 0.8
+}
+
+test "P-664 a Markdown file is a document's page: no front matter, its file's name for a title where it has none, its facts right under it" {
+  let (_, _, t) = sfp_open("/memory/release.md", "---\nname: release\ndescription: How\n---\nShip on Tuesday.\n\n## Steps\n\nFreeze.")
+  debug_assert(!sfp_part(t, "description") && !sfp_part(t, "name: release"), "the front matter is not the page")
+  let (tx, ty, _, th) = dpg_at(t, "release")
+  let (_, by, _, bh) = dpg_at(t, "Ship on Tuesday.")
+  debug_assert(dpg_near(th, comma_tokens::type_scale_display_xs.line) && dpg_near(by - ty - th, comma_tokens::space_xl) && dpg_near(bh, comma_tokens::type_scale_text_md.line), "the title over the text: \{th} \{by - ty - th} \{bh}")
+  // (the text starts where the toolbar's file name does)
+  let (nx, _, _, _) = dpg_at(t, "release.md")
+  let (_, last, _, lh) = dpg_at(t, "Freeze.")
+  let (fx, facts, _, _) = dpg_at(t, msg("drive_preview_meta_space"))
+  debug_assert(facts > last + lh && facts - last - lh < comma_tokens::space_6xl + comma_tokens::space_xl + 4.0, "the facts right under the page: \{facts - last - lh}")
+  debug_assert(dpg_near(tx, fx) && nx > 0.0, "one left edge: \{tx} \{fx}")
+  t.dispose()
+  let (_, _, own) = sfp_open("/memory/index.md", "# Memory\n\nNotes")
+  debug_assert(own.query(view::Role::Heading, label="Memory") is Some(_) && own.query(view::Role::Heading, label="index") is None, "its own title")
+  own.dispose()
+  set_file_reader(None)
+}
+
+test "P-664 a document's Outline goes to the heading chosen, front matter or none" {
+  let long = StringBuilder::new()
+  for i in 0..<60 {
+    long.write_string("Line \{i}\n\n")
+  }
+  // (120 lines, made whole)
+  let (_, _, t) = sfp_open(rows_most=0, "/memory/plan.md", "---\nname: plan\n---\n# One\n\n" + long.to_string() + "## Two\n\n" + long.to_string())
+  t.click(view::Role::Button, label=msg("file_preview_document_outline"))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label="Two")
+  t.run_for(600.0)
+  // (the toolbar's name, the lower of the two; the toolbar is `tw(11)` tall over a hairline, the heading `3xl` under it)
+  let mut bar = 0.0
+  for d in t.drawn() {
+    if d.words == "plan.md" && d.y + d.h / 2.0 > bar {
+      bar = d.y + d.h / 2.0
+    }
+  }
+  let (_, y, _, _) = dpg_at(t, "Two")
+  debug_assert((y - bar - 21.5 - comma_tokens::space_3xl).abs() < 2.0, "`3xl` under the toolbar: \{y - bar}")
+  t.dispose()
+  set_file_reader(None)
+}
+
+test "P-664 a table and a JSON tree reach the panel's edges, the source keeps its margin; a value stands beside its key" {
+  let (_, _, j) = sfp_open("/imports/export.json", "{\"team\":\"acme\",\"list\":[1]}")
+  let (left, _, _, _) = dpg_at(j, msg("drive_preview_meta_space"))
+  // (the panel's edge is the facts' `p-xl` before them)
+  let edge = left - comma_tokens::space_xl
+  let (open, _, _, _) = dpg_at(j, "{")
+  debug_assert(dpg_near(open - edge, comma_tokens::space_lg + comma_tokens::space_xl + comma_tokens::space_xs), "the root's brace: \{open - edge}")
+  let (kx, _, kw, _) = dpg_at(j, "team:")
+  let (vx, _, _, _) = dpg_at(j, "\"acme\"")
+  debug_assert(dpg_near(vx - kx - kw, comma_tokens::space_xs), "the value `gap-xs` after its key: \{vx - kx - kw}")
+  j.dispose()
+  let (_, _, c) = sfp_open("/imports/people.csv", "name,role\nLin,Owner")
+  let table = c.get(view::Role::Table, label="people.csv").rect
+  let (cl, _, _, _) = dpg_at(c, msg("drive_preview_meta_space"))
+  // (`text-xs` on its line between `py-sm`, then its rule)
+  let (_, r1, _, _) = dpg_at(c, "name")
+  let (_, r2, _, _) = dpg_at(c, "Lin")
+  debug_assert((r2 - r1 - comma_tokens::type_mini.line - 2.0 * comma_tokens::space_sm - comma_tokens::border_width_0_5).abs() < 0.1, "a row's height: \{r2 - r1}")
+  debug_assert(dpg_near(table.0, cl - comma_tokens::space_xl), "the table from the panel's edge: \{table.0} \{cl}")
+  c.dispose()
+  set_file_reader(None)
+}
+
+test "P-664 a document's page: a number ends by its words, a task's box stands at the edge, a table's columns share the page's width" {
+  let (_, _, t) = sfp_open("/memory/index.md", "# T\n\nBefore\n\n1. One\n2. Two\n\nBetween\n\n- [x] Sent\n- [ ] Pushed\n\nThen\n\n- A\n  - B\n    - C\n    - D\n\n| Channel | Owner |\n| --- | --- |\n| production | Ana |")
+  let (left, _, _, _) = dpg_at(t, "Before")
+  let (nx, _, nw, _) = dpg_at(t, "1.")
+  debug_assert(dpg_near(nx + nw, left + comma_tokens::space_3xl - comma_tokens::space_xs), "the number's end: \{nx + nw - left}")
+  let mut boxes = 0
+  for d in t.drawn() {
+    if dpg_near(d.w, comma_tokens::space_xl) && dpg_near(d.h, comma_tokens::space_xl) && dpg_near(d.x, left) && d.ground != 0L {
+      boxes += 1
+    }
+  }
+  debug_assert(boxes == 2, "a box for each task at the page's edge: \{boxes}")
+  let (cx, _, cw, _) = dpg_at(t, "Channel")
+  let (ox, _, _, _) = dpg_at(t, "Owner")
+  // (the table's columns by their words, the first the longer: past half the page, not its words' width)
+  let (_, _, across, _) = dpg_at(t, "Before")
+  debug_assert(cw > 0.0 && ox - cx > across / 2.0, "the first column takes its share too: \{ox - cx} of \{across}")
+  let mut squares = 0
+  for d in t.drawn() {
+    if dpg_near(d.w, 5.0) && dpg_near(d.h, 5.0) && d.words == "" && d.radius == 0.0 {
+      squares += 1
+    }
+  }
+  debug_assert(squares == 2, "a square for each item three lists deep: \{squares}")
+  t.dispose()
+  set_file_reader(None)
+}
+
+test "P-664 the JSON tree's hues are mixed with the theme's own, though its neutrals show none" {
+  comma_ui::set_theme(None)
+  comma_ui::set_dark(Some(false))
+  // (what Chromium gives for `--comma-json-string`: #a33b57)
+  let s = json_string_ink()
+  let ch = fn(v : Int64, shift : Int) -> Int { ((v >> shift) & 0xFFL).to_int() }
+  let near = fn(a : Int, b : Int) -> Bool { (a - b).abs() <= 4 }
+  debug_assert(near(ch(s, 24), 0xA3) && near(ch(s, 16), 0x3B) && near(ch(s, 8), 0x57), "a string: \{ch(s, 24)} \{ch(s, 16)} \{ch(s, 8)}")
+  // (a key's, a mix of a mix the theme's hue is nearly opposite: #666b00, not the brown the other way round)
+  let k = json_key_ink()
+  debug_assert(near(ch(k, 24), 0x66) && near(ch(k, 16), 0x6B) && near(ch(k, 8), 0x00), "a key: \{ch(k, 24)} \{ch(k, 16)} \{ch(k, 8)}")
+  let b = json_boolean_ink()
+  debug_assert(near(ch(b, 24), 0x00) && near(ch(b, 16), 0x6F) && near(ch(b, 8), 0x5D), "a boolean: \{ch(b, 24)} \{ch(b, 16)} \{ch(b, 8)}")
+  comma_ui::set_dark(None)
+}
+
+fn dpg_gap(t : ui::Tester, a : String, b : String) -> Double {
+  let (_, ay, _, ah) = dpg_at(t, a)
+  let (_, by, _, _) = dpg_at(t, b)
+  by - ay - ah
+}
+
+test "P-664 a document's page: the body at text-md, each heading its size, the space over each block by what it is and follows" {
+  let (_, _, t) = sfp_open("/memory/index.md", "# Title\n\nOne\n\nTwo\n\n## Second\n\nThree\n\n### Third\n\nFour\n\n#### Fourth\n\nFive\n\n---\n\nSix")
+  for x in [("Title", comma_tokens::type_scale_display_xs.line), ("One", comma_tokens::type_scale_text_md.line), ("Second", comma_tokens::type_scale_text_xl.line), ("Third", comma_tokens::type_scale_text_lg.line), ("Fourth", comma_tokens::type_scale_text_md.line)] {
+    let (_, _, _, h) = dpg_at(t, x.0)
+    debug_assert(dpg_near(h, x.1), "\{x.0} is \{h} tall, not \{x.1}")
+  }
+  for x in [("Title", "One", comma_tokens::space_xl), ("One", "Two", comma_tokens::space_lg), ("Two", "Second", comma_tokens::space_3xl + comma_tokens::space_xs), ("Second", "Three", comma_tokens::space_md), ("Three", "Third", comma_tokens::space_2xl), ("Four", "Fourth", comma_tokens::space_xl), ("Five", "Six", 2.0 * comma_tokens::space_2xl + comma_tokens::border_width_0_5)] {
+    let g = dpg_gap(t, x.0, x.1)
+    debug_assert(dpg_near(g, x.2), "\{x.0} to \{x.1}: \{g}, not \{x.2}")
+  }
+  t.dispose()
+  set_file_reader(None)
+}
+
+test "P-664 a document's page: a list's items close together, a deeper list's marks its own; a quote beside a bar as tall as it is; a table with square corners" {
+  let (_, _, t) = sfp_open("/memory/index.md", "# T\n\nBefore\n\n- One\n- Two\n  - Inner\n    - Deepest\n\n> Quoted\n\n| Channel | Owner |\n| --- | --- |\n| staging | Lin |")
+  let (left, _, _, _) = dpg_at(t, "Before")
+  // (each holds a list of its own, so its words' box starts at its words)
+  let (two, _, _, _) = dpg_at(t, "Two")
+  let (inner, _, _, _) = dpg_at(t, "Inner")
+  let step = comma_tokens::space_3xl + comma_tokens::space_xxs
+  debug_assert(dpg_near(two - left, step) && dpg_near(inner - two, step), "indents: \{two - left} \{inner - two}")
+  debug_assert(dpg_near(dpg_gap(t, "One", "Two"), comma_tokens::space_xs) && dpg_near(dpg_gap(t, "Two", "Inner"), comma_tokens::space_xs), "items: \{dpg_gap(t, "One", "Two")} \{dpg_gap(t, "Two", "Inner")}")
+  // (each 5 wide, 8 before its item (`xxs` before its words): a disc, a circle, a square)
+  let marks : Array[(Double, Bool, Bool)] = []
+  for d in t.drawn() {
+    if dpg_near(d.w, 5.0) && dpg_near(d.h, 5.0) && d.words == "" {
+      marks.push((d.x, d.radius > 0.0, d.ground == comma_ui::colors().markdown_text_primary))
+    }
+  }
+  let (deep, _, _, _) = dpg_at(t, "Deepest")
+  let before = 13.0 + comma_tokens::space_xxs
+  debug_assert(marks.length() == 4, "\{marks.length()} marks")
+  debug_assert(dpg_near(two - marks[1].0, before) && marks[1].1 && marks[1].2, "a disc \{two - marks[1].0} before")
+  debug_assert(dpg_near(inner - marks[2].0, before) && marks[2].1 && !marks[2].2, "a circle \{inner - marks[2].0} before")
+  debug_assert(dpg_near(deep - marks[3].0, before) && !marks[3].1 && marks[3].2, "a square \{deep - marks[3].0} before")
+  let (qx, qy, _, qh) = dpg_at(t, "Quoted")
+  let mut bar = false
+  let mut round = 0.0
+  for d in t.drawn() {
+    if d.ground == comma_ui::colors().markdown_text_primary && dpg_near(d.w, comma_tokens::space_xxs * 1.5) && dpg_near(d.y, qy) && dpg_near(d.h, qh) && dpg_near(d.x, left) {
+      bar = true
+    }
+    if d.ground == comma_ui::colors().markdown_bg_tool && d.w > 200.0 && d.radius > round {
+      round = d.radius
+    }
+  }
+  debug_assert(bar && dpg_near(qx - left, comma_tokens::space_xl), "the quote's bar and inset")
+  debug_assert(round == 0.0, "the table's corners: \{round}")
+  t.dispose()
+  set_file_reader(None)
+}
+
+test "P-664 a document's page: its margins by its panel's width, its text no wider than the measure and in the middle" {
+  for x in [(400.0, comma_tokens::space_xl, comma_tokens::space_3xl), (600.0, comma_tokens::space_4xl, comma_tokens::space_5xl), (1000.0, (1000.0 - comma_tokens::width_md) / 2.0, comma_tokens::space_7xl)] {
+    let (w, left, top) = x
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.box(fn(p : view::View) -> Unit {
+        let _ = document_frame(p, "plan.md", "# T", fn(page : view::View) {
+          let _ = page.box(fn(b : view::View) -> Unit {
+            let _ = b.height(view::Live::Is(Some(20.0))).says(view::Live::Is(Some(view::said(view::Role::Group, label="body"))))
+          })
+        })
+      })
+    }, w~, h=600.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(200.0)
+    let r = t.get(view::Role::Group, label="body").rect
+    debug_assert(dpg_near(r.0, left) && dpg_near(r.1, top) && dpg_near(r.2, w - 2.0 * left), "in \{w}: \{r.0} \{r.1}, \{r.2} wide")
+    t.dispose()
+  }
+}
+
+// (Drive's files `files`, each a name and its text, on Home with the Chat Sidebar beside it)
+fn dpg_sidebar(files : Array[(String, String)]) -> (comma_app_state::AppModel, ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Home))
+  let all = m.files.get().copy()
+  let bytes : Map[String, Bytes] = Map::new()
+  for f in files {
+    all.push(dpp_file(f.0, f.0))
+    bytes.set(f.0, f.1.to_bytes())
+  }
+  m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), all))
+  set_file_reader(Some(fn(id : String) -> Option[Result[Bytes, String]] { match bytes.get(id) { Some(b) => Some(Ok(b)); None => None } }))
+  let t = page(m)
+  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  t.run_for(300.0)
+  (m, t)
+}
+
+test "P-664 the Chat Sidebar lays a Drive file out as Drive's own page does: a table, a tree and a document from its edges, a notebook in from them" {
+  let (m, t) = dpg_sidebar([("people.csv", "name,role\nLin,Owner"), ("plan.md", "First words."), ("analysis.ipynb", "{\"cells\":[{\"cell_type\":\"raw\",\"source\":\"kept\"}],\"nbformat\":4}")])
+  let show = fn(id : String) -> (Double, Double, Double, Double) {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen(id)))
+    t.run_for(600.0)
+    t.get(view::Role::ScrollArea, label=id).rect
+  }
+  let area = show("people.csv")
+  let table = t.get(view::Role::Table, label="people.csv").rect
+  debug_assert(dpg_near(table.0, area.0) && dpg_near(table.1, area.1) && dpg_near(table.2, area.2), "the table from edge to edge: \{table.0 - area.0} \{table.1 - area.1} \{area.2 - table.2}")
+  let area = show("plan.md")
+  let (x, _, _, _) = dpg_at(t, "First words.")
+  let margin = if area.2 >= 480.0 { comma_tokens::space_4xl } else { comma_tokens::space_xl }
+  debug_assert(dpg_near(x - area.0, margin), "the page's own margin alone: \{x - area.0} in \{area.2}")
+  let area = show("analysis.ipynb")
+  let nb = t.get(view::Role::Group, label="notebook:analysis.ipynb").rect
+  debug_assert(dpg_near(nb.0 - area.0, comma_tokens::space_md) && dpg_near(nb.1 - area.1, comma_tokens::space_xl) && dpg_near(area.2 - nb.2, comma_tokens::space_md + comma_tokens::space_xl), "the notebook: \{nb.0 - area.0} \{nb.1 - area.1} \{area.2 - nb.2}")
+  t.dispose()
+  set_file_reader(None)
+}
+
+test "P-664 a document being edited stands on the same page as it is read on, under the same title" {
+  let file = comma_app_state::DriveFile::{ ..dpp_file("dpg-edit", "plan.md", kind=comma_app_state::FileKind::KindMarkdown), body: "---\nname: plan\n---\nFirst words." }
+  let (m, _, t) = dpp_drive(files=[file])
+  m.act(comma_app_state::AppAction::PreviewFile(Some("dpg-edit")))
+  t.run_for(600.0)
+  let read = dpg_at(t, "plan")
+  let _ = doc_editing_open("dpg-edit", file.body, "v1")
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Group, label=msg("file_preview_document_editor")) is Some(_), "its editor")
+  let edited = dpg_at(t, "plan")
+  debug_assert(dpg_near(read.0, edited.0) && dpg_near(read.1, edited.1) && dpg_near(read.3, edited.3), "the title where it was: \{read.0} \{read.1}, then \{edited.0} \{edited.1}")
+  t.dispose()
+  doc_editing_close("dpg-edit")
+}
+
+test "P-664 what is said under a document cut short stands in the page's margin; a JSON file's source in from the panel's edges" {
+  let long = StringBuilder::new()
+  long.write_string("# Long\n\nStart.\n")
+  for _ in 0..<(text_preview_max / 64) {
+    long.write_string("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n")
+  }
+  let (m, t) = dpg_sidebar([("long.md", long.to_string()), ("bad.json", "{oops")])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen("long.md")))
+  t.run_for(600.0)
+  let area = t.get(view::Role::ScrollArea, label="long.md").rect
+  let (x, _, _, _) = dpg_at(t, msg("file_preview_text_truncated"))
+  debug_assert(dpg_near(x - area.0, comma_tokens::space_xl), "the note: \{x - area.0}")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen("bad.json")))
+  t.run_for(600.0)
+  let area = t.get(view::Role::ScrollArea, label="bad.json").rect
+  let (nx, _, _, _) = dpg_at(t, "1")
+  debug_assert(dpg_near(nx - area.0, comma_tokens::space_xl), "its first line's number: \{nx - area.0}")
+  t.dispose()
+  set_file_reader(None)
+}
+
+test "P-664 a table's row numbers end at a stronger rule than its other columns do" {
+  let (_, _, t) = sfp_open("/imports/people.csv", "name,role,team\nLin,Owner,web")
+  let (x, y, _, h) = dpg_at(t, "Lin")
+  let (x2, _, _, _) = dpg_at(t, "Owner")
+  let c = comma_ui::colors()
+  let mut strong = 0
+  let mut soft = 0
+  for d in t.drawn() {
+    // (an upright rule across this row)
+    if d.w <= 1.0 && d.y < y && d.y + d.h > y + h && d.h < 2.0 * h {
+      if d.x < x && d.ground == c.border_primary {
+        strong += 1
+      } else if d.x > x && d.x < x2 && d.ground == c.border_secondary {
+        soft += 1
+      }
+    }
+  }
+  debug_assert(c.border_primary != c.border_secondary && strong == 1 && soft == 1, "\{strong} after the numbers, \{soft} after a column")
+  t.dispose()
+  set_file_reader(None)
+}
+
+let dpt_md : String = "# Plan\n\nFirst words, some **bold**, `code` and [a link](https://example.com/a) with enough of them after it to go on to a second line of the page.\n\n## 第二节\n\n- One\n  - Deep\n- Two\n\n1. First\n2. Second\n\n- [x] Done\n- [ ] Open\n\n> Quoted\n\n```ts\nconst a = 1;\n```\n\n| A | B |\n| --- | --: |\n| one | two |\n\n---\n\nLast\n"
+
+// (where each line of the page stands: its words, its left, its top and its width; `read`: as they would stand with no
+// row over the code, which only a page that is read has)
+fn dpt_words(e : DocEditing, read~ : Bool = false) -> Array[String] {
+  let out : Array[String] = []
+  let mut down = 0.0
+  for i in 0..<de_count(e) {
+    let at = de_rect(e, i)
+    let r = if read && de_line(e, i).node.kind == comma_app_state::PmKind::PmCode {
+      let (side, over) = (comma_tokens::space_xl - comma_tokens::space_lg, comma_tokens::space_xl - comma_tokens::space_md)
+      let top = down + comma_tokens::space_5xl - over
+      down = top - over
+      (at.0 + side, at.1 - top, at.2 - 2.0 * side)
+    } else {
+      (at.0, at.1 - down, at.2)
+    }
+    out.push("\{de_words(e, i)}@\{(r.0 * 10.0).round() / 10.0},\{(r.1 * 10.0).round() / 10.0} \{(r.2 * 10.0).round() / 10.0}")
+  }
+  out
+}
+
+fn dpt_page(w : Double, make : (view::View, comma_ui::Layer) -> Unit) -> ui::Tester {
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(r : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(r, layer)
+    let _ = r.box(fn(p : view::View) -> Unit {
+      let _ = p.width(view::Live::Is(Some(w)))
+      make(p, layer)
+    })
+  }, w=1000.0, h=1400.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  t
+}
+
+test "P-673 document page: read or edited, each word stands at one place but for the row over code that is read, in a narrow panel, a wider and a wide one" {
+  for w in [390.0, 620.0, 900.0] {
+    let page : signals::Ref[Option[DocEditing]] = signals::ref_new(None)
+    let read = dpt_page(w, fn(p : view::View, _l : comma_ui::Layer) { page.v = Some(document_reader_node(p, "plan.md", dpt_md, open_link=fn(_h : String) { () })) })
+    let a = match page.v { Some(r) => dpt_words(r, read=true); None => abort("no page") }
+    read.dispose()
+    let e = doc_editing_open("dp-same", dpt_md, "v1")
+    let edit = dpt_page(w, fn(p : view::View, l : comma_ui::Layer) { document_writer_node(p, l, "plan.md", dpt_md, e, open_link=fn(_h : String) { () }) })
+    let b = dpt_words(e)
+    debug_assert(a.length() > 12, "the page is drawn: \{a.length()}")
+    for i in 0..<a.length() {
+      debug_assert(i < b.length() && a[i] == b[i], "at \{w}: \{a[i]} is \{if i < b.length() { b[i] } else { "none" }} edited")
+    }
+    debug_assert(a.length() == b.length(), "nothing more is said as it is edited")
+    // (the page's words from its margin, the measure no more than 560)
+    let r = de_rect(e, 0)
+    let margin = if w < 480.0 { 16.0 } else if w < 768.0 { 32.0 } else { 48.0 }
+    let wide = if w - 2.0 * margin < 560.0 { w - 2.0 * margin } else { 560.0 }
+    debug_assert((r.2 - wide).abs() < 0.6 && (r.0 - (w - wide) / 2.0).abs() < 0.6, "at \{w}: from \{r.0}, \{r.2} wide")
+    edit.dispose()
+    doc_editing_close("dp-same")
+  }
+}
+
+test "P-673 document page: a file whose text opens with no title has its name for one, read and edited" {
+  let md = "Only words.\n"
+  let e = doc_editing_open("dp-title", md, "v1")
+  for editing in [false, true] {
+    let t = dpt_page(620.0, fn(p : view::View, l : comma_ui::Layer) {
+      if editing { document_writer_node(p, l, "road map.md", md, e, open_link=fn(_h : String) { () }) } else { let _ = document_reader_node(p, "road map.md", md, open_link=fn(_h : String) { () }) }
+    })
+    debug_assert(shows(t, "road map"), "its name over it")
+    t.dispose()
+  }
+  doc_editing_close("dp-title")
+  let t = dpt_page(620.0, fn(p : view::View, _l : comma_ui::Layer) { let _ = document_reader_node(p, "road map.md", "---\nowner: lin\n---\n\n# Map\n", open_link=fn(_h : String) { () }) })
+  debug_assert(!shows(t, "road map") && t.query(view::Role::Heading, label="Map") is Some(_) && t.query(view::Role::Text, label="owner: lin") is None, "its own title, its front matter no part of the page")
+  t.dispose()
+}
+
+test "P-673 document page: what is read takes no edit; its words are selected and copied over its blocks, its links open" {
+  let opened : Array[String] = []
+  let page : signals::Ref[Option[DocEditing]] = signals::ref_new(None)
+  let t = dpt_page(620.0, fn(p : view::View, _l : comma_ui::Layer) { page.v = Some(document_reader_node(p, "plan.md", dpt_md, open_link=fn(h : String) { opened.push(h) })) })
+  let e = match page.v { Some(e) => e; None => abort("no page") }
+  let before = e.markdown()
+  de_tap(e, t, 1, 2)
+  t.type_text("XY")
+  t.key(ui::key_enter)
+  t.key(ui::key_code_backspace)
+  t.run_for(100.0)
+  debug_assert(e.markdown() == before && !shows(t, "XY"), "as it was")
+  cv_drag(e, t, 1, 6, 2, 3)
+  cv_key(t, 0x63)
+  cv_key(t, 0x62)
+  cv_key(t, 0x78)
+  debug_assert(e.markdown() == before, "its words neither bold nor cut")
+  debug_assert(t.clipboard().contains("words, some") && t.clipboard().contains("第二节"), "copied: \{t.clipboard()}")
+  debug_assert(t.query(view::Role::Toolbar, label=msg("file_preview_document_format")) is None, "no toolbar over what is read")
+  let at = canvas_words(de_line(e, 1).node).index_of("a link")
+  de_tap(e, t, 1, at + 2)
+  debug_assert(opened.length() == 1 && opened[0] == "https://example.com/a", "its link opens")
+  t.dispose()
+}
+
+test "document page: code that is read is in its language's colours under a row that names it and copies it; edited, it is words alone" {
+  let code = "const n = 3\n// 数 it\nlet s = \"x\""
+  let md = "# Plan\n\n```ts\n" + code + "\n```\n\n- [x] Done\n"
+  let theme = code_theme_light
+  let got = code_sets(code, "ts", Highlighter::new())
+  let color_at = fn(at : Int) -> Int64 {
+    for s in got {
+      if at >= s.from && at < s.to { return s.color }
+    }
+    0L
+  }
+  debug_assert(color_at(10) == tok_color(Tok::Number, theme) && color_at(14) == tok_color(Tok::Comment, theme) && color_at(28) == tok_color(Tok::Str, theme), "its number, its comment and its string")
+  debug_assert(got[got.length() - 1].to == utf16::len(code), "to its end")
+  let copy = msg("markdown_copy_code")
+  let page : signals::Ref[Option[DocEditing]] = signals::ref_new(None)
+  let read = dpt_page(620.0, fn(p : view::View, _l : comma_ui::Layer) { page.v = Some(document_reader_node(p, "plan.md", md, open_link=fn(_h : String) { () })) })
+  let tree = match page.v { Some(e) => match e.page.v { Some(v) => v.tree; None => abort("no page") }; None => abort("no page") }
+  // (with no pointer over it and nothing focused, in a row of their own over the code)
+  let (_, by, _, bh) = read.get(view::Role::Button, label=copy).rect
+  let mut said = false
+  let mut under = true
+  for d in read.drawn() {
+    if d.words == "ts" && d.alpha > 0.99 && d.y < by + bh && d.y + d.h > by { said = true }
+    // (nothing they are in is faded)
+    if d.y <= by && d.y + d.h >= by + bh && tree.group_alpha_of(d.id) < 0.99 { under = false }
+  }
+  for g in read.drawn_glyphs() {
+    if g.2 == tok_color(Tok::Number, theme) && g.1 < by + bh { under = false }
+  }
+  debug_assert(said && under, "its language is there beside what copies it, over the code")
+  let inked = fn(t : ui::Tester, ink : Int64) -> Bool {
+    for g in t.drawn_glyphs() {
+      if g.2 == ink { return true }
+    }
+    false
+  }
+  debug_assert(inked(read, tok_color(Tok::Number, theme)) && inked(read, tok_color(Tok::Comment, theme)), "drawn in their colours")
+  debug_assert(!inked(read, comma_ui::colors().text_tertiary), "a done task is read in the page's ink")
+  read.click(view::Role::Button, label=copy)
+  read.run_for(100.0)
+  debug_assert(read.clipboard() == code, "copied: \{read.clipboard()}")
+  read.dispose()
+  let (_, edited) = de_tree("page-code", md)
+  debug_assert(inked(edited, comma_ui::colors().text_tertiary) && !inked(edited, tok_color(Tok::Number, theme)), "written: the done task's words are done, the code's plain")
+  debug_assert(edited.query(view::Role::Button, label=copy) is None, "no button over what is written")
+  edited.dispose()
+  doc_editing_close("page-code")
+}
+
+test "document page: a badge is read by its picture's name and opens its link" {
+  let opened : Array[String] = []
+  let kept : signals::Ref[Option[DocEditing]] = signals::ref_new(None)
+  let t = dpt_page(620.0, fn(p : view::View, _l : comma_ui::Layer) {
+    kept.v = Some(document_reader_node(p, "plan.md", "# Plan\n\n[![build](https://img.example.com/b.svg)](https://example.com/ci)\n", open_link=fn(h : String) { opened.push(h) }))
+  })
+  guard kept.v is Some(e) else { return }
+  debug_assert(de_words(e, 1) == msg("file_preview_remote_image", args=[("name", "build")]), de_words(e, 1))
+  de_tap(e, t, 1, 3)
+  debug_assert(opened.length() == 1 && opened[0] == "https://example.com/ci", "its link")
+  t.dispose()
+}

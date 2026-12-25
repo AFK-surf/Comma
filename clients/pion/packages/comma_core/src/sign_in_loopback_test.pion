@@ -255,3 +255,15 @@ test "loopback: an empty code is a denial; a page with two states is refused; ca
   h3.cmd(CoreCmd::Extra(ExtraCmd::LoopbackCancel("tokenDance")))
   debug_assert(!lb_answered(h3, "POST", "/v1/comma/workspaces/ws_1/model-discovery") && h3.core.extra().token_dance == "", "stopped")
 }
+
+test "a plan's code refused ends that sign-in, whatever the reason: the page offers to sign in from the start" {
+  for refused in [(400, "authorization_failed"), (503, "unavailable")] {
+    let h = lb_host()
+    h.cmd(CoreCmd::Extra(ExtraCmd::SignInBegin("claude", "", "")))
+    debug_assert(h.respond("POST", LB_OAUTH, 200, "{\"id\":\"att_code\",\"url\":\"https://auth.example.test/code\",\"expires_at\":\"2026-12-20T00:00:00Z\",\"mode\":\"callback\"}"), "begun")
+    debug_assert(h.core.extra().sign_in is Some(_), "its code asked for")
+    h.cmd(CoreCmd::Extra(ExtraCmd::SignInComplete("att_code", "code-1")))
+    debug_assert(h.respond("POST", LB_OAUTH + "/att_code", refused.0, "{\"error\":\"" + refused.1 + "\"}"), "refused")
+    debug_assert(h.core.extra().sign_in is None && h.core.extra().sign_in_error != "", refused.1)
+  }
+}

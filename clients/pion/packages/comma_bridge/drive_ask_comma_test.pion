@@ -1,0 +1,59 @@
+// Ask Comma Agent with Drive's files (DriveRoute.tsx `askCommaAgent`): each read in turn and put on Home's composer; one
+// of a type a message does not take, past 10 MB, past the eighth or that cannot be read is left out, and how many were is
+// a warning. Comma opens and the selection is done only where one was put there.
+
+import "comma_app_state"
+
+fn dac_ask(r : Run, files : Array[(String, String, Int64)]) -> Unit {
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AskDriveFiles(files))))
+}
+
+fn dac_run() -> Run {
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  r.b.model.ui.drive_checked.set(["synch:comma-drive:smoke-brief.md"])
+  r
+}
+
+fn dac_said(r : Run, count : Int) -> Bool {
+  match r.b.model.ui.notice.get() {
+    Some(n) => n.said == "drive_ask_comma_skipped" && n.said_args == [("count", count.to_string())] && n.tone == comma_app_state::NoticeTone::NoticeWarning
+    None => false
+  }
+}
+
+fn dac_names(r : Run) -> Array[String] {
+  let out : Array[String] = []
+  for a in r.b.model.pasted_for("home").items {
+    out.push(a.name)
+  }
+  out
+}
+
+test "D-10 Ask Comma Agent: none a message takes: left out as a warning, Comma not opened, the selection kept" {
+  let r = dac_run()
+  dac_ask(r, [("synch:comma-drive:greet.ts", "greet.ts", 412L), ("synch:comma-drive:big.zip", "big.zip", 11000000L), ("synch:comma-drive:gone.md", "gone.md", 10L)])
+  debug_assert(dac_names(r).length() == 0 && dac_said(r, 3), "a type not taken, one too large, one unread")
+  debug_assert(!r.b.model.router_open() && r.b.model.ui.drive_checked.get().length() == 1, "Drive as it was")
+  r.b.assert_current()
+}
+
+test "D-10 Ask Comma Agent: those a message takes are on Home's composer, Comma open, the selection done; the ninth is left out" {
+  let r = dac_run()
+  let files : Array[(String, String, Int64)] = []
+  for _ in 0..<9 {
+    files.push(("synch:comma-drive:smoke-brief.md", "smoke-brief.md", 100L))
+  }
+  dac_ask(r, files)
+  debug_assert(dac_names(r).length() == 8 && dac_said(r, 1), "eight, one left out: \{dac_names(r).length()}")
+  debug_assert(r.b.model.router_open() && r.b.model.ui.drive_checked.get().length() == 0, "Comma opened, the selection done")
+  r.b.assert_current()
+}
+
+test "D-10 Ask Comma Agent: all taken: nothing said" {
+  let r = dac_run()
+  r.b.model.ui.notice.set(None)
+  dac_ask(r, [("synch:comma-drive:smoke-brief.md", "smoke-brief.md", 100L)])
+  debug_assert(dac_names(r) == ["smoke-brief.md"] && r.b.model.ui.notice.get() is None, "one, no notice")
+  r.b.assert_current()
+}

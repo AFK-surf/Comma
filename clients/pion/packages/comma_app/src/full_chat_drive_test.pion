@@ -281,10 +281,11 @@ test "drive: System Files listed, opened, saved under their hash, a conflict off
   let fx = effects_of(m)
   let t = page(m)
   t.run_for(300.0)
-  t.tap_text(msg("drive_system_files_space"))
-  t.run_for(200.0)
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::ListSystemFiles("/")), "listed")
-  more_fed(m, comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path: "/memory/index.md", size: 8L, hash: "h1" }] }))
+  dg_sys_list(m, ["/memory/index.md"])
+  t.run_for(200.0)
+  t.tap_text(msg("drive_system_files_space"))
+  more_fed(m, comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path: "/memory/index.md", size: 8L, hash: "h1", modified_ms: 0L }] }))
   t.run_for(200.0)
   // (old: a file list and an always-open editor with Save; now System Files is a space: its folder, then the file opened
   // beside the list, Edit making the DriveFileEditor whose Save writes the text changed)
@@ -293,7 +294,7 @@ test "drive: System Files listed, opened, saved under their hash, a conflict off
   t.click(view::Role::Button, label="index.md")
   t.run_for(100.0)
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::ReadSystemFile("/memory/index.md")), "read")
-  more_fed(m, comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path: "/memory/index.md", size: 8L, hash: "h1" }], open: Some(("/memory/index.md", "# Notes", "h1")) }))
+  more_fed(m, comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path: "/memory/index.md", size: 8L, hash: "h1", modified_ms: 0L }], open: Some(("/memory/index.md", "# Notes", "h1")) }))
   t.run_for(500.0)
   t.click(view::Role::Button, label=msg("drive_editor_edit"))
   t.run_for(300.0)
@@ -310,7 +311,7 @@ test "drive: System Files listed, opened, saved under their hash, a conflict off
     }
   }
   debug_assert(written, "written under the hash read")
-  more_fed(m, comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path: "/memory/index.md", size: 8L, hash: "h1" }], open: Some(("/memory/index.md", "# Notes", "h1")), conflict: true, failed: "conflict" }))
+  more_fed(m, comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path: "/memory/index.md", size: 8L, hash: "h1", modified_ms: 0L }], open: Some(("/memory/index.md", "# Notes", "h1")), conflict: true, failed: "conflict" }))
   t.run_for(200.0)
   t.click(view::Role::Button, label="Reload")
   t.run_for(100.0)

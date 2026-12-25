@@ -234,29 +234,27 @@ test "HomeReel: Astra round-1 parity probes (middle removal advances to next, sa
   t.dispose()
 }
 
-test "HomeReel: clearing the last card from real Home celebrates once; refreshing or reopening never replays confetti" {
+test "HomeReel: clearing the last card from real Home celebrates once; refreshing or reopening never replays it" {
   ui::set_reduced_motion(Some(false))
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = fr_page(m)
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..fr_feed([
     reel_test_row("only", "Final decision", "Summary", "Original", "https://example.com/only"),
-  ])))
+  ]), sources: [comma_app_state::RoutineSource::named("Slack")] }))
   t.run_shown(400.0)
   fr_press(t, greeting_subtitle(m))
   t.run_shown(400.0)
-  fr_press(t, msg("home_deck_action_done"))
-  t.run_shown(300.0)
+  hd_leave(t)
+  let rose = hd_rises(t, 300.0)
   debug_assert(fr_shows(t, msg("home_deck_cleared_title")), "real Home reel shows cleared title")
-  debug_assert(hd_confetti(t) > 10, "clearing last card in real Home reel celebrates once: \{hd_confetti(t)}")
-  t.run_shown(3200.0)
-  debug_assert(hd_confetti(t) == 0, "confetti settles")
-  // Refresh while HomeReel is STILL open: must NOT replay confetti
+  debug_assert(rose, "clearing last card in real Home reel celebrates once")
+  debug_assert(!hd_rises(t, 3200.0), "it settles")
+  // Refresh while HomeReel is STILL open: must NOT replay it
   fr_press(t, msg("home_review_refresh_briefing"))
   t.run_shown(150.0)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([])))
-  t.run_shown(300.0)
-  debug_assert(hd_confetti(t) == 0, "refreshing open empty reel does not replay confetti")
-  // Close, fold greeting so pill is available, truly reopen HomeReel on empty deck: must NOT replay confetti
+  debug_assert(!hd_rises(t, 300.0), "refreshing open empty reel does not replay it")
+  // Close, fold greeting so pill is available, truly reopen HomeReel on empty deck: must NOT replay it
   t.key(ui::key_escape)
   t.run_for(300.0)
   fr_press(t, msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))]))
@@ -264,7 +262,7 @@ test "HomeReel: clearing the last card from real Home celebrates once; refreshin
   fr_press(t, msg("home_deck_title"))
   t.run_shown(400.0)
   debug_assert(t.query(view::Role::Dialog, label=en_zh("Decisions", "待拍板")) is Some(_), "reopened empty HomeReel")
-  debug_assert(hd_confetti(t) == 0, "truly reopening empty HomeReel does not replay confetti")
+  debug_assert(!hd_rises(t, 100.0), "truly reopening empty HomeReel does not replay it")
   t.dispose()
   ui::set_reduced_motion(None)
 }
@@ -606,7 +604,9 @@ test "HomeReel (#7402): stable card width min(560, vw - 128), zero option-row dr
   t.click(view::Role::Button, label="Approve")
   t.run_for(200.0)
   let ask_wide = t.get(view::Role::TextField, label=en_zh("Tell Comma…", "对 Comma 说点什么…")).rect
-  debug_assert(ask_wide.2 > 140.0, "wide card Ask Comma input must have > 140pt room even with long channel name: w=\{ask_wide.2}")
+  let main_wide = t.get(view::Role::Button, label=msg("home_review_brief_reply_in_channel", args=[("channel", "#very-long-release-coordination-channel-name")])).rect
+  // (home-reel.css: the main action at most 48% of the foot inside its padding, the line to Comma what is left)
+  debug_assert(main_wide.2 <= (560.0 - comma_tokens::space_md - comma_tokens::space_xl) * 0.48 + 0.5 && ask_wide.2 > 120.0, "the line to Comma keeps its room beside a long channel's name: w=\{ask_wide.2} main=\{main_wide.2}")
   t.dispose()
 
   // 3. Narrow viewport (600x800 -> card_w = 472pt < 496pt): Ask Comma takes its own full top row above actions.
@@ -627,7 +627,7 @@ test "HomeReel (#7402): stable card width min(560, vw - 128), zero option-row dr
 test "HomeReel (#7408): Close & Refresh show white ring only on keyboard focus, zero ring on pointer, and zero hover wash when Refresh is disabled" {
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = fr_page(m)
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([reel_test_row("r-1", "Alpha", "Summary", "Original", "https://example.com/a")])))
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..fr_feed([reel_test_row("r-1", "Alpha", "Summary", "Original", "https://example.com/a")]), sources: [comma_app_state::RoutineSource::named("Slack")] }))
   t.run_shown(500.0)
   fr_press(t, greeting_subtitle(m))
   t.run_shown(500.0)
@@ -951,7 +951,7 @@ fn reel_layer_alpha(t : ui::Tester) -> Double {
 fn reel_faces(t : ui::Tester) -> Array[(Double, Double, Double)] {
   let out : Array[(Double, Double, Double)] = []
   for d in t.drawn() {
-    if d.ground == card_bg() && d.h > 300.0 && d.w > 300.0 && d.w < 1000.0 {
+    if d.ground == comma_ui::colors().main_panel_bg && d.h > 300.0 && d.w > 300.0 && d.w < 1000.0 {
       out.push((d.x + d.w / 2.0, d.w, dof_seen(d)))
     }
   }

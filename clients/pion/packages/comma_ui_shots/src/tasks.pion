@@ -1,0 +1,381 @@
+// Tasks: the List, the Board and the Feed, a Task's details and work, and the New task window.
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+import "view"
+
+fn new_task_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    ("06-new-task-default-model", 1440.0, 900.0, 240),
+    ("06-new-task-machine-read", 1440.0, 900.0, 371),
+  ]
+}
+
+fn task_details_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // (Tasks' filter: Label's choices with their dots and counts, Status's checkboxes, Dates › Created date's windows;
+    // the List's status groups narrowed by a label, the Filter button's dot)
+    ("26-tasks-filter-label", 1440.0, 900.0, 60),
+    ("26-tasks-filter-status", 1440.0, 900.0, 60),
+    ("26-tasks-filter-dates", 1440.0, 900.0, 60),
+    ("26-tasks-list-groups-filtered", 1440.0, 900.0, 63),
+    // (a Task's details docked beside its conversation at a wide window: every section; its status menu; its label
+    // picker; the run switch's dialog; a model that cannot start standing over the composer)
+    ("27-task-details-docked", 1920.0, 1080.0, 61),
+    ("27-task-details-status-menu", 1920.0, 1080.0, 61),
+    ("27-task-details-label-picker", 1920.0, 1080.0, 61),
+    ("27-task-details-run-dialog", 1920.0, 1080.0, 61),
+    ("27-task-details-run-blocked", 1920.0, 1080.0, 62),
+  ]
+}
+
+fn task_work_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // (a coding Task's details: its sandbox, repository and branch, its changes and pull request; stopped, what to do; its
+    // changes beside it in the sidebar; a Task together's people; a file's menu; the sidebar's tabs beside Home: a Task's
+    // conversation, an email and a still.fail chat)
+    ("32-task-coding", 1920.0, 1080.0, 120),
+    ("32-task-coding-stopped", 1920.0, 1080.0, 121),
+    ("32-task-coding-changes", 1920.0, 1080.0, 122),
+    ("32-task-together-members", 1920.0, 1080.0, 123),
+    ("32-task-file-menu", 1920.0, 1080.0, 124),
+    ("32-sidebar-task", 1600.0, 1000.0, 125),
+    ("32-sidebar-mail", 1600.0, 1000.0, 126),
+    ("32-sidebar-stillfail", 1600.0, 1000.0, 127),
+  ]
+}
+
+fn task_view_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // Tasks view picker
+    ("35-tasks-view-picker", 1440.0, 900.0, 157),
+  ]
+}
+
+fn task_parity_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // (Peng's parity pass (322-326): the Feed narrowed to Done, a List group's header under the pointer, a Task's
+    // thread with Markdown links and its video played in place, the Task's details opened from its header)
+    ("42-tasks-feed-filtered", 1440.0, 900.0, 322),
+    ("42-tasks-list-header-hover", 1440.0, 900.0, 323),
+    ("42-task-detail-video-md", 1440.0, 900.0, 324),
+    ("42-task-detail-video-md-top", 1440.0, 900.0, 326),
+    ("42-task-details-popover", 1280.0, 800.0, 325),
+    // (the open Task's sync warning (327-329): none, as before it was said; an empty read in doubt; a read long failing)
+    ("42-task-sync-warning-none", 1440.0, 900.0, 327),
+    ("42-task-sync-warning-suspect-empty", 1440.0, 900.0, 328),
+    ("42-task-sync-warning-stale", 1440.0, 900.0, 329),
+    // (a read long failing said quietly: in Home's row over its chat (318), the circle alone over the right sidebar's Task (319))
+    ("42-home-sync-paused", 1440.0, 900.0, 318),
+    ("42-rail-sync-paused", 1920.0, 900.0, 319),
+  ]
+}
+
+// (a picture of these drawn on a page of its own: whether `which` was one)
+fn tasks_own_page(root : view::View, which : Int, w : Double, h : Double) -> Bool {
+  if (which >= 322 && which <= 329) || which == 318 || which == 319 {
+    peng_shot_page(root, which, w, h)
+    return true
+  }
+  false
+}
+
+// (what the app holds in picture `which`, over the fixture: app_page.pion)
+fn tasks_state(m : comma_app_state::AppModel, which : Int) -> Unit {
+  match which {
+    // (the New task window as it opens: the Workspace's default model named with its vendor's mark)
+    240 => {
+      let _ = m.dispatch(comma_app_state::AppAction::NewTaskModelsLoaded([
+        comma_app_state::NewTaskModel::{ id: "claude-opus-5-5", name: "Opus 5.5", vendor: "anthropic", family: "Opus", efforts: [], explicit: false, default: true },
+        comma_app_state::NewTaskModel::{ id: "gpt-6-1", name: "GPT-6.1", vendor: "openai", family: "", efforts: [], explicit: false, default: false },
+      ]))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenNewTask)
+    }
+    // (the New task window as it opens on the computer kept for the workspace, the machines not read yet)
+    371 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenNewTask)
+      let _ = m.dispatch(comma_app_state::AppAction::NewTaskRestore("station:st_7f3a9c2e5b1d4f8a6c0e2b4d6f8a0c2e", ""))
+    }
+    60 | 61 | 62 | 63 => shot_task_details(m, which)
+    120 | 121 | 122 | 123 | 124 | 125 | 126 | 127 => shot_task_work(m, which)
+    _ => ()
+  }
+}
+
+// (what is done to picture `name` before it is taken, as a person would; "" nothing)
+fn tasks_script(name : String) -> String {
+  match name {
+    "26-tasks-filter-label" => "tap " + comma_app::msg("tasks_filter_by_status") + "\nwait 400\ntap " + comma_app::msg("tasks_filter_label") + "\nwait 600"
+    "26-tasks-filter-status" => "tap " + comma_app::msg("tasks_filter_by_status") + "\nwait 400\ntap " + comma_app::msg("tasks_filter_status") + "\nwait 600"
+    "26-tasks-filter-dates" => "tap " + comma_app::msg("tasks_filter_by_status") + "\nwait 400\ntap " + comma_app::msg("tasks_filter_dates") + "\nwait 400\ntap " + comma_app::msg("tasks_filter_updated_date") + "\nwait 600"
+    "27-task-details-status-menu" => "tap " + comma_app::msg("task_panel_status_menu") + "\nwait 600"
+    "27-task-details-label-picker" => "tap " + comma_app::msg("task_panel_add_label") + "\nwait 600"
+    "27-task-details-run-dialog" => "tap Claude Sonnet · " + comma_app::msg("task_run_switch") + "\nwait 800"
+    // (the page is the Board: its view button names the view it turns to, List view (TaskViewPicker `nextView`))
+    "35-tasks-view-picker" => "tap " + comma_app::msg("tasks_list_view") + "\nwait 600"
+    // (the toast settled in)
+    "42-task-sync-warning-none" | "42-task-sync-warning-suspect-empty" | "42-task-sync-warning-stale" => "wait 800"
+    "32-task-together-members" => "tap " + comma_app::msg("people_members") + "\nwait 600"
+    "32-task-file-menu" => "move 1700 272\nwait 300\ntap " + comma_app::msg("task_panel_file_menu", args=[("name", "launch-plan.md")]) + "\nwait 600"
+    "42-tasks-list-header-hover" => "move 400 345\nwait 400"
+    // (the pointer over the player: its control bar slides in as it does under the hand)
+    "42-task-detail-video-md" => "move 650 600\nwait 500"
+    "42-task-detail-video-md-top" => "wheel -6000\nwait 300\nwheel -6000\nwait 300\nwheel -6000\nwait 800"
+    "42-task-details-popover" => "tap " + comma_app::msg("task_panel_toggle") + "\nwait 600"
+    _ => ""
+  }
+}
+
+// (the Tasks' and a Task's details' pictures: the catalog's labels, what the fixture's Tasks say of themselves (the Q4
+// report labelled and on a daily Loop asked for in Slack from a Mac, the trip from Alice's request), and the Q4 report's
+// details: Comma's cloud on Claude Sonnet, its files, its Activity; a model that cannot start in 47; a label
+// narrowing the List in 48. Made-up names)
+fn shot_task_details(m : comma_app_state::AppModel, which : Int) -> Unit {
+  let label = fn(id : String, name : String, color : String) { comma_app_state::LabelRow::{ id, name, color, description: "", created_ms: 0L, task_count: None } }
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), labels: Some([label("l1", "Bug", "error"), label("l2", "Docs", "blue"), label("l3", "Release", "purple")]) })))
+  let meta = fn(id : String) { comma_app_state::TaskMeta::{ requested_by_avatar: "", host: None, id, activity: "active", labels: [], origin: "", pull: None, repeats: None, together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: comma_app_state::fixture_now_ms - 86400000L, client_platform: "" } }
+  let daily = comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::Cron("0 9 * * *", "Asia/Shanghai"), next_run_ms: 0L }
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..meta("t-q4"), labels: ["l1", "l3"], origin: "comma", client_platform: "macos", repeats: Some(daily) },
+    comma_app_state::TaskMeta::{ ..meta("t-trip"), origin: "task_request", requested_by: "Alice", requested_by_id: "u_alice" },
+    comma_app_state::TaskMeta::{ ..meta("t-smoke"), labels: ["l2"], origin: "slack" },
+  ]))))
+  if which == 63 {
+    let _ = m.dispatch(comma_app_state::AppAction::SetTaskFacets(comma_app_state::task_facets_none.put(comma_app_state::task_by_label, Some(["l1", "l2"]))))
+  }
+  if which == 61 || which == 62 {
+    let run = comma_app_state::TaskRunView::{ place: "salix", device_id: "", place_name: "", sandbox_state: "", repo: "", model_kind: "catalog", model_name: "Claude Sonnet", model_provider: "", vendor: "anthropic" }
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskDetail(Some(comma_app_state::TaskDetail::{
+      id: "t-q4",
+      status: "",
+      labels_busy: false,
+      labels_failed: false,
+      run: Some(run),
+      workers: [],
+      switching: false,
+      refusal: "",
+      refusal_words: "",
+      switched: 0,
+      blocked: if which == 62 { Some(("m-blocked", "Claude is not signed in on this computer. Sign in, or run the Task on another model.")) } else { None },
+      turn_failed: None,
+      activity: [comma_app_state::TaskActivityRow::{ request: "brief", text: "", at_ms: comma_app_state::fixture_now_ms, entries: [("Read last quarter's numbers", 0L, ""), ("Drafted the summary", 0L, "")] }],
+      activity_earlier: "",
+      live_milestone: "",
+      files: [
+        comma_app_state::TaskFileRow::{ key: "att:m-q4:0", message: "m-q4", index: 0, name: "q4-report.docx", mime: "", image: false, size: 48200L, at_ms: comma_app_state::fixture_now_ms },
+        comma_app_state::TaskFileRow::{ key: "att:m-q4:1", message: "m-q4", index: 1, name: "revenue-chart.png", mime: "image/png", image: true, size: 182000L, at_ms: comma_app_state::fixture_now_ms },
+      ],
+      files_status: "ready",
+    })))))
+    let _ = m.dispatch(comma_app_state::AppAction::NewTaskModelsLoaded([
+      comma_app_state::NewTaskModel::{ id: "", name: "Comma", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
+      comma_app_state::NewTaskModel::{ id: "claude-opus", name: "Claude Opus", vendor: "anthropic", family: "", efforts: [], explicit: false, default: false },
+    ]))
+  }
+}
+
+// (a Task's work in the pictures 120 to 127: the Q4 report run in a sandbox on a made-up repository, its branch's two
+// files and a draft pull request; stopped in 121; its changes open beside it in 122; together with two people and an
+// invite in 123; a file of its folder in 124; beside Home, the smoke Task, an email and a still.fail chat as tabs, each shown
+// in its picture. Made-up names and addresses)
+fn shot_task_work(m : comma_app_state::AppModel, which : Int) -> Unit {
+  let work = fn(f : comma_app_state::WorkFeed) { let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(f)))) }
+  let side = fn(a : comma_app_state::SidebarAct) { let _ = m.dispatch(comma_app_state::AppAction::Sidebar(a)) }
+  work(comma_app_state::WorkFeed::Me("u-lin"))
+  let state = if which == 121 { "stopped" } else { "ready" }
+  let run = comma_app_state::TaskRunView::{ place: "sandbox", device_id: "", place_name: "", sandbox_state: state, repo: "acme/web", model_kind: "catalog", model_name: "Claude Sonnet", model_provider: "", vendor: "anthropic" }
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskDetail(Some(comma_app_state::TaskDetail::{
+    id: "t-q4", status: "", labels_busy: false, labels_failed: false, run: Some(run), workers: [], switching: false, refusal: "", refusal_words: "", switched: 0, blocked: None, turn_failed: None, activity: [], activity_earlier: "", live_milestone: "", files: [], files_status: "ready",
+  })))))
+  let checks = comma_app_state::PullChecks::{ passed: 6, failed: 0, skipped: 1, total: 8 }
+  let pull = comma_app_state::PullView::{ url: "https://github.com/acme/web/pull/42", number: 42L, title: "Fix the login redirect", body: "", head: "abc1234", state: "draft", mergeable: "mergeable", checks: Some(checks), new_commits: false }
+  let sandbox = comma_app_state::SandboxView::{ owner: "acme", name: "web", base: "main", branch: "comma/fix-login-redirect", state, reason: "", screen_owner: "u-lin", totals: Some((3, 20, 5)), pull: if which == 121 { None } else { Some(pull) }, usage: None }
+  let files = [
+    comma_app_state::ChangedFile::{ path: "src/auth/login.ts", status: "modified", additions: 12, deletions: 5, binary: false, truncated: false, patch: Some("@@ -10,8 +10,15 @@ export async function login(form: LoginForm) {\n   const session = await signIn(form);\n-  if (!session) return redirect(\"/\");\n-  return redirect(form.next);\n+  if (!session) {\n+    return redirect(\"/login?failed=1\");\n+  }\n+  const next = safeNext(form.next);\n+  return redirect(next);\n }\n \n+function safeNext(next: string | undefined) {\n+  return next?.startsWith(\"/\") ? next : \"/\";\n+}\n") },
+    comma_app_state::ChangedFile::{ path: "src/auth/login.test.ts", status: "added", additions: 7, deletions: 0, binary: false, truncated: false, patch: Some("@@ -0,0 +1,7 @@\n+import { safeNext } from \"./login\";\n+\n+test(\"keeps a path on this site\", () => {\n+  expect(safeNext(\"/tasks\")).toBe(\"/tasks\");\n+  expect(safeNext(\"https://example.com\")).toBe(\"/\");\n+});\n+") },
+    comma_app_state::ChangedFile::{ path: "README.md", status: "modified", additions: 1, deletions: 0, binary: false, truncated: false, patch: Some("@@ -3,3 +3,4 @@\n ## Sign in\n \n Sign in with your work email.\n+A failed sign-in stays on the login page.") },
+  ]
+  let changes = comma_app_state::ChangesView::{ github: false, base: "main", branch: "comma/fix-login-redirect", files, commits: [
+    comma_app_state::ChangeCommit::{ sha: "abc1234", title: "Keep the login redirect on this site", author: "Comma", at_ms: comma_app_state::fixture_now_ms - 600000L },
+    comma_app_state::ChangeCommit::{ sha: "9f8e7d6", title: "Test the redirect", author: "Comma", at_ms: comma_app_state::fixture_now_ms - 300000L },
+  ], uncommitted: false }
+  let coding = comma_app_state::CodingTask::{ task: "t-q4", sandbox: Some(sandbox), working: false, changes: if which == 121 { None } else { Some(changes) }, failed: false, scoped: None, scope_failed: "-", scope_gone: "", pull_known: true, pull: sandbox.pull, busy: false, opening: "", record: None, record_failed: false, record_earlier: false }
+  work(comma_app_state::WorkFeed::Coding([coding]))
+  if which == 122 {
+    side(comma_app_state::SidebarAct::OpenChanges("t-q4", "src/auth/login.ts"))
+  }
+  if which == 123 {
+    let person = fn(id : String, name : String, role : String) { comma_app_state::TaskPerson::{ id, name, email: "", seat: "", at_sign: false, guest: false, role, avatar: "" } }
+    work(comma_app_state::WorkFeed::People([comma_app_state::TaskPeople::{ task: "t-q4", role: "host", membership: "", people: [
+      person("u-lin", "Lin Chen", "host"),
+      person("u-ray", "Ray Ortiz", "active"),
+      comma_app_state::TaskPerson::{ ..person("", "", "invited"), email: "sam@example.com", seat: "seat-1", at_sign: true },
+    ], open: true, limit: 5, count: 3 }]))
+  }
+  if which == 124 {
+    let row = fn(key : String, name : String, mime : String, size : Int64) { comma_app_state::TaskFileRow::{ key, message: "m-q4", index: 0, name, mime, image: false, size, at_ms: comma_app_state::fixture_now_ms } }
+    work(comma_app_state::WorkFeed::Folders([comma_app_state::TaskFilesView::{ task: "t-q4", status: "ready", files: [row("tf-1", "launch-plan.md", "text/markdown", 4200L), row("tf-2", "q4-numbers.csv", "text/csv", 18400L)], team: true, repos: [], docs: [], changes: [], busy: [] }]))
+  }
+  if which >= 125 {
+    let mail = "https://mail.google.com/mail/u/0/#inbox/18c2a"
+    let chat = "https://still.fail/o/acme/station-1/chat-launch"
+    work(comma_app_state::WorkFeed::Links([
+      (mail, comma_app_state::LinkView::LinkMail(comma_app_state::MailView::{ href: mail, title: "Launch checklist for Friday", sender: "Ray Ortiz <ray@example.com>", recipients: "lin@example.com", at_ms: comma_app_state::fixture_now_ms - 3600000L, body: [
+        [(false, [comma_app_state::MailRun::{ text: "Hi Lin,", href: "" }])],
+        [(false, [comma_app_state::MailRun::{ text: "Here is what is left before Friday's launch:", href: "" }]), (true, [comma_app_state::MailRun::{ text: "Final copy review", href: "" }]), (true, [comma_app_state::MailRun::{ text: "Staging sign-off — see ", href: "" }, comma_app_state::MailRun::{ text: "the checklist", href: "https://example.com/checklist" }])],
+        [(false, [comma_app_state::MailRun::{ text: "Thanks, Ray", href: "" }])],
+      ] })),
+      (chat, comma_app_state::LinkView::LinkStillfail(comma_app_state::StillfailView::{ href: chat, title: "Launch prep", station: "station-1", status: "running", note: "", offline: false, messages: [
+        comma_app_state::StillfailRow::{ seq: 1L, person: true, text: "Check the staging build before Friday.", at_ms: comma_app_state::fixture_now_ms - 1200000L, card: None },
+        comma_app_state::StillfailRow::{ seq: 2L, person: false, text: "The staging build passed all 8 desktop checks. Ship it?", at_ms: comma_app_state::fixture_now_ms - 600000L, card: Some(("", false, ["Ship it", "Wait"])) },
+      ] })),
+    ]))
+    side(comma_app_state::SidebarAct::OpenTask("t-smoke"))
+    side(comma_app_state::SidebarAct::OpenLink(mail))
+    side(comma_app_state::SidebarAct::OpenLink(chat))
+    match which {
+      125 => side(comma_app_state::SidebarAct::OpenTask("t-smoke"))
+      126 => side(comma_app_state::SidebarAct::OpenLink(mail))
+      _ => ()
+    }
+  }
+}
+
+// (Peng's 4K parity pass, Electron's screenshots c03_tasks_feed_view, c05_task2_detail and x03_task1_right_drawer:
+// 322 the Feed with Status narrowed to Done over two Done entries (a summary with a bare link, its newest step, two
+// steps, a video file); 323 the List's groups with the pointer resting on Done's header; 324 a Task's thread opened at
+// its foot (its newest turn, from the person's 再试试, fits the window: useStickToBottom's `newest-turn`) and, scrolled
+// up, the Router's Markdown brief (a soft break before a bare link, a bold label, code spans) with the Worker's reply
+// to it just below (no quote), the last Worker message carrying the delivered mp4 played in place, the Router named as
+// the workspace names it (326 the same, scrolled up to the brief); 325 the same Task's details opened from its header (Comma's cloud on the official model,
+// asked from Windows, its Activity with times). The clock is 2 hours past the Task's start (12:36 PM UTC, today).
+// Made-up names)
+fn peng_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let start = 1720010160000L
+  let now = start + 7200000L
+  let video_id = "t-yt-video"
+  let source_id = "t-bili-source"
+  let x_url = "https://x.com/andrewwilliamsus/status/2013733453758452195"
+  let task = fn(id : String, title : String, state : comma_app_state::TaskState, back : Int64) { comma_app_state::TaskItem::{ id, title, state, assignee: "Lin", priority: 1, updated_ms: now - back, report: "" } }
+  let tasks = [
+    task("t-ip-1", "整理 Q4 季度报告", comma_app_state::TaskState::InProgress, 60000L),
+    task("t-ip-2", "预订下周上海出差行程", comma_app_state::TaskState::InProgress, 120000L),
+    task("t-rev-1", "冒烟任务", comma_app_state::TaskState::NeedsReview, 180000L),
+    task(source_id, "查找 B 站视频的原始出处", comma_app_state::TaskState::Done, 7200000L),
+    task(video_id, "下载并交付 YouTube 视频", comma_app_state::TaskState::Done, 172800000L),
+  ]
+  let msg_ = fn(id : String, from : String, back : Int64, part : comma_app_state::Part) { comma_app_state::Message::{ id, from, at_ms: start + back, parts: [part] } }
+  let md = fn(s : String) { comma_app_state::Part::Markdown(s) }
+  let thread = [
+    msg_("pv-u1", "", 0L, comma_app_state::Part::Said("帮我下载这个 YouTube 视频并交付完整文件。")),
+    msg_("pv-r1", "Comma", 30000L, md("用户想找这个视频的原始出处并下载完整视频。\n\n原视频在 X 上:\n" + x_url + "\n\n**原视频链接**：" + x_url + "\n\n请在沙箱里用 `yt-dlp -S \"vcodec:h264,res,acodec:m4a\"` 下载，优先 H.264+AAC 的 mp4；成功后把文件作为附件放在 Task 消息里，同时报告文件名、大小和分辨率。不要拆分文件。")),
+    msg_("pv-w1", "Worker", 60000L, md("已核验 X 原帖，确认视频原始出处：作者 Andre Williams（X：`@andrewwilliamsus`），发布时间 2026 年 1 月 20 日。开始下载。")),
+    msg_("pv-w2", "Worker", 300000L, md("The sandbox could not run: the sandbox did not start within 5 minutes. Reply to try again.")),
+    msg_("pv-w3", "Worker", 3900000L, md("视频已在当前环境下载并验证（1080p，H.264 + AAC，约 431 MiB）；正在重试上传附件，首次上传因与 Salix 断开连接失败。")),
+    msg_("pv-w4", "Worker", 4200000L, md("视频下载成功，但两次上传附件都因连接 Salix 失败而中断，因此目前还没有交付到 Task。文件保存在当前沙箱：`马喰町电车站推人事件.mp4`；大小 451,694,249 字节，分辨率 1920 × 1080，H.264 + AAC，时长 41 分 24 秒。\n\n请稍后回复“重试上传”，我会再尝试交付这个完整文件。")),
+    msg_("pv-r3", "Comma", 4500000L, md("请重试上传。451MB 的附件可能过大导致连接中断：若再次失败，请改为把文件保存到 Comma Drive，并在消息里报告 Drive 路径。")),
+    msg_("pv-u2", "", 4600000L, comma_app_state::Part::Said("再试试")),
+    msg_("pv-r2", "Comma", 4630000L, md("已收到重试请求，沙箱正在重新启动，启动后会立即开始下载，有结果我会第一时间告诉你。")),
+    msg_("pv-w5", "Worker", 4800000L, md("重试交付完整视频：1080p，H.264 + AAC，约 431 MiB。")),
+  ]
+  let route = match which {
+    322 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None)
+    323 => comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None)
+    318 | 319 => comma_app_state::Route::Home
+    _ => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(video_id))
+  }
+  let m = comma_app_state::AppModel::new(route~, tasks~, w~, h~, threads=[(video_id, thread)], platform=comma_app_state::Platform::Linux, clock=now, unread=[])
+  let fed = fn(f : comma_app_state::MoreFeed) { let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f))) }
+  match which {
+    322 => {
+      let _ = m.dispatch(comma_app_state::AppAction::SetTaskFacets(comma_app_state::task_facets_only(comma_app_state::task_by_status, "done")))
+      let entry = fn(id : String, title : String, back : Int64, words : String, steps : Array[comma_app_state::FeedMilestone], files : Array[comma_app_state::FeedFile]) {
+        comma_app_state::FeedEntry::{
+          id: "e-" + id,
+          conversation: id,
+          group: "g-1",
+          title,
+          state: comma_app_state::TaskState::Done,
+          origin: "",
+          is_loop: false,
+          loop_kind: "",
+          task_updated_ms: now - back,
+          occurred_ms: now - back,
+          review_version: 0L,
+          trigger_text: "",
+          outcome_text: words,
+          outcome_message_id: "m-out-" + id,
+          milestones: steps,
+          milestone_count: steps.length(),
+          media: [],
+          files,
+          pull: None,
+        }
+      }
+      fed(comma_app_state::MoreFeed::TaskFeed(comma_app_state::TaskFeedData::{
+        ..comma_app_state::task_feed_none,
+        loaded: true,
+        entries: [
+          entry(source_id, "查找 B 站视频的原始出处", 7200000L, "原视频链接：" + x_url + " 结论：该 B 站视频为转载（搬运加双语字幕），非原创。原作者：Andre Williams（X：@andrewwilliamsus） 原视频标题：The Four Types Of Black Americans（作者主页置顶）", [
+            comma_app_state::FeedMilestone::{ title: "已获取 B 站视频元数据，从分 P 文件名定位到 X 帖子线索", at_ms: now - 7300000L, message_id: "" },
+            comma_app_state::FeedMilestone::{ title: "已核验 X 原帖并确认视频原始出处", at_ms: now - 7200000L, message_id: "" },
+          ], []),
+          entry(video_id, "下载并交付 YouTube 视频", 172800000L, "重试交付完整视频：1080p，H.264 + AAC，约 431 MiB。", [], [comma_app_state::FeedFile::{ name: "马喰町电车站推人事件，是仇恨犯罪吗.mp4", mime_type: "video/mp4" }]),
+        ],
+      }))
+    }
+    324 | 325 | 326 | 327 | 328 | 329 => {
+      // (the workspace's Router named by its Router: sign-in's read of the stored name (#20))
+      let _ = m.dispatch(comma_app_state::AppAction::RouterNamed("AFK AI, Inc. Router"))
+      let sender = fn(id : String, role : String) {
+        let (actor, participant) = match role { "router" => ("ag-r", "p-r"); "worker" => ("ag-w", "p-w"); _ => ("user-lin", "") }
+        comma_app_state::ChatSender::{ message: id, role, actor, participant, name: "", platform: false, root: id }
+      }
+      fed(comma_app_state::MoreFeed::ChatSenders([
+        sender("pv-u1", "self"), sender("pv-r1", "router"), sender("pv-w1", "worker"), sender("pv-w2", "worker"),
+        sender("pv-w3", "worker"), sender("pv-w4", "worker"), sender("pv-r3", "router"), sender("pv-u2", "self"),
+        sender("pv-r2", "router"), sender("pv-w5", "worker"),
+      ]))
+      // (the Worker's first answer replies to the brief right above it: no quote (#14))
+      fed(comma_app_state::MoreFeed::ChatReplies([comma_app_state::ReplyLink::{ message: "pv-w1", reply_to: "pv-r1", thread_root: "pv-r1" }]))
+      fed(comma_app_state::MoreFeed::ChatFiles([
+        comma_app_state::ChatFile::{ message: "pv-w5", index: 0, name: "马喰町电车站推人事件.mp4", mime: "video/mp4", kind: "video", path: "", size: 451694249L, local: false, hosted: false },
+      ]))
+      // (asked from Comma on a Windows computer: the details' Created on Windows)
+      fed(comma_app_state::MoreFeed::TaskMeta([comma_app_state::TaskMeta::{ requested_by_avatar: "", host: None, id: video_id, activity: "active", labels: [], origin: "comma", pull: None, repeats: None, together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: start, client_platform: "windows" }]))
+      let run = comma_app_state::TaskRunView::{ place: "salix", device_id: "", place_name: "", sandbox_state: "", repo: "", model_kind: "platform", model_name: "", model_provider: "", vendor: "comma" }
+      fed(comma_app_state::MoreFeed::TaskDetail(Some(comma_app_state::TaskDetail::{
+        id: video_id,
+        status: "",
+        labels_busy: false,
+        labels_failed: false,
+        run: Some(run),
+        workers: [],
+        switching: false,
+        refusal: "",
+        refusal_words: "",
+        switched: 0,
+        blocked: None,
+        turn_failed: None,
+        activity: [comma_app_state::TaskActivityRow::{ request: "brief", text: "", at_ms: start, entries: [("已获取视频元数据，从分 P 文件名定位到 X 帖子线索", start, "pv-w1"), ("已核验 X 原帖并确认视频原始出处", start + 60000L, "pv-w1")] }],
+        activity_earlier: "",
+        live_milestone: "",
+        files: [],
+        files_status: "ready",
+      })))
+    }
+    _ => ()
+  }
+  match which {
+    328 => m.chat_sync_warning(video_id, "suspect-empty")
+    329 => m.chat_sync_paused_set([video_id])
+    318 => m.chat_sync_paused_set(["home"])
+    319 => {
+      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask(video_id)))
+      m.chat_sync_paused_set([video_id])
+    }
+    _ => ()
+  }
+  comma_app::app_root(root, m)
+}

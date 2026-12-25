@@ -1,0 +1,97 @@
+// The page a Markdown document is on, read or edited (DocumentFilePreview.tsx, documentPreview.css
+// `.comma-document-page`): as wide as its panel up to the measure and its margins, which go by how wide the panel is, the
+// file's name its title where its text opens with none. What is read is drawn by the editor's own rows
+// (document_canvas.pion) on a canvas that takes no edit, so no word moves as editing begins or ends; its front matter is
+// no part of the page.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "view"
+
+// (the page's margins by its panel's width: at the sides, over it and under it)
+fn page_margins(w : Double) -> (Double, Double, Double) {
+  // (`@container (min-width: 768px)` and `480px`)
+  if w >= 768.0 {
+    (comma_tokens::space_6xl, comma_tokens::space_7xl, comma_tokens::space_8xl)
+  } else if w >= 480.0 {
+    (comma_tokens::space_4xl, comma_tokens::space_5xl, comma_tokens::space_7xl)
+  } else {
+    (comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_6xl)
+  }
+}
+
+///|
+/// The page of the document `name` in `parent`, `body` drawn on it; `text`: its Markdown; `cut`: said cut short under it.
+fn document_frame(parent : view::View, name : String, text : String, body : (view::View) -> Unit, cut~ : Bool = false) -> view::View {
+  let front = comma_app_state::document_page(text).0
+  let titled = comma_app_state::document_opens_with_title(if text.starts_with(front) { text.slice(front.length(), text.length()).to_string() } else { text })
+  parent.by_room(fn(page : view::View, room : view::Room) {
+    // (`max-width: calc(var(--container-md) + 2 * margin)`, `margin-inline: auto`)
+    let _ = page.min_width(view::Live::Is(Some(0.0))).padding(view::Live::By(fn() {
+      let (margin, top, foot) = page_margins(room.width())
+      let over = room.width() - 2.0 * margin - comma_tokens::width_md
+      let side = margin + (if over > 0.0 { over / 2.0 } else { 0.0 })
+      (side, top, side, foot)
+    }))
+    if !titled {
+      let _ = page.box(fn(title : view::View) -> Unit {
+        let _ = title.padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_xl)))
+        let _ = words_node(title, fn() { comma_app_state::document_file_title(name) }, comma_tokens::type_scale_display_xs, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_bold, wrap=true)
+      })
+    }
+    body(page)
+    if cut {
+      // (`.comma-document-note`)
+      let _ = page.box(fn(note : view::View) -> Unit {
+        let _ = note.padding(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, 0.0)))
+        text_cut_note(note)
+      })
+    }
+  })
+}
+
+///|
+/// The document `name` read in `parent`: its Markdown `text` on its page; `open_link` opens a link of it that is pressed.
+/// The page as it is read, for its headings (`DocEditing::headings`, `shows_heading`). A video of it plays over `layer`; with
+/// none its words stand for it.
+pub fn document_reader_node(parent : view::View, name : String, text : String, open_link~ : (String) -> Unit, cut~ : Bool = false, file~ : String = "", layer? : comma_ui::Layer) -> DocEditing {
+  let e = doc_editing_made(file, text, "", fn(_m : String) { () }, true)
+  e.open_link = open_link
+  e.name = name
+  let frame = document_frame(parent, name, text, fn(page : view::View) { document_canvas_node(page, layer, e) }, cut~)
+  e.frame.v = Some(frame)
+  e
+}
+
+///|
+/// The document `name` edited in `parent` on its page (`document_editor_node`), `text` as it was opened.
+pub fn document_writer_node(parent : view::View, layer : comma_ui::Layer, name : String, text : String, e : DocEditing, open_link~ : (String) -> Unit) -> Unit {
+  let frame = document_frame(parent, name, text, fn(page : view::View) { document_editor_node(page, layer, e, open_link~) })
+  e.frame.v = Some(frame)
+  // (a heading's chevron shows with the pointer in the margin beside it too)
+  let _ = frame.points(view::Live::Is(true)).on_pointer_moved(fn() { e.pointer_level() })
+  frame.reacts(fn() { frame.pointed_in() }, fn(_on : Bool) { e.pointer_level() }, at_start=false)
+}
+
+///|
+/// Tells `reveal` the heading at `pos` as it is drawn, nothing selected (the outline of a page that is read).
+pub fn DocEditing::shows_heading(self : DocEditing, pos : Int, reveal : (view::View) -> Unit) -> Unit {
+  // (one in a section folded away is shown first)
+  let folds = signals::untracked(fn() { self.folds.get() })
+  let next = self.ed.doc.folds_without(folds, pos + 1)
+  if next != folds {
+    signals::batch(fn() {
+      self.folds.set(next)
+      self.keys_shown = None
+      self.order.set(self.view.shown(next))
+    })
+  }
+  match (self.page.v, self.view.spot(pos + 1)) {
+    (Some(page), Some((line, _))) if page.alive() => {
+      let _ = ui::after(page, 1.0, fn() { match self.nodes.get(line.key) { Some(v) if v.alive() => reveal(v); _ => () } })
+    }
+    _ => ()
+  }
+}

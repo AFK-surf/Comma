@@ -116,9 +116,9 @@ test "palette: while it leaves it keeps the search's rows and the hit's preview,
   t.dispose()
 }
 
-// (a ground over the row holding `w` in the lit color (the message revealed: bg-brand-primary at 35%))
+// (the flash over the bubble holding `w` (the message revealed: utility-brand-50))
 fn pmt_lit(t : ui::Tester, w : String) -> Bool {
-  let lit = comma_ui::alpha(comma_ui::colors().bg_brand_primary, 0.35)
+  let lit = comma_ui::colors().utility_brand_50
   let (wx, wy) = drawn_at(t, w)
   if wx < 0.0 {
     return false
@@ -136,13 +136,14 @@ test "find bar: the match it shows is lit in place, each match stepped to lit an
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen("t-q4")))
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("deploy")))
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Search(Some(comma_app_state::SearchFeed::{ thread: "t-q4", query: "deploy", hits: ["m-1", "m-3"], at: 0, status: "ready" })))))
-  t.run_for(600.0)
-  // (old behavior: brought into sight with no mark on it)
+  t.run_shown(150.0)
+  // (old behavior: brought into sight with no mark on it, then a mark that never went)
   debug_assert(pmt_lit(t, "deploy the build"), "the match shown lit")
   debug_assert(!pmt_lit(t, "deploy again") && !pmt_lit(t, "nothing here"), "only it")
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchMove(1)))
-  t.run_for(600.0)
+  t.run_shown(150.0)
   debug_assert(pmt_lit(t, "deploy again"), "the next match lit")
-  debug_assert(!pmt_lit(t, "deploy the build"), "the one before no longer")
+  t.run_shown(1100.0)
+  debug_assert(!pmt_lit(t, "deploy the build") && !pmt_lit(t, "deploy again"), "each gone once it was seen")
   t.dispose()
 }

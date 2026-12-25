@@ -19,7 +19,7 @@ comma_mesh = { workspace = true }
 
 [link.macos]
 c_sources = ["native/secret_posix.c", "native/secret_apple.c"]
-frameworks = ["Security", "CoreFoundation"]
+frameworks = ["Security", "CoreFoundation", "CFNetwork"]
 
 [link.linux]
 c_sources = ["native/secret_posix.c"]

@@ -68,7 +68,7 @@ test "task details e2e: labels shown at once and written; a refusal puts back wh
   debug_assert(h.respond("PATCH", "/v1/comma/groups/g_1/conversations/t1", 422, "{\"error\":\"invalid_task_labels\"}"), "refused")
   debug_assert(match td_listed(h, "t1") { Some(t) => t.labels == ["l1"]; None => false }, "put back")
   debug_assert(h.core.task_edit("t1").labels_failed && !h.core.task_edit("t1").labels_busy, "said")
-  h.cmd(CoreCmd::SetTaskLabels("t1", [].to_imm()))
+  h.cmd(CoreCmd::SetTaskLabels("t1", ImmArray::new()))
   debug_assert(h.respond("PATCH", "/v1/comma/groups/g_1/conversations/t1", 200, td_task("t1", "active", "", "")), "taken")
   debug_assert(match td_listed(h, "t1") { Some(t) => t.labels.length() == 0; None => false } && !h.core.task_edit("t1").labels_failed, "none")
 }

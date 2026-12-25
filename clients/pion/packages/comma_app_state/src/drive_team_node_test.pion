@@ -33,7 +33,7 @@ test "drive: a Team Workspace shows no local node (no filter, no sync, no node s
   // (what a sheet opened before the switch still asks of the node goes nowhere)
   debug_assert(m.dispatch(AppAction::Surface(SurfaceAct::DriveLocalRenameSpace("s-mine", "Renamed"))) == [], "no rename")
   debug_assert(m.dispatch(AppAction::Surface(SurfaceAct::DriveLocalRemoveSpace("s-mine"))) == [], "no removal")
-  debug_assert(m.dispatch(AppAction::Surface(SurfaceAct::DriveLocalSetSpacesSynced([("s-mine", false)]))) == [], "no sync change")
+  debug_assert(m.dispatch(AppAction::Surface(SurfaceAct::DriveLocalSetSpacesSynced([("s-mine", false)], DriveSyncSay::SayNothing))) == [], "no sync change")
   let _ = m.dispatch(AppAction::WorkspaceKind(false, true))
   debug_assert(signals::untracked(fn() { m.ui.drive_local.get() }).is_active() && tn_has(m, "s-mine"), "back in a Standard workspace: as the host last said")
 }
@@ -48,7 +48,7 @@ test "drive: a guest's workspace (no grant of this computer's Drive) shows no lo
   let _ = m.dispatch(AppAction::WorkspaceKind(false, false))
   debug_assert(!signals::untracked(fn() { m.ui.drive_local.get() }).is_active(), "the node off")
   debug_assert(!tn_has(m, "s-mine") && tn_has(m, "comma-drive"), "its own space only")
-  debug_assert(m.dispatch(AppAction::Surface(SurfaceAct::DriveLocalNewFolder("s-mine", [], "New"))) == [], "no new folder")
+  debug_assert(m.dispatch(AppAction::Surface(SurfaceAct::DriveLocalAddSpace)) == [], "no new folder")
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::DriveLocalUpdated(fixture_drive_local())))
   debug_assert(!signals::untracked(fn() { m.ui.drive_local.get() }).is_active(), "still off")
   let _ = m.dispatch(AppAction::WorkspaceKind(false, true))

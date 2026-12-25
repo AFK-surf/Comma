@@ -67,10 +67,17 @@ fn Bridge::route_page(self : Bridge, inner : view::View, f : comma_app::Frame) -
 // the dispatch that made the change (its effects not yet handed on), and once for all the changes before that frame.
 // A change the bridge's own `sync` made is already seen there. The desktop window, the browser page and the phone each
 // call it once on their root.
+// (the window come back to with Home the page, Settings over it or not: the briefing Home and Settings show is read
+// again when a minute old, RouteScreens.tsx `recommendations.revisit`)
 pub fn Bridge::follow_model(self : Bridge, root : view::View) -> Unit {
   let b = self
   let m = self.model
   root.reacts(fn() { m.rev.get() }, fn(rev : Int) { if rev != b.rev_seen { hostapi::request_frame() } }, at_start=false)
+  root.reacts(fn() { ui::this_window_focused() }, fn(front : Bool) -> Unit {
+    if front && signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Home {
+      m.act(comma_app_state::AppAction::RevisitRecommendations)
+    }
+  }, at_start=false)
   let _ = ui::on_before_frame(fn() {
     if signals::untracked(fn() { m.rev.get() }) != b.rev_seen {
       b.sync()
@@ -125,7 +132,7 @@ pub fn escape_left_to_settings(m : comma_app_state::AppModel, code : Int, mods :
 ///|
 /// Whether a shortcut's keys are being recorded in Settings: its recorder takes every key then but Tab, with any modifier
 /// (SettingsShortcut.tsx, AppKeybindingShortcut.tsx `handleKeyDown`).
-fn shortcut_recording(m : comma_app_state::AppModel) -> Bool {
+pub fn shortcut_recording(m : comma_app_state::AppModel) -> Bool {
   signals::untracked(fn() {
     m.palette.get() == None &&
       m.settings.get() != None &&
@@ -202,6 +209,10 @@ fn handle_window_key_with(
   }
   match press {
     None => false
+    // (a menu's or a list's own key: a letter goes to a row by its name, Escape closes it and nothing under it)
+    Some(_) if mods == 0 && comma_ui::typed_keys_taken(root) => false
+    // (on a control that shows a shortcut's keys, no shortcut but Search)
+    Some(k) if k.code != "Escape" && comma_ui::on_shortcut_keys(root) && !b.model.searches(k) => false
     Some(k) => {
       // Ignore OS auto-repeat for shortcut dispatch without swallowing text-field, navigation, or Ctrl+Tab repeats.
       if repeated && code != ui::key_tab {
@@ -215,6 +226,7 @@ fn handle_window_key_with(
       let (ro0, rt0) = signals::untracked(fn() { (b.model.ui.router_open.get(), (b.model.reply_target.get(), b.model.reply_thread.get())) })
       let v0 = signals::untracked(fn() { b.model.sidebar_view() })
       let t0 = b.model.rt.keyed.untracked()
+      let h0 = b.model.settings_step.untracked()
       // (a field being typed in keeps its letters: the model reads no sequence then)
       let typing = ui::focused_editor_in_node(root)
       b.act(comma_app_state::AppAction::Key(k, hostapi::now(), typing))
@@ -224,26 +236,44 @@ fn handle_window_key_with(
       let v1 = signals::untracked(fn() { b.model.sidebar_view() })
       // (a key Home's open thread took: M, K and R, and the Escape that closes it, never passed on)
       let t1 = b.model.rt.keyed.untracked()
-      r0 != r1 || p0 != p1 || n0 != n1 || s0 != s1 || rs0 != rs1 || k0 != k1 || ro0 != ro1 || rt0 != rt1 || v0 != v1 || t0 != t1
+      let h1 = b.model.settings_step.untracked()
+      r0 != r1 || p0 != p1 || n0 != n1 || s0 != s1 || rs0 != rs1 || k0 != k1 || ro0 != ro1 || rt0 != rt1 || v0 != v1 || t0 != t1 || h0 != h1
     }
   }
 }
 
 // The window's shortcuts (Cmd/Ctrl+K, Cmd+,, Cmd+Alt+B, G then C/I/T/D/P, Escape, the Chat Sidebar's Ctrl+Tab and Cmd+W),
 // taken before a page or a field. Platform wrappers pass `before` instead of replacing `ui::set_window_key_handler`
-// so the single handler keeps `held` auto-repeat filtering active.
-pub fn install_keys(root : view::View, b : Bridge, before? : (Int, Int) -> Bool) -> Unit {
+// so the single handler keeps `held` auto-repeat filtering active; `after` gets each key no shortcut took, repeats too.
+pub fn install_keys(root : view::View, b : Bridge, before? : (Int, Int) -> Bool, after? : (Int, Int) -> Bool) -> Unit {
   let held : Map[Int, Bool] = Map::new()
   ui::set_window_key_handler(fn(code : Int, mods : Int) -> Bool {
+    b.model.key_went_down()
     match before {
       Some(f) => if f(code, mods) { return true }
       None => ()
     }
-    handle_window_key_with(root, b, code, mods, Some(held))
+    if handle_window_key_with(root, b, code, mods, Some(held)) {
+      return true
+    }
+    match after {
+      Some(f) => f(code, mods)
+      None => false
+    }
   })
-  let drop_key_up = ui::on_window_key_up(fn(code : Int, _mods : Int) -> Bool {
+  let drop_key_up = ui::on_window_key_up(fn(code : Int, mods : Int) -> Bool {
     held.remove(code)
-    false
+    if !shortcut_recording(b.model) {
+      return false
+    }
+    // (the recorder is told of each key let go too: the chord it holds is kept then)
+    match (key_press_of(code, mods), recorder_press_of(code, mods)) {
+      (Some(k), _) | (None, Some(k)) => {
+        b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ShortcutKeyUp(k.code)))
+        true
+      }
+      _ => false
+    }
   })
   let _ = root.owns(fn() {
     held.clear()

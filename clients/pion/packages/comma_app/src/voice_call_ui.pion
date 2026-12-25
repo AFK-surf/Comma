@@ -387,96 +387,6 @@ fn call_work_row(
   }
 }
 
-fn call_captions_node(
-  parent : view::View,
-  agent_name : String,
-  transcripts : Array[comma_app_state::DesktopCallTranscript],
-) -> Unit {
-  let _ = parent.box(fn(sec : view::View) -> Unit {
-    let _ = sec
-    .fills_across(view::Live::Is(true))
-    .height(view::Live::Is(Some(comma_ui::tw(48.0))))
-    .clips(view::Live::Is(true))
-    .padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
-    .says(view::Live::By(fn() { Some(view::said(view::Role::Region, label=msg("voice_call_captions"))) }))
-    .scrolls(view::Scroll::new(), fn(content : view::View) -> Unit {
-      let _ = content
-      .fills_across(view::Live::Is(true))
-      .gap(view::Live::Is(comma_tokens::space_lg))
-      if transcripts.length() == 0 {
-        let _ = words_node(
-          content,
-          fn() { msg("voice_call_captions_empty", args=[("name", agent_name)]) },
-          comma_tokens::type_small,
-          fn() { comma_ui::colors().text_tertiary },
-          wrap=true,
-        )
-      } else {
-        let last_idx = transcripts.length() - 1
-        for i, turn in transcripts {
-          let is_current = i == last_idx
-          let is_caller = turn.role == "caller"
-          let _ = content.box(fn(row : view::View) -> Unit {
-            let _ = row
-            .fills_across(view::Live::Is(true))
-            .gap(view::Live::Is(comma_tokens::space_xxs))
-            .lines_up(view::Live::Is(Some(if is_caller { view::Along::End } else { view::Along::Start })))
-            .alpha(view::Live::By(fn() {
-              if is_caller && !is_current { 0.55 } else { 1.0 }
-            }))
-            if !is_caller {
-              let _ = words_node(
-                row,
-                fn() { agent_name },
-                comma_tokens::type_mini,
-                fn() {
-                  let c = comma_ui::colors()
-                  if is_current { c.text_tertiary } else { c.text_quaternary }
-                },
-                max_lines=1,
-              )
-            }
-            if is_caller {
-              let _ = row.box(fn(bubble : view::View) -> Unit {
-                let _ = bubble
-                .max_width(view::Live::Is(Some(comma_ui::tw(64.0))))
-                .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs)))
-                .radius(view::Live::Is(comma_tokens::radius_xl))
-                .ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
-                let _ = words_node(
-                  bubble,
-                  fn() { turn.text },
-                  comma_tokens::type_small,
-                  fn() {
-                    let w = comma_ui::colors().text_white
-                    if is_current && !turn.is_final { comma_ui::alpha(w, 0.75) } else { w }
-                  },
-                  wrap=true,
-                )
-              })
-            } else {
-              let _ = words_node(
-                row,
-                fn() { turn.text },
-                comma_tokens::type_small,
-                fn() {
-                  let c = comma_ui::colors()
-                  if is_current {
-                    if turn.is_final { c.text_primary } else { c.text_tertiary }
-                  } else {
-                    c.text_quaternary
-                  }
-                },
-                wrap=true,
-              )
-            }
-          })
-        }
-      }
-    })
-  })
-}
-
 fn call_device_menu(parent : view::View, f : Frame, is_mic : Bool) -> Unit {
   let m = f.model
   let open = signals::signal(false)
@@ -516,7 +426,7 @@ fn call_device_menu(parent : view::View, f : Frame, is_mic : Bool) -> Unit {
               desktop_call_act(m, comma_app_state::DesktopCallAct::SelectSpeaker(""))
             }
           },
-          checked=chosen == "",
+          mark=comma_ui::MenuMark::MarkCheck, checked=chosen == "",
         ),
       ]
       for i, dev in list {
@@ -536,7 +446,7 @@ fn call_device_menu(parent : view::View, f : Frame, is_mic : Bool) -> Unit {
                 desktop_call_act(m, comma_app_state::DesktopCallAct::SelectSpeaker(id))
               }
             },
-            checked=chosen == id,
+            mark=comma_ui::MenuMark::MarkCheck, checked=chosen == id,
           ),
         )
       }
@@ -848,21 +758,14 @@ pub fn desktop_call_surface(f : Frame) -> Unit {
 
         // Live Captions (when enabled).
         panel.show(fn() { m.more.desktop_call.get().captions }, at_once=true, fn(cv : view::View) -> Unit {
-          cv.switch_by(
-            fn() {
-              let dc = m.more.desktop_call.get()
-              let n = if dc.agent_name != "" {
-                dc.agent_name
-              } else {
-                let rn = m.assistant_name.get()
-                if rn != "" { rn } else { comma_app_state::ASSISTANT_BRAND_NAME }
-              }
-              (n, dc.transcripts)
-            },
-            fn(inner : view::View, pair : (String, Array[comma_app_state::DesktopCallTranscript])) -> Unit {
-              call_captions_node(inner, pair.0, pair.1)
-            },
-          )
+          call_captions_node(cv, fn() {
+            let dc = m.more.desktop_call.get()
+            if dc.agent_name != "" {
+              return dc.agent_name
+            }
+            let rn = m.assistant_name.get()
+            if rn != "" { rn } else { comma_app_state::ASSISTANT_BRAND_NAME }
+          }, fn() { m.more.desktop_call.get().transcripts })
         })
 
         // Hairline separator above tools footer

@@ -48,17 +48,11 @@ defmodule SalixAgent.ScheduleContext do
          mod when not is_nil(mod) <- SystemsRuntime.get_env(:salix_agent, :schedules_mod) do
       case list(mod, agent_id) do
         {:ok, schedules} ->
-          paused? =
-            SalixAgent.GroupContext.operator_paused_for_agent?(
-              agent_id,
-              value(session_config, :group_id)
-            )
-
           entries =
             schedules
             |> Enum.filter(&(Map.get(&1, "receiver", "agent") == "agent"))
             |> Enum.sort_by(&{&1["created_at"] || 0, &1["id"]})
-            |> Enum.map(&entry(&1, paused?))
+            |> Enum.map(&entry/1)
 
           state =
             %{"digest" => digest(entries), "count" => length(entries)}
@@ -143,17 +137,11 @@ defmodule SalixAgent.ScheduleContext do
 
   # The definition only: a firing moves `last_run` and `updated_at`, which
   # must not resend the list.
-  defp entry(schedule, operator_paused?) do
-    status =
-      case schedule["status"] || "active" do
-        "active" when operator_paused? -> "paused_by_operator"
-        other -> other
-      end
-
+  defp entry(schedule) do
     %{
       "id" => schedule["id"],
       "timing" => timing(schedule),
-      "status" => status,
+      "status" => schedule["status"] || "active",
       "name" => schedule["name"],
       "prompt" => schedule |> Map.get("prompt", "") |> to_string() |> excerpt()
     }
@@ -163,7 +151,6 @@ defmodule SalixAgent.ScheduleContext do
     status =
       case entry["status"] do
         "active" -> ""
-        "paused_by_operator" -> " [paused (AI colleague paused)]"
         other -> " [#{other}]"
       end
 

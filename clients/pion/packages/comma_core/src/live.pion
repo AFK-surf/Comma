@@ -23,6 +23,8 @@ enum LiveReq {
   TaskFiles(Int, Int)
   // (file id, the read's number: an answer to a read since let go or asked again is dropped)
   DriveRead(String, Int)
+  // A System File read as a Drive file: its id, the read's number, its path.
+  DriveSystemRead(String, Int, String)
   // (operation key, file path)
   DrivePut(String, String)
   // (operation key, file id)
@@ -137,6 +139,10 @@ enum LiveTimer {
   PluginsRetry(String)
   // (Routines' epoch)
   RecPoll(Int)
+  // (Settings › Briefing's workspace, its reads' scope)
+  BriefingPoll(String, String)
+  // The models' reads again while the workspace is being set up (workspace_extra.pion): (workspace epoch).
+  ModelsWait(Int)
   // (workspace, plugin, poll generation)
   StationsPoll(String, String, Int)
   // (the sign-in's number)
@@ -171,6 +177,8 @@ struct HomeState {
   mut reply_since_read : Bool
   mut read_generation : Int
   mut read_error : Option[String]
+  // Why the last resolution failed while a chat stays shown ("" says none).
+  mut error : String
 }
 
 struct ReqFeed {
@@ -212,11 +220,13 @@ struct UiEntry {
 pub enum DriveSource {
   // The file's path in the workspace's hosted Drive.
   Hosted(String)
+  // The System File's path, with its leading "/" (system-files.ts).
+  System(String)
   // conversation, message, attachment index
   TaskFile(String, String, Int64)
 }
 
-// A file as Drive shows it (`DriveFile`, contract.ts), from the hosted Drive or the Task Files space.
+// A file as Drive shows it (`DriveFile`, contract.ts), from the hosted Drive, System Files or the Task Files space.
 pub struct DriveFile {
   pub id : String
   pub space_id : String
@@ -228,7 +238,8 @@ pub struct DriveFile {
   pub writable : Bool
   pub media_type : String
   pub source : DriveSource
-  // Organization Drive ETag when provided by the server (used for expected_etag conflict checks).
+  // The version a change of it names, where the server gave one: an Organization Drive file's ETag (`expected_etag`), a
+  // System File's hash (`expected_hash`).
   pub etag : Option[String]
 }
 
@@ -261,6 +272,9 @@ struct DriveState {
   mut hosted_writable : Bool
   mut hosted_rows : Array[DriveFile]
   mut hosted : Array[DriveFile]
+  // System Files as last listed whole, and the Group they are of ("" none yet).
+  mut system : Array[DriveFile]
+  mut system_group : String
   mut tasks : Array[DriveFile]
   mut task_rows : Array[comma_protocol::TaskFile]
   mut truncated : Bool
@@ -495,6 +509,7 @@ fn new_home() -> HomeState {
     reply_since_read: false,
     read_generation: 0,
     read_error: None,
+    error: "",
   }
 }
 
@@ -507,6 +522,8 @@ fn new_drive() -> DriveState {
     hosted_writable: false,
     hosted_rows: [],
     hosted: [],
+    system: [],
+    system_group: "",
     tasks: [],
     task_rows: [],
     truncated: false,
@@ -895,7 +912,7 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::SendHomeMessage(text) => self.send_home(text)
     CoreCmd::StopHomeReply => self.stop_home()
     CoreCmd::RefreshRouterUnread => self.request_router_unread()
-    CoreCmd::MarkHomeRead => self.mark_home_read()
+    CoreCmd::MarkHomeRead(message) => self.mark_home_read(message)
     CoreCmd::OpenInboxItem(id) => self.open_inbox_item(id)
     CoreCmd::MarkInboxRead(ids) => self.mark_inbox_read(ids.to_array())
     CoreCmd::MarkInboxUnread(ids) => self.mark_inbox_unread(ids.to_array())
@@ -912,7 +929,7 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::SubmitRequest(group, conv, req, values) =>
     self.request_action(group, conv, req, "input", comma_protocol::agent_fill_body(self.request_input(group, conv, req), values.to_array()))
     CoreCmd::StartTask(key, text) => self.start_task(key, text)
-    CoreCmd::StartCollaboration(key, ws, people, text) => self.start_collaboration(key, ws, people.to_array(), text)
+    CoreCmd::StartCollaboration(key, ws, people, text, title) => self.start_collaboration(key, ws, people.to_array(), text, title~)
     CoreCmd::StartTogether(key, ws, people, emails, text) => self.start_collaboration(key, ws, people.to_array(), text, emails=emails.to_array())
     CoreCmd::DeclineRequest(group, conv, req) => self.request_action(group, conv, req, "decline", comma_protocol::jobj([]))
     CoreCmd::DecideRequest(group, conv, req, approved) =>
@@ -982,6 +999,7 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     }
     CoreCmd::UploadGroupFile(key, name, data) => self.upload_group_file(key, name, data)
     CoreCmd::UploadGroupFileIn(key, ws, name, data) => self.upload_group_file_in(key, ws, name, data)
+    CoreCmd::UploadTaskFile(key, group, task, name, path, size, data) => self.upload_task_file(key, group, task, name, path, size, data)
     CoreCmd::UploadGroupFilePath(key, ws, name, path, size) => self.upload_group_file_path(key, ws, name, path, size)
     CoreCmd::CancelGroupUpload(key) => self.cancel_group_upload(key)
     CoreCmd::FailGroupUpload(key, reason) => self.fail_group_upload(key, reason)
@@ -1005,7 +1023,10 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::OpenRecommendations(ws, tz) => self.open_recommendations(ws, tz)
     CoreCmd::CloseRecommendations => self.close_recommendations()
     CoreCmd::VisitRecommendations => self.visit_recommendations()
-    CoreCmd::RevisitRecommendations => self.revisit_recommendations()
+    CoreCmd::RevisitRecommendations => {
+      self.revisit_recommendations()
+      self.revisit_briefing()
+    }
     CoreCmd::RefreshRecommendations => self.refresh_recommendations()
     CoreCmd::HandleRecommendation(src, url) => self.mark_recommendation(src, url, true)
     CoreCmd::DismissRecommendation(src, url) => self.mark_recommendation(src, url, false)
@@ -1015,6 +1036,12 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::DismissUpcomingMeeting(key) => self.dismiss_upcoming_meeting(key)
     CoreCmd::SetTaskFacets(labels, origins, clients) => self.set_task_facets(labels.to_array(), origins.to_array(), clients.to_array())
     CoreCmd::LoadMoreTasks => {
+      // (asked again: the failure it left goes with it (useWorkspaceTasks.ts `setLoadMoreState({ pending: true })`), a
+      // list's own read that failed keeps its own)
+      if self.live.tasks_more_failed && self.tasks.list_retry_timer.is_none() && !self.tasks.loading {
+        self.tasks.error = None
+        self.ver_tasks = self.ver_tasks + 1
+      }
       self.live.tasks_more_failed = false
       self.load_more_tasks()
     }
@@ -1075,6 +1102,8 @@ fn Core::on_live_timer(self : Core, t : LiveTimer) -> Unit {
       self.request_catalog()
     }
     LiveTimer::RecPoll(epoch) => self.on_rec_timer(epoch)
+    LiveTimer::BriefingPoll(ws, live) => self.on_briefing_timer(ws, live)
+    LiveTimer::ModelsWait(epoch) => self.on_models_wait(epoch)
     LiveTimer::UpcomingMeetingsPoll(epoch) => self.on_upcoming_meetings_timer(epoch)
     LiveTimer::StationsPoll(ws, plugin, gen) => self.on_stations_poll(ws, plugin, gen)
     LiveTimer::PluginCheck(number) => self.on_sign_in_timer(number)
@@ -1115,6 +1144,7 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::DriveTree(epoch, cursor) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_drive_tree(epoch, cursor, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_drive_tree(epoch, cursor, Err(e.code), denied=access_lost(e)) })
     LiveReq::TaskFiles(epoch, page) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_task_files(epoch, page, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_task_files(epoch, page, Err(e.code), denied=access_lost(e)) })
     LiveReq::DriveRead(id, seq) => self.on_raw(gen, r, timed_out, fn(b : Bytes) { self.on_drive_read(id, seq, Ok(b)) }, fn(e : comma_protocol::ApiError) { self.on_drive_read(id, seq, Err(e.code)) })
+    LiveReq::DriveSystemRead(id, seq, path) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_drive_system_read(id, seq, path, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_drive_system_read(id, seq, path, Err(e.code)) })
     LiveReq::DrivePut(key, path) => self.on_raw(gen, r, timed_out, fn(_b : Bytes) { self.on_drive_put(key, path, Ok(())) }, fn(e : comma_protocol::ApiError) { self.on_drive_put(key, path, Err(e.code)) })
     LiveReq::DriveDelete(key, id, owner) => self.on_raw(gen, r, timed_out, fn(_b : Bytes) { self.on_drive_delete(key, id, owner, Ok(())) }, fn(e : comma_protocol::ApiError) { self.on_drive_delete(key, id, owner, Err(e)) })
     // (a failure is not tried again while this account is signed in: `drive/index.ts` `#enroll`'s `Effect.option`)

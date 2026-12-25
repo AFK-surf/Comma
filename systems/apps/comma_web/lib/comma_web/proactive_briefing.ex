@@ -1,8 +1,7 @@
 defmodule CommaWeb.ProactiveBriefing do
   @moduledoc """
-  Plans bounded reads for screening. Direct Home reuses the final message and
-  grounds an optional reply draft. Other handoffs can request a brief
-  with reads that screening did not perform.
+  Plans screening reads, verifies reply drafts and checks whether fresh evidence
+  also closes a prior reminder.
   """
 
   require Logger
@@ -25,17 +24,13 @@ defmodule CommaWeb.ProactiveBriefing do
   @gather_timeout_ms 6_000
   @slack_timeout_ms 4_000
   @brief_timeout_ms 15_000
-  # With less time than this (`:time_left_ms`) a step does not start and the
-  # screening's message is sent.
   @min_gather_ms 3_000
   @min_brief_ms 5_000
   @thread_limit 50
   @thread_max_bytes 6_000
-  @max_message_chars 900
   @max_slack_draft_chars 180
   @max_gmail_draft_chars 500
   @max_github_issues 2
-  @max_research_queries 3
   @sender_display_slice_limit 160
 
   @slack_host_re ~r/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+slack\.com$/i
@@ -44,7 +39,6 @@ defmodule CommaWeb.ProactiveBriefing do
   @github_issue_re ~r/https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(?:issues|pull)\/(\d+)/i
   @any_url_re ~r/https?:\/\/(?:[^\s<>\]\)\("'）】，。；、|]+|\([^\s<>\]\)\("'）】，。；、|]*\))+/iu
   @comma_marker_re ~r/\{comma:[^}]*(?:\}|$)/iu
-  @slack_markup_re ~r/<@[UW][A-Z0-9]{7,}(?:\|[^>]*)?>|<#[CGD][A-Z0-9]{7,}(?:\|[^>]*)?>/
   @raw_provider_id_re ~r/(?:<@[UW][A-Z0-9]{7,}(?:\|[^>]*)?>|<#[CGD][A-Z0-9]{7,}(?:\|[^>]*)?>|(?<![A-Za-z0-9_])(?:#[CDG]|@[UW])(?=[A-Z0-9]*\d)[A-Z0-9]{7,}(?![A-Z0-9_])|(?<![A-Za-z0-9_])[CDGWU](?=[A-Z0-9]*\d)[A-Z0-9]{7,}(?![A-Z0-9_])|(?<![A-Za-z0-9_])o[cu]_[A-Za-z0-9_-]{6,}(?![A-Z0-9_-]))/
   @control_re ~r/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\p{Cf}\x{00AD}\x{034F}\x{115F}\x{1160}\x{17B4}\x{17B5}\x{180E}\x{3164}\x{FE00}-\x{FE0E}\x{FFA0}]+/u
   @placeholder_re ~r/\[(?:TODO|TBD|NAME|DATE|TIME|YOUR[ _-][^]]+|INSERT[^]]+|填[^]]+|待[^]]+)\]/iu
@@ -54,7 +48,7 @@ defmodule CommaWeb.ProactiveBriefing do
   @automated_gmail_local_re ~r/(?:^|[^a-z])(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|postmaster|bounces?|notifications?|alert(?:s|ing)?)(?:$|[^a-z])/iu
   @grounded_code_kinds MapSet.new(~w(sandbox_pr sandbox_repo new_station_task))
 
-  @doc "Whether a decided matter is eligible for post-decision briefing enrichment."
+  @doc "Whether a proposal permits automatic verification reads."
   @spec eligible?(term(), term(), boolean()) :: boolean()
   def eligible?(item, message, direct_code? \\ false)
 
@@ -63,7 +57,7 @@ defmodule CommaWeb.ProactiveBriefing do
     members = [item | List.wrap(item["members"])]
 
     String.trim(message) != "" and
-      item["decision"] in ~w(interrupt ask) and
+      item["decision"] in ~w(interrupt ask signal) and
       not ProactiveTrust.untrusted?(item) and
       not Enum.any?(members, &code_item?/1) and
       not Enum.any?(members, &prep_item?/1) and
@@ -73,6 +67,15 @@ defmodule CommaWeb.ProactiveBriefing do
 
   def eligible?(_item, _message, _direct_code?), do: false
 
+  @doc false
+  def reply_target?(%{"toolkit" => "slack", "url" => url}),
+    do: match?({:ok, _}, parse_slack_url(url))
+
+  def reply_target?(%{"toolkit" => "gmail"} = item),
+    do: is_binary(groundable_gmail_reply_mailbox(item))
+
+  def reply_target?(_), do: false
+
   @doc "Whether a decided matter may produce a server-grounded reply draft card."
   @spec reply_eligible?(term()) :: boolean()
   def reply_eligible?(item) when is_map(item) do
@@ -80,61 +83,48 @@ defmodule CommaWeb.ProactiveBriefing do
 
     item["decision"] in ~w(interrupt ask) and
       role == "act" and
-      screening_complete?(item) and
+      incomplete_reads(item) == [] and
       ProactiveDirectHome.card_allowed?(item) and
-      case item["toolkit"] do
-        "slack" -> true
-        "gmail" -> is_binary(groundable_gmail_reply_mailbox(item))
-        _ -> false
-      end
+      reply_target?(item)
   end
 
   def reply_eligible?(_item), do: false
 
-  defp screening_complete?(item),
-    do: Enum.all?(List.wrap(item["queryOutcomes"]), fn [_, _, status] -> status == "ok" end)
+  defp incomplete_reads(item),
+    do: Enum.reject(List.wrap(item["queryOutcomes"]), &match?([_, _, "ok"], &1))
 
-  @doc """
-  Uses the final screening message and grounds its optional reply draft.
-  Reuse completed file checks and skip individual reads already attempted.
+  @doc false
+  def with_reply(evidence, item, opts) do
+    attach_reply_draft(evidence, item, item["replyDraft"],
+      research: List.wrap(evidence["research"]),
+      notebook: get_in(opts, [:owner_ctx, Access.key(:notebook)])
+    )
+  end
 
-  Returns `{message, evidence}` (falling back cleanly to the input `message`
-  when enrichment is skipped, times out, or fails), or
-  `{:withdraw, reason, evidence}` when deeper read-only evidence proves the
-  matter is already resolved, taken over, or no longer needs owner action.
-  """
-  @spec enrich(map(), map(), map(), map(), String.t(), map(), keyword()) ::
-          {String.t(), map()} | {:withdraw, String.t(), map()}
-  def enrich(workspace, ctx, profile, item, message, evidence, opts \\ [])
+  @doc false
+  def verify_prior(workspace, ctx, profile, item, message, evidence, opts) do
+    incomplete = incomplete_reads(item)
 
-  def enrich(workspace, ctx, profile, item, message, evidence, opts) do
-    direct_code? = Keyword.get(opts, :direct_code?, false) == true
-    model = Keyword.get(opts, :model)
-    brief_fn = Keyword.get(opts, :brief_fn)
+    initial_thread? =
+      item["toolkit"] == "slack" and is_binary(item["url"]) and
+        incomplete == [["slack_thread", String.downcase(item["url"]), "partial"]] and
+        not Enum.any?(
+          List.wrap(item["research"]) ++ List.wrap(evidence["research"]),
+          &(&1["source"] == "slack_thread")
+        )
 
     cond do
-      not eligible?(item, message, direct_code?) ->
-        {message, evidence}
-
-      verified_plan?(item, evidence) ->
-        verified = [
-          research: List.wrap(evidence["research"]),
-          notebook: get_in(opts, [:owner_ctx, Access.key(:notebook)])
-        ]
-
-        {message, attach_reply_draft(evidence, item, item["replyDraft"], verified)}
-
-      (is_function(brief_fn, 3) or ModelChoice.value?(model)) and
-          time_left_ms(opts) >= @min_gather_ms + @min_brief_ms ->
-        do_enrich(workspace, ctx, profile, item, message, evidence, opts)
-
-      true ->
-        {message, evidence}
+      initial_thread? -> :keep
+      incomplete != [] -> :unverified
+      not eligible?(item, message) or verified_plan?(item, evidence) -> :keep
+      not (is_function(opts[:brief_fn], 3) or ModelChoice.value?(opts[:model])) -> :keep
+      time_left_ms(opts) < @min_gather_ms + @min_brief_ms -> :unverified
+      true -> check_prior(workspace, ctx, profile, item, message, evidence, opts)
     end
   rescue
     err ->
-      Logger.warning("proactive_briefing enrich_failed error=#{inspect(err)}")
-      {message, evidence}
+      Logger.warning("proactive_briefing verification_failed error=#{inspect(err)}")
+      :unverified
   end
 
   # The caller's remaining time; `:infinity` sorts after every integer.
@@ -154,92 +144,34 @@ defmodule CommaWeb.ProactiveBriefing do
     end
   end
 
-  defp do_enrich(workspace, ctx, profile, item, message, evidence, opts) do
-    case gather_material(workspace, ctx, profile, item, evidence, opts) do
-      {:ok, %{thread: full_thread, research: fresh_research, thread_urls: thread_urls}} ->
-        fresh_with_matches =
-          fresh_research
-          |> List.wrap()
-          |> Enum.filter(&research_has_matches?/1)
+  defp check_prior(workspace, ctx, profile, item, message, evidence, opts) do
+    with {:ok, %{thread: thread, research: fresh}} <-
+           gather_material(workspace, ctx, profile, item, evidence, opts),
+         true <- Enum.all?(fresh, &(&1["status"] in [nil, "ok"])) do
+      merged = merge_research(evidence["research"], thread, fresh, item)
 
-        merged_research =
-          merge_research(evidence["research"], full_thread, fresh_research, item)
+      input =
+        build_brief_input(
+          item,
+          message,
+          Map.put(evidence, "research", merged),
+          thread,
+          opts[:continues],
+          opts[:prior_target]
+        )
 
-        evidence =
-          if merged_research != [],
-            do: Map.put(evidence, "research", merged_research),
-            else: evidence
+      if visible_fresh_evidence?(input, Enum.filter(fresh, &research_has_matches?/1)) do
+        now = opts[:now_at] || SystemsClock.utc_now()
 
-        incomplete? = Enum.any?(fresh_research, &(&1["status"] not in [nil, "ok"]))
-        reply_ok? = not incomplete? and reply_eligible?(item)
-        continues = resolved_continues(item, opts)
-        prior_target = Keyword.get(opts, :prior_target)
-
-        has_context? =
-          length(full_thread) >= 2 or
-            fresh_research != [] or
-            List.wrap(evidence["research"]) != [] or
-            List.wrap(item["relatedContext"]) != [] or
-            is_map(continues) or
-            is_map(prior_target)
-
-        if (incomplete? and item["queryOutcomes"] != nil) or (not reply_ok? and not has_context?) do
-          {message, evidence}
-        else
-          input =
-            build_brief_input(
-              item,
-              message,
-              evidence,
-              full_thread,
-              reply_ok?,
-              continues,
-              prior_target
-            )
-
-          fresh_evidence? =
-            screening_complete?(item) and
-              not incomplete? and
-              visible_fresh_evidence?(input, fresh_with_matches)
-
-          now = Keyword.get(opts, :now_at) || SystemsClock.utc_now()
-          locale = resolve_locale(profile, opts)
-
-          case call_brief(workspace, profile, input, locale, now, opts) do
-            {:ok, answer} ->
-              case parse_brief_answer(answer, fresh_evidence?) do
-                {:withdraw, reason, closes_prior?} ->
-                  {:withdraw, reason, Map.put(evidence, "closes_prior", closes_prior?)}
-
-                {:notify, raw_msg, reply_draft} ->
-                  case finalize_message(
-                         raw_msg,
-                         item,
-                         evidence,
-                         merged_research,
-                         thread_urls,
-                         opts
-                       ) do
-                    {:ok, final_msg, verified_opts, matter} ->
-                      draft = if reply_ok?, do: reply_draft
-                      evidence = attach_reply_draft(evidence, matter, draft, verified_opts)
-                      {final_msg, evidence}
-
-                    :error ->
-                      {message, evidence}
-                  end
-
-                :error ->
-                  {message, evidence}
-              end
-
-            _ ->
-              {message, evidence}
-          end
+        case call_brief(workspace, profile, input, resolve_locale(profile, opts), now, opts) do
+          {:ok, answer} -> withdrawal(answer)
+          _ -> :unverified
         end
-
-      {:error, _reason} ->
-        {message, evidence}
+      else
+        :keep
+      end
+    else
+      _ -> :unverified
     end
   end
 
@@ -297,12 +229,11 @@ defmodule CommaWeb.ProactiveBriefing do
                 {:ok,
                  %{
                    thread: List.wrap(res[:thread] || res["thread"]),
-                   research: List.wrap(res[:research] || res["research"]),
-                   thread_urls: List.wrap(res[:thread_urls] || res["thread_urls"])
+                   research: List.wrap(res[:research] || res["research"])
                  }}
 
               _ ->
-                {:ok, %{thread: [], research: [], thread_urls: []}}
+                {:ok, %{thread: [], research: []}}
             end
           end
 
@@ -323,8 +254,7 @@ defmodule CommaWeb.ProactiveBriefing do
                     {:error, :no_grant} -> {[], [thread_error(item, :no_grant)]}
                   end
 
-                thread_urls = collect_thread_urls(full_thread)
-                queries = build_follow_up_queries(item, evidence, full_thread, profile)
+                queries = build_follow_up_queries(item, evidence, full_thread)
 
                 fresh_research =
                   if queries == [] do
@@ -353,8 +283,7 @@ defmodule CommaWeb.ProactiveBriefing do
                 {:ok,
                  %{
                    thread: full_thread,
-                   research: failures ++ fresh_research,
-                   thread_urls: thread_urls
+                   research: failures ++ fresh_research
                  }}
             end
           end
@@ -622,24 +551,13 @@ defmodule CommaWeb.ProactiveBriefing do
       (item["toolkit"] != "slack" or ["slack_thread", String.downcase(item["url"] || "")] in keys)
   end
 
-  defp build_follow_up_queries(item, evidence, full_thread, profile) do
+  defp build_follow_up_queries(item, evidence, full_thread) do
     existing =
       for %{"source" => source, "query" => query} = entry <- List.wrap(evidence["research"]),
           is_binary(source) and is_binary(query),
           do: Tuple.to_list(ProactiveResearch.query_key(entry))
 
-    sources =
-      if item["toolkit"] == "slack" and research_slack_source_matches?(profile, item),
-        do: ~w(memory pool slack_search),
-        else: ~w(memory pool)
-
-    anchor = build_anchor_query(item)
-    extra = for source <- sources, is_binary(anchor), do: %{"source" => source, "query" => anchor}
-
-    keys = existing ++ attempted(item)
-
-    (issue_queries(item, evidence, full_thread, keys) ++ missing_queries(extra, keys))
-    |> Enum.take(@max_research_queries)
+    issue_queries(item, evidence, full_thread, existing ++ attempted(item))
   end
 
   defp extract_github_refs(item, evidence, full_thread) do
@@ -655,22 +573,6 @@ defmodule CommaWeb.ProactiveBriefing do
     ([item["url"], item["excerpt"], get_in(item, ["context", "text"])] ++
        Enum.map(List.wrap(evidence["linked"]), & &1["url"]) ++ Enum.map(thread, & &1["text"]))
     |> Enum.filter(&is_binary/1)
-  end
-
-  defp build_anchor_query(item) do
-    title = ProviderDisplay.humanize_text(item["title"], item["facts"] || %{}) || ""
-
-    clean =
-      title
-      |> String.replace(~r/https?:\/\/\S+/u, " ")
-      |> String.replace(~r/\s+/u, " ")
-      |> String.trim()
-
-    if String.length(clean) >= 4 do
-      String.slice(clean, 0, 80)
-    else
-      nil
-    end
   end
 
   defp merge_research(existing, full_thread, fresh_research, item) do
@@ -714,20 +616,11 @@ defmodule CommaWeb.ProactiveBriefing do
     end
   end
 
-  defp resolved_continues(item, opts) do
-    case Keyword.fetch(opts, :continues) do
-      {:ok, %{} = continues} -> continues
-      {:ok, _} -> nil
-      :error -> if(is_map(item["continues"]), do: item["continues"], else: nil)
-    end
-  end
-
   defp build_brief_input(
          item,
          screening_message,
          evidence,
          full_thread,
-         reply_ok?,
          continues,
          prior_target
        ) do
@@ -763,153 +656,31 @@ defmodule CommaWeb.ProactiveBriefing do
       "fullThread" => full_thread,
       "linked" => CommaWeb.ProactiveEvidence.display(evidence["linked"]),
       "research" => List.wrap(evidence["research"]),
-      "relatedContext" => List.wrap(item["relatedContext"]),
-      "replyEligible" => reply_ok?
+      "relatedContext" => List.wrap(item["relatedContext"])
     }
   end
 
-  defp finalize_message(raw_msg, item, evidence, merged_research, thread_urls, opts) do
-    facts = item["facts"] || %{}
-    matter = Map.put_new(item, "linked", List.wrap(evidence["linked"]))
-
-    notebook =
-      case Keyword.get(opts, :owner_ctx) do
-        %{notebook: nb} -> nb
-        _ -> nil
-      end
-
-    extra_research =
-      case thread_urls do
-        [_ | _] ->
-          merged_research ++
-            [%{"matches" => Enum.map(thread_urls, &%{"url" => &1})}]
-
-        _ ->
-          merged_research
-      end
-
-    verified_opts = [
-      research: extra_research,
-      related_context: List.wrap(item["relatedContext"]),
-      notebook: notebook
-    ]
-
-    cleaned =
-      raw_msg
-      |> String.replace(@comma_marker_re, "")
-      |> String.replace(@control_re, "")
-      |> ProviderDisplay.humanize_text(facts)
-      |> String.replace(@slack_markup_re, "")
-      |> ProactiveCheck.sanitize_message_links(matter, [], verified_opts)
-      |> String.replace(~r/[ \t]{2,}/, " ")
-      |> String.trim()
-
-    text_without_urls = Regex.replace(@any_url_re, cleaned, "")
-
-    cond do
-      cleaned == "" ->
-        :error
-
-      String.length(cleaned) > @max_message_chars ->
-        :error
-
-      not all_urls_verified?(cleaned, matter, verified_opts) ->
-        :error
-
-      Regex.match?(@raw_provider_id_re, text_without_urls) ->
-        :error
-
-      true ->
-        {:ok, cleaned, verified_opts, matter}
-    end
-  end
-
-  defp parse_brief_answer(answer, fresh_evidence?) when is_map(answer) do
-    case Map.fetch(answer, "withdraw") do
-      {:ok, true} ->
-        parse_withdraw_answer(answer, fresh_evidence?)
-
-      {:ok, false} ->
-        parse_non_withdraw_answer(answer)
-
-      :error ->
-        parse_non_withdraw_answer(answer)
-
-      {:ok, _invalid} ->
-        :error
-    end
-  end
-
-  defp parse_brief_answer(_answer, _fresh_evidence?), do: :error
-
-  defp parse_withdraw_answer(answer, true) do
-    msg_blank? =
-      case Map.fetch(answer, "message") do
-        {:ok, msg} when is_binary(msg) -> String.trim(msg) == ""
-        _ -> false
-      end
-
-    draft_nil? = Map.fetch(answer, "replyDraft") == {:ok, nil}
-
-    closes_prior_result =
-      case Map.fetch(answer, "closesPrior") do
-        :error -> {:ok, false}
-        {:ok, val} when is_boolean(val) -> {:ok, val}
-        {:ok, _invalid} -> :error
-      end
-
-    with true <- msg_blank?,
-         true <- draft_nil?,
-         {:ok, closes_prior?} <- closes_prior_result,
+  defp withdrawal(%{"withdraw" => true, "message" => "", "replyDraft" => nil} = answer) do
+    with closes? when is_boolean(closes?) <- Map.get(answer, "closesPrior", false),
          reason when is_binary(reason) <- withdraw_reason(answer) do
-      {:withdraw, reason, closes_prior?}
+      {:withdraw, reason, closes?}
     else
-      _ -> :error
+      _ -> :unverified
     end
   end
 
-  defp parse_withdraw_answer(_answer, _fresh_evidence?), do: :error
-
-  defp parse_non_withdraw_answer(answer) do
-    closes_prior_ok? =
-      case Map.fetch(answer, "closesPrior") do
-        :error -> true
-        {:ok, false} -> true
-        {:ok, _invalid} -> false
-      end
-
-    withdraw_reason_ok? =
-      case Map.fetch(answer, "withdrawReason") do
-        :error -> true
-        {:ok, nil} -> true
-        {:ok, _invalid} -> false
-      end
-
-    reply_draft_result =
-      case Map.fetch(answer, "replyDraft") do
-        {:ok, nil} ->
-          {:ok, nil}
-
-        {:ok, %{"body" => body} = draft} when is_binary(body) ->
-          trimmed = String.trim(body)
-
-          if trimmed != "" and String.length(trimmed) <= 500,
-            do: {:ok, draft},
-            else: :error
-
-        _ ->
-          :error
-      end
-
-    with true <- closes_prior_ok?,
-         true <- withdraw_reason_ok?,
-         {:ok, msg} when is_binary(msg) <- Map.fetch(answer, "message"),
-         {:ok, draft} <- reply_draft_result do
-      {:notify, msg, draft}
-    else
-      _ -> :error
-    end
+  defp withdrawal(
+         %{
+           "withdraw" => false,
+           "withdrawReason" => nil,
+           "message" => "",
+           "replyDraft" => nil
+         } = answer
+       ) do
+    if Map.get(answer, "closesPrior", false) == false, do: :keep, else: :unverified
   end
+
+  defp withdrawal(_), do: :unverified
 
   defp withdraw_reason(%{"withdrawReason" => reason}) when is_binary(reason) do
     trimmed =
@@ -1211,18 +982,6 @@ defmodule CommaWeb.ProactiveBriefing do
 
   defp parse_slack_url(_url), do: :error
 
-  defp research_slack_source_matches?(profile, item) do
-    first_research_slack =
-      Enum.find(profile.sources || [], fn source ->
-        is_map(source) and source["enabled"] == true and source["kind"] == "managed_oauth" and
-          source["appId"] == "slack" and is_binary(source["connectionId"]) and
-          source["connectionId"] != ""
-      end)
-
-    matched = enabled_slack_source(profile, item)
-    is_map(first_research_slack) and matched == first_research_slack
-  end
-
   defp enabled_slack_source(profile, item) do
     enabled =
       Enum.filter(profile.sources || [], fn source ->
@@ -1282,12 +1041,6 @@ defmodule CommaWeb.ProactiveBriefing do
   defp image_att?(%{"image_url" => u}) when is_binary(u) and u != "", do: true
   defp image_att?(%{"thumb_url" => u}) when is_binary(u) and u != "", do: true
   defp image_att?(_), do: false
-
-  defp collect_thread_urls(full_thread) do
-    full_thread
-    |> Enum.flat_map(&Comma.ProactiveText.scan_https_urls(&1["text"] || ""))
-    |> Enum.uniq()
-  end
 
   defp ts_sort_key(ts) when is_binary(ts) do
     case Float.parse(ts) do

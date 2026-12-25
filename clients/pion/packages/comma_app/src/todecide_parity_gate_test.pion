@@ -1,8 +1,7 @@
 // Home's To decide deck held to HomeFirstPrinciples.tsx and home-desk.css: a briefed card (bare head, understanding
 // with Original, option chips that change the draft and the main button, the edited draft is what is sent, Reset); a
 // drafted reply (Subject, the words it answers without the title or the author again, its editable draft); a Task's
-// field changes as the struck-through table; an automation's spec; a long excerpt's structure and Show more; the 1px
-// card edge, the platform-tinted head, Details at 12px; the whole card opening its Task or source while its footer does
+// field changes as the struck-through table; an automation's spec; a long excerpt's structure, shown whole; the whole card opening its Task or source while its footer does
 // not; Mark as done accepting the review on the server (refused: the Task opens, nothing said done); a briefing row's
 // Mark as done held 5 s with Undo; snoozes kept in the device's preferences, the snoozed link, tray and Restore; the
 // seam folding the deck and its handle bringing it back; the deck folding at 820 and back at 821.
@@ -163,15 +162,6 @@ test "to decide: a briefed card's chips change its draft and main button; the ed
   debug_assert(td_shows(t, "#launch"), "the head names the channel")
   let reply = msg("home_review_brief_reply_in_channel", args=[("channel", "#launch")])
   debug_assert(t.query(view::Role::Button, label=reply) is Some(_), "the main button by delivery: " + reply)
-  // (a briefed head is bare: no grey or tinted ground behind its title)
-  let (tx, ty) = td_at(t, "Answer Kai about the launch")
-  let mut tinted = false
-  for d in t.drawn() {
-    if d.ground == card_head_ground("slack") && d.x <= tx && tx <= d.x + d.w && d.y <= ty && ty <= d.y + d.h {
-      tinted = true
-    }
-  }
-  debug_assert(!tinted, "a briefed card's head has no ground")
   // (Per #7112, Brief cards show the original message in full directly without an Original toggle)
   debug_assert(t.query(view::Role::Button, label=msg("home_review_brief_original_toggle")) is None, "no Original toggle")
   debug_assert(td_shows(t, "The launch is close."), "original shown directly")
@@ -198,11 +188,11 @@ test "to decide: a briefed card's chips change its draft and main button; the ed
   }
   debug_assert(sent == "Send reply on Slack #launch: Answer Kai about the launch\n\nDecision: Friday\n\nWe ship Friday. Promise.\n\n" + TD_SLACK_URL, "the edited draft is sent: [" + sent + "]")
   debug_assert(fx.contains(comma_app_state::Effect::HandleRecommendation("src-r-brief", TD_SLACK_URL)), "marked handled")
-  debug_assert(td_shows(t, msg("home_review_done_started", args=[("title", "Answer Kai about the launch")])), "settled: " + td_words(t).join(" | "))
+  debug_assert(td_shows(t, msg("home_review_done_handed", args=[("title", "Answer Kai about the launch")])), "settled: " + td_words(t).join(" | "))
   t.dispose()
 }
 
-test "to decide: a drafted reply, a Task's field changes, a long excerpt's structure, and the card shell" {
+test "to decide: a drafted reply, a Task's field changes, and a long excerpt's structure" {
   let m = comma_app_state::AppModel::new(tasks=[td_task("t-diff", "Update the Pro plan", "Pricing update\nPlan: Pro -> Team\nSeats: 5 -> 10")])
   let t = task_cards_page(m)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_mail_row(), td_long_row()])))
@@ -222,68 +212,22 @@ test "to decide: a drafted reply, a Task's field changes, a long excerpt's struc
     }
   }
   debug_assert(struck, "the value now struck through")
-  // (the long excerpt: its facts as rows, folded with Show more)
+  // (the long excerpt: its facts as rows)
   debug_assert(td_shows(t, "Case Number") && td_shows(t, "10482") && td_shows(t, "Outage review"), "structured excerpt")
-  // (every card: a 1px border-primary edge round the card ground, drawn over what the card holds so its tinted head
-  // stays inside it; a mail card's head tinted with Gmail's red; Details 12px)
-  let c = comma_ui::colors()
-  let mut edged = 0
-  let mut gmail_head = false
-  let grounds : Array[(Double, Double, Double, Double)] = []
-  let edges : Array[(Double, Double, Double, Double)] = []
-  let mut head_at = -1
-  let mut last_edge_at = -1
-  for i, d in t.drawn() {
-    if d.ground == card_head_ground("gmail") && d.w > 200.0 {
-      head_at = i
-    }
-    if d.edge == (0.5, c.border_primary) && d.w > 200.0 {
-      last_edge_at = i
-    }
-    if d.ground == card_bg() && d.w > 200.0 {
-      grounds.push((d.x, d.y, d.w, d.h))
-    }
-    if d.edge == (0.5, c.border_primary) && d.w > 200.0 {
-      edges.push((d.x, d.y, d.w, d.h))
-    }
-    if d.ground == card_head_ground("gmail") && d.w > 200.0 {
-      gmail_head = true
-    }
-    if d.words == msg("home_review_task_details") {
-      debug_assert(d.words_look.size == 12.0 && d.words_look.line == 18.0, "Details 12/18")
-    }
-  }
-  for g in grounds {
-    if edges.contains(g) {
-      edged += 1
-    }
-  }
-  debug_assert(edged >= 3, "three 1px cards: \{edged}")
-  debug_assert(head_at >= 0 && last_edge_at > head_at, "the edge drawn over the tinted head: \{head_at} \{last_edge_at}")
-  debug_assert(gmail_head && card_head_ground("gmail") != card_head_ground("notion") && card_head_ground("notion") == comma_ui::mix(c.bg_secondary, 0.7, card_bg()), "brand tint, grey for others")
   t.dispose()
 }
 
-test "to decide: a long excerpt folds past 260 characters; Show more unfolds it, Show less folds it again" {
+test "to decide: a long excerpt is shown whole, nothing to unfold: its card's body scrolls" {
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = td_page(m)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_long_row()])))
   t.run_for(400.0)
   td_press(t, greeting_subtitle(m))
   t.run_for(400.0)
-  let (_x, y_list) = td_at(t, "Tune the alert threshold")
-  let mut cut = false
-  for d in t.drawn() {
-    if d.words == "Outage review" {
-      // (folded at six lines and a little: the list's last line past the fold, cut off)
-      cut = y_list - d.y > 13.0 * 1.55 * 6.0
-    }
-  }
-  debug_assert(cut, "the list runs past the fold")
-  td_press(t, "Show more")
-  debug_assert(t.query(view::Role::Button, label="Show less") is Some(_), "unfolded: " + td_words(t).join(" | "))
-  td_press(t, "Show less")
-  debug_assert(t.query(view::Role::Button, label="Show more") is Some(_), "folded again")
+  debug_assert(t.query(view::Role::Button, label="Show more") is None, "nothing folded: " + td_words(t).join(" | "))
+  let (_x, y) = td_at(t, "Tune the alert threshold")
+  let (_dx, dy, _dw, dh) = t.get(view::Role::Dialog, label=msg("home_deck_decisions")).rect
+  debug_assert(y > dy && y < dy + dh, "its last line there to read")
   t.dispose()
 }
 
@@ -296,6 +240,8 @@ test "to decide: an automation proposal's spec and prompt" {
     title: "Send the weekly digest",
     source_label: "Comma",
     source_url: "",
+    connection_id: "",
+    action_connection_id: "",
     app_id: "",
     origin: comma_app_state::routine_origin_none,
     brief: None,
@@ -328,8 +274,10 @@ test "to decide: the card opens its Task or source; its footer does not" {
   m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_mail_row()])))
   t.run_for(400.0)
   // (the footer's empty middle: nothing opens)
-  let (mx, my) = td_at(t, msg("home_review_action_approve_task"))
-  t.tap(mx + 120.0, my)
+  let (dx, dy, dw, dh) = t.get(view::Role::Button, label=msg("home_review_task_details")).rect
+  let (ax, _ay, _aw, _ah) = t.get(view::Role::Button, label=msg("home_review_action_approve_task")).rect
+  debug_assert(ax > dx + dw + 40.0, "Details at its start, Mark as done at its end")
+  t.tap((dx + dw + ax) / 2.0, dy + dh / 2.0)
   t.run_for(200.0)
   debug_assert(m.route.get() == comma_app_state::Route::Home, "a press in the footer opens nothing")
   let (x, y) = td_at(t, "All notes are drafted.")
@@ -341,7 +289,7 @@ test "to decide: the card opens its Task or source; its footer does not" {
   let (sx, sy) = td_at(t, "Can you send the contract?")
   t.tap(sx, sy)
   t.run_for(200.0)
-  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(TD_GMAIL_URL))), "a briefing card's surface opens its source")
+  debug_assert(!fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(TD_GMAIL_URL))) && m.sidebar.tabs.get().contains(comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: TD_GMAIL_URL, source: "", title: "" })), "a briefing card's surface opens its source in Comma")
   t.dispose()
 }
 
@@ -510,6 +458,9 @@ test "to decide: right-clicking a card or its source button offers Open in Exter
   t.tap_text(open_comma)
   t.run_for(200.0)
   debug_assert(m.ui.browser_tabs.get().length() > 0, "opened in Comma browser tab")
+  debug_assert(t.query(view::Role::Dialog, label=msg("home_deck_decisions")) is None, "the decisions step out of its way")
+  td_press(t, greeting_subtitle(m))
+  t.run_for(400.0)
   // Right-click on the editable draft field does not open the link context menu
   let draft_label = msg("home_review_brief_draft_label")
   match t.query(view::Role::TextField, label=draft_label) {

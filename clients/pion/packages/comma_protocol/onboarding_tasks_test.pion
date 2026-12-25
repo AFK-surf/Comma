@@ -59,7 +59,7 @@ test "computer context: the PUT body names only host, branch and file names; abs
     "{\"device_name\":\"Lin-Mac\",\"platform\":\"macos\",\"installed_apps\":[\"slack\",\"linear\"],\"active_repos\":[{\"name\":\"comma\",\"branch\":\"main\",\"remote_host\":\"github.com\",\"updated_at\":1796000000},{\"name\":\"notes\",\"branch\":null,\"remote_host\":null,\"updated_at\":null}],\"recent_docs\":[{\"name\":\"plan.md\",\"ext\":\"md\",\"updated_at\":1796000001}]}",
     "body: " + body,
   )
-  let empty = ComputerContext::{ device_name: None, platform: None, installed_apps: [].to_imm(), active_repos: [].to_imm(), recent_docs: [].to_imm() }
+  let empty = ComputerContext::{ device_name: None, platform: None, installed_apps: ImmArray::new(), active_repos: ImmArray::new(), recent_docs: ImmArray::new() }
   debug_assert(encode(computer_context_body(empty)) == "{\"device_name\":null,\"platform\":null,\"installed_apps\":[],\"active_repos\":[],\"recent_docs\":[]}", "empty body")
   match decode_computer_context_report(ot_json("{\"ok\":true,\"observed_at\":1796000002}"), "$") {
     Ok((ok, at)) => debug_assert(ok && at == 1796000002L, "report answer")

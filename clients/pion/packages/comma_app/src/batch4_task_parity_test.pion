@@ -92,6 +92,9 @@ test "P1 message menu: a Task together's message offers Reply and Copy, never Se
 
 test "P1 find: the Task's find on, its arrows are the header's only ones (no board 1 / N beside them)" {
   let (m, t) = b4_task([b4_reply("m-1", "deploy the build")])
+  m.act(comma_app_state::AppAction::SelectTask(None))
+  m.act(comma_app_state::AppAction::OpenListedTask("t-q4", ["t-q4", "t-smoke"]))
+  t.run_for(400.0)
   let seq = fn() { t.query(view::Role::Status, label=msg("task_sequence_position", args=[("index", "1"), ("total", "\{m.task_sequence().length()}")])) is Some(_) || shows(t, " / \{m.task_sequence().length()}") }
   debug_assert(seq(), "the board's 1 / N before the find")
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen("t-q4")))
@@ -117,6 +120,8 @@ test "P1 follow-ups: a Task's chips come right under its newest message, its sta
 test "P2 nested list: an unordered list inside an unordered item is marked with a circle, the outer with a disc" {
   let (_, t) = b4_task([b4_reply("m-1", "Changes:\n\n- Outer item\n  - Inner item\n")])
   debug_assert(shows(t, "Outer item") && shows(t, "Inner item"), "both items: \{joined(drawn_words(t))}")
-  debug_assert(shows(t, "•") && shows(t, "◦"), "a disc and a circle (old behavior: two discs): \{joined(drawn_words(t))}")
+  // (a disc 4 across, a circle 5: list_marks.pion)
+  let across = fn(words : String) { let (_, _, w) = lmk_shape(t, words); w }
+  debug_assert(across("Outer item") == 4.0 && across("Inner item") == 5.0, "a disc and a circle (old behavior: two discs)")
   t.dispose()
 }

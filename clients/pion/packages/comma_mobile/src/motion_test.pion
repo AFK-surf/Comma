@@ -3,6 +3,7 @@
 // of the bar, Settings' pages push in from the trailing edge and pop back, the status switcher's segments trade
 // width; every frame held steady by the Tester; with Reduce motion each is at its end at once.
 
+import "comma_phone"
 import "comma_app_state"
 import "comma_ui"
 import "lg"
@@ -65,7 +66,7 @@ test "a Task's sheet rises from the foot and goes down again, the tabs under it 
   nav.choose_bucket(comma_app_state::TaskState::NeedsReview)
   t.run_shown(400.0)
   let said = "帮我把冒烟任务的结果整理成一份简报。"
-  let home_word = fixture_platforms()[0].name
+  let home_word = comma_phone::fixture_platforms()[0].name
   nav.open_task("t-smoke")
   t.run_shown(60.0)
   let (_, mid, _) = placed(t, said)
@@ -116,27 +117,27 @@ test "the status switcher's segments trade width steadily as the choice moves an
   let m = mobile_model(w=402.0, h=874.0)
   let nav = MobileNav::new()
   let t = moving_phone(m, nav)
-  for s in home_statuses() {
-    t.click(view::Role::Tab, label=bucket_label(s))
+  for s in comma_phone::home_statuses() {
+    t.click(view::Role::Tab, label=comma_phone::bucket_label(s))
     t.run_shown(500.0)
   }
   // (and by a finger where each is drawn, as a person taps them)
-  for s in home_statuses() {
-    match t.query(view::Role::Tab, label=bucket_label(s)) {
+  for s in comma_phone::home_statuses() {
+    match t.query(view::Role::Tab, label=comma_phone::bucket_label(s)) {
       Some(n) => {
         let (x, y, w, h) = n.rect
         t.tap(x + w / 2.0, y + h / 2.0)
       }
-      None => debug_assert(false, "the switcher's \{bucket_label(s)}")
+      None => debug_assert(false, "the switcher's \{comma_phone::bucket_label(s)}")
     }
     t.run_shown(500.0)
   }
-  t.click(view::Role::Tab, label=bucket_label(comma_app_state::TaskState::InProgress))
+  t.click(view::Role::Tab, label=comma_phone::bucket_label(comma_app_state::TaskState::InProgress))
   t.run_shown(600.0)
-  let (_, _, rest) = placed(t, bucket_label(comma_app_state::TaskState::InProgress))
+  let (_, _, rest) = placed(t, comma_phone::bucket_label(comma_app_state::TaskState::InProgress))
   debug_assert(rest > 0.99, "the chosen status named: \{rest}")
   // (finger drag across segments via lg::liquid_segmented_node DampedDrag)
-  match (t.query(view::Role::Tab, label=bucket_label(comma_app_state::TaskState::InProgress)), t.query(view::Role::Tab, label=bucket_label(comma_app_state::TaskState::Done))) {
+  match (t.query(view::Role::Tab, label=comma_phone::bucket_label(comma_app_state::TaskState::InProgress)), t.query(view::Role::Tab, label=comma_phone::bucket_label(comma_app_state::TaskState::Done))) {
     (Some(a), Some(b)) => {
       let (ax, ay, aw, ah) = a.rect
       let (bx, by, bw, bh) = b.rect
@@ -150,13 +151,13 @@ test "the status switcher's segments trade width steadily as the choice moves an
 }
 
 test "live: the status switcher tapped by a finger over the demo core trades width steadily" {
-  let (_app, b) = mobile_demo()
+  let (_app, b) = comma_phone::mobile_demo()
   let nav = MobileNav::new()
   set_dark(Some(false))
-  let t = ui::Tester::tree(fn(root : view::View) { mobile_app(root, b, nav, platforms=fixture_platforms()) }, w=402.0, h=874.0, scale=3.0, platform=1, theme=comma_ui::ui_theme)
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app(root, b, nav, platforms=comma_phone::fixture_platforms()) }, w=402.0, h=874.0, scale=3.0, platform=1, theme=comma_ui::ui_theme)
   ui::set_system_bars(62.0, 34.0, 0.0, 0.0)
   t.run_shown(600.0)
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   t.run_shown(1200.0)
   // (the tabs first, as a person goes round them: Home made anew as it comes back)
   for tab in [Tab::Inbox, Tab::People, Tab::Home] {
@@ -164,12 +165,12 @@ test "live: the status switcher tapped by a finger over the demo core trades wid
     t.run_shown(800.0)
   }
   for s in [comma_app_state::TaskState::NeedsReview, comma_app_state::TaskState::Done, comma_app_state::TaskState::InProgress, comma_app_state::TaskState::NeedsReview] {
-    match t.query(view::Role::Tab, label=bucket_label(s)) {
+    match t.query(view::Role::Tab, label=comma_phone::bucket_label(s)) {
       Some(n) => {
         let (x, y, w, h) = n.rect
         t.tap(x + w / 2.0, y + h / 2.0)
       }
-      None => debug_assert(false, "the switcher's \{bucket_label(s)}")
+      None => debug_assert(false, "the switcher's \{comma_phone::bucket_label(s)}")
     }
     t.run_shown(900.0)
     debug_assert(nav.bucket.get() == s, "chosen")
@@ -179,7 +180,7 @@ test "live: the status switcher tapped by a finger over the demo core trades wid
 
 test "live: a running app the server drops leaves no sheet covering the tabs; another one opens again" {
   let (_app, b, nav, t) = live_phone(false)
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   nav.select(Tab::Apps)
   t.run_shown(800.0)
   let apps = b.model.apps.get()

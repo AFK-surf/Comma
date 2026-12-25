@@ -292,7 +292,7 @@ test "P1-034: in Home `@` is worked from the keyboard: ↓ twice lights the thir
   debug_assert(cg_lit(t, menu) == "Anthropic", "and back down: \{cg_lit(t, menu)}")
   t.key(ui::key_code_right)
   t.run_for(300.0)
-  debug_assert(cg_lit(t, menu) == "Claude Opus 4" && cg_field(t).value == "@", "→ steps into the vendor's models: \{cg_lit(t, menu)}")
+  debug_assert(cg_lit(t, "Anthropic") == "Claude Opus 4" && cg_field(t).value == "@", "→ steps into the vendor's models: \{cg_lit(t, "Anthropic")}")
   t.key(ui::key_code_left)
   t.run_for(300.0)
   debug_assert(cg_lit(t, menu) == "Anthropic" && shows(t, "OpenAI"), "← steps back to it: \{cg_lit(t, menu)}")

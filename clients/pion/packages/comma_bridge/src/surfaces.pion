@@ -60,8 +60,12 @@ pub struct SurfaceLink {
   batch_order : Array[Int]
   // Each Drive file's modified time and size as last listed: a change lets go of its text read before.
   drive_stamps : Map[String, (Int64, Int64)]
-  // In-flight hosted Drive uploads: (core write key, UI transfer id).
+  // In-flight hosted Drive uploads: (core write key, UI transfer id); and those waiting for them to end (key, transfer,
+  // path, bytes): a batch at a time (`HOSTED_BATCH_FILES`, `HOSTED_BATCH_BYTES`).
   drive_uploads : Array[(String, Int)]
+  drive_uploads_waiting : Array[(String, Int, String, Bytes)]
+  // The file "Show in Drive" looks for (space, path), whether Drive was seen being read since, how often it looked.
+  mut drive_find : Option[(String, String, Bool, Int)]
   // The bytes of the Drive uploads begun (transfer id, name, bytes), oldest first, kept for a retry within
   // `BYTE_BUFFER_MAX` (the oldest let go past it): a retry of one let go asks for the file again (#6931).
   uploads_kept : Array[(Int, String, Bytes)]
@@ -80,6 +84,10 @@ pub struct SurfaceLink {
   mut local_drive_upload : Option[(String, Array[String], Array[(Int, String, Bytes)]) -> Bool]
   mut local_drive_drop_paths : Option[(String, Array[String], Array[String]) -> Bool]
   mut local_drive_read : Option[(Int, String, String, String) -> Bool]
+  mut local_drive_delete : Option[(Int, Array[String]) -> Bool]
+  // The confirmed deletions under way (drive_delete.pion).
+  drive_deletes : Array[DriveDeleting]
+  mut drive_delete_serial : Int
   // Told when Drive is shown in a workspace that uses this device's node, and when it no longer is (the core's `drive`
   // topic watched: packages/core/src/drive/index.ts `#show`); what it was last told.
   mut local_drive_seen : Option[(Bool) -> Unit]
@@ -108,6 +116,8 @@ pub fn SurfaceLink::new() -> SurfaceLink {
     batch_order: [],
     drive_stamps: Map::new(),
     drive_uploads: [],
+    drive_uploads_waiting: [],
+    drive_find: None,
     uploads_kept: [],
     doc_saves: [],
     doc_save_serial: 0,
@@ -118,6 +128,9 @@ pub fn SurfaceLink::new() -> SurfaceLink {
     local_drive_upload: None,
     local_drive_drop_paths: None,
     local_drive_read: None,
+    local_drive_delete: None,
+    drive_deletes: [],
+    drive_delete_serial: 0,
     local_drive_seen: None,
     local_drive_seen_last: false,
   }
@@ -127,6 +140,9 @@ fn SurfaceLink::forget(self : SurfaceLink) -> Unit {
   self.waiting.clear()
   self.sent.clear()
   self.drive_uploads.clear()
+  self.drive_uploads_waiting.clear()
+  self.drive_find = None
+  self.drive_deletes.clear()
   self.uploads_kept.clear()
   self.doc_saves.clear()
   self.doc_pictures.clear()
@@ -390,8 +406,8 @@ pub fn Bridge::rebind_send_attachment_path(self : Bridge, conv : String, crid : 
   let key = "rebind-" + card_pick_serial.v.to_string()
   let station = self.attachment_station(target)
   if station != "" {
-    (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(key, target, station, name, path, size, [].to_imm()))
-  } else {
+    (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(key, target, station, name, path, size, ImmArray::new()))
+  } else if !self.upload_to_task(target, key, name, path, size, Bytes::new(0)) {
     (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(key, ws, name, path, size))
   }
   (self.ports.dispatch)(comma_core::CoreCmd::RebindSendAttachment(target, crid, att_id, name, key))
@@ -410,7 +426,7 @@ pub fn Bridge::rebind_send_attachment_bytes(self : Bridge, conv : String, crid :
   let station = self.attachment_station(target)
   if station != "" {
     (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(key, target, station, name, "", bytes.length().to_int64(), to_imm(bytes)))
-  } else {
+  } else if !self.upload_to_task(target, key, name, "", bytes.length().to_int64(), bytes) {
     (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(key, name, to_imm(bytes)))
   }
   (self.ports.dispatch)(comma_core::CoreCmd::RebindSendAttachment(target, crid, att_id, name, key))
@@ -502,17 +518,126 @@ fn Bridge::upload_done(self : Bridge, id : Int) -> Unit {
 }
 
 ///|
+/// Files that never began to upload to Drive (unread, too large for the hosted Drive), said once for all of them
+/// (driveTransfers.ts `showUploadFailed`). An upload that began and failed says so on its row.
+pub fn Bridge::drive_upload_failed(self : Bridge) -> Unit {
+  self.model.say("", said="drive_upload_failed_publish", tone=comma_app_state::NoticeTone::NoticeFailed, key="comma-drive-upload-failed")
+}
+
+///|
+/// The most files, and bytes, sent to the hosted Drive at once (driveTransfers.ts `REMOTE_BATCH_MAX_FILES`,
+/// `REMOTE_BATCH_MAX_BYTES`).
+pub let HOSTED_BATCH_FILES : Int = 16
+
+pub let HOSTED_BATCH_BYTES : Int = 33554432
+
+// (the next batch of the hosted uploads waiting sent, once the one before it is through (driveTransfers.ts
+// `uploadDriveFiles` awaits each))
+fn Bridge::send_drive_uploads(self : Bridge) -> Unit {
+  if self.surf.drive_uploads.length() > 0 || self.surf.drive_uploads_waiting.length() == 0 {
+    return
+  }
+  let batch : Array[(String, Int, String, Bytes)] = []
+  let rest : Array[(String, Int, String, Bytes)] = []
+  let mut bytes = 0
+  for w in self.surf.drive_uploads_waiting {
+    let size = w.3.length()
+    if rest.length() == 0 && (batch.length() == 0 || (batch.length() < HOSTED_BATCH_FILES && bytes + size <= HOSTED_BATCH_BYTES)) {
+      bytes = bytes + size
+      batch.push(w)
+    } else {
+      rest.push(w)
+    }
+  }
+  self.surf.drive_uploads_waiting.clear()
+  for w in rest {
+    self.surf.drive_uploads_waiting.push(w)
+  }
+  for w in batch {
+    self.surf.drive_uploads.push((w.0, w.1))
+  }
+  for w in batch {
+    (self.ports.dispatch)(comma_core::CoreCmd::UploadDriveFile(w.0, w.2, to_imm(w.3), None))
+  }
+}
+
+///|
+/// How often "Show in Drive" looks for its file while Drive says neither that it is being read nor what it holds.
+pub let drive_find_most : Int = 600
+
+///|
+/// The file "Show in Drive" looks for, once the Drive it is in is listed (useDriveFileReveal.ts): its folder opened, the
+/// file told to the list; no such file, or a path no file can be at, said.
+pub fn Bridge::drive_find_step(self : Bridge) -> Unit {
+  let (space, path, seen, looked) = match self.surf.drive_find {
+    Some(x) => x
+    None => return
+  }
+  let parts : Array[String] = []
+  let mut good = path != ""
+  for p in path.split("/") {
+    let part = p.to_string()
+    good = good && part != "" && part != "." && part != ".."
+    parts.push(part)
+  }
+  let mut found : Option[String] = None
+  if good {
+    let name = parts[parts.length() - 1]
+    let folder : Array[String] = []
+    for i in 0..<(parts.length() - 1) {
+      folder.push(parts[i])
+    }
+    for f in signals::untracked(fn() { self.model.files.get() }) {
+      if !f.folder && f.space == space && f.name == name && f.path == folder {
+        found = Some(f.id)
+        break
+      }
+    }
+    match found {
+      Some(id) => {
+        self.surf.drive_find = None
+        self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveRevealed(space, folder, id)))
+        return
+      }
+      None => ()
+    }
+    // (this device's node, or the server, still reading its files)
+    let node = signals::untracked(fn() { self.model.ui.drive_local.get().node })
+    let d = self.ports.core.drive()
+    if d.loading || node == comma_app_state::DriveNodeStatus::NodeStarting {
+      self.surf.drive_find = Some((space, path, true, looked + 1))
+      return
+    }
+    if !seen && signals::untracked(fn() { self.model.files.get() }).length() == 0 && d.error == None && looked < drive_find_most {
+      self.surf.drive_find = Some((space, path, false, looked + 1))
+      return
+    }
+  }
+  self.surf.drive_find = None
+  self.model.say("", said="recording_reveal_failed", tone=comma_app_state::NoticeTone::NoticeFailed, key="recording-reveal-failed")
+}
+
+///|
 /// A surface's effect carried out.
 pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) -> Unit {
   let send = self.ports.dispatch
   match fx {
     comma_app_state::SurfaceFx::UploadAttachments(ids) => {
+      let picked = signals::untracked(fn() { self.model.ui.attachments.get() })
       for i, id in ids {
         if i < self.surf.waiting.length() {
           let (name, bytes, explicit_ws) = self.surf.waiting[i]
           let key = comma_app_state::picked_key(id)
           self.surf.sent.set(id, key)
-          if explicit_ws != "" {
+          let mut thread = ""
+          for a in picked {
+            if a.id == id {
+              thread = a.thread
+            }
+          }
+          if self.upload_to_task(thread, key, name, "", bytes.length().to_int64(), bytes) {
+            ()
+          } else if explicit_ws != "" {
             send(comma_core::CoreCmd::UploadGroupFileIn(key, explicit_ws, name, to_imm(bytes)))
           } else {
             send(comma_core::CoreCmd::UploadGroupFile(key, name, to_imm(bytes)))
@@ -584,20 +709,26 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
           }
         } else {
           let dir = path.join("/")
+          let mut too_large = false
           for i, id in ids {
             if i < sources.length() {
               let (raw_name, bytes, _) = sources[i]
               let name = raw_name.trim("/").to_string()
               let rel_path = if dir != "" { dir + "/" + name } else { name }
               if bytes.length() > comma_protocol::DRIVE_HOSTED_UPLOAD_MAX {
-                self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(id, comma_app_state::TransferStage::Refused(comma_app::msg("chat_attachment_too_large", args=[("limit", "50 MB")])))))
+                // (left out before it begins: no row of its own)
+                too_large = true
+                self.upload_done(id)
+                self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DropTransfer(id)))
               } else {
-                let key = "drv-up:" + id.to_string()
-                self.surf.drive_uploads.push((key, id))
                 self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(id, comma_app_state::TransferStage::Moving)))
-                send(comma_core::CoreCmd::UploadDriveFile(key, rel_path, to_imm(bytes), None))
+                self.surf.drive_uploads_waiting.push(("drv-up:" + id.to_string(), id, rel_path, bytes))
               }
             }
+          }
+          self.send_drive_uploads()
+          if too_large {
+            self.drive_upload_failed()
           }
         }
       }
@@ -608,7 +739,7 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
       self.surf.saves.push((tid, fid, name))
       self.saves_from_core()
     }
-    comma_app_state::SurfaceFx::ReadFile(fid) => if !self.document_here(fid) { send(comma_core::CoreCmd::ReadDriveFile(fid)) }
+    comma_app_state::SurfaceFx::ReadFile(fid) => if !self.document_here(fid) { self.read_file(fid) }
     // (a file no Drive tab holds: the core lets go of its bytes, the window of its preview's picture; its text read for
     // the preview read again as it is next previewed)
     // (a save of it under way keeps the core's read: the save takes its bytes as they come)
@@ -641,6 +772,10 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
         None => ()
       }
     }
+    comma_app_state::SurfaceFx::FindInDrive(space, path) => {
+      self.surf.drive_find = Some((space, path, false, 0))
+      self.drive_find_step()
+    }
     comma_app_state::SurfaceFx::RefreshHome => {
       send(comma_core::CoreCmd::RefreshTasks)
       send(comma_core::CoreCmd::RefreshRouterUnread)
@@ -648,16 +783,7 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
     comma_app_state::SurfaceFx::SelectWorkspace(id) => send(comma_core::CoreCmd::SelectWorkspace(id))
     comma_app_state::SurfaceFx::OpenUrl(url) => (self.ports.open_url)(url)
     comma_app_state::SurfaceFx::CopyTaskLink(id) => ui::clipboard_set(self.task_link(id))
-    // (a saved file put on the clipboard as itself: said as the system answers the write, a refused one as a failure;
-    // fileClipboard.ts `copyDownloadToClipboard`)
-    comma_app_state::SurfaceFx::CopyFiles(paths, name) =>
-      hostapi::host().clipboard_set_files_then(paths, fn(ok : Bool) {
-        if ok {
-          self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("drive_preview_copied_title"), comma_app::msg("drive_preview_copied_description", args=[("name", name)]), comma_app_state::NoticeTone::NoticeDone)))
-        } else {
-          self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("video_context_file_copy_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
-        }
-      })
+    comma_app_state::SurfaceFx::CopyFiles(paths, name) => self.copy_saved(paths, name, fn(_ok : Bool) { true })
     // (the picker and the microphone are the host's)
     comma_app_state::SurfaceFx::PickFiles(_) | comma_app_state::SurfaceFx::PickFilesFor(_, _) | comma_app_state::SurfaceFx::StartVoice | comma_app_state::SurfaceFx::StopVoice | comma_app_state::SurfaceFx::CancelVoice =>
       if self.surf.has_shell {
@@ -665,17 +791,12 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
       } else {
         self.no_host(fx)
       }
-    comma_app_state::SurfaceFx::LocalDriveSync(_)
+    comma_app_state::SurfaceFx::LocalDriveSync(_, _)
     | comma_app_state::SurfaceFx::LocalDriveOpenRoot
     | comma_app_state::SurfaceFx::LocalDriveRetrySync
     | comma_app_state::SurfaceFx::LocalDriveKeepVersion(_, _)
     | comma_app_state::SurfaceFx::LocalDriveLoadVersions(_)
     | comma_app_state::SurfaceFx::LocalDriveKeepOffline(_, _)
-    | comma_app_state::SurfaceFx::LocalDriveNewFile(_, _, _, _)
-    | comma_app_state::SurfaceFx::LocalDriveNewFolder(_, _, _)
-    | comma_app_state::SurfaceFx::LocalDriveRename(_, _)
-    | comma_app_state::SurfaceFx::LocalDriveMove(_, _)
-    | comma_app_state::SurfaceFx::LocalDriveDelete(_)
     | comma_app_state::SurfaceFx::LocalDriveAddSpace
     | comma_app_state::SurfaceFx::LocalDriveRenameSpace(_, _)
     | comma_app_state::SurfaceFx::LocalDriveRemoveSpace(_)
@@ -702,6 +823,38 @@ fn Bridge::no_host(self : Bridge, fx : comma_app_state::SurfaceFx) -> Unit {
   }
 }
 
+// (chat file `key`, saved at `path`, put on the clipboard as a file: nothing is said where the copy was stopped meanwhile
+// (`StopChatCopy`); refused, its file is no more counted on; fileClipboard.ts `copyDownloadToClipboard`)
+fn Bridge::copy_chat_file(self : Bridge, key : String, path : String, name : String) -> Unit {
+  let x = self.wire
+  self.copy_saved([path], name, fn(ok : Bool) {
+    if !ok {
+      x.copies.remove(key)
+    }
+    let said = x.copying.contains(key)
+    drop_key(x.copying, key)
+    said
+  })
+}
+
+// (the files at `paths` put on the clipboard: said as the system answers the write, where `over` says it is to be)
+fn Bridge::copy_saved(self : Bridge, paths : Array[String], name : String, over : (Bool) -> Bool) -> Unit {
+  hostapi::host().clipboard_set_files_then(paths, fn(ok : Bool) {
+    if !over(ok) {
+      return
+    }
+    if ok {
+      self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("video_context_file_copied"), comma_app::msg("video_context_file_copied_description", args=[("name", name)]), comma_app_state::NoticeTone::NoticeDone)))
+    } else {
+      self.copy_failed()
+    }
+  })
+}
+
+fn Bridge::copy_failed(self : Bridge) -> Unit {
+  self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("video_context_file_copy_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
+}
+
 ///|
 /// A task's link as the app opens it (comma_app_state `parse_app_link`'s `task` host), in the channel the core runs
 /// on.
@@ -723,6 +876,14 @@ pub fn Bridge::task_link(self : Bridge, id : String) -> String {
 /// wait, each asked as one ends, so a batch never crowds out the core's bounded reads it waits on.
 pub let SAVE_READS_AT_ONCE : Int = 8
 
+// (whether the core is reading the file a save is of)
+fn Bridge::save_reading(self : Bridge, fid : String) -> Bool {
+  match comma_app_state::system_file_path(fid) {
+    Some(p) => self.ports.core.system_file_reading(p)
+    None => self.ports.core.drive_read(fid) is Some(comma_core::DriveRead::Reading)
+  }
+}
+
 // The saves whose file the core has now read (or could not): handed to the host, their rows told. A save's read is
 // asked when a slot is free (`SAVE_READS_AT_ONCE`): again where the one before failed before it was asked (a save never
 // ends on a past failure) or the core let it go meanwhile (a closed preview, its bounded reads); never waited on unasked.
@@ -736,17 +897,22 @@ fn Bridge::saves_from_core(self : Bridge, again~ : Bool = true) -> Unit {
   let reading : Array[String] = []
   for s in self.surf.saves {
     let (_, fid, _) = s
-    if self.ports.core.drive_read(fid) is Some(comma_core::DriveRead::Reading) && !reading.contains(fid) {
+    if self.save_reading(fid) && !reading.contains(fid) {
       reading.push(fid)
     }
   }
   for s in self.surf.saves {
     let (tid, fid, name) = s
     let asked = self.surf.save_asked.contains(tid)
-    let stale = match self.ports.core.drive_read(fid) {
-      None => true
-      Some(comma_core::DriveRead::ReadFailed(_)) => !asked
-      _ => false
+    // (a System File is read for each save (driveBackend `drive.download`): the text held may be an old one)
+    let stale = if comma_app_state::system_file_path(fid) is Some(_) {
+      !asked
+    } else {
+      match self.ports.core.drive_read(fid) {
+        None => true
+        Some(comma_core::DriveRead::ReadFailed(_)) => !asked
+        _ => false
+      }
     }
     if stale && reading.length() < SAVE_READS_AT_ONCE {
       if !asks.contains(fid) {
@@ -760,7 +926,7 @@ fn Bridge::saves_from_core(self : Bridge, again~ : Bool = true) -> Unit {
       }
     }
     // (its read asked now: the state the core has is the one before)
-    if asks.contains(fid) {
+    if asks.contains(fid) || (comma_app_state::system_file_path(fid) is Some(_) && (!asked || self.save_reading(fid))) {
       keep.push(s)
       continue
     }
@@ -821,7 +987,7 @@ fn Bridge::saves_from_core(self : Bridge, again~ : Bool = true) -> Unit {
   self.surf.saving = false
   // (the reads asked once the saves are gone over; one answered at once is taken by the look after them)
   for fid in asks {
-    (self.ports.dispatch)(comma_core::CoreCmd::ReadDriveFile(fid))
+    self.read_file(fid)
   }
   if asks.length() > 0 && again {
     self.saves_from_core(again=false)
@@ -991,12 +1157,12 @@ fn Bridge::drive_node_enroll(self : Bridge, ws : String) -> Unit {
 ///|
 /// The previews' bytes read through this bridge (comma_app's `set_file_reader`), asked for before a preview opens
 /// (`set_file_asker`: a picture's thumbnail in Drive's list, read through the core unless it holds it), and
-/// `set_drive_writer` so writable hosted Organization Drive spaces delete through the core (`CoreCmd::DeleteDriveFile`),
-/// and a document's saver and pictures (`keep_document_pictures`).
+/// `set_drive_writer` so a confirmed deletion goes to the node or the core, each file where it is (drive_delete.pion), and
+/// a document's saver and pictures (`keep_document_pictures`).
 pub fn Bridge::read_files(self : Bridge) -> Unit {
   comma_app::set_file_asker(Some(fn(id : String) {
     if !self.document_here(id) {
-      (self.ports.dispatch)(comma_core::CoreCmd::ReadDriveFile(id))
+      self.read_file(id)
     }
   }))
   comma_app::set_file_reader(Some(fn(id : String) -> Option[Result[Bytes, String]] {
@@ -1007,20 +1173,7 @@ pub fn Bridge::read_files(self : Bridge) -> Unit {
     }
   }))
   comma_app::set_drive_writer(Some(comma_app::DriveWriter::{
-    delete: fn(ids : Array[String]) {
-      for id in ids {
-        (self.ports.dispatch)(comma_core::CoreCmd::DeleteDriveFile("del:" + id, id, None))
-      }
-    },
-    new_folder: fn(_space : String, _path : Array[String], _name : String) { () },
-    delete_with_etag: Some(fn(items : Array[(String, String)]) {
-      for item in items {
-        let (id, etag) = item
-        let expected = if etag == "" { None } else { Some(etag) }
-        (self.ports.dispatch)(comma_core::CoreCmd::DeleteDriveFile("del:" + id, id, expected))
-      }
-    }),
-    can_new_folder: false,
+    delete: fn(d : comma_app::DriveDeletion, done : (String) -> Unit) { self.drive_delete(d, done) },
   }))
   // (a document saved over its file in the hosted Drive, at the version it was opened at: refused where the file has a
   // newer one (`expected_etag`))
@@ -1245,6 +1398,12 @@ pub fn Bridge::keep_document_pictures(self : Bridge) -> Unit {
       match self.doc_picture_at(file, name) {
         Some((_, id)) => if !self.document_here(id) && !self.surf.doc_pictures.contains(id) { (self.ports.dispatch)(comma_core::CoreCmd::ReadDriveFile(id)) }
         None => ()
+      }
+    },
+    gone: fn(file : String, name : String) -> Bool {
+      match self.doc_picture_at(file, name) {
+        Some((_, id)) => !self.surf.doc_pictures.contains(id) && self.document(id) is Some(Err(_))
+        None => true
       }
     },
     seen: fn() { self.model.ui.reads.get() },

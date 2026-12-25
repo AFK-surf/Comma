@@ -105,9 +105,9 @@ test "labels, archive, task shares, briefing, voice, task-requests and models co
   }
 
   // Briefing settings (recommendation-contract).
-  let bs_json = wj("{\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":8,\"minute\":30,\"timezone\":\"UTC\"},\"sources\":[{\"connectionId\":\"c1\",\"appName\":\"gmail\",\"label\":\"Mail\",\"enabled\":true}]}}")
+  let bs_json = wj("{\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":8,\"minute\":30,\"timezone\":\"UTC\"},\"sources\":[{\"connectionId\":\"c1\",\"appId\":\"gmail\",\"appName\":\"Gmail\",\"iconUrl\":\"https://example.com/g.png\",\"label\":\"Mail\",\"enabled\":true}]}}")
   match decode_briefing_settings(bs_json, "$") {
-    Ok(b) => debug_assert(b.member_mode && b.auto_sources && b.schedule_on && b.hour == 8 && b.minute == 30 && b.sources.length() == 1, "briefing")
+    Ok(b) => debug_assert(b.member_mode && b.auto_sources && b.schedule_on && b.hour == 8 && b.minute == 30 && b.sources.length() == 1 && b.sources[0].app_id == "gmail" && b.sources[0].icon_url == "https://example.com/g.png", "briefing")
     Err(e) => debug_assert(false, e.to_string())
   }
 

@@ -6,6 +6,7 @@
 // stage: its heading, six cells 8 apart (VerificationCodeInput), the resend line and Use a different email
 // (`.subheadline` textPrimary).
 
+import "comma_phone"
 import "comma_app"
 import "comma_app_state"
 import "comma_icons"
@@ -109,17 +110,6 @@ pub fn capsule_button(
   })
 }
 
-///|
-/// Sign in with Apple pressed: Comma's server takes no Apple sign-in from this app (the core signs in by email or
-/// Google only), so it says so in a notice and the email field takes the keyboard instead.
-pub fn apple_sign_in(m : comma_app_state::AppModel) -> Unit {
-  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
-    comma_app::en_zh("Sign in with Apple isn't available here yet", "此处暂不支持通过 Apple 登录"),
-    comma_app::en_zh("Continue with Google, or with your email below.", "请使用 Google 登录，或在下方输入邮箱继续。"),
-    comma_app_state::NoticeTone::NoticeInfo,
-  )))
-}
-
 fn email_stage(parent : view::View, m : comma_app_state::AppModel) -> Unit {
   let field = ui::Field::new(text=signals::untracked(fn() { m.email.get() }))
   // (one more each time the email field is to take the keyboard)
@@ -133,7 +123,7 @@ fn email_stage(parent : view::View, m : comma_app_state::AppModel) -> Unit {
     // (Sign in with Apple: the system's button, `.whiteOutline` in light (white, a black outline and mark) and `.white`
     // in dark, clipped to the same capsule, 44 high)
     let _ = comma_app::plain_button(st, fn() { comma_app::en_zh("Sign in with Apple", "通过 Apple 登录") }, fn() {
-      apple_sign_in(m)
+      comma_phone::apple_sign_in(m)
       focus_email.set(signals::untracked(fn() { focus_email.get() }) + 1)
     }, fn(b : view::View) {
       let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_sm)).min_height(view::Live::Is(Some(touch))).fills_across(view::Live::Is(true))

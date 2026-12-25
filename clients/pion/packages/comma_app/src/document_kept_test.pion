@@ -1,0 +1,252 @@
+// What a document keeps as it is written (document_kept.pion): drawn as the page draws it, its source opened by two
+// presses and put away as it is left.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (whether the source is open, and is what is written in)
+fn dkt_source(t : ui::Tester) -> Option[Bool] {
+  match t.query(view::Role::TextField, label=msg("file_preview_document_editor_source")) { Some(f) => Some(f.focused); None => None }
+}
+
+// (two presses in the middle of line `at`)
+fn dkt_twice(e : DocEditing, t : ui::Tester, at : Int) -> Unit {
+  let (x, y, w, h) = de_rect(e, at)
+  t.run_for(600.0)
+  t.tap(x + w / 2.0, y + h / 2.0)
+  t.run_for(100.0)
+  t.tap(x + w / 2.0, y + h / 2.0)
+  t.run_for(100.0)
+}
+
+test "P-631 an equation shows drawn; two presses open its source, what is written there is the document's, Escape draws it" {
+  let (e, t) = de_tree("kept-eq", "One\n\n$$\nx^2\n$$\n\nTwo\n")
+  debug_assert(t.query(view::Role::Image, label="x^2") is Some(_) && dkt_source(t) is None, "drawn")
+  let (x, y, w, h) = de_rect(e, 1)
+  t.tap(x + w / 2.0, y + h / 2.0)
+  t.run_for(100.0)
+  debug_assert(dkt_source(t) is None && e.ed.sel.kind == comma_app_state::PmSelKind::PmOne, "one press selects it")
+  dkt_twice(e, t, 1)
+  debug_assert(dkt_source(t) is Some(true), "its source, written in")
+  debug_assert(t.query(view::Role::Image, label="x^2") is None, "in the drawing's place")
+  t.key(ui::key_code_select_all, mods=ui::mod_cmd)
+  t.type_text("$$y+1$$")
+  t.run_for(100.0)
+  debug_assert(e.markdown().contains("$$y+1$$") && !e.markdown().contains("x^2"), "the document's:\n\{e.markdown()}")
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  debug_assert(dkt_source(t) is None && t.query(view::Role::Image, label="y+1") is Some(_), "drawn anew")
+  t.dispose()
+  doc_editing_close("kept-eq")
+}
+
+test "P-631 the source is put away as it is left for another block" {
+  let (e, t) = de_tree("kept-blur", "One\n\n$$\nx^2\n$$\n\nTwo\n")
+  dkt_twice(e, t, 1)
+  debug_assert(dkt_source(t) is Some(_), "open")
+  de_tap(e, t, 0, 1)
+  t.run_for(200.0)
+  debug_assert(dkt_source(t) is None && t.query(view::Role::Image, label="x^2") is Some(_), "drawn again")
+  t.type_text("!")
+  debug_assert(e.markdown().starts_with("O!ne"), "typing goes where it was pressed:\n\{e.markdown()}")
+  t.dispose()
+  doc_editing_close("kept-blur")
+}
+
+test "P-631 HTML is named as written, a picture of an address is never loaded, a container has its title over its words" {
+  let (_, t) = de_tree("kept-kinds", "<div class=\"a\">hi</div>\n\n![Chart](https://example.com/a.png)\n\n::: warning\nHot\n:::\n\nWords[^1]\n\n[^1]: A note\n")
+  let drawn : Array[String] = []
+  for w in t.words() { drawn.push(w.0) }
+  let words = drawn.join(" ")
+  debug_assert(words.contains("<div class=\"a\">hi</div>"), words)
+  debug_assert(words.contains(msg("file_preview_remote_image", args=[("name", "Chart")])) && !words.contains("example.com"), words)
+  debug_assert(words.contains("Warning") && words.contains("Hot") && !words.contains(":::"), words)
+  debug_assert(words.contains("[1]") && words.contains("A note") && !words.contains("[^1]:"), words)
+  t.dispose()
+  doc_editing_close("kept-kinds")
+}
+
+test "P-631 a page that is read draws the same, two presses open nothing" {
+  let page : signals::Ref[Option[DocEditing]] = signals::ref_new(None)
+  let t = dpt_page(620.0, fn(p : view::View, _l : comma_ui::Layer) { page.v = Some(document_reader_node(p, "a.md", "One\n\n$$\nx^2\n$$\n\n$$\n\n$$\n\nTwo\n", open_link=fn(_h : String) { () })) })
+  t.run_for(300.0)
+  let e = match page.v { Some(e) => e; None => abort("no page") }
+  debug_assert(t.query(view::Role::Image, label="x^2") is Some(_) && dkt_source(t) is None, "drawn, the empty one too")
+  dkt_twice(e, t, 1)
+  debug_assert(dkt_source(t) is None && t.query(view::Role::Image, label="x^2") is Some(_), "still drawn")
+  t.dispose()
+}
+
+test "P-631 the source open shows what an undo brings back" {
+  let (e, t) = de_tree("kept-undo", "One\n\n$$\nx^2\n$$\n")
+  dkt_twice(e, t, 1)
+  t.key(ui::key_code_select_all, mods=ui::mod_cmd)
+  t.type_text("$$z$$")
+  t.run_for(100.0)
+  debug_assert(e.markdown().contains("$$z$$"), "written:\n\{e.markdown()}")
+  for _ in 0..<8 {
+    if e.ed.can_undo() { let _ = e.key(1122, if on_apple() { ui::mod_cmd } else { ui::mod_ctrl }) }
+  }
+  t.run_for(100.0)
+  debug_assert(e.markdown() == "One\n\n$$\nx^2\n$$\n", "undone:\n\{e.markdown()}")
+  debug_assert(dkt_source(t) is Some(_) && t.field_words() == "$$\nx^2\n$$", "the source shows it: \{t.field_words()}")
+  t.dispose()
+  doc_editing_close("kept-undo")
+}
+
+test "P-631 a picture or an equation with nothing in it yet is open on its source; one of an address is not" {
+  for c in [("![](https://)", true), ("![Chart]()", true), ("$$\n\n$$", true), ("![Chart](https://example.com/a.png)", false)] {
+    let (_, t) = de_tree("kept-new", "One\n\n\{c.0}\n")
+    debug_assert((dkt_source(t) is Some(_)) == c.1, c.0)
+    t.dispose()
+    doc_editing_close("kept-new")
+  }
+}
+
+fn dkt_words(t : ui::Tester) -> String {
+  let out : Array[String] = []
+  for w in t.words() { out.push(w.0) }
+  out.join(" ")
+}
+
+fn dkt_many(s : String, n : Int) -> String {
+  let out = StringBuilder::new()
+  for _ in 0..<n { out.write_string(s) }
+  out.to_string()
+}
+
+// (`n` lists each in the one before)
+fn dkt_lists(n : Int, word : String) -> String {
+  let out = StringBuilder::new()
+  for i in 0..<n { out.write_string(dkt_many("  ", i) + "- \{word}\{i}\n") }
+  out.to_string()
+}
+
+test "P-631 lists and quotes past what is read open at once, as they are written, alone or in a container" {
+  for c in [
+    (dkt_lists(80, "deep"), "deep79"),
+    ("::: note\n" + dkt_lists(80, "deep") + ":::\n", "deep79"),
+    ("::: note\n" + dkt_lists(48, "deep") + ":::\n", "deep47"),
+    (dkt_many("> ", 3000) + "deepquote\n", "deepquote"),
+    ("::: note\n" + dkt_many("> ", 3000) + "deepquote\n:::\n", "deepquote"),
+    (dkt_many("::: note\n", 40) + "deepbox\n" + dkt_many(":::\n", 40), "deepbox"),
+  ] {
+    let (e, t) = de_tree("kept-deep", "Head\n\n\{c.0}\nTail\n")
+    let words = dkt_words(t)
+    debug_assert(words.contains(c.1), "what is in it can be read: \{c.1}")
+    debug_assert(de_words(e, de_count(e) - 1) == "Tail", "and what is after it")
+    debug_assert(!e.dirty(), "as it was written")
+    t.dispose()
+    doc_editing_close("kept-deep")
+  }
+}
+
+test "P-631 a list in a container is drawn as a list, one nested too deep as it is written" {
+  for c in [(kept_deep - 2, false), (kept_deep - 1, true)] {
+    let (_, t) = de_tree("kept-room", "::: note\n\{dkt_lists(c.0, "x")}:::\n")
+    debug_assert(dkt_words(t).contains("- x0") == c.1, "\{c.0} levels: \{dkt_words(t)}")
+    t.dispose()
+    doc_editing_close("kept-room")
+  }
+}
+
+test "P-631 a definition alone, and HTML in a list, are shown as written: what draws nothing could not be found" {
+  let (e, t) = de_tree("kept-def", "One\n\n[name]: https://example.com \"T\"\n\n::: tip\n- <div>hidden</div>\n:::\n")
+  let words = dkt_words(t)
+  debug_assert(words.contains("[name]: https://example.com \"T\"") && words.contains("<div>hidden</div>"), words)
+  debug_assert(de_rect(e, 1).3 > 10.0, "it has a height")
+  dkt_twice(e, t, 1)
+  debug_assert(dkt_source(t) == Some(true), "two presses open it")
+  t.dispose()
+  doc_editing_close("kept-def")
+}
+
+test "P-631 a container's title: the names after its kind as every client reads them, else its kind" {
+  for c in [
+    ("::: note", "Note"),
+    ("::: note My title", "My Title"),
+    (":::note[Label]", "Label"),
+    (":::note{title=\"x y\" z}", "Title Z"),
+    ("::: note 标题", "Note"),
+    ("::: note 2 b 1 b", "1 2 B"),
+    ("::: note 012 7", "7 012"),
+    ("::: note a\"b c\" d", "A D"),
+    ("::: note{x=\"a} b", "X B"),
+    ("::: foo bar", "Foo"),
+  ] {
+    let (_, t) = de_tree("kept-title", "\{c.0}\nHot\n:::\n")
+    let words = dkt_words(t)
+    debug_assert(words == "\{c.1} Hot", "\{c.0}: \{words}")
+    let c_ = comma_ui::colors()
+    let ground = if c.0.contains("foo") { c_.markdown_bg_tool } else { c_.markdown_bg_message }
+    let mut on = false
+    for d in t.drawn() { on = on || d.ground == ground }
+    debug_assert(on, "its ground: \{c.0}")
+    t.dispose()
+    doc_editing_close("kept-title")
+  }
+}
+
+test "P-631 a picture of an address among words, in a list or a quote of a container is named, never loaded" {
+  let (_, t) = de_tree("kept-named", "::: tip\nSee ![Chart](https://example.com/a.png) here\n\n- ![Two](https://example.com/b.png) x\n\n> **![Three](https://example.com/c.png)** y\n:::\n")
+  let words = dkt_words(t)
+  for name in ["Chart", "Two", "Three"] {
+    debug_assert(words.contains(msg("file_preview_remote_image", args=[("name", name)])), "\{name}: \{words}")
+  }
+  t.dispose()
+  doc_editing_close("kept-named")
+}
+
+test "P-631 a footnote goes back by the ^ after its words, all of it small" {
+  let (_, t) = de_tree("kept-note", "Words[^1]\n\n[^1]: A note\n")
+  let mut seen = false
+  for d in t.drawn() {
+    let mut said = d.words
+    for r in d.runs { said = said + r.text }
+    if said.contains("A note") {
+      seen = true
+      debug_assert(said.contains("^"), said)
+      debug_assert(d.words_look.size == comma_tokens::type_small.size, "\{d.words_look.size}")
+    }
+  }
+  debug_assert(seen, "drawn")
+  t.dispose()
+  doc_editing_close("kept-note")
+}
+
+test "P-631 two presses on a picture of the document's own open no source" {
+  let kept = de_keep()
+  kept.v.set("map.png", dpc_png(200, 100))
+  let (e, t) = de_tree("kept-own", "One\n\n![Map](map.png)\n")
+  dkt_twice(e, t, 1)
+  debug_assert(dkt_source(t) is None && t.query(view::Role::Image, label="Map") is Some(_), "still drawn")
+  t.dispose()
+  doc_editing_close("kept-own")
+  set_document_pictures(None)
+}
+
+test "P-631 in the source, Escape ends what is being composed first; while the document is saved nothing is taken" {
+  let (e, t) = de_tree("kept-ime", "One\n\n$$\nx^2\n$$\n")
+  dkt_twice(e, t, 1)
+  t.compose("ni")
+  t.key(ui::key_escape)
+  t.run_for(100.0)
+  debug_assert(dkt_source(t) is Some(_), "still open")
+  t.compose("")
+  t.run_for(100.0)
+  e.saving.set(true)
+  let before = e.markdown()
+  t.type_text("Z")
+  t.run_for(100.0)
+  debug_assert(e.markdown() == before && !t.field_words().contains("Z"), "taken back: \{t.field_words()}")
+  e.saving.set(false)
+  t.type_text("Z")
+  t.run_for(100.0)
+  debug_assert(e.markdown() != before, "taken after")
+  t.dispose()
+  doc_editing_close("kept-ime")
+}

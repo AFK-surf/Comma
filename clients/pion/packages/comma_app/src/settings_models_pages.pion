@@ -7,6 +7,7 @@
 // - A tile's connect page (`"connect"`): a provider with both a plan and a key asks which way in (two tiles); a plan's
 //   sign-in in the browser (its page to open, its code to paste, a device code, or the browser coming back here); a
 //   key's form (its address, its protocol, the key).
+// - A plan signed in again (`"connect"` with its `reconnect`): the same sign-in, begun as it opens.
 // - A local model server's page (`"local-model"`) and its form (`"local-model-connect"`, new or edited).
 // - A key's replacement (`"replace-key"`).
 //
@@ -160,7 +161,7 @@ fn models_actions(page : view::View, body : (view::View) -> Unit, inset~ : Bool 
 /// text-error-primary`, role alert), the 0.5px rule under all but the last.
 fn field_row(card : view::View, title : String, description : String, control : (view::View) -> Unit, error~ : () -> String = fn() { "" }, last~ : Bool = false) -> Unit {
   let _ = card.box(fn(r : view::View) -> Unit {
-    let _ = r.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl + (if last { 0.0 } else { comma_tokens::border_width_0_5 }))))
+    let _ = r.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::By(fn() { (comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl + (if last { 0.0 } else { comma_ui::line_width(r, comma_tokens::border_width_0_5) })) }))
     let _ = r.box(fn(copy : view::View) -> Unit {
       let _ = copy.gap(view::Live::Is(comma_tokens::space_xxs))
       let _ = words_node(copy, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
@@ -191,12 +192,16 @@ fn field_row(card : view::View, title : String, description : String, control : 
 fn quota_bar(parent : view::View, percent : Int) -> Unit {
   let p = if percent < 0 { -1 } else if percent > 100 { 100 } else { percent }
   let _ = parent.box(fn(b : view::View) -> Unit {
-    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+    // (on a narrow card its bar runs to the row's edge, so its figure ends there too: `[data-slot="quota-bar"]`, its
+    // `quota-track` `flex: 1; width: auto`)
+    let whole = fn() { settings_tabs_here.get(b) }
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0)).grow(view::Live::By(fn() { if whole() { 1.0 } else { 0.0 } }))
     let _ = b.box(fn(track : view::View) -> Unit {
-      let _ = track.width(view::Live::Is(Some(comma_tokens::space_11xl))).height(view::Live::Is(Some(comma_ui::tw(1.5)))).radius(view::Live::Is(comma_tokens::radius_full)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().fg_senary }))
+      let long = fn() { match track.laid_size_told() { Some((w, _)) if whole() => w; _ => comma_tokens::space_11xl } }
+      let _ = track.width(view::Live::By(fn() { if whole() { None } else { Some(comma_tokens::space_11xl) } })).grow(view::Live::By(fn() { if whole() { 1.0 } else { 0.0 } })).height(view::Live::Is(Some(comma_ui::tw(1.5)))).radius(view::Live::Is(comma_tokens::radius_full)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().fg_senary }))
       let _ = track.box(fn(fill : view::View) -> Unit {
         let shown = if p < 0 { 0.0 } else { p.to_double() / 100.0 }
-        let _ = fill.width(view::Live::Is(Some(comma_tokens::space_11xl * shown))).height(view::Live::Is(Some(comma_ui::tw(1.5)))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { if p >= 0 && p <= 10 { comma_ui::colors().fg_warning_secondary } else { comma_ui::colors().bg_brand_solid } }))
+        let _ = fill.width(view::Live::By(fn() { Some(long() * shown) })).height(view::Live::Is(Some(comma_ui::tw(1.5)))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { if p >= 0 && p <= 10 { comma_ui::colors().fg_warning_secondary } else { comma_ui::colors().bg_brand_solid } }))
       })
     })
     let _ = b.box(fn(w : view::View) -> Unit {
@@ -245,10 +250,12 @@ fn profile_fix_label(p : comma_app_state::ProfileRow) -> String {
   if p.subscription { msg("settings_providers_reauth") } else { msg("settings_providers_replace_key") }
 }
 
-// (`fixProfile`: a plan's sign-in renewed here, on its page; a key's replacement its own page)
+// (`fixProfile`: a plan's sign-in renewed on a page of its own, begun as it opens (`reauthorize`); a key's replacement
+// its own page)
 fn profile_fix(m : comma_app_state::AppModel, p : comma_app_state::ProfileRow) -> Unit {
   if p.subscription {
-    act_do(m, comma_app_state::SettingsCmd::SignInBegin(provider_oauth_source(p.source), p.id, ""))
+    models_go(m, comma_app_state::ModelsPage::ModelsReauth(p.id))
+    act_do(m, comma_app_state::SettingsCmd::SignInBegin(reauth_source(m, p), p.id, ""))
   } else {
     models_go(m, comma_app_state::ModelsPage::ModelsReplaceKey(p.id))
   }
@@ -258,8 +265,7 @@ fn profile_fix(m : comma_app_state::AppModel, p : comma_app_state::ProfileRow) -
 /// A profile's page (useModelsCategory.tsx `view.kind === "profile"`): back to Model & API; its mark, name, state and
 /// line, Check now opposite (when it was last read its tooltip); what needs the person in a banner with its fix; its
 /// quota and usage (each window's bar and when it resets, a plan's resets; when it was read under it), a ChatGPT plan's
-/// credits, the models it serves, and Manage; a renewal's sign-in under its banner while it runs; a refused change said
-/// at its foot. Shows the rows where its profile is gone.
+/// credits, the models it serves, and Manage; the last change's refusal said at its foot. Shows the rows where its profile is gone.
 fn models_profile_page(v : view::View, f : Frame, id : String) -> Unit {
   let m = f.model
   v.switch_by(fn() { profile_named(m, id) is Some(_) }, fn(c : view::View, here : Bool) -> Unit {
@@ -274,36 +280,31 @@ fn models_profile_page(v : view::View, f : Frame, id : String) -> Unit {
 
 fn profile_page_body(c : view::View, f : Frame, id : String) -> Unit {
   let m = f.model
-  // (the profile and its changes' state, kept apart from the whole feed: busy (its change or its quota read on its
-  // way), its change's refusal (`account:<id>`), its quota read's (strictly apart))
+  // (the profile, and whether a change of it or its quota read is on its way, kept apart from the whole feed)
   let shown_at : signals::Signal[Option[comma_app_state::ProfileRow]] = signals::signal(signals::untracked(fn() { profile_named(m, id) }))
-  let state_at : signals::Signal[(Bool, String, String)] = signals::signal((false, "", ""))
+  let busy_at = signals::signal(false)
+  // (what its own change and its own quota read were refused with, each kept apart: one going through never hides the
+  // other's failure)
+  let own_at : signals::Signal[(String, String)] = signals::signal(("", ""))
   c.reacts(fn() {
     let fd = m.settings_feed.get()
-    let quota_in_flight = fd.quota_busy.contains(id)
-    let mut quota_err = ""
-    if !quota_in_flight {
-      for r in fd.quota_results {
-        if r.id == id && !r.ok {
-          quota_err = r.err
-        }
+    let checking = fd.quota_busy.contains(id)
+    let mut quota = ""
+    for r in fd.quota_results {
+      if r.id == id && !r.ok && !checking {
+        quota = if r.err == "" { "error" } else { r.err }
       }
     }
-    let edit_err = match fd.failed {
-      Some((k, code)) if k == "account:" + id => code
-      _ => ""
-    }
-    (profile_named(m, id), (fd.busy.contains("account:" + id) || quota_in_flight, edit_err, quota_err))
-  }, fn(now : (Option[comma_app_state::ProfileRow], (Bool, String, String))) -> Unit {
+    let edit = match fd.failed { Some((k, code)) if k == "account:" + id => code; _ => "" }
+    (profile_named(m, id), fd.busy.contains("account:" + id) || checking, (edit, quota))
+  }, fn(now : (Option[comma_app_state::ProfileRow], Bool, (String, String))) -> Unit {
     if now.0 is Some(_) {
       shown_at.set(now.0)
     }
-    state_at.set(now.1)
+    busy_at.set(now.1)
+    own_at.set(now.2)
   })
-  let busy = fn() { state_at.get().0 }
-  // (a renewal's sign-in under way and its refusal: read apart from the feed, as the rest of the page is)
-  let signin_busy = followed(c, fn() { m.settings_busy("model:signin") })
-  let signin_error = followed(c, fn() { m.settings_feed.get().sign_in_error })
+  let busy = fn() { busy_at.get() }
   // (the models' checklist open or not: the page's, kept while the profile changes)
   let models_open = signals::signal(false)
   let _ = c.box(fn(page : view::View) -> Unit {
@@ -339,16 +340,13 @@ fn profile_page_body(c : view::View, f : Frame, id : String) -> Unit {
         Some((title, words, fix)) =>
           if fix {
             models_banner(pg, title, words, action=fn(a : view::View) {
-              let _ = compact_button(a, fn() { profile_fix_label(p) }, fn() { profile_fix(m, p) }, disabled=fn() { signin_busy.get() })
+              let _ = compact_button(a, fn() { profile_fix_label(p) }, fn() { profile_fix(m, p) })
             })
           } else {
             models_banner(pg, title, words)
           }
         None => ()
       }
-      // (a renewal's sign-in on its way: the browser's page to open, the code to paste, a device code, or the browser
-      // coming back here)
-      profile_sign_in(pg, m, p)
       // (Quota & usage: each window as its provider reported it, a plan's resets; when it was read under it)
       if p.windows.length() > 0 || reset_row_shown(p) {
         section(pg, msg("settings_providers_quota_usage"), note=checked_at, fn(card : view::View) {
@@ -385,7 +383,7 @@ fn profile_page_body(c : view::View, f : Frame, id : String) -> Unit {
         })
       }
       // (Available models)
-      profile_models_section(pg, m, p, models_open)
+      profile_models_section(pg, f, p, models_open)
       // (Manage: turning it on or off, its name, its sign-in or key (in the banner while there is something to fix),
       // and removing it)
       let expired = p.subscription && !profile_ok(p) && !checking && !signals::untracked(busy)
@@ -406,7 +404,7 @@ fn profile_page_body(c : view::View, f : Frame, id : String) -> Unit {
         })
         if fixable {
           row(card, profile_fix_label(p), if p.subscription { msg("settings_providers_reauth_hint") } else { msg("settings_providers_key_notice") }, fn(x : view::View) {
-            row_button(x, fn() { profile_fix_label(p) }, fn() { profile_fix(m, p) }, busy=fn() { signin_busy.get() })
+            row_button(x, fn() { profile_fix_label(p) }, fn() { profile_fix(m, p) })
           })
         }
         row(card, msg("settings_providers_remove"), msg("settings_providers_remove_hint"), fn(x : view::View) {
@@ -415,56 +413,88 @@ fn profile_page_body(c : view::View, f : Frame, id : String) -> Unit {
       })
     })
   })
-  // (a save that failed says so where it was made: its change's refusal, its quota read's, a renewal's)
-  let provider = fn() { match shown_at.get() { Some(p) => p.provider; None => "" } }
-  models_error(c, fn() { provider_error_words(state_at.get().1, provider()) })
-  models_error(c, fn() { let st = state_at.get(); if st.2 != st.1 { provider_error_words(st.2, provider()) } else { "" } })
-  models_error(c, fn() { provider_error_words(signin_error.get(), provider()) })
+  // (a save that failed says so where it was made: its own change's and its quota read's, else the page's `error`)
+  let error = followed(c, fn() { models_page_error(m) })
+  models_error(c, fn() { let own = own_at.get(); if own == ("", "") { error.get() } else { models_message(own.0) } })
+  models_error(c, fn() { models_message(own_at.get().1) })
+}
+
+// (the plan a profile signs in with: its preset's `subscriptionSource`)
+fn reauth_source(m : comma_app_state::AppModel, p : comma_app_state::ProfileRow) -> String {
+  match preset_by_id(m, p.preset) {
+    Some(e) if e.subscription_source != "" => e.subscription_source
+    _ => provider_oauth_source(p.source)
+  }
 }
 
 ///|
-/// A plan's renewal signing in on its page (useSubscriptionSignIn.ts's attempt): the browser's page and the code it
-/// hands back, one row each; a device code with Copy and open; or the browser coming back to this computer, its page
-/// to open again and Cancel. Nothing while none runs.
-fn profile_sign_in(page : view::View, m : comma_app_state::AppModel, p : comma_app_state::ProfileRow) -> Unit {
-  let code = ui::Field::new()
-  let sign_in = followed(page, fn() { m.settings_feed.get().sign_in })
-  let _ = page.box(fn(slot : view::View) -> Unit {
-    slot.switch_by(fn() { sign_in.get() }, fn(s : view::View, si_opt : Option[comma_app_state::SubscriptionSignInView]) -> Unit {
-      let si = match si_opt { Some(si) => si; None => return }
-      section(s, "", fn(card : view::View) {
-        sign_in_rows(card, m, si, p.provider, code, fn() {
-          let c = code.text().trim(" \t\r\n").to_string()
-          if c != "" {
-            act_do(m, comma_app_state::SettingsCmd::SignInComplete(si.id, c))
-          }
-        }, finish=true)
-      })
+/// A plan signed in again (useModelsCategory.tsx `view.kind === "connect"` with its `reconnect`): back to Model & API;
+/// "Sign in again: <its name>"; the browser's page and code, a device code, or the browser coming back here, as a new
+/// plan's; Sign in again at its foot once one failed. Its sign-in begins as the page opens (`profile_fix`). Shows the
+/// rows where its profile is gone.
+fn models_reauth_page(v : view::View, f : Frame, id : String) -> Unit {
+  let m = f.model
+  v.switch_by(fn() { match profile_named(m, id) { Some(p) => Some((p.name, p.provider, reauth_source(m, p))); None => None } }, fn(c : view::View, k : Option[(String, String, String)]) -> Unit {
+    let _ = c.gap(view::Live::Is(comma_tokens::space_3xl))
+    let (name, provider, source) = match k { Some(x) => x; None => { models_page(c, f); return } }
+    connect_sign_in(c, m, provider, msg("settings_models_title"), fn() { let _ = models_step_back(m) }, fn() { msg("settings_providers_reauth_title", args=[("name", name)]) }, msg("settings_providers_reauth_hint"), msg("settings_providers_reauth"), fn() {
+      act_do(m, comma_app_state::SettingsCmd::SignInBegin(source, id, ""))
     })
   })
 }
 
+// (`pastedCallback`: a whole callback, an address carrying `code=` or a `code#state` pair as Claude shows it)
+fn pasted_callback(value : String) -> Bool {
+  let text = value.trim(" \t\r\n").to_string()
+  let blank = fn(c : Int) -> Bool { c == 0x20 || (c >= 0x09 && c <= 0x0D) }
+  // (`[?&#]code=[^&#\s]+`)
+  for mark in ["?code=", "&code=", "#code="] {
+    let parts = text.split(mark)
+    for i in 1..<parts.length() {
+      let part = parts[i]
+      if part.length() > 0 {
+        let c = part.code_unit_at(0)
+        if c != 0x26 && c != 0x23 && !blank(c) {
+          return true
+        }
+      }
+    }
+  }
+  // (`^[^\s#]{8,}#[^\s#]{8,}$`)
+  let sides = text.split("#")
+  if sides.length() != 2 {
+    return false
+  }
+  for side in sides {
+    if side.length() < 8 {
+      return false
+    }
+    for i in 0..<side.length() {
+      if blank(side.code_unit_at(i)) {
+        return false
+      }
+    }
+  }
+  true
+}
+
 ///|
 /// A browser sign-in's rows (useModelsCategory.tsx's `models.connect.signin`): where it hands back a code, its page to
-/// open (`callback_step`) and the code to paste (a `field`); a device code (`text-2xl` mono, Copy and open, waiting); the
-/// browser coming back to this computer (waiting, its page to open again, and, where `finish`, Cancel ending it). With
-/// `finish`, the code's row has its own Finish sign-in (the page has no foot of its own for it).
-fn sign_in_rows(card : view::View, m : comma_app_state::AppModel, si : comma_app_state::SubscriptionSignInView, name : String, code : ui::Field, complete : () -> Unit, finish~ : Bool = false) -> Unit {
+/// open (`callback_step`) and the code to paste (a `field`; a whole callback pasted finishes it at once,
+/// `complete_with`); a device code (`text-2xl` mono, Copy and open, waiting); the browser coming back to this computer
+/// (waiting, and its page to open again, the one thing Electron's lacks: a browser page closed leaves no other way on).
+fn sign_in_rows(card : view::View, m : comma_app_state::AppModel, si : comma_app_state::SubscriptionSignInView, name : String, code : ui::Field, complete : () -> Unit, complete_with : (String) -> Unit, busy : () -> Bool) -> Unit {
   let open_url = fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(si.url))) }
   if si.mode != "device" && si.mode != "loopback" {
-    let signing = followed(card, fn() { m.settings_busy("model:signin") })
     row(card, msg("settings_providers_callback_step", args=[("name", name)]), msg("settings_providers_callback_hint", args=[("name", name)]), fn(x : view::View) {
       row_button(x, fn() { msg("settings_providers_open_signin", args=[("name", name)]) }, open_url)
     })
     field_row(card, msg("settings_providers_callback_code"), msg("settings_providers_callback_code_hint"), fn(c : view::View) {
-      let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
-      let _ = c.box(fn(w : view::View) -> Unit {
-        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        let _ = comma_ui::input_node(w, code, label=msg("settings_providers_callback_code"), size=comma_ui::ControlSize::ControlSm, secret=true, submitted=fn(_s : String) { complete() })
+      let _ = comma_ui::input_node(c, code, label=msg("settings_providers_callback_code"), size=comma_ui::ControlSize::ControlSm, secret=true, disabled=busy, submitted=fn(_s : String) { complete() }, pasted=fn(s : String) {
+        if pasted_callback(s) {
+          complete_with(s)
+        }
       })
-      if finish {
-        row_button(c, fn() { msg("settings_providers_finish_signin") }, complete, busy=fn() { signing.get() || code.text().trim(" \t\r\n").to_string() == "" }, hierarchy=comma_ui::Hierarchy::Primary)
-      }
     }, last=true)
     return
   }
@@ -481,20 +511,25 @@ fn sign_in_rows(card : view::View, m : comma_app_state::AppModel, si : comma_app
       let _ = c.box(fn(b : view::View) -> Unit {
         let _ = b.row(view::Live::Is(true))
         let _ = comma_ui::button_node(b, fn() { msg("settings_providers_copy_and_open", args=[("name", name)]) }, fn() {
-          ui::clipboard_set(user_code)
-          open_url()
+          // (said once it is copied; the code not copied, or no page to open, one word for both)
+          let said = fn(key : String, tone : comma_app_state::NoticeTone) { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg(key), "", tone))) }
+          ui::clipboard_set_then(user_code, fn(ok : Bool) {
+            if ok && si.url != "" {
+              open_url()
+              said("common_copied", comma_app_state::NoticeTone::NoticeDone)
+            } else {
+              said("settings_providers_copy_and_open_failed", comma_app_state::NoticeTone::NoticeFailed)
+            }
+          })
         }, size=comma_ui::Size::Medium)
       })
       let _ = words_node(c, fn() { msg("settings_providers_device_waiting") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
     } else {
       let _ = words_node(c, fn() { msg("settings_providers_callback_wait") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
-      // (the browser closed before it came back: its page opened again; Cancel ends the sign-in (`signIn.reset`))
+      // (the browser closed before it came back: its page opened again; Back ends the sign-in (`signIn.reset`))
       let _ = c.box(fn(b : view::View) -> Unit {
-        let _ = b.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).wraps(view::Live::Is(Some(comma_tokens::space_md)))
+        let _ = b.row(view::Live::Is(true))
         row_button(b, fn() { msg("settings_providers_open_signin", args=[("name", name)]) }, open_url)
-        if finish {
-          row_button(b, fn() { msg("settings_profile_cancel") }, fn() { act_do(m, comma_app_state::SettingsCmd::LoopbackCancel("subscription")) })
-        }
       })
     }
   }, last=true)
@@ -519,7 +554,7 @@ fn preset_protocols(e : comma_app_state::PresetRow) -> Array[String] {
 /// device code, or the browser coming back here, Sign in / Finish sign-in at its foot (none while the browser is to
 /// finish it); a refusal said under it. A key's form: its address where the provider needs one (an endpoint outside the
 /// catalog lists its models first), its protocol where the source speaks several, the key (Return connects), Connect at
-/// its foot. Back steps to the ways in where there were two, else to Choose a provider; a sign-in the browser was to
+/// its foot. Back steps to Choose a provider; a sign-in the browser was to
 /// finish ends with it (the model's). Shows the rows where its tile is not in the catalog.
 fn models_connect_page(v : view::View, f : Frame, id : String, way : String) -> Unit {
   let m = f.model
@@ -535,35 +570,37 @@ fn models_connect_page(v : view::View, f : Frame, id : String, way : String) -> 
 fn connect_page_body(c : view::View, f : Frame, e : comma_app_state::PresetRow, way : String) -> Unit {
   let m = f.model
   let name = preset_title(e)
-  let both = e.key_source != "" && e.subscription_source != ""
   let method = if e.key_source == "" { "subscription" } else if e.subscription_source == "" { "api_key" } else { way }
   let back = fn() { let _ = models_step_back(m) }
-  let back_label = if both && method != "" { msg("settings_providers_connect_title", args=[("name", name)]) } else { msg("settings_providers_pick") }
+  let back_label = msg("settings_providers_pick")
   let title = fn() { msg("settings_providers_connect_title", args=[("name", name)]) }
   if method == "" {
     // (the two ways in, as the same tiles as the providers on the page before; the plan starts signing in)
     let plan = if e.plan != "" { e.plan } else { e.subscription_source }
     models_head(c, back_label, back, title)
     tile_shelf(c, "", [
-      (msg("settings_providers_method_subscription_named", args=[("plan", plan)]), msg("settings_providers_method_subscription_hint", args=[("plan", plan)]), fn(t : view::View) { provider_mark(t, e.brand, name) }, fn() {
+      (msg("settings_providers_method_subscription_named", args=[("plan", plan)]), msg("settings_providers_method_subscription_hint", args=[("plan", plan)]), None, fn() {
         models_go(m, comma_app_state::ModelsPage::ModelsConnect(e.id, "subscription"))
         act_do(m, comma_app_state::SettingsCmd::SignInBegin(e.subscription_source, "", ""))
       }),
-      (msg("settings_providers_method_api"), if e.key_uses_plan { msg("settings_providers_method_api_plan_hint", args=[("plan", plan)]) } else { msg("settings_providers_method_api_hint", args=[("name", name)]) }, fn(t : view::View) { let _ = comma_ui::icon_node(t, ic("SignInKeyIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_primary }) }, fn() {
+      (msg("settings_providers_method_api"), if e.key_uses_plan { msg("settings_providers_method_api_plan_hint", args=[("plan", plan)]) } else { msg("settings_providers_method_api_hint", args=[("name", name)]) }, None, fn() {
         models_go(m, comma_app_state::ModelsPage::ModelsConnect(e.id, "api_key"))
       }),
     ])
     return
   }
   if method == "subscription" {
-    connect_sign_in(c, m, e, name, back_label, back, title)
+    connect_sign_in(c, m, name, back_label, back, title, msg("settings_providers_signin_hint"), msg("settings_providers_signin"), fn() {
+      act_do(m, comma_app_state::SettingsCmd::SignInBegin(e.subscription_source, "", ""))
+    })
   } else {
     connect_key_form(c, f, e, name, back_label, back, title)
   }
 }
 
-// (a plan's way in: its browser sign-in's rows, Sign in / Finish sign-in at the foot, its refusal under it)
-fn connect_sign_in(c : view::View, m : comma_app_state::AppModel, e : comma_app_state::PresetRow, name : String, back_label : String, back : () -> Unit, title : () -> String) -> Unit {
+// (a plan's way in, or a plan's again: its browser sign-in's rows, `start_label` / Finish sign-in at the foot, its
+// refusal under it)
+fn connect_sign_in(c : view::View, m : comma_app_state::AppModel, name : String, back_label : String, back : () -> Unit, title : () -> String, description : String, start_label : String, begin : () -> Unit) -> Unit {
   let code = ui::Field::new()
   // (the feed's parts the form shows, read apart from it)
   let busy_now = followed(c, fn() { m.settings_busy("model:signin") || m.settings_busy("model:profile") })
@@ -573,7 +610,7 @@ fn connect_sign_in(c : view::View, m : comma_app_state::AppModel, e : comma_app_
     if fd.sign_in_error != "" { fd.sign_in_error } else { match fd.failed { Some((k, code)) if k == "model:signin" => code; _ => "" } }
   })
   let busy = fn() { busy_now.get() }
-  models_head(c, back_label, back, title, description=fn() { msg("settings_providers_signin_hint") })
+  models_head(c, back_label, back, title, description=fn() { description })
   let submit = fn() {
     if signals::untracked(busy) {
       return
@@ -585,35 +622,43 @@ fn connect_sign_in(c : view::View, m : comma_app_state::AppModel, e : comma_app_
           act_do(m, comma_app_state::SettingsCmd::SignInComplete(si.id, k))
         }
       }
-      None => act_do(m, comma_app_state::SettingsCmd::SignInBegin(e.subscription_source, "", ""))
+      None => begin()
+    }
+  }
+  let finish_with = fn(s : String) {
+    if signals::untracked(busy) {
+      return
+    }
+    match signals::untracked(fn() { sign_in.get() }) {
+      Some(si) => act_do(m, comma_app_state::SettingsCmd::SignInComplete(si.id, s.trim(" \t\r\n").to_string()))
+      None => ()
     }
   }
   let _ = c.box(fn(slot : view::View) -> Unit {
     slot.switch_by(fn() { sign_in.get() }, fn(s : view::View, si_opt : Option[comma_app_state::SubscriptionSignInView]) -> Unit {
       let _ = s.gap(view::Live::Is(comma_tokens::space_3xl))
       match si_opt {
-        Some(si) => section(s, "", fn(card : view::View) { sign_in_rows(card, m, si, name, code, submit) })
+        Some(si) => section(s, "", fn(card : view::View) { sign_in_rows(card, m, si, name, code, submit, finish_with, busy) })
         None => ()
       }
+      models_error(s, fn() { models_message(refusal.get()) })
       // (waiting for the browser: no action, `actions: waiting ? null`)
       let waiting = match si_opt { Some(si) => si.mode == "device" || si.mode == "loopback"; None => false }
       if !waiting {
         models_actions(s, fn(a : view::View) {
           let _ = comma_ui::button_node(a, fn() {
-            if busy() { msg("settings_providers_connecting") } else if si_opt is Some(_) { msg("settings_providers_finish_signin") } else { msg("settings_providers_signin") }
+            if busy() { msg("settings_providers_connecting") } else if si_opt is Some(_) { msg("settings_providers_finish_signin") } else { start_label }
           }, submit, size=comma_ui::Size::Medium, disabled=fn() { busy() || (si_opt is Some(_) && code.text().trim(" \t\r\n").to_string() == "") })
-        }, inset=si_opt is None)
+        })
       }
     })
   })
-  models_error(c, fn() { provider_error_words(refusal.get(), name) })
 }
 
 // (a key's way in: its address, its protocol and the key; Connect at the foot, Return connecting from a field)
 fn connect_key_form(c : view::View, f : Frame, e : comma_app_state::PresetRow, name : String, back_label : String, back : () -> Unit, title : () -> String) -> Unit {
   let m = f.model
   let key = ui::Field::new()
-  let key_revealed = signals::signal(false)
   let base_url = ui::Field::new()
   let protocol = signals::signal("")
   let protocols = preset_protocols(e)
@@ -624,6 +669,9 @@ fn connect_key_form(c : view::View, f : Frame, e : comma_app_state::PresetRow, n
   let busy_now = followed(c, fn() { m.settings_busy("model:profile") })
   let refused = followed(c, fn() { match m.settings_feed.get().failed { Some((k, code)) if k == "model:profile" => code; _ => "" } })
   let busy = fn() { busy_now.get() }
+  // (a field changed forgets the refusal: each `onChange` sets `error: undefined`)
+  let changed = signals::signal(false)
+  let edited = fn(_s : String) { changed.set(true) }
   let can_submit = fn() {
     !busy() && (e.key_optional || key.text().trim(" \t\r\n").to_string() != "") && (!e.base_url || base_url.text().trim(" \t\r\n").to_string() != "")
   }
@@ -632,6 +680,7 @@ fn connect_key_form(c : view::View, f : Frame, e : comma_app_state::PresetRow, n
       return
     }
     let k = key.text().trim(" \t\r\n").to_string()
+    changed.set(false)
     // (a key is named for its provider, and a Custom endpoint (by the core) for its host)
     let label = if e.id == "custom" { "" } else { name }
     if e.base_url {
@@ -645,13 +694,13 @@ fn connect_key_form(c : view::View, f : Frame, e : comma_app_state::PresetRow, n
   // (a key refused on an endpoint that lists its models first: that the models could not be listed)
   let key_error = fn() -> String {
     let code = refused.get()
-    if code == "" { "" } else { provider_error_words(if code == "key_rejected" && e.discover { "discover_error" } else { code }, name) }
+    if code == "" || changed.get() { "" } else { provider_error_words(if code == "key_rejected" && e.discover { "discover_error" } else { code }, name) }
   }
   models_head(c, back_label, back, title, description=fn() { msg("settings_providers_connect_hint") })
   section(c, "", fn(card : view::View) {
     if e.base_url {
       field_row(card, msg("settings_providers_base_url"), if e.discover { msg("settings_providers_endpoint_hint") } else { "" }, fn(x : view::View) {
-        let _ = comma_ui::input_node(x, base_url, placeholder=if e.discover_placeholder != "" { e.discover_placeholder } else { "https://api.example.com/v1" }, label=msg("settings_providers_base_url"), size=comma_ui::ControlSize::ControlSm, disabled=busy, submitted=fn(_s : String) { submit() })
+        let _ = comma_ui::input_node(x, base_url, placeholder=if e.discover_placeholder != "" { e.discover_placeholder } else { "https://api.example.com/v1" }, label=msg("settings_providers_base_url"), size=comma_ui::ControlSize::ControlSm, disabled=busy, edited~, submitted=fn(_s : String) { submit() })
       })
     }
     // (its protocol, where the source speaks several: a row's dropdown)
@@ -663,12 +712,12 @@ fn connect_key_form(c : view::View, f : Frame, e : comma_app_state::PresetRow, n
             out.push((id, protocol_label(id)))
           }
           out
-        }, protocol_now, fn(id : String) { protocol.set(id) }, disabled=busy)
+        }, protocol_now, fn(id : String) { changed.set(true); protocol.set(id) }, disabled=busy)
       })
     }
     let key_label = if e.key_optional { msg("settings_providers_key_optional") } else { msg("settings_providers_key") }
     field_row(card, key_label, msg("settings_providers_key_notice"), fn(x : view::View) {
-      masked_key_input_node(x, key, key_revealed, placeholder="sk-…", label=key_label, disabled=busy, size=comma_ui::ControlSize::ControlSm, submitted=fn(_s : String) { submit() })
+      let _ = comma_ui::input_node(x, key, label=key_label, secret=true, disabled=busy, size=comma_ui::ControlSize::ControlSm, edited~, submitted=fn(_s : String) { submit() })
     }, error=key_error, last=true)
   })
   models_actions(c, fn(a : view::View) {
@@ -775,16 +824,25 @@ fn models_local_page(v : view::View, f : Frame, rt : String) -> Unit {
         row_button(x, fn() { msg("settings_providers_remove") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::RemoveLocalModelConfirm(rt)) }, hierarchy=comma_ui::Hierarchy::Destructive)
       }, last=true)
     })
-    models_error(c, fn() { if m.local_models.get().action_error != "" { msg("settings_providers_local_model_save_failed") } else { "" } })
+    let error = followed(c, fn() { models_page_error(m) })
+    models_error(c, fn() { error.get() })
   })
+}
+
+// (`/^https?:\/\/\S+$/i`)
+fn server_address(raw : String) -> Bool {
+  let low = ascii_lower(raw)
+  let rest = if low.starts_with("http://") { 7 } else if low.starts_with("https://") { 8 } else { return false }
+  raw.length() > rest && !(raw.contains(" ") || raw.contains("\t") || raw.contains("\n") || raw.contains("\r"))
 }
 
 ///|
 /// A local model server's form (useModelsCategory.tsx `view.kind === "local-model-connect"`), new or edited: back to
 /// Choose a provider, or to the server's page; a new one's Agent (Codex or Claude Code, its protocol beside it; another
 /// chosen keeps a typed address), and that it replaces this computer's sign-in of it (a banner); its address and its
-/// key (kept where one is saved, shown with the eye); Connect or Save at the foot, Return saving from a field; an address
-/// that is not one, or a save refused, said under the key; this computer's station not read, said with Retry.
+/// key (kept where one is saved); Connect or Save at the foot, Return saving from a field; an address that is not one, or
+/// a save refused, said under the key until a field changes; this computer's station not read, said with Retry, or not in
+/// this workspace, said.
 fn models_local_connect_page(c : view::View, f : Frame, editing : Bool) -> Unit {
   let m = f.model
   let rt_now = fn() -> String { match m.models_page.get() { comma_app_state::ModelsPage::ModelsLocalConnect(rt, _) => rt; _ => "codex" } }
@@ -798,18 +856,20 @@ fn models_local_connect_page(c : view::View, f : Frame, editing : Bool) -> Unit 
   let url = ui::Field::new()
   url.set(saved_address(rt0))
   let key = ui::Field::new()
-  let key_revealed = signals::signal(false)
   let typed = signals::signal(false)
+  let changed = signals::signal(false)
   let invalid = signals::signal(false)
   let busy = fn() { m.local_models.get().saving }
   let blocked = fn() { m.local_models.get().error != "" }
+  let missing = fn() { m.local_models.get().error == "WORKSPACE_MISSING" }
   let can_submit = fn() { !busy() && !blocked() && url.text().trim(" \t\r\n").to_string() != "" }
   let submit = fn() {
     if !signals::untracked(can_submit) {
       return
     }
     let raw = url.text().trim(" \t\r\n").to_string()
-    if !raw.starts_with("http://") && !raw.starts_with("https://") {
+    changed.set(false)
+    if !server_address(raw) {
       invalid.set(true)
       return
     }
@@ -833,11 +893,12 @@ fn models_local_connect_page(c : view::View, f : Frame, editing : Bool) -> Unit 
     })
   })
   section(c, "", fn(card : view::View) {
-    // (a new server's Agent (`models.local-model.agent`): Codex or Claude Code, each its protocol beside its name)
+    // (a new server's Agent (`models.local-model.agent`): Codex or Claude Code, each its protocol under its name)
     if !editing {
       row(card, msg("settings_providers_local_model_agent"), msg("settings_providers_local_model_agent_hint"), fn(x : view::View) {
-        let _ = choice(x, f.layer, msg("settings_providers_local_model_agent"), fn() { [("codex", local_agent_name("codex") + " · " + local_protocol_name("codex")), ("claude", local_agent_name("claude") + " · " + local_protocol_name("claude"))] }, rt_now, fn(id : String) {
+        let _ = settings_select(x, f.layer, msg("settings_providers_local_model_agent"), fn() { [comma_ui::select_item("codex", local_agent_name("codex"), subtitle=local_protocol_name("codex")), comma_ui::select_item("claude", local_agent_name("claude"), subtitle=local_protocol_name("claude"))] }, rt_now, fn(id : String) {
           if id != signals::untracked(rt_now) {
+            invalid.set(false)
             if !signals::untracked(fn() { typed.get() }) {
               url.set(saved_address(id))
             }
@@ -847,20 +908,29 @@ fn models_local_connect_page(c : view::View, f : Frame, editing : Bool) -> Unit 
       })
     }
     field_row(card, msg("settings_providers_local_model_address"), msg("settings_providers_local_model_address_hint"), fn(x : view::View) {
-      let _ = comma_ui::input_node(x, url, placeholder="http://localhost:11434", label=msg("settings_providers_local_model_address"), size=comma_ui::ControlSize::ControlSm, disabled=busy, edited=fn(_s : String) { typed.set(true); invalid.set(false) }, submitted=fn(_s : String) { submit() })
+      let _ = comma_ui::input_node(x, url, placeholder="http://localhost:11434", label=msg("settings_providers_local_model_address"), size=comma_ui::ControlSize::ControlSm, disabled=busy, edited=fn(_s : String) { typed.set(true); changed.set(true); invalid.set(false) }, submitted=fn(_s : String) { submit() })
     })
-    let kept = match signals::untracked(fn() { local_runtime(m, rt0) }) {
-      Some(r) if r.source == "endpoint" => match r.local { Some(ep) => ep.has_api_key; None => false }
-      _ => false
+    // (`keyed`: the Agent chosen now has a key saved)
+    let kept = fn() -> Bool {
+      match local_runtime(m, rt_now()) {
+        Some(r) if r.source == "endpoint" => match r.local { Some(ep) => ep.has_api_key; None => false }
+        _ => false
+      }
     }
     field_row(card, msg("settings_providers_key_optional"), msg("settings_providers_local_model_key_hint"), fn(x : view::View) {
-      masked_key_input_node(x, key, key_revealed, placeholder=if kept { msg("settings_providers_local_model_key_kept") } else { "sk-…" }, label=msg("settings_providers_key_optional"), disabled=busy, size=comma_ui::ControlSize::ControlSm, submitted=fn(_s : String) { submit() })
+      let _ = comma_ui::input_node(x, key, placeholder_by=fn() { if kept() { msg("settings_providers_local_model_key_kept") } else { "" } }, label=msg("settings_providers_key_optional"), secret=true, disabled=busy, size=comma_ui::ControlSize::ControlSm, edited=fn(_s : String) { changed.set(true); invalid.set(false) }, submitted=fn(_s : String) { submit() })
     }, error=fn() {
-      if invalid.get() { msg("settings_providers_local_model_invalid") } else if m.local_models.get().action_error != "" { msg("settings_providers_local_model_save_failed") } else { "" }
+      if invalid.get() { msg("settings_providers_local_model_invalid") } else if m.local_models.get().action_error != "" && !changed.get() { msg("settings_providers_local_model_save_failed") } else { "" }
     }, last=true)
   })
+  // (this computer's station not in this workspace (`localModels.missing`): said, nothing to try again)
+  c.show(fn() { missing() }, fn(e : view::View) -> Unit {
+    let words = msg("settings_providers_local_model_workspace_missing")
+    let _ = e.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).says(view::Live::Is(Some(view::said(view::Role::Status, label=words))))
+    let _ = words_node(e, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+  })
   // (this computer's station not read: said with Retry (`localModels.readFailed`))
-  c.show(blocked, fn(e : view::View) -> Unit {
+  c.show(fn() { blocked() && !missing() }, fn(e : view::View) -> Unit {
     let _ = e.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Between)).gap(view::Live::Is(comma_tokens::space_md)).wraps(view::Live::Is(Some(comma_tokens::space_md))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
     let _ = e.box(fn(w : view::View) -> Unit {
       let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).says(view::Live::Is(Some(view::said(view::Role::Alert, label=msg("settings_providers_local_model_station_unavailable")))))
@@ -876,32 +946,33 @@ fn models_local_connect_page(c : view::View, f : Frame, editing : Bool) -> Unit 
 // --- A key's replacement -------------------------------------------------------------------------------------------
 
 ///|
-/// A key's replacement (useModelsCategory.tsx `view.kind === "replace-key"`): back to its profile's page, its name under
-/// the title; the key (shown with the eye, Return saving), a refusal under it; Save at the foot; saved, its profile's
-/// page again (the model's). Shows the rows where its profile is gone.
+/// A key's replacement (useModelsCategory.tsx `view.kind === "replace-key"`): back to Model & API, its name under the
+/// title; the key (Return saving), a refusal under it until it changes; Save at the foot; saved, the rows again (the
+/// model's). Shows the rows where its profile is gone.
 fn models_replace_key_page(v : view::View, f : Frame, id : String) -> Unit {
   let m = f.model
   v.switch_by(fn() { match profile_named(m, id) { Some(p) => Some((p.name, p.provider)); None => None } }, fn(c : view::View, k : Option[(String, String)]) -> Unit {
     let _ = c.gap(view::Live::Is(comma_tokens::space_3xl))
     let (name, provider) = match k { Some(x) => x; None => { models_page(c, f); return } }
     let key = ui::Field::new()
-    let revealed = signals::signal(false)
+    let changed = signals::signal(false)
     let busy_now = followed(c, fn() { m.settings_busy("account:" + id) })
     let refused = followed(c, fn() { match m.settings_feed.get().failed { Some((k2, code)) if k2 == "account:" + id => code; _ => "" } })
     let busy = fn() { busy_now.get() }
     let submit = fn() {
       let k2 = key.text().trim(" \t\r\n").to_string()
       if k2 != "" && !signals::untracked(busy) {
+        changed.set(false)
         act_do(m, comma_app_state::SettingsCmd::ChangeProfile(id, "api_key", k2))
       }
     }
-    models_head(c, name, fn() { models_go(m, comma_app_state::ModelsPage::ModelsProfile(id)) }, fn() { msg("settings_providers_replace_key") }, description=fn() { name })
+    models_head(c, msg("settings_models_title"), fn() { let _ = models_step_back(m) }, fn() { msg("settings_providers_replace_key") }, description=fn() { name })
     section(c, "", fn(card : view::View) {
       field_row(card, msg("settings_providers_key"), msg("settings_providers_key_notice"), fn(x : view::View) {
-        masked_key_input_node(x, key, revealed, placeholder="sk-…", label=msg("settings_providers_key"), disabled=busy, size=comma_ui::ControlSize::ControlSm, submitted=fn(_s : String) { submit() })
+        let _ = comma_ui::input_node(x, key, label=msg("settings_providers_key"), secret=true, disabled=busy, size=comma_ui::ControlSize::ControlSm, edited=fn(_s : String) { changed.set(true) }, submitted=fn(_s : String) { submit() })
       }, error=fn() {
         let code = refused.get()
-        if code == "" { "" } else { provider_error_words(code, provider) }
+        if code == "" || changed.get() { "" } else { provider_error_words(code, provider) }
       }, last=true)
     })
     models_actions(c, fn(a : view::View) {

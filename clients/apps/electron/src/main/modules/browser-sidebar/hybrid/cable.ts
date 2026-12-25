@@ -219,7 +219,9 @@ class NoiseState {
   }
 
   decryptAndHash(ciphertext: Buffer) {
-    const decipher = createDecipheriv("aes-256-gcm", this.key, Buffer.alloc(12));
+    const decipher = createDecipheriv("aes-256-gcm", this.key, Buffer.alloc(12), {
+      authTagLength: 16,
+    });
     decipher.setAAD(this.hash);
     decipher.setAuthTag(ciphertext.subarray(-16));
     const plaintext = Buffer.concat([
@@ -333,7 +335,8 @@ export class CableCrypter {
     const decipher = createDecipheriv(
       "aes-256-gcm",
       this.readKey,
-      CableCrypter.#nonce(this.#readSequence)
+      CableCrypter.#nonce(this.#readSequence),
+      { authTagLength: 16 }
     );
     decipher.setAuthTag(ciphertext.subarray(-16));
     const padded = Buffer.concat([

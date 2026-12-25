@@ -1011,11 +1011,18 @@ fn silent_frames(count : Int) -> Array[Double] {
   out
 }
 
+///|
+/// Where a microphone's `read` puts its samples (16-bit, interleaved): the caller's memory for the frames it asked for,
+/// good until that `read` returns. Its address is never a bare `Ptr` in a safe function.
+pub struct MicSamples {
+  priv at : Ptr
+}
+
 struct RecordMicIO {
   open : (String, Int, Int) -> Int
   rate : (Int) -> Int
   channels : (Int) -> Int
-  read : (Int, Ptr, Int, Int) -> Int
+  read : (Int, MicSamples, Int, Int) -> Int
   close : (Int) -> Unit
 }
 
@@ -1026,10 +1033,10 @@ fn native_record_mic_io() -> RecordMicIO {
       let _ = dev.length()
       h
     },
-    rate: comma_audio_rate,
-    channels: comma_audio_channels,
-    read: comma_audio_read,
-    close: comma_audio_close,
+    rate: fn(h : Int) { comma_audio_rate(h) },
+    channels: fn(h : Int) { comma_audio_channels(h) },
+    read: fn(h : Int, out : MicSamples, max_frames : Int, timeout_ms : Int) { comma_audio_read(h, out.at, max_frames, timeout_ms) },
+    close: fn(h : Int) { comma_audio_close(h) },
   }
 }
 
@@ -1187,7 +1194,7 @@ fn record_with(w : World, device : String, path : String, scripted : Int, ctl : 
     } else {
       let max_f = buf_cap_samples / (if cur_channels > 0 { cur_channels } else { 1 })
       let want = if cur_chunk < max_f { cur_chunk } else { max_f }
-      let got = (io.read)(h, buf, want, 100)
+      let got = (io.read)(h, MicSamples::{ at: buf }, want, 100)
       if got < 0 {
         failed = "the microphone stopped"
         break
@@ -1781,7 +1788,7 @@ pub fn AudioHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[AudioCm
     seq: 0,
     last_path: "",
     last_said: "",
-    last_bytes: [].to_imm(),
+    last_bytes: ImmArray::new(),
     selected_mic: "",
     active_path: "",
     dictation: false,
@@ -1910,7 +1917,7 @@ fn AudioHost::discard_pending(self : AudioHost) -> Unit {
     if self.last_path == p {
       self.last_path = ""
       self.last_said = "cancelled"
-      self.last_bytes = [].to_imm()
+      self.last_bytes = ImmArray::new()
     }
   }
 }
@@ -2269,7 +2276,7 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
       unwire_meeting()
       self.last_path = ""
       self.last_said = "no audio"
-      self.last_bytes = [].to_imm()
+      self.last_bytes = ImmArray::new()
       voice_idle(comma_app::msg("voice_microphone_silent"), "empty")
     }
     AudioEv::Cancelled => {
@@ -2278,14 +2285,14 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
       self.level.set(0.0)
       unwire_meeting()
       self.last_said = "cancelled"
-      self.last_bytes = [].to_imm()
+      self.last_bytes = ImmArray::new()
     }
     AudioEv::Unavailable => {
       self.active_path = ""
       self.phase.set(RecPhase::RecIdle)
       unwire_meeting()
       self.last_said = "unavailable"
-      self.last_bytes = [].to_imm()
+      self.last_bytes = ImmArray::new()
       voice_idle(comma_app::msg("voice_no_microphone"), "unavailable")
     }
     AudioEv::Denied => {
@@ -2293,7 +2300,7 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
       self.phase.set(RecPhase::RecIdle)
       unwire_meeting()
       self.last_said = "denied"
-      self.last_bytes = [].to_imm()
+      self.last_bytes = ImmArray::new()
       voice_idle(comma_app::msg("voice_microphone_denied"), "permission")
     }
     AudioEv::Failed(why) => {
@@ -2301,7 +2308,7 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
       self.phase.set(RecPhase::RecIdle)
       unwire_meeting()
       self.last_said = "failed: " + why
-      self.last_bytes = [].to_imm()
+      self.last_bytes = ImmArray::new()
       voice_idle(why, "mic-failed")
     }
   }

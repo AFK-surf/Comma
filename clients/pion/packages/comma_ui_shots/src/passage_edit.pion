@@ -41,3 +41,15 @@ fn passage_shots(dir : String, wanted : (String) -> Bool) -> Int {
   }
   failed
 }
+
+// (a conversation's document in its panel, for its outline)
+fn outline_shot_page(root : view::View) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let file = comma_app_state::ChatFile::{ message: "example", index: 0, kind: "file", name: "Launch plan.md", mime: "text/markdown", size: 128L, local: false, path: "", hosted: false }
+  let id = comma_app_state::chat_file_key(file)
+  let md = "# Launch plan\n\nShip the desktop build on Friday.\n\n## Checklist\n\nWindows first, then macOS.\n\n### Signing\n\nBoth platforms.\n\n### Notes for the release page and everyone who reads it\n\nTwo lines each.\n\n## Owners\n\nLin and Kai.\n"
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([file]))))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(id, comma_app_state::MediaState::MediaHere(md.to_bytes(), "text/markdown")))))
+  let _ = root.ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+  comma_app::desktop_document_page(root, m, id, "home")
+}

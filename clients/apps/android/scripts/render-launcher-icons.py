@@ -4,6 +4,7 @@ import argparse
 import io
 import math
 from pathlib import Path
+# nosem: python.lang.security.use-defused-xml -- a development script that reads this repository's own icon files
 import xml.etree.ElementTree as ET
 
 import cairosvg
@@ -44,7 +45,9 @@ def mask_svg(shape):
 
 def render(flavor, mask, size):
     drawable = ROOT / "app/src" / flavor / "res/drawable"
+    # nosem: python.lang.security.use-defused-xml-parse -- a development script that reads this repository's own icon files
     foreground = vector_svg(ET.parse(drawable / "ic_launcher_foreground.xml").getroot())
+    # nosem: python.lang.security.use-defused-xml-parse -- a development script that reads this repository's own icon files
     background = ET.parse(drawable / "ic_launcher_background.xml").getroot()
     solid = background.find("solid")
     gradient = ""

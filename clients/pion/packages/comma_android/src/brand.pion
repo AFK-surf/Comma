@@ -1,0 +1,40 @@
+///| The one place a brand's own mark is drawn (an atom): Comma's, Google's and the connected apps', as Comma's icon
+///| packages hold them. Every other icon of the app is Invar's, by name, in a `mobile_ui` component.
+
+import "comma_app"
+import "comma_ui"
+import "mobile_tokens"
+import "view"
+
+///| Comma's mark, `side` across.
+#render_thread
+pub fn CommaMark(parent : view::View, side~ : Double) -> view::View {
+  comma_app::comma_mark_node(parent, side, fn() { mobile_tokens::theme(parent).ink })
+}
+
+///| Google's mark in its colors.
+#render_thread
+pub fn GoogleMark(parent : view::View, side~ : Double) -> view::View {
+  comma_app::google_mark_node(parent, side)
+}
+
+///| The mark of a connected app or plugin, by its export name (`SlackBrandIcon`).
+#render_thread
+pub fn AppMark(parent : view::View, name~ : String, side~ : Double) -> view::View {
+  comma_ui::icon_node(parent, comma_app::ic(name), side, fn() { mobile_tokens::theme(parent).ink })
+}
+
+///| A plugin's mark, by its icon's name, else by its own name `title`.
+#render_thread
+pub fn PluginMark(parent : view::View, icon~ : String, title~ : String, side~ : Double) -> view::View {
+  parent.box(fn(b : view::View) -> Unit {
+    let _ = b.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    comma_app::draw_plugin_glyph(b, icon, side, title)
+  })
+}
+
+///| A service's logo in its colors, by its export name (`TelegramProviderLogo`).
+#render_thread
+pub fn ServiceMark(parent : view::View, name~ : String, side~ : Double) -> Unit {
+  let _ = comma_ui::brand_logo_node(parent, name, side, ink=fn() { mobile_tokens::theme(parent).ink })
+}

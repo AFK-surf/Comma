@@ -637,6 +637,53 @@ test "model picker: its trigger's ring stays 1 while open, hovered on bg-seconda
   ui::set_pointing(None)
 }
 
+test "model picker: its action closes it with nothing saved; an account wears its mark, and the switch says what it does" {
+  let saved : Array[ModelChoice] = []
+  let ran = signals::signal(0)
+  let marks = signals::signal(0)
+  let kept : signals::Ref[Option[ModelPicker]] = signals::ref_new(None)
+  let models = [picker_model("opus", "Opus 5", family="Opus", efforts=["low", "high"]), picker_model("fable", "Fable 5", family="Fable", efforts=["low", "high"])]
+  let accounts = fn(_m : String) { [picker_account("p1", "Work", mark=fn(_v : view::View) { marks.set(signals::untracked(fn() { marks.get() }) + 1) })] }
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let pk = ModelPicker::new(models, accounts_for=accounts, on_change=fn(c : ModelChoice) { saved.push(c) })
+    kept.v = Some(pk)
+    let _ = model_picker_node(p, layer, pk, fn() { model_choice(Some("opus"), effort=Some("high"), profile=None) }, label="Agent model", action=("Add profile", fn() { ran.set(ran.get() + 1) }))
+  })
+  t.click(view::Role::Button, label="Agent model")
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label="Account")
+  t.run_shown(400.0)
+  debug_assert(marks.get() == 1, "the account's mark drawn")
+  debug_assert(t.find(picker_labels().allow_paid_hint) is Some(_), "what pay-per-use does")
+  // (another model waits for its effort: the action lets it go, never saved at its default)
+  t.click(view::Role::Button, label="Account")
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label="Fable 5")
+  t.run_shown(200.0)
+  debug_assert(match kept.v { Some(pk) => signals::untracked(fn() { pk.draft.get().model }) == Some("fable"); None => false } && saved.length() == 0, "chosen, waiting for its effort")
+  t.click(view::Role::Button, label="Add profile")
+  t.run_shown(400.0)
+  debug_assert(ran.get() == 1 && t.query(view::Role::Dialog, label="Agent model") is None && saved.length() == 0, "closed, run, nothing saved: \{saved.length()}")
+  t.dispose()
+}
+
+test "input: a paste tells its words; typing does not, nor a paste where nothing can be changed" {
+  let field = ui::Field::new()
+  let told : Array[String] = []
+  let off = signals::signal(false)
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = input_node(p, field, label="Code", secret=true, disabled=fn() { off.get() }, pasted=fn(s : String) { told.push(s) })
+  })
+  t.click(view::Role::TextField, label="Code")
+  t.type_text("ab")
+  t.run_shown(50.0)
+  debug_assert(told.length() == 0, "typed")
+  t.paste("wxyz")
+  t.run_shown(50.0)
+  debug_assert(told == ["wxyz"] && field.text() == "abwxyz", "the words pasted alone: " + told.join("|"))
+  t.dispose()
+}
+
 test "media dialogs: a floating button anchored inside wins the press above the preview" {
   for video in [false, true] {
     let outer = Layer::new()

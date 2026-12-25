@@ -146,6 +146,46 @@ fn people_say(m : comma_app_state::AppModel, words : String, tone : comma_app_st
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(words, "", tone)))
 }
 
+// (a change People asks (PersonMenu's `change`, PersonTasks' calls): sent as People's own, so what comes of it is told by
+// `people_results_node` alone, whatever shows then. `done`: what is said once it went through ("" nothing), of `name`)
+let people_origin : String = "people:"
+
+fn people_do(m : comma_app_state::AppModel, done : String, name : String, c : comma_app_state::SettingsCmd) -> Unit {
+  act_do(m, comma_app_state::SettingsCmd::RequestFrom(people_origin + done + ":" + name, c))
+}
+
+// (what a change People asked came to, each once, on People or not (its toasts outlive the page): done, its own words
+// where it has some; refused, why as PersonTasks' `requestFailed` says it: a billing refusal in its words, a request no
+// longer waiting (its list read again), else `task_requests_failed`)
+fn people_results_node(v : view::View, m : comma_app_state::AppModel) -> Unit {
+  let seen : signals::Ref[Int] = signals::ref_new(requests_result_last(signals::untracked(fn() { m.settings_feed.get().request_results })))
+  v.reacts(fn() { m.settings_feed.get().request_results }, fn(results : Array[comma_app_state::RequestResultRow]) -> Unit {
+    for r in results {
+      if r.id <= seen.v {
+        continue
+      }
+      seen.v = r.id
+      for o in r.origins {
+        if o.starts_with(people_origin) {
+          let rest = o.slice(people_origin.length(), o.length())
+          let at = rest.index_of(":")
+          let done = rest.slice(0, at)
+          if r.failed == "" {
+            if done != "" {
+              people_say(m, msg(done, args=[("name", rest.slice(at + 1, rest.length()))]), comma_app_state::NoticeTone::NoticeDone)
+            }
+          } else if r.failed == "task_request_closed" {
+            people_say(m, msg("task_requests_no_longer_waiting"), comma_app_state::NoticeTone::NoticeInfo)
+            act_do(m, comma_app_state::SettingsCmd::OpenArea("incoming_requests"))
+          } else {
+            people_say(m, task_request_refusal_words(r.failed), comma_app_state::NoticeTone::NoticeFailed)
+          }
+        }
+      }
+    }
+  }, at_start=false)
+}
+
 // (the workspace People works in: none while it is not known)
 fn people_ws(m : comma_app_state::AppModel) -> String {
   m.ui.workspace_id.get()
@@ -337,7 +377,7 @@ fn accept_invite_dialog(f : Frame, add : AddPeople) -> Unit {
   }, at_start=false)
   comma_ui::dialog_node(f.layer, add.entering, fn() { msg("people_add_enter_title") }, body=fn(b : view::View) {
     let _ = b.gap(view::Live::Is(comma_ui::tw(1.5)))
-    let _ = comma_ui::input_node(b, link, placeholder=msg("people_add_enter_placeholder"), label=msg("task_requests_invite_link"), invalid=bad, edited=enter)
+    let _ = comma_ui::input_node(b, link, placeholder=msg("people_add_enter_placeholder"), label=msg("task_requests_invite_link"), invalid=bad, edited=enter, autofocus=true)
     b.show(fn() { said() != "" }, fn(h : view::View) -> Unit {
       let _ = words_node(h, said, comma_tokens::type_small, fn() { let c = comma_ui::colors(); if bad() { c.text_error_primary } else { c.text_tertiary } }, wrap=true)
     })
@@ -353,7 +393,7 @@ fn accept_invite_dialog(f : Frame, add : AddPeople) -> Unit {
 
 // (with no one in People yet: the ways to add someone side by side under what the pane says, then, apart, a sentence
 // whose "by email" starts a Task together by email (PeopleRoute.tsx AddButtons))
-fn add_buttons(parent : view::View, m : comma_app_state::AppModel, add : AddPeople) -> Unit {
+fn add_buttons(parent : view::View, layer : comma_ui::Layer, m : comma_app_state::AppModel, add : AddPeople) -> Unit {
   let _ = parent.box(fn(col : view::View) -> Unit {
     let _ = col.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
     let _ = col.box(fn(row : view::View) -> Unit {
@@ -361,8 +401,11 @@ fn add_buttons(parent : view::View, m : comma_app_state::AppModel, add : AddPeop
       row.show(fn() { nearby_available(m) }, at_once=true, fn(n : view::View) -> Unit {
         let _ = comma_ui::button_node(n, fn() { msg("nearby_dialog_title") }, fn() { add.nearby.show(m) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
       })
-      let _ = comma_ui::button_node(row, fn() { msg("people_add_link") }, fn() { add.create_invite(m) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=fn() { people_ws(m) == "" })
-      let _ = comma_ui::button_node(row, fn() { msg("people_add_enter") }, fn() { comma_ui::cause(fn() { add.entering.set(true) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
+      // (each says on hover what it does: who sends the link, who opens it)
+      let link = comma_ui::button_node(row, fn() { msg("people_add_link") }, fn() { add.create_invite(m) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=fn() { people_ws(m) == "" })
+      comma_ui::tooltip_node(layer, link, fn() { msg("people_add_link") }, side=view::Side::Bottom, supporting=fn() { msg("people_add_link_tooltip") })
+      let enter = comma_ui::button_node(row, fn() { msg("people_add_enter") }, fn() { comma_ui::cause(fn() { add.entering.set(true) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
+      comma_ui::tooltip_node(layer, enter, fn() { msg("people_add_enter") }, side=view::Side::Bottom, supporting=fn() { msg("people_add_enter_tooltip") })
     })
     let _ = col.box(fn(p : view::View) -> Unit {
       let _ = p.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -391,33 +434,39 @@ fn person_rail(parent : view::View, f : Frame, add : AddPeople) -> Unit {
             comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) })
           }
         }, on=fn() { open.get() })
+        comma_ui::tooltip_node(f.layer, plus, fn() { msg("people_add") }, side=view::Side::Bottom)
         // (MenuPopover `placement="bottom end"`, `min-w-64`)
         comma_ui::menu_node(f.layer, plus, open, fn() { add_menu_items(m, add) }, label=msg("people_add"), width=comma_ui::tw(64.0), along=view::Along::End, ground_first=true)
       })
     })
+    // (what the rail says with no one listed: its read failed, under way, or no one yet; "" with someone)
+    let state = fn() {
+      let f0 = m.settings_feed.get()
+      if people_of(m).length() > 0 { "" } else if f0.people is Some(_) { "empty" } else if f0.people_failed != "" { "failed" } else { "loading" }
+    }
     let _ = rail.box(fn(l : view::View) -> Unit {
       let _ = l.fill()
-      let _ = comma_ui::scroll_area_node(l, fn(s : view::View) {
-        s.switch_by(fn() { let f0 = m.settings_feed.get(); (people_sorted(m), f0.people_failed, f0.people is None) }, fn(list : view::View, k : (Array[comma_app_state::PersonRow], String, Bool)) -> Unit {
-          let (ps, failed, reading) = k
+      l.switch_by(state, fn(e : view::View, st : String) -> Unit {
+        let _ = e.fill()
+        if st == "loading" {
+          // (PageLoading `indicator="spinner"`: in the rail's middle)
+          page_loading(e, label=fn() { msg("people_loading") })
+          return
+        }
+        if st == "failed" {
+          // (`people-load-failed`: `flex-1 items-center justify-center gap-lg px-xl text-center`, Retry secondary-gray sm:
+          // grants and targets read again)
+          let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+          let _ = words_node(e, fn() { msg("people_load_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true).words_centered(view::Live::Is(true))
+          let _ = comma_ui::button_node(e, fn() { msg("common_retry") }, fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("people")) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
+          return
+        }
+        if st == "empty" {
+          return
+        }
+      let _ = comma_ui::scroll_area_node(e, fn(s : view::View) {
+        s.switch_by(fn() { people_sorted(m) }, fn(list : view::View, ps : Array[comma_app_state::PersonRow]) -> Unit {
           let _ = list.gap(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
-          if ps.length() == 0 {
-            // (PeopleRoute.tsx: a failed read says so and offers it again (`people-load-failed`, Retry secondary-gray
-            // sm: grants and targets read again), one under way says it is loading, none read says there is no one
-            // yet; `gap-lg px-xl text-center`)
-            let _ = list.box(fn(e : view::View) -> Unit {
-              let _ = e.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_sm, comma_tokens::space_xl, comma_tokens::space_sm))).gap(view::Live::Is(comma_tokens::space_lg)).lines_up(view::Live::Is(Some(view::Along::Middle)))
-              if failed != "" {
-                let _ = words_node(e, fn() { msg("people_load_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-                let _ = comma_ui::button_node(e, fn() { msg("common_retry") }, fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("people")) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
-              } else if reading {
-                let w = words_node(e, fn() { msg("people_loading") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-                let _ = w.says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=msg("people_loading"))) }))
-              } else {
-                let _ = words_node(e, fn() { msg("people_empty_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-              }
-            })
-          }
           for p in ps {
             let id = p.id
             let name = shown_name(p)
@@ -433,6 +482,12 @@ fn person_rail(parent : view::View, f : Frame, add : AddPeople) -> Unit {
           }
         })
       }, label=msg("people_title"))
+      })
+    })
+    // (InboxState `overlay`: on the rail's own middle, its header in it, level with the pane's words beside it)
+    rail.show(fn() { state() == "empty" }, at_once=true, fn(e : view::View) -> Unit {
+      let _ = e.over(view::Live::Is(true)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = words_node(e, fn() { msg("people_empty_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
     })
     let _ = rail.box(fn(rule : view::View) -> Unit {
       let _ = rule.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
@@ -453,20 +508,20 @@ fn person_menu_items(m : comma_app_state::AppModel, p : comma_app_state::PersonR
   ]
   match p.sends {
     Some((grant, auto)) => {
-      rows.push(comma_ui::menu_item(msg("task_requests_mode_review"), fn() { if auto { act_do(m, comma_app_state::SettingsCmd::SetRequestMode(grant, false)) } }, checked=!auto, divided=true, section=msg("people_their_requests")))
-      rows.push(comma_ui::menu_item(msg("task_requests_mode_auto"), fn() { if !auto { act_do(m, comma_app_state::SettingsCmd::SetRequestMode(grant, true)) } }, checked=auto, section=msg("people_their_requests")))
+      rows.push(comma_ui::menu_item(msg("task_requests_mode_review"), fn() { if auto { people_do(m, "", name, comma_app_state::SettingsCmd::SetRequestMode(grant, false)) } }, mark=comma_ui::MenuMark::MarkCheck, checked=!auto, divided=true, section=msg("people_their_requests")))
+      rows.push(comma_ui::menu_item(msg("task_requests_mode_auto"), fn() { if !auto { people_do(m, "", name, comma_app_state::SettingsCmd::SetRequestMode(grant, true)) } }, mark=comma_ui::MenuMark::MarkCheck, checked=auto, section=msg("people_their_requests")))
     }
     None => ()
   }
   if m.settings_feed.get().team {
     if p.blocked {
-      rows.push(comma_ui::menu_item(msg("people_unblock", args=[("name", name)]), fn() { act_do(m, comma_app_state::SettingsCmd::Unblock(id)) }, divided=true))
+      rows.push(comma_ui::menu_item(msg("people_unblock", args=[("name", name)]), fn() { people_do(m, "people_unblocked", name, comma_app_state::SettingsCmd::Unblock(id)) }, divided=true))
     } else {
-      rows.push(comma_ui::menu_item(msg("people_block", args=[("name", name)]), fn() { act_do(m, comma_app_state::SettingsCmd::Block(id)) }, danger=true, divided=true))
+      rows.push(comma_ui::menu_item(msg("people_block", args=[("name", name)]), fn() { people_do(m, "people_blocked", name, comma_app_state::SettingsCmd::Block(id)) }, danger=true, divided=true))
     }
   } else {
     match p.sends {
-      Some((grant, _)) => rows.push(comma_ui::menu_item(msg("people_stop", args=[("name", name)]), fn() { act_do(m, comma_app_state::SettingsCmd::RevokeGrant(grant)) }, danger=true, divided=true))
+      Some((grant, _)) => rows.push(comma_ui::menu_item(msg("people_stop", args=[("name", name)]), fn() { people_do(m, "people_stopped", name, comma_app_state::SettingsCmd::RevokeGrant(grant)) }, danger=true, divided=true))
       None => ()
     }
   }
@@ -477,10 +532,10 @@ fn person_menu_items(m : comma_app_state::AppModel, p : comma_app_state::PersonR
 // `size-5 mr-2` slot, the title `font-normal` (a group's `font-medium` with its count `ms-sm font-mono text-quaternary`),
 // the badges `flex w-16 justify-end` and the tail `font-medium text-quaternary`; a group's header on `bg-secondary`)
 // (`badges` is handed the row's fill as it is now: PersonTaskRow's `--comma-face-ring`, the panel's at rest and
-// `sidebar-bg-item` while lit, so the faces' cut-out ring shows no halo on a filled row (#6804))
-fn person_task_row(parent : view::View, label : () -> String, icon : (view::View) -> Unit, title : (view::View) -> Unit, badges : (view::View, () -> Int64) -> Unit, tail : (view::View) -> Unit, press : () -> Unit, header~ : Bool = false) -> view::View {
+// `sidebar-bg-item` while lit (under the pointer, or a menu of its own open: `held`), so the faces' cut-out ring shows no halo on a filled row (#6804))
+fn person_task_row(parent : view::View, label : () -> String, icon : (view::View) -> Unit, title : (view::View) -> Unit, badges : (view::View, () -> Int64) -> Unit, tail : (view::View) -> Unit, press : () -> Unit, header~ : Bool = false, held~ : () -> Bool = fn() { false }) -> view::View {
   plain_button(parent, label, press, fn(v : view::View) {
-    let hand = comma_ui::eased_by(v, fn() { comma_ui::lit(v, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let hand = comma_ui::eased_by(v, fn() { held() || comma_ui::lit(v, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
     let ring = fn() { let c = comma_ui::colors(); comma_ui::mix(c.sidebar_bg_item, hand.shown(v), c.main_panel_bg) }
     let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_xl)).grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
     .ground(view::Live::By(fn() { let c = comma_ui::colors(); if header { c.bg_secondary } else { comma_ui::alpha(c.sidebar_bg_item, hand.shown(v)) } }))
@@ -517,9 +572,9 @@ fn invite_mark(slot : view::View, waiting : Bool) -> Unit {
 // behind (`ring-2`, or `ring-1` at `2xs`); past `max` the last is a count of the rest (`bg-secondary font-medium
 // text-secondary`); each its picture where `pictures` names its avatar's media key (`Face.avatar`, "" none) and `model`
 // reads it)
-fn face_stack(parent : view::View, names : Array[String], size~ : comma_ui::AvatarSize = comma_ui::AvatarSize::AvatarXs, surface~ : () -> Int64 = fn() { comma_ui::colors().main_panel_bg }, max~ : Int = 6, total~ : Int = 0, flush~ : Bool = false, pictures~ : Array[String] = [], model? : comma_app_state::AppModel) -> view::View {
+fn face_stack(parent : view::View, names : Array[String], size~ : comma_ui::AvatarSize = comma_ui::AvatarSize::AvatarXs, surface~ : () -> Int64 = fn() { comma_ui::colors().main_panel_bg }, max~ : Int = 6, total~ : Int = 0, pictures~ : Array[String] = [], model? : comma_app_state::AppModel) -> view::View {
   parent.box(fn(s : view::View) -> Unit {
-    let _ = s.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((if flush { 0.0 } else { comma_tokens::space_xxs }, 0.0, 0.0, 0.0)))
+    let _ = s.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
     let count = if total > names.length() { total } else { names.length() }
     let shown = if count > max { first_names(names, max - 1) } else { names }
     let ring = if size == comma_ui::AvatarSize::Avatar2xs { 1.0 } else { 2.0 }
@@ -540,28 +595,104 @@ fn face_stack(parent : view::View, names : Array[String], size~ : comma_ui::Avat
     }
     let rest = count - shown.length()
     if rest > 0 {
-      let _ = s.box(fn(c : view::View) -> Unit {
-        let side = match size {
-          comma_ui::AvatarSize::AvatarSm => comma_tokens::space_4xl
-          comma_ui::AvatarSize::AvatarCompact => comma_tokens::space_2xl
-          comma_ui::AvatarSize::Avatar2xs => comma_tokens::space_xl
-          _ => comma_tokens::space_3xl
-        }
-        let role = match size {
-          comma_ui::AvatarSize::Avatar2xs => comma_tokens::TypeRole::{ size: 8.0, line: 8.0, tracking: 0.0 }
-          comma_ui::AvatarSize::AvatarCompact => comma_tokens::TypeRole::{ size: 10.0, line: 10.0, tracking: 0.0 }
-          _ => comma_tokens::type_mini
-        }
-        let _ = c.width(view::Live::Is(Some(side + 2.0 * ring))).height(view::Live::Is(Some(side + 2.0 * ring))).radius(view::Live::Is(comma_tokens::radius_full)).shrink(view::Live::Is(0.0))
-        .margin(view::Live::Is((-comma_tokens::space_xxs - 2.0 * ring, -ring, 0.0, -ring))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-        .ground(view::Live::By(surface))
-        let _ = c.box(fn(d : view::View) -> Unit {
-          let _ = d.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-          let _ = words_node(d, fn() { "+\{rest}" }, role, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
-        })
-      })
+      face_rest(s, rest, size, ring, surface)
     }
   })
+}
+
+// (AvatarStack's count of the rest, after the last face)
+fn face_rest(s : view::View, rest : Int, size : comma_ui::AvatarSize, ring : Double, surface : () -> Int64) -> Unit {
+  let _ = s.box(fn(c : view::View) -> Unit {
+    let side = face_side(size)
+    let role = match size {
+      comma_ui::AvatarSize::Avatar2xs => comma_tokens::TypeRole::{ size: 8.0, line: 8.0, tracking: 0.0 }
+      comma_ui::AvatarSize::AvatarCompact => comma_tokens::TypeRole::{ size: 10.0, line: 10.0, tracking: 0.0 }
+      _ => comma_tokens::type_mini
+    }
+    let _ = c.width(view::Live::Is(Some(side + 2.0 * ring))).height(view::Live::Is(Some(side + 2.0 * ring))).radius(view::Live::Is(comma_tokens::radius_full)).shrink(view::Live::Is(0.0))
+    .margin(view::Live::Is((-comma_tokens::space_xxs - 2.0 * ring, -ring, 0.0, -ring))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    .ground(view::Live::By(surface))
+    let _ = c.box(fn(d : view::View) -> Unit {
+      let _ = d.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = words_node(d, fn() { "+\{rest}" }, role, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+    })
+  })
+}
+
+// (one face of an AvatarStack that comes and goes: who, their name, their picture's media key ("" none))
+#derive(Eq)
+struct StackFace {
+  id : String
+  name : String
+  picture : String
+}
+
+// (AvatarStack `animate`: the stack kept while its faces change (task-context-and-inbox.css `.comma-face-presence`): one
+// added grows in over spatial-move on calm-out, one taken out keeps its place while it shrinks away on calm-in-out,
+// its room and its overlap going with its size so the others slide; clear at half its size, whole at all of it. Put
+// back while it goes, it grows back from where it is. Those there when the stack first shows are just there.)
+fn face_stack_live(parent : view::View, m : comma_app_state::AppModel, faces : () -> Array[StackFace], size~ : comma_ui::AvatarSize = comma_ui::AvatarSize::AvatarXs, surface~ : () -> Int64 = fn() { comma_ui::colors().main_panel_bg }, max~ : Int = 6) -> view::View {
+  parent.box(fn(s : view::View) -> Unit {
+    let _ = s.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_xxs, 0.0, 0.0, 0.0)))
+    let ring = if size == comma_ui::AvatarSize::Avatar2xs { 1.0 } else { 2.0 }
+    let side = face_side(size)
+    let shown = fn() {
+      let all = faces()
+      if all.length() <= max {
+        return all
+      }
+      let out : Array[StackFace] = []
+      for f in all {
+        if out.length() < max - 1 { out.push(f) }
+      }
+      out
+    }
+    let settled : signals::Ref[Bool] = signals::ref_new(false)
+    let ms = comma_tokens::ms_spatial_move
+    let _ = s.box(fn(row : view::View) -> Unit {
+      let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
+      row.each(shown, fn(f : StackFace) { f.id }, fn(slot : view::View, face : signals::Signal[StackFace]) -> Unit {
+        let id = signals::untracked(fn() { face.get().id })
+        let here = fn() {
+          for f in shown() {
+            if f.id == id { return true }
+          }
+          false
+        }
+        let way = comma_ui::Eased::new(if settled.v { 0.0 } else { 1.0 })
+        slot.reacts(here, fn(on : Bool) {
+          way.go(slot, if on { 1.0 } else { 0.0 }, ms, if on { comma_tokens::ease_calm_out } else { comma_tokens::ease_calm_in_out })
+        })
+        let share = fn() { way.shown(slot) }
+        let _ = slot.shrink(view::Live::Is(0.0)).width(view::Live::By(fn() { Some(side * share()) })).margin(view::Live::By(fn() { (-comma_tokens::space_xxs * share(), 0.0, 0.0, 0.0) })).points(view::Live::By(here))
+        let _ = slot.box(fn(c : view::View) -> Unit {
+          // (in the middle of its room, whatever is left of it)
+          let _ = c.padding(view::Live::Is((ring, ring, ring, ring))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(surface)).shrink(view::Live::Is(0.0)).width(view::Live::Is(Some(side + 2.0 * ring)))
+          .margin(view::Live::By(fn() { ((side * share() - side) / 2.0 - ring, -ring, 0.0, -ring) }))
+          .scale(view::Live::By(share)).alpha(view::Live::By(fn() { comma_ui::seen_at(share()) }))
+          let picture = face_picture(c, m, fn() { face.get().picture })
+          let _ = comma_ui::avatar_node(c, fn() { face.get().name }, size~, src=picture)
+        })
+      }, leave=ms, at_once=true)
+    })
+    settled.v = true
+    let rest = fn() { faces().length() - shown().length() }
+    s.switch_by(rest, fn(r : view::View, n : Int) -> Unit {
+      if n > 0 {
+        face_rest(r, n, size, ring, surface)
+      }
+    })
+  })
+}
+
+// (how wide a face of a stack is)
+fn face_side(size : comma_ui::AvatarSize) -> Double {
+  match size {
+    comma_ui::AvatarSize::AvatarSm => comma_tokens::space_4xl
+    comma_ui::AvatarSize::AvatarCompact => comma_tokens::space_2xl
+    comma_ui::AvatarSize::Avatar2xs => comma_tokens::space_xl
+    _ => comma_tokens::space_3xl
+  }
 }
 
 // (the first `n` of `xs`)
@@ -589,6 +720,58 @@ fn word_pill(parent : view::View, words : String) -> Unit {
   })
 }
 
+// (who a row's Task is with (PersonTasks.tsx `badge`), and how many: the account and everyone a Task it hosts was started
+// with, its own face first; the host and the active people of one another hosts; a request, the person alone. Each by
+// the name and the avatar People has, else by what the Task gave (`known`); a seat given by email as one ("@"))
+fn person_row_faces(m : comma_app_state::AppModel, p : comma_app_state::PersonRow, row : comma_app_state::PersonTaskRow) -> (Array[StackFace], Int) {
+  let sf = m.settings_feed.get()
+  let people = people_of(m)
+  let me = m.user_id()
+  let known = fn(id : String, name : String, picture : String) -> StackFace {
+    let (n, a) = if id != "" && id == me {
+      let who = m.account.get()
+      (if who.name != "" { who.name } else { who.email }, if sf.avatar_id != "" { own_avatar_key(sf.avatar_id) } else { "" })
+    } else if id == p.id {
+      (shown_name(p), p.avatar)
+    } else if id.contains("@") {
+      ("@", "")
+    } else {
+      match person_by_id(people, id) {
+        Some(x) => (if x.name != "" { x.name } else if x.email != "" { x.email } else { name }, x.avatar)
+        None => (name, "")
+      }
+    }
+    StackFace::{ id, name: n, picture: if a != "" { a } else { picture } }
+  }
+  let out : Array[StackFace] = []
+  if row.key.starts_with("host:") {
+    match comma_app_state::task_meta(m.more.task_meta.get(), row.task_id) {
+      Some(x) => {
+        let ids : Array[String] = []
+        if me != "" { ids.push(me) }
+        for id in x.together {
+          if !ids.contains(id) { ids.push(id) }
+        }
+        for id in ids { out.push(known(id, "", "")) }
+        return (out, x.together_count)
+      }
+      None => ()
+    }
+  } else if row.key.starts_with("member:") {
+    for c in sf.collabs.unwrap_or([]) {
+      if c.id == row.request {
+        let face = fn(id : String, name : String, avatar : String) { known(id, name, if avatar != "" { collab_avatar_key(c.group, c.task, id, avatar) } else { "" }) }
+        if c.host != "" { out.push(face(c.host, c.host_name, c.host_avatar)) }
+        for x in c.member_people {
+          if c.members.contains(x.0) { out.push(face(x.0, x.1, x.2)) }
+        }
+        return (out, 0)
+      }
+    }
+  }
+  ([known(p.id, "", "")], 0)
+}
+
 // (where a row goes: its Task in the right sidebar beside the person, who stays chosen (#6804, PersonTasks.tsx
 // `sidebar.openChat(peopleSidebarHost(own), …)`; the sidebar's expand opens the Task's own page), the Inbox, or the
 // request's page in the Inbox)
@@ -610,7 +793,6 @@ fn open_person_row(m : comma_app_state::AppModel, open : comma_app_state::Person
 fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) -> Unit {
   let m = f.model
   let id = p.id
-  let name = shown_name(p)
   // (each group's fold as the person left it: (group, open))
   let folds : signals::Signal[Array[(String, Bool)]] = signals::signal([])
   let filter : signals::Signal[Int] = signals::signal(person_filter_all)
@@ -618,7 +800,7 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
   let delete_of : signals::Ref[String] = signals::ref_new("")
   let archived_tasks : signals::Signal[Array[String]] = signals::signal([])
   let leaving_collabs : signals::Signal[Array[String]] = signals::signal([])
-  let leave_of : signals::Ref[(String, String)] = signals::ref_new(("", ""))
+  let leave_of : signals::Ref[String] = signals::ref_new("")
   let leaving : signals::Signal[Bool] = signals::signal(false)
   let close_of : signals::Ref[String] = signals::ref_new("")
   let closing_collab : signals::Signal[Bool] = signals::signal(false)
@@ -671,7 +853,7 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
     let sf = m.settings_feed.get()
     let hidden = archived_tasks.get()
     let leaving_now = leaving_collabs.get()
-    let all = comma_app_state::person_task_rows(id, m.tasks.get(), m.more.task_meta.get(), sf.collabs.unwrap_or([]), sf.incoming_requests.unwrap_or([]), sf.sent_requests.unwrap_or([]))
+    let all = comma_app_state::person_task_rows(id, m.tasks.get(), m.more.task_meta.get(), sf.collabs.unwrap_or([]), sf.incoming_requests.unwrap_or([]), sf.sent_requests.unwrap_or([]), m.archive_bans())
     if hidden.length() == 0 && leaving_now.length() == 0 {
       return all
     }
@@ -786,7 +968,14 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
           for r in grows {
             let row = r
             let _ = gb.box(fn(line : view::View) -> Unit {
+              // (`group/person-task relative flex items-center`: the row, and its `⋯` over its end while the pointer or the
+              // keys are on either or its menu is open, the time gone meanwhile)
               let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              let mopen = signals::signal(false)
+              let cm = comma_ui::ContextMenu::new()
+              let acts = row.actions
+              let shown = fn() { acts.length() > 0 && (mopen.get() || line.pointed() || line.pointed_in() || line.focus_shown_within()) }
+              let over = comma_ui::eased_by(line, shown, comma_tokens::ms_state_change, comma_tokens::ease_soft_in_out)
               let tl = person_task_row(line, fn() { row.title }, fn(slot : view::View) {
                 if row.waiting || row.asked {
                   invite_mark(slot, row.waiting)
@@ -800,21 +989,26 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
                 let _ = b.box(fn(bs : view::View) -> Unit {
                   let _ = bs.width(view::Live::Is(Some(comma_ui::tw(16.0)))).shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).lines_up(view::Live::Is(Some(view::Along::Middle)))
                   // (`size="compact" surface="row"`, #6804: 20px faces ringed in the row's own fill)
-                  let _ = face_stack(bs, [name], size=comma_ui::AvatarSize::AvatarCompact, surface=ring, max=3, pictures=[p.avatar], model=m)
+                  bs.switch_by(fn() { person_row_faces(m, person_of(m, id).unwrap_or(p), row) }, fn(fs : view::View, k : (Array[StackFace], Int)) -> Unit {
+                    let _ = fs.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+                    let names : Array[String] = []
+                    let pictures : Array[String] = []
+                    for x in k.0 { names.push(x.name); pictures.push(x.picture) }
+                    let _ = face_stack(fs, names, size=comma_ui::AvatarSize::AvatarCompact, surface=ring, max=3, total=k.1, pictures~, model=m)
+                  })
                 })
               }, fn(tl : view::View) {
                 let _ = tl.box(fn(w : view::View) -> Unit {
-                  let _ = w.width(view::Live::Is(Some(comma_ui::tw(18.0)))).shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
+                  let _ = w.width(view::Live::Is(Some(comma_ui::tw(18.0)))).shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).alpha(view::Live::By(fn() { 1.0 - over.shown(line) }))
                   if row.word != "" {
                     word_pill(w, msg("task_requests_status_" + row.word))
                   } else {
                     let _ = words_node(w, fn() { if row.at_ms > 0L { relative_words(row.at_ms, m.clock.get()) } else { "" } }, role, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
                   }
                 })
-              }, fn() { open_person_row(m, row.open) })
+              }, fn() { open_person_row(m, row.open) }, held=fn() { mopen.get() || cm.is_open() })
               let rid = row.request
               let tid = row.task_id
-              let acts = row.actions
               let build_items = fn() -> Array[comma_ui::MenuRow] {
                 let items : Array[comma_ui::MenuRow] = []
                 for action in acts {
@@ -829,22 +1023,22 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
                       }
                     }, icon=ic("ArchiveIcon")))
                   } else if action == "archive_incoming" {
-                    items.push(comma_ui::menu_item(msg("task_requests_archive"), fn() { act_do(m, comma_app_state::SettingsCmd::ArchiveIncomingRequest(rid)) }, icon=ic("ArchiveIcon")))
+                    items.push(comma_ui::menu_item(msg("task_requests_archive"), fn() { people_do(m, "tasks_archive_success", "", comma_app_state::SettingsCmd::ArchiveIncomingRequest(rid)) }, icon=ic("ArchiveIcon")))
                   } else if action == "decline" {
-                    items.push(comma_ui::menu_item(msg("task_requests_decline"), fn() { act_do(m, comma_app_state::SettingsCmd::DeclineTaskRequest(rid, "")) }, icon=ic("CircleXIcon")))
+                    items.push(comma_ui::menu_item(msg("task_requests_decline"), fn() { people_do(m, "", "", comma_app_state::SettingsCmd::DeclineTaskRequest(rid, "")) }, icon=ic("CircleXIcon")))
                   } else if action == "withdraw" {
-                    items.push(comma_ui::menu_item(msg("task_requests_withdraw"), fn() { act_do(m, comma_app_state::SettingsCmd::WithdrawSentRequest(rid)) }, icon=ic("ResetIcon")))
+                    items.push(comma_ui::menu_item(msg("task_requests_withdraw"), fn() { people_do(m, "", "", comma_app_state::SettingsCmd::WithdrawSentRequest(rid)) }, icon=ic("ResetIcon")))
                   } else if action == "complete" {
-                    items.push(comma_ui::menu_item(msg("task_requests_mark_done"), fn() { act_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "complete")) }, icon=ic("CircleCheckIcon")))
+                    items.push(comma_ui::menu_item(msg("task_requests_mark_done"), fn() { people_do(m, "", "", comma_app_state::SettingsCmd::UpdateSentRequest(rid, "complete")) }, icon=ic("CircleCheckIcon")))
                   } else if action == "cancel" {
-                    items.push(comma_ui::menu_item(msg("task_requests_cancel"), fn() { act_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "cancel")) }, icon=ic("CircleXIcon")))
+                    items.push(comma_ui::menu_item(msg("task_requests_cancel"), fn() { people_do(m, "", "", comma_app_state::SettingsCmd::UpdateSentRequest(rid, "cancel")) }, icon=ic("CircleXIcon")))
                   } else if action == "archive_sent" {
-                    items.push(comma_ui::menu_item(msg("task_requests_archive"), fn() { act_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "archive")) }, icon=ic("ArchiveIcon")))
+                    items.push(comma_ui::menu_item(msg("task_requests_archive"), fn() { people_do(m, "tasks_archive_success", "", comma_app_state::SettingsCmd::UpdateSentRequest(rid, "archive")) }, icon=ic("ArchiveIcon")))
                   } else if action == "delete" {
                     items.push(comma_ui::menu_item(msg("task_requests_delete"), fn() { delete_of.v = rid; comma_ui::cause(fn() { deleting.set(true) }) }, icon=ic("TrashCanIcon"), danger=true))
                   } else if action == "leave" {
                     items.push(comma_ui::menu_item(msg("people_member_leave"), fn() {
-                      leave_of.v = (rid, tid)
+                      leave_of.v = rid
                       comma_ui::cause(fn() { leaving.set(true) })
                     }, icon=ic("CircleMinusOutlineIcon"), danger=true))
                   } else if action == "close_collab" {
@@ -857,7 +1051,6 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
                 items
               }
               if acts.length() > 0 {
-                let cm = comma_ui::ContextMenu::new()
                 let _ = comma_ui::context_menu_on(tl, cm)
                 comma_ui::context_menu_node(f.layer, tl, cm, fn() {
                   let out : Array[comma_ui::ContextEntry] = []
@@ -866,9 +1059,11 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
                   }
                   out
                 }, label=msg("inbox_item_actions"), ground_first=true)
-                // (its menu: a quiet `⋯` (tertiary-gray xs) at its end)
-                let mopen = signals::signal(false)
-                let more = comma_ui::icon_button_node(line, ic("MoreHorizontalIcon"), fn() { msg("inbox_item_actions") }, fn() { comma_ui::cause(fn() { mopen.set(!signals::untracked(fn() { mopen.get() })) }) }, size=comma_ui::Size::Small)
+                // (its menu: a quiet `⋯` (tertiary-gray xs), `absolute right-md`, taking no press while hidden)
+                let slot = line.box(fn(a : view::View) -> Unit {
+                  let _ = a.over(view::Live::Is(true), edges=(None, Some(0.0), Some(comma_tokens::space_md), Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).points(view::Live::By(shown)).alpha(view::Live::By(fn() { over.shown(line) }))
+                })
+                let more = comma_ui::icon_button_node(slot, ic("MoreHorizontalIcon"), fn() { msg("inbox_item_actions") }, fn() { comma_ui::cause(fn() { mopen.set(!signals::untracked(fn() { mopen.get() })) }) }, size=comma_ui::Size::Small)
                 let _ = more.shrink(view::Live::Is(0.0))
                 comma_ui::menu_node(f.layer, more, mopen, build_items, label=msg("inbox_item_actions"), width=comma_ui::tw(44.0), along=view::Along::End, ground_first=true)
               } else {
@@ -886,7 +1081,7 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
     let _ = comma_ui::dialog_action_node(a, fn() { msg("people_cancel") }, fn() { comma_ui::cause(fn() { deleting.set(false) }) })
     let _ = comma_ui::dialog_action_node(a, fn() { msg("task_requests_delete") }, fn() {
       comma_ui::cause(fn() { deleting.set(false) })
-      act_do(m, comma_app_state::SettingsCmd::HideSentRequest(delete_of.v))
+      people_do(m, "", "", comma_app_state::SettingsCmd::HideSentRequest(delete_of.v))
     }, hierarchy=comma_ui::Hierarchy::Destructive)
   })
   // (leaving an active member collaboration: asked again first, PersonTasks.tsx #7080)
@@ -894,16 +1089,13 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
     let _ = comma_ui::dialog_action_node(a, fn() { msg("people_cancel") }, fn() { comma_ui::cause(fn() { leaving.set(false) }) })
     let _ = comma_ui::dialog_action_node(a, fn() { msg("people_member_leave_confirm") }, fn() {
       comma_ui::cause(fn() { leaving.set(false) })
-      let (cid, ctid) = leave_of.v
+      let cid = leave_of.v
       if cid != "" {
         let next : Array[String] = []
         for x in signals::untracked(fn() { leaving_collabs.get() }) { next.push(x) }
         if !next.contains(cid) { next.push(cid) }
         comma_ui::cause(fn() { leaving_collabs.set(next) })
         more_do(m, comma_app_state::MoreCmd::AnswerCollaboration(cid, "leave"))
-        if ctid != "" {
-          m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("task:" + ctid)))
-        }
       }
     }, hierarchy=comma_ui::Hierarchy::Destructive)
   })
@@ -935,13 +1127,15 @@ fn request_their_comma(m : comma_app_state::AppModel, grant : String, name : Str
 // something in it), then their Tasks)
 fn person_detail(parent : view::View, f : Frame, id : String) -> Unit {
   let m = f.model
-  let p = match person_of(m, id) { Some(x) => x; None => return }
-  let name = shown_name(p)
+  let first = match signals::untracked(fn() { person_of(m, id) }) { Some(x) => x; None => return }
   let _ = comma_ui::scroll_area_node(parent, fn(s : view::View) {
     let _ = s.lines_up(view::Live::Is(Some(view::Along::Middle)))
     let _ = s.box(fn(col : view::View) -> Unit {
       let _ = col.width(view::Live::Is(Some(comma_tokens::width_xl))).max_width(view::Live::Is(Some(comma_tokens::width_xl)), within=true).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_3xl)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_6xl, comma_tokens::space_xl, comma_tokens::space_3xl)))
-      let _ = col.box(fn(top : view::View) -> Unit {
+      // (who they are, made again as People says it otherwise; their Tasks keep their filter, folds and place)
+      let last = signals::ref_new(first)
+      col.switch_by(fn() { match person_of(m, id) { Some(x) => { last.v = x; x }; None => last.v } }, fn(top : view::View, p : comma_app_state::PersonRow) -> Unit {
+        let name = shown_name(p)
         let _ = top.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl))
         let _ = top.box(fn(who : view::View) -> Unit {
           let _ = who.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
@@ -985,7 +1179,7 @@ fn person_detail(parent : view::View, f : Frame, id : String) -> Unit {
           }
         })
       })
-      let _ = col.box(fn(sec : view::View) -> Unit { person_tasks(sec, f, p) })
+      let _ = col.box(fn(sec : view::View) -> Unit { person_tasks(sec, f, first) })
     })
   }, label=msg("people_title"))
 }
@@ -1035,50 +1229,53 @@ fn together_words(names : Array[String]) -> String {
 // in People to check or uncheck, each with their face (PickerAvatar, compact), then the addresses invited ("@";
 // checked: unchecking one takes it off), MenuPopover
 // `placement="top start"`, `min-w-60`)
-fn people_picker(parent : view::View, f : Frame, everyone : Array[comma_app_state::PersonRow], faces : Array[String], pictures : Array[String]) -> Unit {
+fn people_picker(parent : view::View, f : Frame, everyone : () -> Array[comma_app_state::PersonRow], with : () -> Array[String], emails : () -> Array[String], faces : () -> Array[StackFace]) -> Unit {
   let m = f.model
   let open = signals::signal(false)
   let b = plain_button(parent, fn() { msg("people_add_people") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(v : view::View) {
     let hand = comma_ui::eased_by(v, fn() { comma_ui::lit(v, fn() { true }) || open.get() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
     let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_ui::tw(7.0)))).radius(view::Live::Is(comma_tokens::radius_full)).padding(view::Live::Is((comma_tokens::space_xxs, 0.0, comma_tokens::space_sm, 0.0))).shrink(view::Live::Is(0.0))
     .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, hand.shown(v)) }))
-    if faces.length() > 0 {
-      let _ = face_stack(v, faces, surface=fn() { comma_ui::colors().bg_popup_primary }, pictures~, model=m)
-    }
+    // (no one yet: the stack takes no room before the plus, and stays so a first face still grows in)
+    let _ = face_stack_live(v, m, faces, surface=fn() { comma_ui::colors().bg_popup_primary }).margin(view::Live::By(fn() { (0.0, 0.0, if faces().length() > 0 { 0.0 } else { -comma_tokens::space_sm - comma_tokens::space_xxs }, 0.0) }))
     let _ = v.box(fn(plus : view::View) -> Unit {
       let _ = plus.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).radius(view::Live::Is(comma_tokens::radius_full)).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-      .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }))
+      .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })).edge_dashed(view::Live::Is(true))
       let _ = comma_ui::icon_node(plus, ic("PlusIcon"), comma_ui::tw(3.0), fn() { comma_ui::colors().text_tertiary })
     })
   })
+  // (`disallowEmptySelection`: the last one it is with stays; the menu stays open for more)
+  let choose = fn(ids : Array[String], addresses : Array[String]) {
+    if ids.length() + addresses.length() > 0 {
+      m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherWith(ids, addresses)))
+    }
+  }
   comma_ui::menu_node(f.layer, b, open, fn() {
-    let d = signals::untracked(fn() { m.together.get() })
-    let (with, emails) = match d { Some(x) => (x.with, x.emails); None => ([], []) }
     let rows : Array[comma_ui::MenuRow] = []
-    for p in everyone {
+    for p in everyone() {
       let pid = p.id
-      let on = with.contains(pid)
-      rows.push(comma_ui::menu_item(shown_name(p), fn() {
+      rows.push(comma_ui::menu_toggle(shown_name(p), fn() { with().contains(pid) }, fn() {
         let next : Array[String] = []
-        for x in with {
+        let now = signals::untracked(with)
+        for x in now {
           if x != pid { next.push(x) }
         }
-        if !on { next.push(pid) }
-        m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherWith(next, emails)))
-      }, checked=on, leading=fn(v : view::View) { people_face(v, m, p, comma_ui::AvatarSize::AvatarCompact) }))
+        if !now.contains(pid) { next.push(pid) }
+        choose(next, signals::untracked(emails))
+      }, leading=fn(v : view::View) { people_face(v, m, p, comma_ui::AvatarSize::AvatarCompact) }, key=pid))
     }
-    for e in emails {
+    for e in emails() {
       let address = e
-      rows.push(comma_ui::menu_item(address, fn() {
+      rows.push(comma_ui::menu_toggle(address, fn() { emails().contains(address) }, fn() {
         let left : Array[String] = []
-        for x in emails {
+        for x in signals::untracked(emails) {
           if x != address { left.push(x) }
         }
-        m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherWith(with, left)))
-      }, checked=true, leading=fn(v : view::View) { let _ = comma_ui::avatar_node(v, fn() { "@" }, size=comma_ui::AvatarSize::AvatarCompact) }))
+        choose(signals::untracked(with), left)
+      }, leading=fn(v : view::View) { let _ = comma_ui::avatar_node(v, fn() { "@" }, size=comma_ui::AvatarSize::AvatarCompact) }, key=address))
     }
     rows
-  }, label=msg("people_add_people"), width=comma_ui::tw(60.0), side=view::Side::Top, ground_first=true)
+  }, label=msg("people_add_people"), width=comma_ui::tw(60.0), side=view::Side::Top, ground_first=true, live=true)
 }
 
 // (InviteEmailDialog: Dialog's input variant, an address (`name@example.com`) with its hint; Add once it is one)
@@ -1107,7 +1304,7 @@ fn invite_email_dialog(f : Frame) -> Unit {
   }
   comma_ui::dialog_node(f.layer, open, fn() { msg("people_invite_email") }, body=fn(b : view::View) {
     let _ = b.gap(view::Live::Is(comma_ui::tw(1.5)))
-    let _ = comma_ui::input_node(b, address, placeholder="name@example.com", label=msg("people_invite_email"), edited=fn(s : String) { typed.set(s) })
+    let _ = comma_ui::input_node(b, address, placeholder="name@example.com", label=msg("people_invite_email"), edited=fn(s : String) { typed.set(s) }, autofocus=true)
     let _ = words_node(b, fn() { msg("people_invite_email_hint") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
   }, actions=fn(a : view::View) {
     let _ = comma_ui::dialog_action_node(a, fn() { msg("people_cancel") }, fn() { m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherInviting(false))) })
@@ -1123,37 +1320,54 @@ fn invite_email_dialog(f : Frame) -> Unit {
 // text-error-primary` with its close), then the box (`rounded-2xl border-[0.5px] border-primary bg-popup-primary px-xl
 // py-lg shadow-md gap-md`: the first message three lines tall; who it is with, the address button (tertiary-gray xs),
 // Cancel (tertiary-gray xs) and Start (primary xs, its spinner while it starts) at the end))
-fn together_pane(parent : view::View, f : Frame, d : comma_app_state::TogetherDraft) -> Unit {
+fn together_pane(parent : view::View, f : Frame, draft : () -> comma_app_state::TogetherDraft) -> Unit {
   let m = f.model
   let team = signals::untracked(fn() { m.settings_feed.get().team })
-  let all = signals::untracked(fn() { people_sorted(m) })
-  // (someone who left People or is blocked leaves the Task being written with them)
-  let everyone : Array[comma_app_state::PersonRow] = []
-  for p in all {
-    if !p.blocked { everyone.push(p) }
-  }
-  let with : Array[comma_app_state::PersonRow] = []
-  for id in d.with {
-    for p in everyone {
-      if p.id == id { with.push(p) }
+  // (someone who left People or is blocked leaves the Task being written with them; by name, as People lists them)
+  let everyone = fn() {
+    let out : Array[comma_app_state::PersonRow] = []
+    for p in people_sorted(m) {
+      if !p.blocked { out.push(p) }
     }
+    out
   }
-  let emails = if team { [] } else { d.emails }
-  let names : Array[String] = []
-  for p in with { names.push(shown_name(p)) }
-  for e in emails { names.push(e) }
+  let with = fn() {
+    let ids = draft().with
+    let out : Array[comma_app_state::PersonRow] = []
+    for p in everyone() {
+      if ids.contains(p.id) { out.push(p) }
+    }
+    out
+  }
+  let with_ids = fn() {
+    let out : Array[String] = []
+    for p in with() { out.push(p.id) }
+    out
+  }
+  let emails = fn() { if team { [] } else { draft().emails } }
   // (someone not yet on Comma shows as an address: "@")
-  let faces : Array[String] = []
-  let pictures : Array[String] = []
-  for p in with { faces.push(shown_name(p)); pictures.push(p.avatar) }
-  for _e in emails { faces.push("@"); pictures.push("") }
-  let nobody = with.length() == 0 && emails.length() == 0
-  let starting = d.stage == comma_app_state::TogetherStage::TogetherStarting
+  let faces = fn() {
+    let out : Array[StackFace] = []
+    for p in with() { out.push(StackFace::{ id: p.id, name: shown_name(p), picture: p.avatar }) }
+    for e in emails() { out.push(StackFace::{ id: e, name: "@", picture: "" }) }
+    out
+  }
+  let names = fn() {
+    let out : Array[String] = []
+    for p in with() { out.push(shown_name(p)) }
+    for e in emails() { out.push(e) }
+    out
+  }
+  let nobody = fn() { faces().length() == 0 }
+  let starting = fn() { draft().stage == comma_app_state::TogetherStage::TogetherStarting }
   let words = ui::Field::new()
-  let typed = signals::signal(signals::untracked(fn() { together_text.get() }))
-  words.set(typed.untracked())
+  let typed = signals::signal("")
   let start = fn() {
     let ws = signals::untracked(fn() { people_ws(m) })
+    let ids = signals::untracked(with_ids)
+    if ids != signals::untracked(draft).with && !signals::untracked(starting) {
+      m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherWith(ids, signals::untracked(emails))))
+    }
     m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherStart(words.text(), ws)))
   }
   let _ = parent.box(fn(page : view::View) -> Unit {
@@ -1163,30 +1377,29 @@ fn together_pane(parent : view::View, f : Frame, d : comma_app_state::TogetherDr
     })
     let _ = page.box(fn(mid : view::View) -> Unit {
       let _ = mid.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
-      if faces.length() > 0 {
-        let _ = face_stack(mid, faces, size=comma_ui::AvatarSize::AvatarSm, pictures~, model=m)
-      }
-      let line = fn(words : () -> String, role : comma_tokens::TypeRole, ink : () -> Int64) {
-        let _ = mid.box(fn(w : view::View) -> Unit {
+      let _ = face_stack_live(mid, m, faces, size=comma_ui::AvatarSize::AvatarSm)
+      let line = fn(at : view::View, words : () -> String, role : comma_tokens::TypeRole, ink : () -> Int64) {
+        let _ = at.box(fn(w : view::View) -> Unit {
           // (`m-0 max-w-(--container-sm) text-balance` in the pane's `text-center`: each line of it in the middle)
           let _ = w.max_width(view::Live::Is(Some(comma_tokens::width_sm)), within=true).lines_up(view::Live::Is(Some(view::Along::Middle)))
           let _ = words_node(w, words, role, ink, wrap=true).words_centered(view::Live::Is(true))
         })
       }
-      line(fn() { together_words(names) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
-      line(fn() { if team { msg("people_together_note_team") } else { msg("station_task_together_note") } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
-      if emails.length() > 0 {
-        line(fn() { msg("people_invite_email_note") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
-      }
+      line(mid, fn() { together_words(names()) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+      line(mid, fn() { if team { msg("people_together_note_team") } else { msg("station_task_together_note") } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+      mid.show(fn() { emails().length() > 0 }, at_once=true, fn(at : view::View) -> Unit {
+        let _ = at.lines_up(view::Live::Is(Some(view::Along::Middle)))
+        line(at, fn() { msg("people_invite_email_note") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+      })
     })
     let _ = page.box(fn(zone : view::View) -> Unit {
       let _ = zone.shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_3xl, 0.0, comma_tokens::space_3xl, comma_tokens::space_xl)))
       let _ = zone.box(fn(frame : view::View) -> Unit {
         // (`.comma-chat-composer-frame`: `max-width: 744px`, `padding-inline-start: 24px + md`)
         let _ = frame.width(view::Live::Is(Some(744.0))).max_width(view::Live::Is(Some(744.0)), within=true).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_3xl + comma_tokens::space_md, 0.0, 0.0, 0.0)))
-        match d.stage {
-          comma_app_state::TogetherStage::TogetherRefused(why) => {
-            let _ = frame.box(fn(err : view::View) -> Unit {
+        frame.switch_by(fn() { match draft().stage { comma_app_state::TogetherStage::TogetherRefused(why) => why; _ => "" } }, fn(at : view::View, why : String) -> Unit {
+          if why != "" {
+            let _ = at.box(fn(err : view::View) -> Unit {
               let _ = err.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).radius(view::Live::Is(comma_tokens::radius_lg)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs))).margin(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_sm)))
               .ground(view::Live::By(fn() { comma_ui::colors().utility_error_50 })).says(view::Live::Is(Some(view::said(view::Role::Alert, label=why))))
               let _ = comma_ui::icon_node(err, ic("ExclamationTriangleIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().text_error_primary })
@@ -1197,46 +1410,47 @@ fn together_pane(parent : view::View, f : Frame, d : comma_app_state::TogetherDr
               let _ = comma_ui::close_button_node(err, fn() { msg("people_close") }, fn() { m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherEdited)) }, size=comma_ui::CloseSize::CloseMd)
             })
           }
-          _ => ()
-        }
+        })
         let _ = frame.box(fn(box_ : view::View) -> Unit {
           let _ = box_.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
           comma_ui::face(box_, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) })
           let _ = box_.box(fn(body : view::View) -> Unit {
-            let fv = ui::field(body, words, placeholder=msg("people_compose_placeholder"), min_lines=3, max_lines=12, enter_sends=false, command_sends=true, submitted=fn(_s : String) { start() }, edited=fn(s : String) {
-              together_text.set(s)
+            let fv = ui::field(body, words, placeholder=msg("people_compose_placeholder"), min_lines=3, max_lines=12, enter_sends=false, command_sends=true, submitted=fn(_s : String) { start() }, read_only_by=starting, edited=fn(s : String) {
               typed.set(s)
               m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherEdited))
             }, size_by=fn() { comma_tokens::type_small.size }, line=comma_tokens::type_small.line, colors_by=fn() { let c = comma_ui::colors(); (c.text_primary, c.text_placeholder, c.fg_brand_primary) })
             // (the first message is where the person starts)
-            if !starting {
+            if !signals::untracked(starting) {
               let _ = fv.ask_focus()
             }
           })
           let _ = box_.box(fn(row : view::View) -> Unit {
             let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
-            people_picker(row, f, everyone, faces, pictures)
+            people_picker(row, f, everyone, with_ids, emails, faces)
             if !team {
               let inv = comma_ui::icon_button_node(row, ic("EmailPlusIcon"), fn() { msg("people_invite_email") }, fn() { m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherInviting(true))) }, size=comma_ui::Size::Small)
               comma_ui::tooltip_node(f.layer, inv, fn() { msg("people_invite_email") })
             }
             let _ = row.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
-            let _ = comma_ui::button_node(row, fn() { msg("people_cancel") }, fn() { m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherCancel)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, disabled=fn() { starting })
-            let go = if starting {
-              comma_ui::button_node(row, fn() { msg("station_task_together_start") }, start, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, leading=ic("LoadingCircleIcon"), spins=true, disabled=fn() { true })
-            } else {
-              comma_ui::button_node(row, fn() { msg("station_task_together_start") }, start, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, disabled=fn() { typed.get().trim(" \t\r\n").to_string() == "" || people_ws(m) == "" || nobody })
-            }
-            let _ = go
+            let _ = comma_ui::button_node(row, fn() { msg("people_cancel") }, fn() {
+              // (back to the first of them, else to no one)
+              let ids = signals::untracked(with_ids)
+              m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherCancel))
+              m.act(comma_app_state::AppAction::OpenPerson(if ids.length() > 0 { Some(ids[0]) } else { None }))
+            }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, disabled=starting)
+            row.switch_by(starting, fn(at : view::View, going : Bool) -> Unit {
+              let _ = if going {
+                comma_ui::button_node(at, fn() { msg("station_task_together_start") }, start, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, leading=ic("LoadingCircleIcon"), spins=true, disabled=fn() { true })
+              } else {
+                comma_ui::button_node(at, fn() { msg("station_task_together_start") }, start, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, disabled=fn() { typed.get().trim(" \t\r\n").to_string() == "" || people_ws(m) == "" || nobody() })
+              }
+            })
           })
         })
       })
     })
   })
 }
-
-// (the words of the Task together being written, kept while the pane is made again for whom it is with)
-let together_text : signals::Signal[String] = signals::signal("")
 
 ///|
 /// People in `parent`: the people read when it shows (the host's `people` area), the one chosen or the Task together
@@ -1245,35 +1459,45 @@ pub fn people_page(parent : view::View, f : Frame) -> Unit {
   let m = f.model
   set_chat_layer(f.layer)
   let add = AddPeople::new()
-  together_text.set("")
   let _ = parent.box(fn(page : view::View) -> Unit {
     let _ = page.fill().row(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
     invite_copier(page, m, add)
     person_rail(page, f, add)
     let _ = page.box(fn(d : view::View) -> Unit {
       let _ = d.fill()
-      d.switch_by(fn() { (m.person_open.get(), m.settings_feed.get().people, m.together.get()) }, fn(v : view::View, k : (Option[String], Option[Array[comma_app_state::PersonRow]], Option[comma_app_state::TogetherDraft])) -> Unit {
-        let _ = v.fill()
-        match k.2 {
-          Some(draft) => {
-            together_pane(v, f, draft)
-            return
-          }
-          None => ()
+      // (what the pane shows: a Task together being written, a person People has, else to pick one, or how to add one; each
+      // follows what changes under it, so nothing it holds is let go for a change of the lists)
+      let last : signals::Ref[Option[comma_app_state::TogetherDraft]] = signals::ref_new(None)
+      d.switch_by(fn() {
+        if m.together.get() is Some(_) {
+          return ("together", "")
         }
+        match m.person_open.get() {
+          Some(id) if person_of(m, id) is Some(_) => return ("person", id)
+          _ => ()
+        }
+        match m.settings_feed.get().people { Some(ps) if ps.length() == 0 => ("none", ""); _ => ("pick", "") }
+      }, fn(v : view::View, k : (String, String)) -> Unit {
+        let _ = v.fill()
         match k.0 {
-          Some(id) => person_detail(v, f, id)
-          None => {
+          "together" => together_pane(v, f, fn() {
+            match m.together.get() {
+              Some(x) => { last.v = Some(x); x }
+              None => last.v.unwrap_or(comma_app_state::TogetherDraft::{ with: [], emails: [], key: "", stage: comma_app_state::TogetherStage::TogetherEditing, inviting: false })
+            }
+          })
+          "person" => person_detail(v, f, k.1)
+          _ => {
             // (`flex-1 items-center justify-center gap-lg px-xl text-center`, the words `max-w-(--container-xs) text-sm
             // text-balance text-tertiary`; with no one yet, the ways to add someone under them)
             let _ = v.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
-            let none = match k.1 { Some(ps) => ps.length() == 0; None => false }
+            let none = k.0 == "none"
             let _ = v.box(fn(w : view::View) -> Unit {
               let _ = w.max_width(view::Live::Is(Some(comma_tokens::width_xs)), within=true)
               let _ = words_node(w, fn() { if none { msg("people_empty") } else { msg("people_pick") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
             })
             if none && !signals::untracked(fn() { m.settings_feed.get().team }) {
-              add_buttons(v, m, add)
+              add_buttons(v, f.layer, m, add)
             }
           }
         }

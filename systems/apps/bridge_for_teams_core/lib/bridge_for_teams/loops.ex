@@ -89,8 +89,7 @@ defmodule BridgeForTeams.Loops do
     audit_action = audit_action(action)
 
     result =
-      with {:ok, loop} <- find_project_loop(project, loop_id),
-           :ok <- resumable_for_operator(project, action, loop) do
+      with {:ok, loop} <- find_project_loop(project, loop_id) do
         case apply(Client.impl(), @actions[action], [loop["agent_id"], loop_id]) do
           {:ok, _view} -> {:ok, loop}
           {:error, reason} -> {:error, reason, loop}
@@ -111,12 +110,6 @@ defmodule BridgeForTeams.Loops do
         {:error, reason}
     end
   end
-
-  defp resumable_for_operator(%Project{operator_paused_at: paused_at}, :resume, loop)
-       when not is_nil(paused_at),
-       do: {:error, :operator_paused, loop}
-
-  defp resumable_for_operator(_project, _action, _loop), do: :ok
 
   @doc "The audit action of a Loop write."
   @spec audit_action(:pause | :resume | :end) :: String.t()

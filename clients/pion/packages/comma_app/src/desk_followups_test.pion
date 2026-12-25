@@ -51,6 +51,54 @@ test "Chat: a turn's chips send their words; Tab in the empty composer takes the
   t.dispose()
 }
 
+test "Chat: a turn's chips come one just after another; with motion reduced they are there at once" {
+  ui::set_reduced_motion(Some(false))
+  let seen = fn(t : ui::Tester, w : String) -> Double {
+    for d in t.drawn() {
+      if d.words == w { return dof_seen(d) }
+    }
+    0.0
+  }
+  let mount = fn(m : comma_app_state::AppModel) -> ui::Tester {
+    ui::Tester::tree(fn(root : view::View) { suggestion_chips(root, m, "t-smoke") }, w=700.0, h=80.0, theme=comma_ui::ui_theme, platform=0)
+  }
+  let turn = [sug("a", "Ship it"), sug("b", "Write tests"), sug("c", "Explain")]
+  let m = comma_app_state::AppModel::new()
+  let t = mount(m)
+  t.run_for(50.0)
+  m.act(comma_app_state::AppAction::SuggestionsLoaded("t-smoke", "turn-1", turn))
+  t.run_for(50.0)
+  let (a, b, c) = (seen(t, "Ship it"), seen(t, "Write tests"), seen(t, "Explain"))
+  debug_assert(a > b && b > c && a < 1.0, "the first leads: \{a} \{b} \{c}")
+  t.run_for(200.0)
+  debug_assert(seen(t, "Ship it") > 0.99 && seen(t, "Explain") > 0.99, "all there")
+  // Under the pointer its fill fades in, not at once.
+  let chip = t.get(view::Role::Button, label="Ship it").rect
+  let fill = fn() -> Int64 {
+    let mut out = 0L
+    for d in t.drawn() {
+      if d.ground != 0L && (d.w - chip.2).abs() < 1.0 && (d.x - chip.0).abs() < 1.0 { out = d.ground }
+    }
+    out
+  }
+  let rest = fill()
+  t.move_to(chip.0 + chip.2 / 2.0, chip.1 + chip.3 / 2.0)
+  t.run_for(40.0)
+  let half = fill()
+  t.run_for(300.0)
+  let lit = fill()
+  debug_assert(rest != half && half != lit && rest != lit, "\{rest} \{half} \{lit}")
+  t.dispose()
+  ui::set_reduced_motion(Some(true))
+  let m2 = comma_app_state::AppModel::new()
+  let t2 = mount(m2)
+  m2.act(comma_app_state::AppAction::SuggestionsLoaded("t-smoke", "turn-1", turn))
+  t2.run_for(20.0)
+  debug_assert(seen(t2, "Explain") > 0.99, "at once")
+  t2.dispose()
+  ui::set_reduced_motion(None)
+}
+
 test "Chat: Reply (the message's menu) gathers the thread without a second quote; Escape closes it; a send goes as the reply" {
   let (m, fx, t) = smoke_task_page()
   // (the menu at the pointer comes over the thread's words as it opens)

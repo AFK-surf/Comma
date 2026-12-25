@@ -280,7 +280,7 @@ fn run_scenario(spec : json::Json) -> String {
       let creply = bubble_rect(t, reply_txt)
       let mut ab_inputs = 0
       for e in fx {
-        match e { comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Mouse("down", _, _, _)) => ab_inputs = ab_inputs + 1; _ => () }
+        match e { comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Mouse("down", _, _, _, _, _, _)) => ab_inputs = ab_inputs + 1; _ => () }
       }
       let foc_id = match ui::view_tree() { Some(vt) => vt.focused_now().0; None => None }
       let focus_active = foc_id is Some(_)

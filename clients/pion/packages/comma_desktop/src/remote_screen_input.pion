@@ -121,25 +121,54 @@ pub fn screen_key(down : Bool, key : String, code : String, mods : Int) -> json:
   json::Json::obj([("type", json::Json::Str(if down { "keydown" } else { "keyup" })), ("code", json::Json::Str(code)), ("key", json::Json::Str(key)), ("mods", screen_mods(mods))])
 }
 
-/// Room for text in one input event: the station takes at most 4096 bytes of JSON an event (`MAX_INPUT_BYTES`), less
-/// the event round it.
-let text_bytes : Int = 4000
+/// Room for text in one input event as its JSON says it (`TEXT_BYTES`): the station drops an event of more than 4096
+/// bytes (`MAX_INPUT_BYTES`), less the event round the text. Never more than its 4096 UTF-16 units (`MAX_TEXT`): no
+/// unit takes less than a byte.
+let text_json_bytes : Int = 4096 - 96
+
+// (the bytes the json package writes a string's byte `b` in: `\"`, `\\` and the controls with a short escape 2, the other
+// controls 6 (`\u001b`), any other itself)
+fn json_text_bytes(b : Int) -> Int {
+  if b == 34 || b == 92 || b == 8 || b == 9 || b == 10 || b == 12 || b == 13 {
+    2
+  } else if b < 32 {
+    6
+  } else {
+    1
+  }
+}
 
 ///|
-/// Text an input method composed or a paste carried, in events that each fit (`textPieces`): a character never split;
-/// a device's as `t: "text"`.
+/// Text an input method composed or a paste carried, in events that each fit as they are sent, escapes and all
+/// (`textPieces`): a character never split; a device's as `t: "text"`.
 pub fn screen_texts(text : String, device~ : Bool = false) -> Array[json::Json] {
   let out : Array[json::Json] = []
   let b = text.to_bytes()
-  let mut from = 0
-  while from < b.length() {
-    let mut to = if b.length() - from > text_bytes { from + text_bytes } else { b.length() }
-    // (back to a character's first byte: not 10xxxxxx)
-    while to < b.length() && to > from && (b[to].to_int() & 0xC0) == 0x80 {
-      to -= 1
-    }
+  let n = b.length()
+  let piece = fn(from : Int, to : Int) {
     out.push(json::Json::obj([(if device { "t" } else { "type" }, json::Json::Str("text")), ("text", json::Json::Str(b.slice(from, to).to_string()))]))
-    from = to
+  }
+  let mut from = 0
+  let mut taken = 0
+  let mut at = 0
+  while at < n {
+    // (a character: its first byte, then those that go on with it (10xxxxxx))
+    let mut size = json_text_bytes(b[at].to_int())
+    let mut next = at + 1
+    while next < n && (b[next].to_int() & 0xC0) == 0x80 {
+      size += 1
+      next += 1
+    }
+    if taken + size > text_json_bytes && at > from {
+      piece(from, at)
+      from = at
+      taken = 0
+    }
+    taken += size
+    at = next
+  }
+  if from < n {
+    piece(from, n)
   }
   out
 }

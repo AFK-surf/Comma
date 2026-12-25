@@ -1,0 +1,191 @@
+// What each account keeps on the device (session.ts `#close`, `applyLifecycle`): an account set aside for another, or
+// switched away from, keeps its unsent words and messages; one signed out, in use or set aside, loses its own only.
+
+import "comma_protocol"
+
+let AD_CONV : String = "cnv_1"
+
+fn ad_keys(h : FakeHost, user : String) -> Int {
+  let mut n = 0
+  for k in h.store.keys() {
+    if k.starts_with("acct:" + user + ":") {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn ad_draft(h : FakeHost, key : String) -> String {
+  for d in h.core.drafts() {
+    if d.0 == key {
+      return d.1
+    }
+  }
+  ""
+}
+
+fn ad_unsent(h : FakeHost, text : String) -> Bool {
+  match h.core.chats.get(AD_CONV) {
+    Some(c) => {
+      for s in c.sends {
+        if s.text == text {
+          return true
+        }
+      }
+      false
+    }
+    None => false
+  }
+}
+
+fn ad_type(h : FakeHost, words : String) -> Unit {
+  h.cmd(CoreCmd::SetComposer("t_run", words))
+  h.advance(DRAFT_FLUSH_MS)
+}
+
+// u_1 with a draft and a message the server never took, set aside; u_2 signed in beside it with a draft of its own.
+fn ad_two_accounts() -> FakeHost {
+  let h = pb_host()
+  ad_type(h, "words of one")
+  h.cmd(CoreCmd::OpenChat("g_1", AD_CONV))
+  h.cmd(CoreCmd::SetComposer(AD_CONV, "never taken"))
+  h.cmd(CoreCmd::Send(AD_CONV))
+  debug_assert(ad_unsent(h, "never taken") && h.store.get("acct:u_1:sends:" + AD_CONV) is Some(_), "the message waits, kept")
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddAccount))
+  pb_signed_in(h, "u_2", "kai@example.com", "bearer-2")
+  ad_type(h, "words of two")
+  h
+}
+
+test "account data: adding an account keeps the one in use's draft and unsent message, and shows none of them" {
+  let h = pb_host()
+  ad_type(h, "words of one")
+  // (typed just before: not written yet when the account is set aside)
+  h.cmd(CoreCmd::SetComposer("home:ws_1", "last words"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddAccount))
+  debug_assert(h.core.session().phase_name() == "signed_out" && h.core.account_key() == "", "closed")
+  debug_assert(h.core.drafts().length() == 0 && h.core.workspaces().length() == 0, "nothing of it shown signed out")
+  h.advance(DRAFT_FLUSH_MS)
+  debug_assert(h.store.get("acct:u_1:draft:t_run") == Some("words of one"), "the draft stays on the device")
+  debug_assert(h.store.get("acct:u_1:draft:home:ws_1") == Some("last words"), "the words typed last too")
+  pb_signed_in(h, "u_2", "kai@example.com", "bearer-2")
+  debug_assert(ad_draft(h, "t_run") == "" && ad_draft(h, "home:ws_1") == "", "none of them the other account's")
+}
+
+test "account data: switched back, each account reads its own draft and unsent message" {
+  let h = ad_two_accounts()
+  h.cmd(CoreCmd::Extra(ExtraCmd::SwitchAccount("u_1")))
+  debug_assert(pb_email(h) == "lin@example.com" && ad_draft(h, "t_run") == "words of one", "the first's draft back")
+  h.cmd(CoreCmd::OpenChat("g_1", AD_CONV))
+  debug_assert(ad_unsent(h, "never taken"), "its unsent message back")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SwitchAccount("u_2")))
+  debug_assert(pb_email(h) == "kai@example.com" && ad_draft(h, "t_run") == "words of two", "the second's its own")
+  h.cmd(CoreCmd::OpenChat("g_1", AD_CONV))
+  debug_assert(!ad_unsent(h, "never taken"), "not the first's message")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SwitchAccount("u_1")))
+  debug_assert(ad_draft(h, "t_run") == "words of one", "and back again")
+}
+
+test "account data: the account set aside keeps its draft over a restart, and signed in again by code" {
+  let h = pb_host()
+  ad_type(h, "words of one")
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddAccount))
+  let h2 = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    h2.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  let book = match VaultBook::from_document(h.book.to_document()) { Some(b) => b; None => panic("unreadable") }
+  h2.book.kept = book.kept
+  h2.book.next_ref = book.next_ref
+  h2.start()
+  debug_assert(h2.core.extra().accounts == [("u_1", "lin@example.com")] && h2.core.drafts().length() == 0, "still set aside")
+  // (its kept credential goes with this sign-in, its data does not)
+  pb_signed_in(h2, "u_1", "lin@example.com", "bearer-3")
+  debug_assert(h2.core.extra().accounts == [] && ad_draft(h2, "t_run") == "words of one", "the same account's words")
+}
+
+test "account data: signing out deletes the account in use, not the one set aside" {
+  let h = ad_two_accounts()
+  h.cmd(CoreCmd::SignOut)
+  h.advance(DRAFT_FLUSH_MS)
+  debug_assert(h.core.session().phase_name() == "signed_out" && ad_keys(h, "u_2") == 0, "the one in use gone")
+  debug_assert(h.store.get("acct:u_1:draft:t_run") == Some("words of one"), "the one set aside untouched")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SwitchAccount("u_1")))
+  debug_assert(ad_draft(h, "t_run") == "words of one", "and read again")
+}
+
+test "account data: signing a set-aside account out deletes its data, not the one in use's" {
+  let h = ad_two_accounts()
+  h.cmd(CoreCmd::SetComposer("t_run", "words of two, more"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::SignOutAccount("u_1")))
+  debug_assert(h.core.extra().accounts == [] && ad_keys(h, "u_1") == 0, "the account signed out gone from the device")
+  debug_assert(pb_email(h) == "kai@example.com" && ad_draft(h, "t_run") == "words of two, more", "the one in use goes on")
+  h.advance(DRAFT_FLUSH_MS)
+  debug_assert(h.store.get("acct:u_2:draft:t_run") == Some("words of two, more"), "and is written")
+  // (signed in again later: a new start, nothing left in memory either)
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddAccount))
+  pb_signed_in(h, "u_1", "lin@example.com", "bearer-3")
+  debug_assert(h.core.drafts().length() == 0, "nothing of before comes back")
+}
+
+test "account data: a set-aside account signed out at the sign-in page loses its words typed last too" {
+  let h = pb_host()
+  h.cmd(CoreCmd::SetComposer("t_run", "words of one"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddAccount))
+  h.cmd(CoreCmd::Extra(ExtraCmd::SignOutAccount("u_1")))
+  h.advance(DRAFT_FLUSH_MS)
+  debug_assert(ad_keys(h, "u_1") == 0, "deleted, and not written after")
+}
+
+test "account data: the same user of another server, set aside, keeps what the shared keys hold" {
+  let h = pb_host()
+  ad_type(h, "words of one")
+  h.book.kept.push(BookCred::{ ref_: "cred_90", bearer: "bearer-9", session_id: "s_9", user_id: "u_1", email: "lin@example.com", expires_at: 2000000000L, audience: "https://other.example.com" })
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.extra().accounts == [] && h.store.get("acct:u_1:draft:t_run") == Some("words of one"), "not deleted under it")
+}
+
+test "account data: of two accounts set aside, only the one signed out loses its data" {
+  let h = ad_two_accounts()
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddAccount))
+  pb_signed_in(h, "u_3", "mei@example.com", "bearer-3")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SignOutAccount("u_1")))
+  debug_assert(h.core.extra().accounts == [("u_2", "kai@example.com")] && ad_keys(h, "u_1") == 0, "the one signed out gone")
+  debug_assert(h.store.get("acct:u_2:draft:t_run") == Some("words of two"), "the other keeps its words")
+}
+
+fn ad_ready(h : FakeHost, ws : String) -> Unit {
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"" + ws + "\",\"name\":\"Lin\"}}"), "bootstrap")
+}
+
+fn ad_session(h : FakeHost, user : String) -> Unit {
+  h.cmd(CoreCmd::RequestEmailCode(user + "@example.com"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}")
+  h.cmd(CoreCmd::VerifyEmailCode("1"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_" + user + "\",\"token\":\"t_" + user + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + user + "@example.com\",\"name\":\"Lin\"}}"), "signed in")
+}
+
+test "account data: an account's own workspace is what its bootstrap answered, kept for the next launch, gone with the account" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  ad_session(h, "u_1")
+  debug_assert(h.core.onboarding_workspace() == "", "not ready yet")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_t\",\"id\":\"team\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"}]}")
+  debug_assert(h.core.current_workspace() == Some("team") && h.core.onboarding_workspace() == "", "the team open is not it")
+  ad_ready(h, "own_1")
+  h.cmd(CoreCmd::SelectWorkspace("team"))
+  debug_assert(h.core.onboarding_workspace() == "own_1" && h.store.get("acct:u_1:onboarding_ws") == Some("own_1"), "the bootstrap's, kept")
+  // (another account: none of the first's; back to the first, known before the server answers)
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddAccount))
+  debug_assert(h.core.onboarding_workspace() == "", "no one signed in")
+  ad_session(h, "u_2")
+  debug_assert(h.core.onboarding_workspace() == "", "the second's is not ready")
+  ad_ready(h, "own_2")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SwitchAccount("u_1")))
+  debug_assert(h.core.onboarding_workspace() == "own_1", "kept on this device")
+  // (what the server says after is what counts)
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 403, "{\"error\":\"forbidden\"}"), "refused")
+  debug_assert(h.core.onboarding_workspace() == "", "none it may use")
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.store.get("acct:u_1:onboarding_ws") is None, "gone with the account signed out")
+}

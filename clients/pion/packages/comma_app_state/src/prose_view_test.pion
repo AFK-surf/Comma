@@ -1,0 +1,306 @@
+// The editor's page as rows and lines: what is around each line, places found both ways, names that stay with their
+// lines through edits, sections and tables.
+
+import "utf16"
+
+// (all a page view says, but its names)
+fn PageView::says(self : PageView) -> String {
+  let sb = StringBuilder::new()
+  for t in self.tops {
+    for r in t.rows {
+      let j = r.joint
+      sb.write_string("\{r.at()} " + r.shape + " \{j.above_num}\{j.title}\{j.below_num}\{j.rule_above}\{j.rule_below}\{j.above == PmKind::PmDoc}")
+      for g in r.rings {
+        sb.write_string(" \{g.number}\{g.opens}\{g.level}")
+      }
+      for l in r.lines {
+        sb.write_string(" [\{l.at()} " + page_line_words(l.node) + l.node.word + "]")
+      }
+      sb.write_string("\n")
+    }
+  }
+  sb.to_string()
+}
+
+fn view_opened(markdown : String) -> (PmEditor, PageView) {
+  let e = pm_editor(document_page(markdown).1, mac=true)
+  (e, page_view(e.doc))
+}
+
+let view_sample : String = "# 标题\n\nOne two\n\n- a\n  1. b\n  2. c\n* [ ] d\n\n> q\n>\n> - r\n\n---\n\n| A | B |\n| --- | :-: |\n| 1 | 2 |\n\n```\ncode\n```\n\n$$\nx\n$$\n\nEnd\n"
+
+test "Document editor view: a list, a quote and a table in one column, each line with what is around it" {
+  let (_, v) = view_opened(view_sample)
+  let shapes : Array[String] = []
+  for t in v.tops {
+    for r in t.rows {
+      shapes.push(r.shape)
+    }
+  }
+  debug_assert(shapes.join(" ") == "h1 p b1!p b1.n!p b1.n!p x!p q!p q.b1!p r t/h1hcenter1/c1ccenter1 c k p", shapes.join(" "))
+  debug_assert(v.order().length() == 16, "\{v.order().length()} lines")
+}
+
+test "Document editor view: every place of a page is found in its line, and back" {
+  let (e, v) = view_opened(view_sample + "\none  \ntwo <b>x</b> y\n")
+  let mut lines = 0
+  for key in v.order() {
+    let l = match v.line(key) { Some(l) => l; None => abort("a line of the page") }
+    lines += 1
+    if l.node.kind.is_textblock() {
+      for i in 0..=l.node.size {
+        let at = l.at() + 1 + i
+        match v.spot(at) {
+          Some((m, off)) => debug_assert(m.key == key && m.place(off) == at, "\{at} is \{m.place(off)}")
+          None => debug_assert(false, "\{at} is nowhere")
+        }
+      }
+    } else {
+      debug_assert(v.between(l, 0, l, 1) == e.doc.one_at(l.at()), "one thing, whole")
+    }
+  }
+  debug_assert(lines == 17, "\{lines}")
+  let order = v.order()
+  let (first, last) = match (v.line(order[0]), v.line(order[order.length() - 1])) { (Some(a), Some(b)) => (a, b); _ => abort("lines") }
+  debug_assert(v.between(first, 0, last, 99) == e.doc.all_of(), "from the first letter to the last is all of it")
+  debug_assert(v.between(last, 2, first, 1) == pm_caret(last.place(2), head=first.place(1)), "drawn upward")
+}
+
+test "Document editor view: kept with the document through any edit, a line's name staying with its words" {
+  let (e, v) = view_opened(view_sample)
+  let step = fn(what : String, act : () -> Unit) {
+    act()
+    let maps = e.take_maps()
+    let _ = v.update(e.doc, maps)
+    debug_assert(v.says() == page_view(e.doc).says(), what + "\n" + v.says() + "--\n" + page_view(e.doc).says())
+    let seen : Map[String, Bool] = Map::new()
+    for k in v.order() {
+      debug_assert(seen.get(k) is None && v.line(k) is Some(_), what + ": a name twice, or of nothing")
+      seen.set(k, true)
+    }
+  }
+  let key_at = fn(words : String) -> String {
+    for k in v.order() {
+      match v.line(k) {
+        Some(l) if page_line_words(l.node) == words => return k
+        _ => ()
+      }
+    }
+    ""
+  }
+  let c = key_at("c")
+  let end = key_at("End")
+  let was = page_markdown("", e.doc)
+  let two = key_at("One two")
+  step("typed", fn() { e.after_words("One"); e.type_words("!", 0) })
+  debug_assert(key_at("One! two") == two && key_at("c") == c && key_at("End") == end, "a letter typed renames nothing")
+  step("a line split", fn() { let _ = e.press("Enter", 0) })
+  debug_assert(key_at("One!") == two && key_at("End") == end, "the first half keeps the name")
+  step("joined", fn() { let _ = e.press("Backspace", 0) })
+  debug_assert(key_at("One! two") == two, "and has it when they are one again")
+  step("an item in", fn() { e.after_words("c"); let _ = e.press("Tab", 0) })
+  step("an item out", fn() { let _ = e.press("Shift-Tab", 0) })
+  debug_assert(key_at("c") == c, "moved in and out")
+  step("a heading", fn() { e.after_words("One!"); let _ = e.press("Mod-Alt-2", 0) })
+  step("a table's cell", fn() { e.after_words("2"); e.type_words("3", 0); let _ = e.press("Tab", 0) })
+  step("a row moved", fn() { match e.table_place() { Some((t, _, _)) => { let _ = e.change_table(t, TableAct::MoveRow(2, 1), 0); () }; None => debug_assert(false, "in the table") } })
+  step("undone", fn() { while e.undo(0) {} })
+  debug_assert(key_at("End") == end && page_markdown("", e.doc) == was, "back to where it was: " + page_markdown("", e.doc))
+  step("all of it gone", fn() { let _ = e.press("Mod-a", 0); let _ = e.press("Backspace", 0) })
+  debug_assert(v.order().length() == 1, "one empty line")
+}
+
+test "Document editor view: a word typed tells its own line and no other" {
+  let (e, v) = view_opened(view_sample)
+  let told = fn() -> Array[Int] {
+    let out : Array[Int] = []
+    for k in v.order() {
+      match (v.line(k), v.row(k)) {
+        (Some(l), Some(r)) => out.push(l.told.get() * 100 + r.told.get())
+        (Some(l), None) => out.push(l.told.get() * 100)
+        _ => ()
+      }
+    }
+    out
+  }
+  let before = told()
+  e.after_words("b")
+  e.type_words("!", 0)
+  debug_assert(!v.update(e.doc, e.take_maps()), "no row came or went")
+  let after = told()
+  let mut changed = 0
+  for i, n in after {
+    changed += if n != before[i] { 1 } else { 0 }
+  }
+  debug_assert(changed == 1, "\{changed} told")
+}
+
+test "Document editor table: rows and columns put in, copied, cleared, moved, aligned and taken away, one step back each" {
+  let md = "| A | B |\n| --- | --: |\n| 1 | 2 |\n| 3 | 4 |\n"
+  let did = fn(act : TableAct) -> String {
+    let (e, _) = view_opened(md)
+    let ok = e.change_table(0, act, 0)
+    let out = page_markdown("", e.doc)
+    debug_assert(ok != (out == md), "said to be done as it was")
+    if ok {
+      e.type_words("!", 5000)
+      let at = page_markdown("", e.doc)
+      let _ = e.undo(5000)
+      let _ = e.undo(5000)
+      debug_assert(page_markdown("", e.doc) == md, "one step back")
+      return at
+    }
+    out
+  }
+  let has = fn(act : TableAct, want : String) { let got = did(act); debug_assert(got == want, got + "--\n" + want) }
+  has(TableAct::RowBelow(1), "| A | B |\n| --- | --: |\n| 1 | 2 |\n| ! |  |\n| 3 | 4 |\n")
+  has(TableAct::RowAbove(0), md)
+  has(TableAct::RowDuplicate(0), "| A | B |\n| --- | --: |\n| !A | B |\n| 1 | 2 |\n| 3 | 4 |\n")
+  has(TableAct::RowClear(1), "| A | B |\n| --- | --: |\n| ! |  |\n| 3 | 4 |\n")
+  has(TableAct::RowDelete(2), "| A | B |\n| --- | --: |\n| !1 | 2 |\n")
+  has(TableAct::RowDelete(0), md)
+  has(TableAct::MoveRow(1, 2), "| A | B |\n| --- | --: |\n| 3 | 4 |\n| !1 | 2 |\n")
+  has(TableAct::MoveRow(1, 0), md)
+  has(TableAct::MoveColumn(0, 1), "| B | !A |\n| --: | --- |\n| 2 | 1 |\n| 4 | 3 |\n")
+  has(TableAct::ColumnLeft(1), "| A | ! | B |\n| --- | --- | --: |\n| 1 |  | 2 |\n| 3 |  | 4 |\n")
+  has(TableAct::ColumnClear(1), "| A | ! |\n| --- | --: |\n| 1 |  |\n| 3 |  |\n")
+  has(TableAct::ColumnDelete(1), "| !A |\n| --- |\n| 1 |\n| 3 |\n")
+  has(TableAct::ColumnAlign(0, "center"), "| !A | B |\n| :-: | --: |\n| 1 | 2 |\n| 3 | 4 |\n")
+  has(TableAct::AddRow, "| A | B |\n| --- | --: |\n| 1 | 2 |\n| 3 | 4 |\n| ! |  |\n")
+  has(TableAct::AddColumn, "| A | B | ! |\n| --- | --: | --- |\n| 1 | 2 |  |\n| 3 | 4 |  |\n")
+}
+
+test "Document editor table: what a row has past the table's columns stays at its end, whatever is done to rows and columns" {
+  let md = "| a | b |\n| --- | --- |\n| 1 | 2 | 3 | **4** |\n| 5 | 6 |\n"
+  let has = fn(act : TableAct, want : String) {
+    let got = worked(md, fn(e) { debug_assert(e.change_table(0, act, 0), "done") })
+    debug_assert(got == want, got + "--\n" + want)
+  }
+  has(TableAct::AddColumn, "| a | b |  |\n| --- | --- | --- |\n| 1 | 2 |  | 3 | **4** |\n| 5 | 6 |  |\n")
+  has(TableAct::ColumnRight(1), "| a | b |  |\n| --- | --- | --- |\n| 1 | 2 |  | 3 | **4** |\n| 5 | 6 |  |\n")
+  has(TableAct::MoveColumn(0, 1), "| b | a |\n| --- | --- |\n| 2 | 1 | 3 | **4** |\n| 6 | 5 |\n")
+  has(TableAct::ColumnDelete(0), "| b |\n| --- |\n| 2 | 3 | **4** |\n| 6 |\n")
+  has(TableAct::MoveRow(1, 2), "| a | b |\n| --- | --- |\n| 5 | 6 |\n| 1 | 2 | 3 | **4** |\n")
+  has(TableAct::RowDuplicate(1), "| a | b |\n| --- | --- |\n| 1 | 2 | 3 | **4** |\n| 1 | 2 | 3 | **4** |\n| 5 | 6 |\n")
+  // (a row cleared or taken away goes with all it has)
+  has(TableAct::RowClear(1), "| a | b |\n| --- | --- |\n|  |  |\n| 5 | 6 |\n")
+  has(TableAct::RowDelete(1), "| a | b |\n| --- | --- |\n| 5 | 6 |\n")
+}
+
+// (the cells from the one that says `one` to the one that says `other` selected)
+fn cells_from(e : PmEditor, one : String, other : String) -> Unit {
+  let at = fn(words : String) -> Int { e.after_words(words); e.doc.cell_around(e.sel.head) }
+  let a = at(one)
+  let h = at(other)
+  match e.doc.cells_between(a, h) { Some(s) => e.select(s, 0); None => abort("no cells from " + one + " to " + other) }
+}
+
+test "Document editor cells: selected in a rectangle, emptied, copied into others, and whole again after one step back" {
+  let md = "| A | B | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n"
+  let (e, _) = view_opened(md)
+  // (drawn from the last to the first: the same cells)
+  cells_from(e, "5", "1")
+  debug_assert(e.cells_area() is Some((0, 1, 0, 2, 1)), "two by two")
+  let piece = e.copied_piece()
+  debug_assert(e.press("Backspace", 1000) && page_markdown("", e.doc) == "| A | B | C |\n| --- | --- | --- |\n|  |  | 3 |\n|  |  | 6 |\n", page_markdown("", e.doc))
+  let _ = e.undo(2000)
+  debug_assert(page_markdown("", e.doc) == md && e.cells_area() is Some((0, 1, 0, 2, 1)), "back, still selected")
+  // (into the cells from the caret's on: the table grows by the row and the column it lacks)
+  e.after_words("6")
+  e.paste(piece, "", 3000, own=true)
+  debug_assert(page_markdown("", e.doc) == "| A | B | C |  |\n| --- | --- | --- | --- |\n| 1 | 2 | 3 |  |\n| 4 | 5 | 1 | 2 |\n|  |  | 4 | 5 |\n", page_markdown("", e.doc))
+  let _ = e.undo(4000)
+  debug_assert(page_markdown("", e.doc) == md, "one step back")
+  // (over cells selected: into each, over and over)
+  cells_from(e, "3", "3")
+  let one = e.copied_piece()
+  cells_from(e, "1", "6")
+  e.paste(one, "", 5000, own=true)
+  debug_assert(page_markdown("", e.doc) == "| A | B | C |\n| --- | --- | --- |\n| 3 | 3 | 3 |\n| 3 | 3 | 3 |\n", page_markdown("", e.doc))
+  debug_assert(e.select_table(0, 6000) && e.cells_area() is Some((0, 0, 0, 2, 2)), "the whole table")
+  // (a piece of several rows, over more: its rows in turn)
+  let _ = e.undo(7000)
+  cells_from(e, "A", "6")
+  e.paste(piece, "", 8000, own=true)
+  debug_assert(page_markdown("", e.doc) == "| 1 | 2 | 1 |\n| --- | --- | --- |\n| 4 | 5 | 4 |\n| 1 | 2 | 1 |\n", page_markdown("", e.doc))
+  // (no table there)
+  debug_assert(!e.select_table(e.doc.size, 6000), "no table there")
+}
+
+test "Document editor cells: a row's words and a column's take a colour or a ground, and lose it, no other's" {
+  let md = "| A | B |\n| --- | --- |\n| 1 | 2 |\n"
+  let (e, _) = view_opened(md)
+  let worn = fn() -> String {
+    let sb = StringBuilder::new()
+    for row in e.doc.kids[0].kids {
+      for cell in row.kids {
+        let w = cell.kids[0].kids[0]
+        sb.write_string(w.word)
+        for m in w.marks { sb.write_string((if m.kind == PmMarkKind::PmGround { "/" } else { ":" }) + m.value) }
+        sb.write_string(" ")
+      }
+    }
+    sb.to_string()
+  }
+  debug_assert(e.change_table(0, TableAct::RowPaint(1, false, "red"), 0) && worn() == "A B 1:red 2:red ", worn())
+  debug_assert(e.change_table(0, TableAct::ColumnPaint(0, true, "blue"), 1000) && worn().contains("A/blue B ") && worn().contains("2:red"), worn())
+  debug_assert(e.change_table(0, TableAct::RowPaint(1, false, ""), 2000) && worn() == "A/blue B 1/blue 2 ", worn())
+  let _ = e.undo(3000)
+  let _ = e.undo(3000)
+  let _ = e.undo(3000)
+  debug_assert(page_markdown("", e.doc) == md, "each one step back")
+}
+
+test "Document editor blocks: a task ticked, a picture put in after its block, a kept block written again" {
+  debug_assert(worked("- [ ] a\n- [ ] b\n", fn(e) { let _ = e.tick(e.sel.from() - 1, true, 0) }) == "- [x] a\n- [ ] b\n", "the task of the line")
+  let put = worked("One\n\n- a\n- b\n", fn(e) { e.after_words("a"); let _ = e.put_kept(e.sel.from(), ["![x](x.png)"], 0) })
+  debug_assert(put == "One\n\n- a\n- b\n\n![x](x.png)\n", put)
+  let again = worked("$$\nx\n$$\n\nEnd\n", fn(e) { let _ = e.set_kept(0, "$$\ny\n$$", 0) })
+  debug_assert(again == "$$\ny\n$$\n\nEnd\n", again)
+}
+
+test "Document editor arrows: a block that is one thing is selected on the way, words beside it are not skipped" {
+  let (e, _) = view_opened("One\n\n---\n\nTwo <b>x</b>!\n")
+  e.after_words("One")
+  debug_assert(!e.arrow_side(1, false, false, 0), "inside words the caret goes on by itself")
+  debug_assert(e.arrow_side(1, false, true, 0) && e.sel.kind == PmSelKind::PmOne, "the line, selected")
+  debug_assert(e.arrow_line(1, false, true, 0) && e.sel == pm_caret(7), "then the words after it: \{e.sel.anchor}")
+  debug_assert(e.arrow_line(-1, false, true, 0) && e.sel.kind == PmSelKind::PmOne, "up to it again")
+  debug_assert(e.arrow_side(-1, false, true, 0) && e.sel == pm_caret(4), "and to the end of the words before it")
+  e.after_words("Two ")
+  debug_assert(e.arrow_side(1, false, false, 0) && e.sel.kind == PmSelKind::PmOne, "what is kept as written, selected")
+  debug_assert(e.arrow_side(1, false, false, 0) && e.sel.empty(), "and past it")
+}
+
+test "Document editor `/`: at a line's start or after a blank, what is typed after it, and gone with a blank" {
+  let at = fn(words : String) -> String {
+    let (e, _) = view_opened("a\n")
+    e.after_words("a")
+    e.type_words(words, 0)
+    match e.slash() { Some((q, from, cell)) => q + "@\{from}\{cell}"; None => "" }
+  }
+  debug_assert(at("/") == "" && at(" /") == "@3false" && at(" /He") == "he@3false" && at(" /标题") == "标题@3false" && at(" / ") == "" && at(" //") == "", at(" /He"))
+  let (e, _) = view_opened("| A |\n| --- |\n|  |\n")
+  let _ = e.press("Tab", 0)
+  e.type_words("/", 0)
+  debug_assert((match e.slash() { Some((_, _, cell)) => cell; None => false }), "in a cell")
+}
+
+test "Document editor sections: a heading's to the next of its level, moved by nothing under another" {
+  let (e, v) = view_opened("# A\n\none\n\n## B\n\ntwo\n\n## C\n\n# D\n")
+  let doc = e.doc
+  let b = 8
+  debug_assert(doc.section(0) == Some((3, doc.size - 3 - (if doc.kids[doc.kids.length() - 1].kind == PmKind::PmParagraph { 2 } else { 0 }))), "all but D")
+  debug_assert(doc.section(b) == Some((11, 16)) && doc.section(3) is None, "B's own")
+  debug_assert(doc.folds_without([0, b], 13).length() == 0 && doc.folds_without([0, b], 5) == [b] && doc.folds_without([0], 1) == [0], "a place in it opens it")
+  debug_assert(v.shown([b]).length() == v.shown([]).length() - 1 && v.shown([0, b]).length() == v.shown([]).length() - 4, "\{v.shown([0]).length()} of \{v.shown([]).length()}")
+  debug_assert(doc.heading_over(13) == "B" && doc.heading_over(5) == "A", "the heading over a place")
+}
+
+test "Document editor text: the page's words as a passage is told, a break none of them" {
+  let (_, v) = view_opened("one  \ntwo\n\nthree\n")
+  let (text, starts) = v.text()
+  let first = match v.line(v.order()[0]) { Some(l) => l; None => abort("a line") }
+  debug_assert(text == "onetwothree" && starts.get(v.order()[1]) == Some(6), text)
+  debug_assert(line_text_at(first.node, 5) == 4 && line_text_at(first.node, 4, back=true) == 5 && line_text_at(first.node, 2) == 2, "past the break, both ways")
+}

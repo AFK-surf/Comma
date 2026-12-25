@@ -78,7 +78,7 @@ test "a code and a link in prose and in a table: tapped, one is copied and one o
 test "a code's word on the phone: as tall as its line, Copied within a short one, pressed 6 and 11 past its edges" {
   let (t, fx) = mvc_reply("Your code is 4829 for now.", "4829")
   let c = mvc_chip(t)
-  debug_assert(c.h == type_body.line + 2.0, "\{c.h} tall")
+  debug_assert(c.h == type_reply.line + 2.0, "\{c.h} tall")
   let (mx, my) = (c.x + c.w / 2.0, c.y + c.h / 2.0)
   let mut n = 0
   for p in [(c.x - 5.5, my, true), (c.x + c.w + 5.5, my, true), (mx, c.y - 10.5, true), (mx, c.y + c.h + 10.5, true),

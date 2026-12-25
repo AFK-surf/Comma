@@ -395,15 +395,16 @@ test "`@` menu: Slack's channels and direct messages listed once words are typed
   let root = composer_sections(m, "home", ("@", ""), "", take, fn(_w : String) { () }, fn(l : String) { stepped.push(l) })
   for s in root {
     if s.0 == msg("chat_plugin_menu_group") {
-      debug_assert(s.1[0].label == "Slack" && s.1[0].steps, "Slack's row steps in")
+      // (`browse` with no `browseGroupId`: the row itself is the plugin's name, its chevron the way in)
+      debug_assert(s.1[0].label == "Slack" && s.1[0].into == "@slack", "Slack's level behind its row")
       (s.1[0].press)()
     }
   }
-  debug_assert(stepped == ["@slack"], "into Slack: \{stepped.join(" | ")}")
-  let level = composer_sections(m, "home", ("@", "slack"), "@slack", take, fn(_w : String) { () }, fn(l : String) { stepped.push(l) })
-  debug_assert(section_titles(level) == [msg("chat_menu_slack_channels"), msg("chat_menu_slack_dms")] && entry_labels(level[0].1) == ["#general", "#launch"], "the words that found the row narrow nothing: \{section_titles(level).join(" | ")}")
+  debug_assert(stepped.length() == 0 && picked[1] == ("Slack", "@slack"), "picked, the plugin named: \{picked[1].1}")
+  let level = composer_sections(m, "home", ("@", ""), "@slack", take, fn(_w : String) { () }, fn(l : String) { stepped.push(l) })
+  debug_assert(section_titles(level) == [msg("chat_menu_slack_channels"), msg("chat_menu_slack_dms")] && entry_labels(level[0].1) == ["#general", "#launch"], "Channels, Direct messages: \{section_titles(level).join(" | ")}")
   (level[0].1[0].press)()
-  debug_assert(stepped == ["@slack", "@slack-channel:C1"], "a channel steps in")
+  debug_assert(stepped == ["@slack-channel:C1"], "a channel steps in")
 }
 
 test "`@` menu: behind a channel the whole channel or one of its members, named with the channel" {
@@ -470,18 +471,21 @@ fn shows_part(t : ui::Tester, part : String) -> Bool {
 
 // --- The review's findings (R1) -----------------------------------------------------------------------------------------
 
-test "`@` menu: a note is said, never chosen; a menu of notes alone moves nowhere and leaves Enter to the composer" {
+test "`@` menu: a note is said, never chosen; a level of notes alone moves nowhere and keeps Enter, as Drive's own search does" {
   let m = mention_home()
   more_fed(m, comma_app_state::MoreFeed::Mentions([]))
   more_fed(m, comma_app_state::MoreFeed::MentionDrive(false, ""))
   let menu = ComposerMenu::new(m, "home", ui::Field::new(text="@"), signals::signal([]), fn(_w : String, _t : Array[ComposerToken], _c : Int) { () })
   menu.made.set(true)
   menu.token.set(("@", ""))
-  menu.level.set("@drive")
-  debug_assert(entry_labels(menu.sections()[0].1) == [msg("chat_menu_drive_empty")], "No files said: \{entry_labels(menu.sections()[0].1).join(" | ")}")
-  debug_assert(menu.entries().length() == 0, "none to choose")
-  debug_assert(menu.key(view::Key::{ code: ui::key_code_down, mods: 0, at: 0.0 }), "↓ is the menu's, and moves nowhere")
-  debug_assert(!menu.key(view::Key::{ code: ui::key_enter, mods: 0, at: 0.0 }), "Enter is not swallowed")
+  menu.at.open("@drive", "", "", false)
+  debug_assert(entry_labels(menu.sections(menu.at)[0].1) == [msg("chat_menu_drive_empty")], "No files said: \{entry_labels(menu.sections(menu.at)[0].1).join(" | ")}")
+  debug_assert(menu.entries(menu.at).length() == 0, "none to choose")
+  // (the search with the keyboard: its keys the level's own, whatever it found)
+  menu.at.search.v.focus()
+  let key = fn(code : Int) { menu.search_key(menu.at, view::Key::{ code, mods: 0, at: 0.0 }) }
+  debug_assert(key(ui::key_code_down), "↓ is the level's, and moves nowhere")
+  debug_assert(key(ui::key_enter) && signals::untracked(fn() { menu.at.level.get() }) == "@drive", "Enter is the level's, and picks nothing")
 }
 
 test "annotations: their words go on their own send, past 16,000 characters as its file; the composer's draft stays" {

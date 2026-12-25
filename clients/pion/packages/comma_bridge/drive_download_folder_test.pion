@@ -63,7 +63,7 @@ fn ddf_id(b : Bridge, name : String) -> String {
 fn ddf_notice(b : Bridge) -> comma_app_state::Notice {
   match b.model.ui.notice.get() {
     Some(n) => n
-    None => comma_app_state::Notice::{ serial: 0, title: "", title_zh: "", detail: "", detail_zh: "", tone: comma_app_state::NoticeTone::NoticeInfo, said: "", said_args: [], actions: [], tertiary: [], key: "", stays: false, said_detail: "", file_name: "", progress: None }
+    None => comma_app_state::Notice::{ serial: 0, title: "", title_zh: "", detail: "", detail_zh: "", tone: comma_app_state::NoticeTone::NoticeInfo, said: "", said_args: [], actions: [], tertiary: [], key: "", stays: false, said_detail: "", person: ("", ""), file_name: "", progress: None }
   }
 }
 
@@ -101,6 +101,7 @@ test "P-51 desktop: a folder picked whole is kept as that folder in Downloads, i
   let rows = b.model.ui.transfers.get()
   debug_assert(rows[rows.length() - 1].stage == comma_app_state::TransferStage::Moved("/Users/lin/Downloads/Family (1)/sub/b.png"), "each row says where its file is")
   comma_app::set_file_reader(None)
+  b.assert_current()
 }
 
 test "P-51 desktop: folders and loose files together go under the space's name; one failed is counted, the folder still shown" {
@@ -125,6 +126,7 @@ test "P-51 desktop: folders and loose files together go under the space's name; 
   debug_assert(n.said == "file_download_complete_title" && n.detail == comma_app::msg("drive_download_all_partial", args=[("saved", "1"), ("failed", "1")]), "one saved, one failed: \{n.detail}")
   debug_assert(n.actions.length() == 1, "the folder shown")
   comma_app::set_file_reader(None)
+  b.assert_current()
 }
 
 test "P-51 browser: Download all is saved once as one archive of the folder tree; a single file alone, as before" {
@@ -141,6 +143,7 @@ test "P-51 browser: Download all is saved once as one archive of the folder tree
   b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFiles([ddf_id(b, "notes.png")])))
   debug_assert(saved.length() == 2 && saved[1].0 == "notes.png", "a single file saved alone: \{saved[1].0}")
   comma_app::set_file_reader(None)
+  b.assert_current()
 }
 
 test "P-51 browser: an archive that cannot be saved is said failed for all" {
@@ -151,4 +154,5 @@ test "P-51 browser: an archive that cannot be saved is said failed for all" {
   let n = ddf_notice(b)
   debug_assert(n.said == "file_download_failed_title" && n.detail == comma_app::msg("drive_download_all_failed", args=[("count", "2")]), "failed: \{n.said}")
   comma_app::set_file_reader(None)
+  b.assert_current()
 }

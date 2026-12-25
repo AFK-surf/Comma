@@ -219,9 +219,11 @@ pub enum AgentBrowserAct {
   ToggleControl
   Navigate(String)
   SendText(String)
-  Mouse(String, Double, Double, String)
-  Wheel(Double, Double, Double, Double)
-  Key(String, String, Int)
+  // ("down", "move" or "up", where on the tab, the button, the buttons held after it, the presses in a row, modifiers)
+  Mouse(String, Double, Double, String, Int, Int, Int)
+  Wheel(Double, Double, Double, Double, Int)
+  // ("down" or "up", `key`, `code`, `keyCode`, modifiers: Alt 1, Control 2, Meta 4, Shift 8)
+  Key(String, String, String, Int, Int)
   CloseBrowser
   ClearStorage
   Refresh
@@ -236,9 +238,11 @@ pub enum AgentBrowserFx {
   Command(String)
   Navigate(String)
   SendText(String)
-  Mouse(String, Double, Double, String)
-  Wheel(Double, Double, Double, Double)
-  Key(String, String, Int)
+  // ("down", "move" or "up", where on the tab, the button, the buttons held after it, the presses in a row, modifiers)
+  Mouse(String, Double, Double, String, Int, Int, Int)
+  Wheel(Double, Double, Double, Double, Int)
+  // ("down" or "up", `key`, `code`, `keyCode`, modifiers: Alt 1, Control 2, Meta 4, Shift 8)
+  Key(String, String, String, Int, Int)
   Refresh
 }
 
@@ -801,23 +805,23 @@ fn AppModel::agent_browser_acted(self : AppModel, a : AgentBrowserAct) -> Array[
       }
       [Effect::AgentBrowser(AgentBrowserFx::SendText(text))]
     }
-    AgentBrowserAct::Mouse(kind, x, y, button) => {
+    AgentBrowserAct::Mouse(kind, x, y, button, buttons, clicks, mods) => {
       if !cur.controlling {
         return []
       }
-      [Effect::AgentBrowser(AgentBrowserFx::Mouse(kind, x, y, button))]
+      [Effect::AgentBrowser(AgentBrowserFx::Mouse(kind, x, y, button, buttons, clicks, mods))]
     }
-    AgentBrowserAct::Wheel(x, y, dx, dy) => {
+    AgentBrowserAct::Wheel(x, y, dx, dy, mods) => {
       if !cur.controlling {
         return []
       }
-      [Effect::AgentBrowser(AgentBrowserFx::Wheel(x, y, dx, dy))]
+      [Effect::AgentBrowser(AgentBrowserFx::Wheel(x, y, dx, dy, mods))]
     }
-    AgentBrowserAct::Key(kind, key, mods) => {
+    AgentBrowserAct::Key(kind, key, code, key_code, mods) => {
       if !cur.controlling || key == "" {
         return []
       }
-      [Effect::AgentBrowser(AgentBrowserFx::Key(kind, key, mods))]
+      [Effect::AgentBrowser(AgentBrowserFx::Key(kind, key, code, key_code, mods))]
     }
     AgentBrowserAct::CloseBrowser => {
       if cur.binding is None || cur.pending {

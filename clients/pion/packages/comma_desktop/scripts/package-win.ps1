@@ -260,6 +260,8 @@ $Fonts = Join-Path $OutDir "fonts"
 New-Item -ItemType Directory -Force -Path $Fonts | Out-Null
 Write-PackageFonts $Clients $Fonts $FontDir
 Copy-Item -LiteralPath (Join-Path $Clients "packages/ui/src/fonts/LICENSE.txt") -Destination (Join-Path $Fonts "LICENSE.txt") -Force
+# (KaTeX's faces are in the program itself, comma_ui/src/equation.pion)
+Copy-Item -LiteralPath (Join-Path $Clients "pion/packages/comma_ui/assets/KaTeX-LICENSE.txt") -Destination (Join-Path $Fonts "KaTeX-LICENSE.txt") -Force
 # (the installer's icon is the program's: a program given with -Exe carries the committed assets' prod icon)
 $Icon = Join-Path $Clients "apps/electron/build/icons/$(if ($Exe) { "prod" } else { $Channel })/icon.ico"
 

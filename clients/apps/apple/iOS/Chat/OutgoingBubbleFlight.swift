@@ -211,6 +211,7 @@ struct OutgoingFlightOverlay: View {
 
         return Text(flight.text)
             .font(CommaTheme.messageFont)
+            .lineSpacing(CommaTheme.personLineSpacing)
             .foregroundStyle(whiteText ? Color.white : CommaTheme.textPrimary)
             .tint(whiteText ? Color.white : CommaTheme.textPrimary)
             .padding(CommaTheme.bubblePadding)

@@ -57,7 +57,9 @@ fn Core::publish(self : Core, phase : comma_protocol::SessionPhase) -> Unit {
     self.emit(Effect::Gate(after))
     self.on_lease_changed(before_lease, after)
   }
-  // Signed out: what this device kept of the account goes (`Host.deleteDb`), whatever phase closed the lease.
+  self.follow_recovery()
+  // Signed out: the account is closed, and what this device kept of it goes unless it is kept signed in here, whatever
+  // phase closed the lease.
   match self.snapshot.phase {
     comma_protocol::SessionPhase::SignedOut(_) => if self.account_key != "" { self.forget_account() }
     _ => ()
@@ -208,8 +210,8 @@ fn Core::on_vault_read(self : Core, id : Int, r : Result[BearerVault, String]) -
     }
     VaultPending::DrainRead =>
     match r {
-      Ok(BearerVault::Readable(_, pending, kept)) => {
-        self.note_kept(kept)
+      Ok(BearerVault::Readable(active, pending, kept)) => {
+        self.note_kept(active, kept)
         self.drain_with(pending)
       }
       _ => self.draining = false
@@ -223,7 +225,7 @@ fn Core::reconcile_with(self : Core, epoch : Int, v : BearerVault) -> Unit {
   match v {
     BearerVault::Indeterminate(code) => self.publish_problem(code, comma_protocol::ProblemOperation::Reconcile)
     BearerVault::Readable(active, pending, kept) => {
-      self.note_kept(kept)
+      self.note_kept(active, kept)
       let origin = self.config.api_base_url
       let foreign = match active {
         Some(a) => a.audience != origin
@@ -343,7 +345,9 @@ fn Core::on_probe(self : Core, epoch : Int, ref_ : String, r : HttpResult) -> Un
           self.reprobe_idx = self.reprobe_idx + 1
           self.resume_held_after_probe()
         } else {
-          self.publish_problem(comma_protocol::ProblemCode::SessionProbeUnavailable, comma_protocol::ProblemOperation::Reconcile)
+          // (asked for by a sign-out with no session to name (`sign_out`): a failed sign-out, never recovered by itself)
+          let op = if self.phase_is("signing_out") { comma_protocol::ProblemOperation::SignOut } else { comma_protocol::ProblemOperation::Reconcile }
+          self.publish_problem(comma_protocol::ProblemCode::SessionProbeUnavailable, op)
         }
       }
     }
@@ -374,9 +378,62 @@ fn Core::on_reprobe(self : Core, epoch : Int, idx : Int) -> Unit {
   }
 }
 
-// `session.recover`: the person asked to try again.
+// `#needsRecovery`: the session cannot be used for now, and finding it out again may help. (A failed sign-out is never
+// recovered by itself: a probe that went through would sign the person back in.)
+fn Core::needs_recovery(self : Core) -> Bool {
+  match self.snapshot.phase {
+    comma_protocol::SessionPhase::Indeterminate(p) => p.retryable && !(p.operation is comma_protocol::ProblemOperation::SignOut)
+    _ => false
+  }
+}
+
+fn Core::stop_recovery(self : Core) -> Unit {
+  match self.recovery_timer {
+    Some(t) => self.cancel_timer(t)
+    None => ()
+  }
+  self.recovery_timer = None
+  self.recovery_step = -1
+  self.recovery_exhausted = false
+}
+
+// `#watchRecovery`: the session finds itself out again by itself while it needs to, `CONNECTION_RECOVERY_MS` apart, each
+// try once the one before has its answer (what it published brings it here); then its tries are spent, until
+// `retry_session`.
+fn Core::follow_recovery(self : Core) -> Unit {
+  if !self.needs_recovery() {
+    self.stop_recovery()
+    return
+  }
+  if self.recovery_step + 1 < CONNECTION_RECOVERY_MS.length() {
+    self.recovery_step = self.recovery_step + 1
+    self.recovery_timer = Some(self.set_timer(Timer::SessionRecovery, CONNECTION_RECOVERY_MS[self.recovery_step]))
+  } else {
+    self.recovery_exhausted = true
+  }
+}
+
+fn Core::on_recovery_timer(self : Core, id : Int) -> Unit {
+  if self.recovery_timer != Some(id) {
+    return
+  }
+  self.recovery_timer = None
+  // (the web may be asking already (`start_web_cookie_reconcile`): that answer is this try's)
+  if !self.web_cookie_reconcile_in_flight {
+    self.start_session()
+  }
+}
+
+// `retryConnection`: the person asked to try again, or the network is back.
 fn Core::retry_session(self : Core) -> Unit {
   if self.phase_is("authenticating") || self.phase_is("signing_out") {
+    return
+  }
+  if self.needs_recovery() {
+    self.stop_recovery()
+    self.recovery_step = 0
+    self.ver_session = self.ver_session + 1
+    self.start_session()
     return
   }
   if self.phase_is("indeterminate") {
@@ -1040,6 +1097,8 @@ fn Core::sign_out(self : Core) -> Unit {
   self.vault_change(VaultChange::SignOut, VaultPending::SignOutChange(self.epoch))
 }
 
+// (A sign-out that failed stays where it is until the person asks, web-lifecycle.ts `signOut`: a session found again by
+// itself would sign them back in.)
 fn Core::on_cookie_sign_out(self : Core, epoch : Int, r : HttpResult) -> Unit {
   if epoch != self.epoch {
     return
@@ -1047,14 +1106,6 @@ fn Core::on_cookie_sign_out(self : Core, epoch : Int, r : HttpResult) -> Unit {
   match r {
     HttpResult::Failed(_) => {
       self.publish_problem(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::SignOut)
-      let _ = self.auth_request(
-        "GET",
-        comma_protocol::AUTH_SESSION_PATH,
-        None,
-        None,
-        Pending::Probe(epoch, ""),
-        expected_session=Some(comma_protocol::EXPECTED_SESSION_UNKNOWN),
-      )
     }
     HttpResult::Answered(status, _headers, body) => {
       let parsed = comma_protocol::parse_body(body)
@@ -1069,14 +1120,6 @@ fn Core::on_cookie_sign_out(self : Core, epoch : Int, r : HttpResult) -> Unit {
           self.check_guest_availability()
         } else {
           self.publish_problem(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::SignOut)
-          let _ = self.auth_request(
-            "GET",
-            comma_protocol::AUTH_SESSION_PATH,
-            None,
-            None,
-            Pending::Probe(epoch, ""),
-            expected_session=Some(comma_protocol::EXPECTED_SESSION_UNKNOWN),
-          )
         }
       } else if status == 401 {
         self.clear_guest_import_marker()
@@ -1089,14 +1132,6 @@ fn Core::on_cookie_sign_out(self : Core, epoch : Int, r : HttpResult) -> Unit {
           comma_protocol::ProblemCode::ProtocolMismatch
         }
         self.publish_problem(code, comma_protocol::ProblemOperation::SignOut)
-        let _ = self.auth_request(
-          "GET",
-          comma_protocol::AUTH_SESSION_PATH,
-          None,
-          None,
-          Pending::Probe(epoch, ""),
-          expected_session=Some(comma_protocol::EXPECTED_SESSION_UNKNOWN),
-        )
       }
     }
   }
@@ -1323,8 +1358,8 @@ fn Core::resolve_issued(self : Core, ref_ : String) -> Unit {
 
 fn Core::took(self : Core, v : BearerVault) -> Unit {
   match v {
-    BearerVault::Readable(_, pending, kept) => {
-      self.note_kept(kept)
+    BearerVault::Readable(active, pending, kept) => {
+      self.note_kept(active, kept)
       self.publish_cleanup(pending.length())
     }
     BearerVault::Indeterminate(_) => ()
@@ -1411,8 +1446,10 @@ fn Core::on_revoke(self : Core, ref_ : String, r : HttpResult) -> Unit {
 
 // --- Accounts kept signed in (electron-lifecycle.ts:827-976) ---------------------------------------------------------
 
-// What the store last said of the kept accounts; Settings shows them, so a change of them is Settings' too.
-fn Core::note_kept(self : Core, kept : Array[BearerCredential]) -> Unit {
+// What the store last said of the kept accounts; Settings shows them, so a change of them is Settings' too. An account of
+// this server no longer kept, and not the one in use, signed out of this device: what it kept here goes (session.ts
+// `applyLifecycle`). `active` is the store's own: a kept account just made the one in use is not signed in here yet.
+fn Core::note_kept(self : Core, active : Option[BearerCredential], kept : Array[BearerCredential]) -> Unit {
   let mut same = kept.length() == self.kept_accounts.length()
   if same {
     for i, k in kept {
@@ -1423,9 +1460,30 @@ fn Core::note_kept(self : Core, kept : Array[BearerCredential]) -> Unit {
     }
   }
   if !same {
+    let before = self.other_accounts()
     self.kept_accounts = kept
     self.bump_extra()
+    let in_use = match active {
+      Some(a) => a.user_id
+      None => ""
+    }
+    for gone in before {
+      if gone.0 != "" && gone.0 != in_use && gone.0 != self.account_key && !self.keeps_account(gone.0) {
+        self.delete_account_data(gone.0)
+      }
+    }
   }
+}
+
+// Whether the account `user_id` stays signed in on this device, set aside. Of any server: the store's keys name the
+// user alone, so what a kept account of another server left under them is not this one's to delete.
+fn Core::keeps_account(self : Core, user_id : String) -> Bool {
+  for k in self.kept_accounts {
+    if k.user_id == user_id {
+      return true
+    }
+  }
+  false
 }
 
 fn Core::account_said(self : Core, what : String, email : String) -> Unit {

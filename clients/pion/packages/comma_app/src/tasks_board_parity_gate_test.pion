@@ -197,7 +197,7 @@ test "Tasks P1-025: a Loop paused on an error stands for its Task in red with wh
   match loop_standing(comma_app_state::TaskState::Loops, Some(ms)) {
     Some(x) => {
       debug_assert(x.glyph == comma_ui::LoopGlyph::LoopScheduled && x.glyph.glyph().svg == comma_icons::outlined_calendar_days.svg, "on a schedule: the calendar")
-      debug_assert(x.text == msg("task_loop_daily", args=[("time", "9:00 AM")]) && x.text.contains("9:00"), "every day at 9:00: \{x.text}")
+      debug_assert(x.text == msg("task_loop_daily", args=[("time", "9:00 AM")]) + " · GMT+8", "every day at 9:00: \{x.text}")
       debug_assert(x.next_run == msg("task_loop_next_run", args=[("time", comma_app_state::next_run_stamp(next, false))]), "when it runs next: \{x.next_run}")
     }
     None => debug_assert(false, "an active Loop stands between runs")
@@ -230,7 +230,7 @@ test "Tasks P1-025: a Loop paused on an error stands for its Task in red with wh
   }
   debug_assert(red && !turned, "its glyph is the error's, still: red \{red}, turned \{turned}")
   let sc = tbp_card(t, "Daily loop")
-  debug_assert(tbp_drawn_in(t, sc, "Every day at 9:00 AM").length() >= 1, "the standing card says its rule: \{tbp_said(t)}")
+  debug_assert(tbp_drawn_in(t, sc, "Every day at 9:00 AM · GMT+8").length() >= 1, "the standing card says its rule: \{tbp_said(t)}")
   debug_assert(tbp_drawn_in(t, sc, msg("task_loop_next_run", args=[("time", comma_app_state::next_run_stamp(next, false))])).length() == 1, "its footer says when it runs next")
   debug_assert(tbp_drawn_in(t, sc, msg("task_loop_scheduled")).length() == 1, "its chip names the trigger")
   // (its Worker runs: the status's glyph turns again, its step shimmers)

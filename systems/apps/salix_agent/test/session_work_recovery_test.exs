@@ -142,6 +142,73 @@ defmodule SalixAgent.SessionWorkRecoveryTest do
     end)
   end
 
+  test "an input whose Group record cannot be read stays queued and runs on a sweep once it can" do
+    alias SalixAgent.LLM.Mock
+    alias SalixAgent.TestSupport.SessionData
+    alias SalixStore.S3.Fake
+
+    previous =
+      for {app, key} <- [
+            {:salix_store, :s3_backend},
+            {:salix_agent, :llm},
+            {:salix_agent, :group_context_mod}
+          ],
+          do: {app, key, SystemsRuntime.get_env(app, key)}
+
+    SystemsRuntime.put_env(:salix_store, :s3_backend, Fake)
+    start_supervised!(Fake)
+    start_supervised!(Mock)
+    SystemsRuntime.put_env(:salix_agent, :llm, Mock)
+    SalixAgent.TestSupport.configure_control_fixtures!()
+
+    on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
+
+      for {app, key, value} <- previous do
+        if is_nil(value),
+          do: SystemsRuntime.delete_env(app, key),
+          else: SystemsRuntime.put_env(app, key, value)
+      end
+    end)
+
+    agent = SalixAgent.TestSupport.new_agent_id()
+    SalixAgent.TestSupport.create_control_agent!(agent)
+    session = "ses1_0000000000000000092"
+    group_key = SalixStore.Keys.ctl_group(SalixStore.Ids.group_id_from_agent!(agent))
+    Mock.script([{:final, "done"}])
+
+    sweep = fn ->
+      SalixStore.Repo.query!(
+        "UPDATE salix_sessions SET dispatch_after = NULL WHERE agent_id = $1",
+        [agent]
+      )
+
+      assert agent in SessionWorkRecovery.sweep().rewoken
+    end
+
+    answers = fn ->
+      {:ok, state} = SessionData.read(agent, session)
+      for %{role: "assistant", content: content} <- state.messages, do: content
+    end
+
+    Fake.blackhole({:fail, 503, :get, group_key})
+
+    assert {:ok, :created} =
+             SalixAgent.deliver(
+               agent,
+               %{content: "scheduled work", session_id: session, role: "user"},
+               source_message_id: "schedule:demo:1"
+             )
+
+    sweep.()
+    settle()
+    assert answers.() == []
+
+    Fake.clear_blackhole()
+    sweep.()
+    settle_until(fn -> answers.() == ["done"] end)
+  end
+
   defp summary(overrides \\ []) do
     Map.merge(
       SessionWorkRecovery.empty_summary(),

@@ -1370,7 +1370,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       assert is_map(handoff)
       assert fallback_jobs() == []
 
-      # Signal escalation never attaches execution coordinates into Router handoff payload.
+      # An ordinary signal cannot bypass screening via Router escalation.
       signal_item =
         insert_pending_item!(c.profile, "github", "https://github.com/AFK-surf/Cue/pull/8409", %{
           "title" => "Customer deletion PR #8409",
@@ -1390,7 +1390,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
 
       {:ok, conv2} = Conversations.get_group_conversation_record(group, c.home)
 
-      assert {:ok, :routed} =
+      assert {:ok, :quiet} =
                ProactiveCheck.route_screened(
                  c.workspace,
                  c.ctx,
@@ -1414,16 +1414,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
               String.contains?(to_string(&1["agent_input"].content), "pull/8409"))
         )
 
-      assert is_map(signal_handoff)
-
-      [_signal_header, signal_json] =
-        String.split(signal_handoff["agent_input"].content, "\n", parts: 2)
-
-      signal_payload = Jason.decode!(signal_json)
-      assert is_nil(signal_payload["execution"])
-
-      assert signal_payload["suggested_text"] ==
-               "PR #8409 有进展。 [PR #8409](https://github.com/AFK-surf/Cue/pull/8409)"
+      refute signal_handoff
     end
 
     defp github_profile(c) do
@@ -1519,16 +1510,24 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
 
       snap = %{memory_docs: [], pool_docs: [], station_docs: [], slack_grant: nil}
 
-      {_, result} =
-        CommaWeb.ProactiveBriefing.enrich(c.workspace, %{}, profile, item, "Ready?", evidence,
-          owner_ctx: %{research_snapshot: snap},
-          brief_fn: fn _, _, _ -> {:error, :skip} end
-        )
+      assert :unverified =
+               CommaWeb.ProactiveBriefing.verify_prior(
+                 c.workspace,
+                 %{},
+                 profile,
+                 item,
+                 "Ready?",
+                 evidence,
+                 owner_ctx: %{research_snapshot: snap},
+                 brief_fn: fn input, _, _ ->
+                   assert Enum.any?(input["research"], &(&1["query"] == "acme/api#44"))
+                   {:error, :skip}
+                 end
+               )
 
       assert_received {:request, "/repos/acme/api/issues/44"}
       refute_received {:request, "/repos/acme/api/issues/42" <> _}
       refute_received {:request, "/repos/acme/api/issues/43" <> _}
-      assert Enum.any?(result["research"], &(&1["query"] == "acme/api#44"))
     end
 
     test "missing pull details or discussion makes GitHub research partial", c do
@@ -2820,6 +2819,787 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
         _ -> false
       end
     end)
+  end
+
+  describe "pending Router present" do
+    setup c do
+      item =
+        insert_pending_item!(c.profile, "github", "https://github.com/example/project/pull/42", %{
+          "title" => "Review"
+        })
+
+      target = reservation(c, item)
+      Map.put(target, :snapshot, put_reservation(c, target.key, target.entry))
+    end
+
+    defp reservation(c, item, extra \\ %{}) do
+      ref = ProactiveCheck.Closure.reference(item)
+      key = ProactiveCheck.Closure.item_key(item)
+
+      cmd = %{
+        "action" => "present",
+        "automatic" => true,
+        "key" => key,
+        "request_id" =>
+          "check:" <>
+            Base.encode16(:crypto.hash(:sha256, key <> ref["observation_id"]), case: :lower),
+        "account_id" => item["sourceId"],
+        "source_url" => item["url"],
+        "thread_id" => ref["source_ref"],
+        "message_id" => ref["observation_id"],
+        "text" => "Review requested"
+      }
+
+      now = SystemsClock.system_time(:millisecond)
+      {:ok, conv} = Conversations.get_group_conversation_record(c.ctx.group_id, c.home)
+      cmd = Map.merge(cmd, extra)
+      reserved = MailInteraction.reserve(conv, c.user["id"], cmd, now, now)
+      entry = MailInteraction.raw_entry(reserved, key)
+      Map.merge(c, %{item: item, cmd: cmd, key: key, entry: entry})
+    end
+
+    @tag :router_pending
+    test "retry sends the reserved command once without a second judgment", c do
+      assert {:ok, :routed} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+      assert [%{"seq" => seq}] = presentations(c)
+      assert %{"generation" => 1, "presented_seq" => ^seq} = current_entry(c)
+      assert current_entry(c)["pending"] == nil
+      assert outcome(c) == "routed"
+    end
+
+    @tag :router_pending
+    test "retry commits the original sequence after an append without a final commit", c do
+      assert {:ok, _} = send_command(c, c.cmd)
+      [event] = presentations(c)
+      put_reservation(c, c.key, c.entry)
+      assert {:ok, :routed} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+      assert current_entry(c)["presented_seq"] == event["seq"]
+      assert current_entry(c)["pending"] == nil
+      assert presentations(c) == [event]
+    end
+
+    @tag :router_pending
+    test "a durable Home message precludes a Router wake", c do
+      message = append_direct(c)
+      assert {:ok, :routed} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+      assert current_entry(c)["home_message_id"] == message["message_id"]
+      assert current_entry(c)["pending"] == nil
+      assert presentations(c) == []
+    end
+
+    defp append_direct(c) do
+      assert {:ok, message} =
+               ConversationServer.append_group_conversation_agent_message(
+                 c.ctx.group_id,
+                 c.home,
+                 c.ctx.agent_id,
+                 %{
+                   "client_request_id" => "proactive-direct:" <> c.cmd["request_id"],
+                   "metadata" => %{
+                     "mail_source" => c.key,
+                     "proactive_owner" => c.user["id"],
+                     "proactive_direct" => true
+                   },
+                   "content" => [%{"type" => "text", "text" => "Review requested"}]
+                 }
+               )
+
+      message
+    end
+
+    @tag :router_r1
+    test "manual resume claims the existing Home message without a Router wake", c do
+      message = append_direct(c)
+
+      assert {:ok, entry} =
+               HomeMail.action(c.user, %{}, c.ctx.group_id, %{
+                 "action" => "resume",
+                 "key" => c.key,
+                 "generation" => 1,
+                 "request_id" => "resume"
+               })
+
+      assert entry["home_message_id"] == message["message_id"]
+      assert presentations(c) == []
+    end
+
+    @tag :router_r1
+    test "both receipts finish one reservation", c do
+      assert {:ok, _} = send_command(c, c.cmd)
+      [event] = presentations(c)
+      message = append_direct(c)
+      put_reservation(c, c.key, c.entry)
+      assert {:ok, :routed} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+      entry = current_entry(c)
+      assert entry["pending"] == nil
+      assert entry["presented_seq"] == event["seq"]
+      assert entry["home_message_id"] == message["message_id"]
+      assert presentations(c) == [event]
+    end
+
+    @tag :router_r1
+    test "a close can follow completion of the same command after the snapshot", c do
+      assert {:ok, _} = send_command(c, c.cmd)
+      assert {:ok, :quiet} = resolve_item(c)
+      assert outcome(c) == "resolved"
+      assert current_entry(c)["state"] == "handled"
+      assert [_] = presentations(c)
+    end
+
+    @tag :router_r1
+    test "retry closes the remaining linked target after the primary closes", c do
+      key = MailInteraction.key("src_slack", "other")
+
+      cmd =
+        Map.merge(c.cmd, %{
+          "key" => key,
+          "account_id" => "src_slack",
+          "thread_id" => "other",
+          "request_id" => "external"
+        })
+
+      now = SystemsClock.system_time(:millisecond)
+      conv = MailInteraction.reserve(c.snapshot, c.user["id"], cmd, now, now)
+      snapshot = put_entries(c, MailInteraction.entries(conv))
+
+      result =
+        {:ok, {:settle, "resolved", %{"reason" => "Merged", "continues" => %{"key" => key}}}}
+
+      assert {:error, :mail_operation_pending} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 snapshot,
+                 [{c.item, result}],
+                 now
+               )
+
+      assert current_entry(c)["state"] == "handled"
+      assert {:error, _} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+      refute outcome(c) == "resolved"
+      assert {:ok, _} = send_command(c, cmd)
+      assert {:ok, _} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+      assert current_entry(%{c | key: key})["state"] == "handled"
+      assert outcome(c) == "resolved"
+    end
+
+    @tag :router_r1
+    test "a group member does not inherit another reservation on a failed close", c do
+      other =
+        insert_pending_item!(
+          Repo.reload!(c.profile),
+          "slack",
+          "https://team.slack.com/archives/C9/p9001",
+          %{}
+        )
+
+      c = external_pending(c)
+      grouped = Map.put(c.item, "members", [c.item, other])
+      assert {:error, :mail_operation_pending} = resolve_item(%{c | item: grouped})
+      assert outcome(%{c | item: other}) == "resolved"
+      assert {:ok, _} = send_command(c, c.cmd)
+      assert {:ok, _} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+      assert outcome(c) == "resolved"
+      assert outcome(%{c | item: other}) == "resolved"
+      assert [_] = presentations(c)
+    end
+
+    @tag :router_r1
+    test "two pending mail copies produce one wake and no stranded reservation", c do
+      {first, second} = copies(c)
+      put_entries(c, Map.new([first, second], &{&1.key, &1.entry}))
+
+      assert {:ok, :routed} =
+               ProactiveCheck.consume(c.workspace, c.ctx, c.home, Repo.reload!(c.profile))
+
+      assert [_] = presentations(c)
+      assert Enum.sort([outcome(first), outcome(second)]) == ["duplicate", "routed"]
+      for target <- [first, second], do: assert(current_entry(target)["pending"] == nil)
+    end
+
+    @tag :router_r1
+    test "a later pending copy with a receipt wins before any replay", c do
+      {first, second} = copies(c)
+      [_, last] = MemberSourceItems.pending(c.profile.id, 24)
+      winner = if first.item["record"].id == last.id, do: first, else: second
+      assert {:ok, _} = send_command(c, winner.cmd)
+      [event] = presentations(c)
+      put_entries(c, Map.new([first, second], &{&1.key, &1.entry}))
+
+      assert {:ok, :routed} =
+               ProactiveCheck.consume(c.workspace, c.ctx, c.home, Repo.reload!(c.profile))
+
+      assert presentations(c) == [event]
+      assert outcome(winner) == "routed"
+      assert Enum.sort([outcome(first), outcome(second)]) == ["duplicate", "routed"]
+    end
+
+    @tag :router_r1
+    test "a recovered delivery counts when routing a fresh handoff", c do
+      {first, second} = copies(c)
+      assert {:ok, _} = send_command(c, first.cmd)
+      {:ok, conv} = Conversations.get_group_conversation_record(c.ctx.group_id, c.home)
+
+      item =
+        Map.merge(second.item, %{
+          "decision" => "interrupt",
+          "urgency" => "high",
+          "role" => "act",
+          "assessment" => %{"role" => "act", "link" => "named"}
+        })
+
+      screened = [{item, {:ok, {:handoff, item, "Review the offer."}}}]
+
+      assert {:ok, _} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 Repo.reload!(c.profile),
+                 conv,
+                 screened,
+                 SystemsClock.system_time(:millisecond),
+                 1,
+                 recovered: [first.item]
+               )
+
+      assert outcome(second) == "duplicate"
+      assert [_] = presentations(c)
+    end
+
+    @tag :router_r1
+    test "history lookup covers every indexed reservation beyond the judgment batch", c do
+      items =
+        insert_pending_items!(
+          c.profile,
+          "github",
+          for(n <- 101..125, do: {"https://github.com/example/project/pull/#{n}", %{}})
+        )
+
+      MemberSourceItems.settle(Enum.map(items, & &1["record"]), %{"outcome" => "resolved"})
+
+      entries =
+        Map.new(items, fn item ->
+          reserved = reservation(c, item)
+          {reserved.key, reserved.entry}
+        end)
+
+      put_entries(c, entries)
+      assert {:ok, _} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+      {:ok, conv} = Conversations.get_group_conversation_record(c.ctx.group_id, c.home)
+
+      assert Enum.count(MailInteraction.entries(conv), fn {_, entry} ->
+               entry["state"] == "handled"
+             end) == 25
+
+      assert presentations(c) == []
+    end
+
+    for position <- [0, 1] do
+      @tag :router_r2
+      test "mixed reservations deliver once with direct Home at index #{position}", c do
+        [a, b] = ordered_copies(c)
+        pair = List.update_at([a, b], unquote(position), &direct_reservation/1)
+        put_entries(c, Map.new(pair, &{&1.key, &1.entry}))
+        assert {:ok, :routed} = consume_copies(c)
+        assert [_] = deliveries(c)
+        assert Enum.sort([outcome(a), outcome(b)]) == ["duplicate", "routed"]
+        for item <- pair, do: assert(current_entry(item)["pending"] == nil)
+      end
+    end
+
+    @tag :router_r2
+    test "a committed Router copy also blocks a pending direct Home delivery", c do
+      [first, second] = ordered_copies(c)
+      second = direct_reservation(second)
+      assert {:ok, _} = send_command(c, first.cmd)
+      [sent] = deliveries(c)
+      put_entries(c, %{first.key => current_entry(first), second.key => second.entry})
+      assert {:ok, _} = consume_copies(c)
+      assert deliveries(c) == [sent]
+      assert outcome(second) == "duplicate"
+      assert current_entry(second)["pending"] == nil
+    end
+
+    @tag :router_r2
+    test "a Router receipt takes precedence over an earlier pending direct Home copy", c do
+      [first, second] = ordered_copies(c)
+      first = direct_reservation(first)
+      assert {:ok, _} = send_command(c, second.cmd)
+      [sent] = deliveries(c)
+      put_entries(c, %{first.key => first.entry, second.key => second.entry})
+      assert {:ok, :routed} = consume_copies(c)
+      assert deliveries(c) == [sent]
+      assert outcome(first) == "duplicate"
+      assert current_entry(first)["pending"] == nil
+    end
+
+    @tag :router_r2
+    test "a later direct Home receipt wins over the first Router reservation", c do
+      [first, second] = ordered_copies(c)
+      second = direct_reservation(second)
+      assert {:ok, _} = send_command(c, second.cmd)
+      [sent] = deliveries(c)
+      put_entries(c, Map.new([first, second], &{&1.key, &1.entry}))
+      assert {:ok, :routed} = consume_copies(c)
+      assert deliveries(c) == [sent]
+      assert outcome(first) == "duplicate"
+      assert outcome(second) == "routed"
+    end
+
+    @tag :router_r2
+    test "an append with a failed commit blocks another copy until the receipt is recovered", c do
+      [first, second] = ordered_copies(c)
+      put_entries(c, Map.new([first, second], &{&1.key, &1.entry}))
+      assert {:error, _} = fail_commit(c, fn -> consume_copies(c) end)
+      assert current_entry(first)["pending"]
+      assert {:ok, :routed} = consume_copies(c)
+      assert [_] = deliveries(c)
+      assert outcome(first) == "routed"
+      assert outcome(second) == "duplicate"
+    end
+
+    for action <- ~w(handled close_advice) do
+      @tag :pending_close
+      test "retry finishes a reserved #{action} after the final write fails", c do
+        action = unquote(action)
+        put_entries(c, %{})
+        cmd = if action == "handled", do: c.cmd, else: direct_reservation(c).cmd
+        assert {:ok, _} = send_command(c, cmd)
+        {:ok, snapshot} = Conversations.get_group_conversation_record(c.ctx.group_id, c.home)
+
+        assert {:error, :unavailable} =
+                 fail_commit(c, fn -> resolve_item(%{c | snapshot: snapshot}) end)
+
+        assert outcome(c) == "retry"
+
+        assert %{"generation" => 2, "pending" => %{"command" => %{"action" => ^action}}} =
+                 current_entry(c)
+
+        assert {:ok, _} = consume_copies(c)
+        assert_resolved(c)
+        entry = current_entry(c)
+        assert entry["pending"] == nil
+        assert entry["state"] == "handled"
+        assert entry["generation"] == 2
+        {:ok, messages} = Conversations.list_group_conversation_messages(c.ctx.group_id, c.home)
+        assert [_] = Enum.filter(messages, &(&1["metadata"]["event_type"] == "mail." <> action))
+      end
+    end
+
+    @tag :router_r2
+    test "a lost handled reply leaves a verifiable close for retry", c do
+      assert {:ok, _} = send_command(c, c.cmd)
+      {:ok, snapshot} = Conversations.get_group_conversation_record(c.ctx.group_id, c.home)
+      {:ok, actor} = SalixIM.ConversationPlacement.ensure_started(c.ctx.group_id, c.home)
+
+      :ok =
+        :sys.install(
+          actor,
+          {fn
+             _,
+             {:in, {:"$gen_call", from, {:mail_interaction, _, _, %{"action" => "handled"}}}},
+             _ ->
+               SystemsRuntime.Server.reply(from, {:error, {:owner_unreachable, "home", :timeout}})
+               :done
+
+             state, _, _ ->
+               state
+           end, nil}
+        )
+
+      assert {:error, {:owner_unreachable, _, :timeout}} = resolve_item(%{c | snapshot: snapshot})
+      _ = :sys.get_state(actor)
+      assert outcome(c) == "retry"
+      assert %{"state" => "handled", "generation" => 2} = current_entry(c)
+      assert {:ok, _} = consume_copies(c)
+      assert outcome(c) == "resolved"
+      assert current_entry(c)["generation"] == 2
+    end
+
+    @tag :router_r3
+    test "direct recovery rejects a wrong request, a different observation or no observation",
+         c do
+      put_entries(c, %{})
+      %{entry: entry, cmd: cmd} = direct_reservation(c)
+      legacy = Map.delete(cmd, "message_id")
+
+      for {saved, command} <- [
+            {entry, Map.put(legacy, "request_id", "check:wrong")},
+            {entry, Map.put(cmd, "message_id", "different")},
+            {Map.delete(entry, "message_id"), legacy}
+          ] do
+        pending =
+          saved
+          |> Map.put("request_id", command["request_id"])
+          |> put_in(["pending", "command"], command)
+
+        put_reservation(c, c.key, pending)
+        assert {:error, :mail_source_changed} = send_command(c, command)
+        assert current_entry(c)["pending"]["command"] == command
+      end
+
+      assert deliveries(c) == []
+    end
+
+    @tag :router_r2
+    test "a linked pending reservation may close under its own observation", c do
+      {a, b} = copies(c)
+      snapshot = put_entries(c, Map.new([a, b], &{&1.key, &1.entry}))
+      result = {:ok, {:settle, "resolved", %{"continues" => %{"key" => b.key}}}}
+
+      assert {:error, :mail_operation_pending} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 Repo.reload!(c.profile),
+                 snapshot,
+                 [{a.item, result}],
+                 SystemsClock.system_time(:millisecond)
+               )
+
+      assert outcome(a) == "retry"
+      assert {:ok, :quiet} = resolve_item(%{b | snapshot: snapshot})
+      assert {:ok, _} = consume_copies(c)
+      assert outcome(a) == "resolved"
+      assert outcome(b) == "resolved"
+      assert deliveries(c) == []
+    end
+
+    @tag :router_r2
+    test "historical lookup binds only the profile and exact source key pair", c do
+      MemberSourceItems.settle([c.item["record"]], %{"outcome" => "resolved"})
+      id = {__MODULE__, :historical_lookup}
+      parent = self()
+      digest = c.item["record"].item_key
+
+      :ok =
+        :telemetry.attach(
+          id,
+          [:comma, :repo, :query],
+          fn _, _, meta, _ ->
+            if self() == parent and digest in (meta.params || []) do
+              send(parent, {:lookup, meta.params})
+            end
+          end,
+          nil
+        )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+      assert {:ok, _} = consume_copies(c)
+      assert_received {:lookup, params}
+      assert [_, source, ^digest] = params
+      assert source == c.item["sourceId"]
+    end
+
+    defp ordered_copies(c) do
+      {a, b} = copies(c)
+
+      for item <- MemberSourceItems.pending(c.profile.id, 24),
+          do: if(item.id == a.item["record"].id, do: a, else: b)
+    end
+
+    defp direct_reservation(c) do
+      direct = %{
+        "content" => [%{"type" => "text", "text" => "Review requested"}],
+        "metadata" => %{"proactive_direct" => true},
+        "client_request_prefix" => "proactive-direct:",
+        "event_type" => "proactive_direct_notified",
+        "context_key_prefix" => "proactive-direct-ctx:"
+      }
+
+      reservation(c, c.item, %{"direct_home" => direct})
+    end
+
+    defp deliveries(c) do
+      {:ok, messages} = Conversations.list_group_conversation_messages(c.ctx.group_id, c.home)
+
+      Enum.filter(
+        messages,
+        &(&1["metadata"]["event_type"] == "mail.present" or
+            (&1["metadata"]["proactive_direct"] == true and &1["actor_type"] == "agent"))
+      )
+    end
+
+    defp consume_copies(c),
+      do: ProactiveCheck.consume(c.workspace, c.ctx, c.home, Repo.reload!(c.profile))
+
+    # Forward the owner's calls unchanged except for the first final write after append.
+    defp fail_commit(c, run) do
+      {:ok, actor} = SalixIM.ConversationPlacement.ensure_started(c.ctx.group_id, c.home)
+      store = :sys.get_state(actor).store_pid
+      proxy = SystemsRuntime.Proc.spawn_link(fn -> forward_store(store, true) end)
+      :sys.replace_state(actor, &%{&1 | store_pid: proxy})
+
+      try do
+        run.()
+      after
+        :sys.replace_state(actor, &%{&1 | store_pid: store})
+        SystemsRuntime.Proc.send(proxy, :stop)
+      end
+    end
+
+    defp forward_store(store, fail?) do
+      receive do
+        :stop ->
+          :ok
+
+        {:"$gen_call", from, {:update, _}} when fail? ->
+          SystemsRuntime.Server.reply(from, {:error, :unavailable})
+          forward_store(store, false)
+
+        request ->
+          SystemsRuntime.Proc.send(store, request)
+          forward_store(store, fail?)
+      end
+    end
+
+    defp copies(c) do
+      MemberSourceItems.settle([c.item["record"]], %{"outcome" => "quiet"})
+
+      attrs = %{
+        "title" => "Offer",
+        "facts" => %{"sender" => "sales@example.org"},
+        "context" => %{"text" => "body: Review contract before Friday"}
+      }
+
+      first =
+        insert_pending_item!(
+          Repo.reload!(c.profile),
+          "gmail",
+          "https://mail.google.com/mail/#inbox/1",
+          attrs
+        )
+
+      second =
+        insert_pending_item!(
+          Repo.reload!(c.profile),
+          "outlook",
+          "https://outlook.office.com/mail/id/2",
+          attrs
+        )
+
+      {reservation(c, first), reservation(c, second)}
+    end
+
+    @tag :router_pending
+    test "resolution cancels an unsent reservation and permits the next observation", c do
+      assert {:ok, :quiet} = resolve_item(c)
+      assert outcome(c) == "resolved"
+      entry = current_entry(c)
+      assert entry["pending"] == nil
+      assert entry["state"] == "handled"
+      assert presentations(c) == []
+
+      assert {:ok, _} =
+               send_command(
+                 c,
+                 Map.merge(c.cmd, %{
+                   "request_id" => "check:next",
+                   "generation" => entry["generation"],
+                   "message_id" => "next"
+                 })
+               )
+
+      assert [_] = presentations(c)
+    end
+
+    @tag :router_pending
+    test "a retry also reconciles a previously resolved source outside the pending queue", c do
+      MemberSourceItems.settle([c.item["record"]], %{"outcome" => "resolved"})
+      assert {:ok, _} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+      assert current_entry(c)["pending"] == nil
+      assert current_entry(c)["state"] == "handled"
+      assert outcome(c) == "resolved"
+      assert presentations(c) == []
+    end
+
+    @tag :router_pending
+    test "a conflicting pending command keeps the source recoverable", c do
+      c = external_pending(c)
+      assert {:error, :mail_operation_pending} = resolve_item(c)
+      assert outcome(c) == "retry"
+      assert current_entry(c) == c.entry
+      assert presentations(c) == []
+
+      assert {:ok, _} = send_command(c, c.cmd)
+      assert {:ok, _} = consume_copies(c)
+      assert_resolved(c)
+      assert current_entry(c)["state"] == "handled"
+      assert [_] = presentations(c)
+    end
+
+    defp external_pending(c) do
+      put_entries(c, %{})
+      target = reservation(c, c.item, %{"request_id" => "external"})
+      %{target | snapshot: put_reservation(c, target.key, target.entry)}
+    end
+
+    @tag :router_pending
+    test "a command replaced after screening is left alone", c do
+      put_entries(c, %{})
+      other = reservation(c, c.item, %{"request_id" => "external", "message_id" => "other"})
+      put_reservation(c, c.key, other.entry)
+      assert {:ok, :quiet} = resolve_item(c)
+      assert_resolved(c)
+      assert current_entry(c) == other.entry
+      assert {:ok, _} = consume_copies(c)
+      assert current_entry(c) == other.entry
+      assert presentations(c) == []
+    end
+
+    @tag :router_pending
+    test "resolution retains a committed Router receipt without sending again", c do
+      assert {:ok, _} = send_command(c, c.cmd)
+      [event] = presentations(c)
+      put_reservation(c, c.key, c.entry)
+      assert {:ok, :quiet} = resolve_item(c)
+      assert outcome(c) == "resolved"
+      assert current_entry(c)["presented_seq"] == event["seq"]
+      assert current_entry(c)["state"] == "handled"
+      assert current_entry(c)["pending"] == nil
+      assert presentations(c) == [event]
+    end
+
+    @tag :router_pending
+    test "a stale resolution leaves a newer active generation unchanged", c do
+      assert {:ok, _} = send_command(c, c.cmd)
+      newer = advance_generation(c)
+      assert {:ok, :quiet} = resolve_item(c)
+      assert current_entry(c) == newer
+      assert_resolved(c)
+    end
+
+    @tag :router_pending
+    test "resolution skips a Home entry evicted after screening", c do
+      put_entries(c, %{})
+      assert {:ok, :quiet} = resolve_item(c)
+      assert_resolved(c)
+      assert current_entry(c) == nil
+      assert presentations(c) == []
+    end
+
+    for state <- [:evicted, :advanced] do
+      @tag :router_pending
+      test "recovery retires a persisted close after the entry is #{state}", c do
+        assert {:ok, _} = send_command(c, c.cmd)
+        entry = current_entry(c)
+
+        target = %{
+          "key" => c.key,
+          "generation" => entry["generation"],
+          "command" => MailInteraction.command_witness(entry),
+          "cancel" => false
+        }
+
+        MemberSourceItems.settle([c.item["record"]], %{
+          "outcome" => "retry",
+          "decision" => "resolved",
+          "close_targets" => [target]
+        })
+
+        if unquote(state) == :evicted, do: put_entries(c, %{}), else: advance_generation(c)
+        before = current_entry(c)
+        events = presentations(c)
+        assert outcome(c) == "retry"
+        assert {:ok, _} = consume_copies(c)
+        assert_resolved(c)
+        assert current_entry(c) == before
+        assert presentations(c) == events
+      end
+    end
+
+    @tag :router_pending
+    test "an evicted primary does not block closing the linked active matter", c do
+      key = MailInteraction.key("src_slack", "other")
+      cmd = Map.merge(c.cmd, %{"key" => key, "account_id" => "src_slack", "thread_id" => "other"})
+      assert {:ok, _} = send_command(c, cmd)
+      {:ok, snapshot} = Conversations.get_group_conversation_record(c.ctx.group_id, c.home)
+      put_entries(c, Map.delete(MailInteraction.entries(snapshot), c.key))
+
+      assert {:ok, :quiet} =
+               resolve_item(%{c | snapshot: snapshot}, %{"continues" => %{"key" => key}})
+
+      assert current_entry(c) == nil
+      assert current_entry(%{c | key: key})["state"] == "handled"
+      assert_resolved(c)
+    end
+
+    defp assert_resolved(c) do
+      attention = Repo.get!(MemberSourceItem, c.item["id"]).attention
+      assert attention["outcome"] == "resolved"
+      refute Map.has_key?(attention, "close_targets")
+    end
+
+    defp advance_generation(c) do
+      assert {:ok, _} =
+               send_command(
+                 c,
+                 Map.merge(c.cmd, %{
+                   "generation" => 1,
+                   "request_id" => "check:new",
+                   "message_id" => "new"
+                 })
+               )
+
+      newer = current_entry(c)
+      assert newer["generation"] == 2
+      newer
+    end
+
+    defp put_reservation(c, key, entry), do: put_entries(c, %{key => entry})
+
+    defp put_entries(c, entries) do
+      {:ok, _} =
+        ConversationServer.update_group_conversation_metadata_key(
+          c.ctx.group_id,
+          c.home,
+          "mail_interactions",
+          entries
+        )
+
+      {:ok, conv} = Conversations.get_group_conversation_record(c.ctx.group_id, c.home)
+      conv
+    end
+
+    defp send_command(c, cmd),
+      do:
+        ConversationServer.mail_interaction(
+          c.ctx.group_id,
+          c.home,
+          c.user["id"],
+          c.ctx.agent_id,
+          cmd
+        )
+
+    defp current_entry(c) do
+      {:ok, conv} = Conversations.get_group_conversation_record(c.ctx.group_id, c.home)
+      MailInteraction.raw_entry(conv, c.key)
+    end
+
+    defp presentations(c) do
+      {:ok, messages} = Conversations.list_group_conversation_messages(c.ctx.group_id, c.home)
+      Enum.filter(messages, &(get_in(&1, ["metadata", "event_type"]) == "mail.present"))
+    end
+
+    defp resolve_item(c, extra \\ %{}) do
+      result = {:ok, {:settle, "resolved", Map.put(extra, "reason", "Merged")}}
+
+      ProactiveCheck.route_screened(
+        c.workspace,
+        c.ctx,
+        c.home,
+        c.profile,
+        c.snapshot,
+        [{c.item, result}],
+        SystemsClock.system_time(:millisecond)
+      )
+    end
+
+    defp outcome(c), do: (Repo.get!(MemberSourceItem, c.item["id"]).attention || %{})["outcome"]
   end
 
   describe "concurrency serialization and non-regressive deferral" do
@@ -5347,6 +6127,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       refute inspect(with_preload_conv) =~ "SkipScrolledCardUnique"
     end
 
+    @tag :router_r3
     test "Slack thread identity converges root and replies onto one MailInteraction key and absorbs only repeats unless escalating",
          c do
       group = c.workspace["default_group_id"]
@@ -5840,7 +6621,6 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
         "request_id" => legacy_req,
         "account_id" => "src_slack",
         "thread_id" => legacy_ref_str,
-        "message_id" => legacy_fp,
         "subject" => "Pre-deploy legacy pending",
         "source_url" => legacy_url,
         "text" => "旧版本中断的直发提醒。",
@@ -5885,6 +6665,20 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
                  "mail_interactions",
                  Map.put(existing_entries, legacy_key, pending_legacy_entry)
                )
+
+      # Older direct commands kept the observation only on the reservation.
+      owner = c.user["id"]
+
+      assert {:ok, _} =
+               ConversationServer.configure_proactive(group, c.home, owner, false, "legacy-off")
+
+      assert {:ok, :off} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+
+      assert current_entry(%{ctx: c.ctx, home: c.home, key: legacy_key})["pending"]["command"] ==
+               legacy_pending_cmd
+
+      assert {:ok, _} =
+               ConversationServer.configure_proactive(group, c.home, owner, true, "legacy-on")
 
       assert {:ok, :routed} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
 
@@ -6557,7 +7351,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
     raw_items =
       Enum.map(specs, fn {url, attrs} ->
         %{
-          "item_key" => "item:" <> Base.encode16(:crypto.hash(:sha256, url), case: :lower),
+          "item_key" => Base.encode16(:crypto.hash(:sha256, url), case: :lower),
           "toolkit" => toolkit,
           "app" => String.capitalize(toolkit),
           "url" => url,
@@ -6565,7 +7359,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
           "excerpt" => attrs["excerpt"] || "Needs attention",
           "relationship" => attrs["relationship"] || "mentioned_you",
           "facts" => attrs["facts"] || %{},
-          "context" => %{}
+          "context" => attrs["context"] || %{}
         }
       end)
 

@@ -73,7 +73,7 @@ test "Settings: every category draws a body of its own (none is blank)" {
     let (tab, word) = e
     m.act(comma_app_state::AppAction::OpenSettings(tab))
     t.run_shown(250.0)
-    debug_assert(shows(t, word), tab.id() + " shows \"" + word + "\": \{joined(drawn_words(t))}")
+    debug_assert(shows(t, word) || t.query(view::Role::Status, label=word) is Some(_), tab.id() + " shows \"" + word + "\": \{joined(drawn_words(t))}")
     if tab == comma_app_state::SettingsTab::KeyboardShortcuts {
       debug_assert(shows(t, "⌘") && shows(t, "K"), "the keycaps")
     }
@@ -99,7 +99,7 @@ test "Settings: Language lists English and Chinese; choosing Chinese speaks it a
   let (m, t, fx) = opened(comma_app_state::SettingsTab::General)
   t.click(view::Role::Button, label=msg("settings_language") + ": " + msg("settings_language_english"))
   t.run_for(400.0)
-  debug_assert(t.query(view::Role::MenuItem, label=msg("settings_language_simplified_chinese")) is Some(_), "the choices")
+  debug_assert(t.query(view::Role::Option, label=msg("settings_language_simplified_chinese")) is Some(_), "the choices")
   t.dispose()
   // (the switch itself, as the menu's row does it: every word of the app re-reads the one locale signal, past the
   // Tester's fan-out bound, so the pages in Chinese are checked built in it)
@@ -119,7 +119,7 @@ test "Settings: Appearance's font size, pointer cursors and Theme Studio's back 
   t.click(view::Role::Button, label=msg("settings_font_size") + ": " + msg("settings_default"))
   t.run_for(400.0)
   // (a pointer's tap where the row is drawn: the menu floats over the card, inside Settings' modal)
-  match t.query(view::Role::MenuItem, label=msg("settings_font_size_large")) {
+  match t.query(view::Role::Option, label=msg("settings_font_size_large")) {
     Some(n) => {
       let (x, y, w, h) = n.rect
       t.tap(x + w / 2.0, y + h / 2.0)
@@ -134,7 +134,7 @@ test "Settings: Appearance's font size, pointer cursors and Theme Studio's back 
   // (the theme picker's Custom opens the studio: ThemePicker)
   t.click(view::Role::Button, label=msg("settings_theme_select") + ": " + msg("settings_theme_default"))
   t.run_for(400.0)
-  t.click(view::Role::MenuItem, label=msg("settings_theme_custom"))
+  t.click(view::Role::Option, label=msg("settings_theme_custom"))
   t.run_for(600.0)
   debug_assert(shows(t, msg("settings_theme_custom_hue")), "the studio")
   t.click(view::Role::Button, label=msg("settings_theme_custom_back"))
@@ -185,14 +185,14 @@ test "Settings: Archived tasks say a failed read after the rows there are, in pl
     let (m, t, fx) = opened(comma_app_state::SettingsTab::ArchivedTasks, feed~)
     let has = match rows { Some(xs) => xs.length() > 0; None => false }
     debug_assert(shows(t, "Hosted task") == has && shows(t, "Could not load archive"), "the rows and the failure")
-    debug_assert(!shows(t, msg("common_load_more")) && !shows(t, msg("tasks_archived_empty")) && !shows(t, msg("tasks_archive_loading")), "nothing else")
+    debug_assert(!shows(t, msg("tasks_archived_empty")) && t.query(view::Role::Status, label=msg("tasks_archive_loading")) is None, "nothing else")
     let before = times(fx)
     t.tap_text(msg("tasks_archive_retry"))
     t.run_for(200.0)
     debug_assert(times(fx) == before + 1, "read again")
     m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, archived_failed: "" })))
     t.run_for(300.0)
-    debug_assert(!shows(t, "Could not load archive") && shows(t, msg("tasks_archive_loading")) == (rows is None) && shows(t, msg("common_load_more")) == more, "asked again: a first read loads")
+    debug_assert(!shows(t, "Could not load archive") && (t.query(view::Role::Status, label=msg("tasks_archive_loading")) is Some(_)) == (rows is None), "asked again: a first read loads")
     debug_assert(shows(t, msg("tasks_archived_empty")) == (rows is Some(_) && !has && !more), "empty said once read")
     t.dispose()
   }
@@ -294,7 +294,7 @@ test "People: the host's people; Request their Comma opens a request through the
   t.run_for(400.0)
   t.click(view::Role::MenuItem, label=msg("task_requests_mode_auto"))
   t.run_for(200.0)
-  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetRequestMode("gr1", true))), "auto-accept")
+  debug_assert(pp_settings(fx).contains(comma_app_state::SettingsCmd::SetRequestMode("gr1", true)), "auto-accept")
   t.dispose()
 }
 
@@ -508,7 +508,7 @@ test "Wave 5 Settings parity: About System category, General rows, Condensed Wor
   t.click(view::Role::Button, label=msg("settings_devices_add"))
   t.run_for(300.0)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::EnrollDevice), "Add device emits EnrollDevice")
-  debug_assert(shows(t, "curl -fsSL https://comma.surf/install.sh | sh -s -- --token=demo"), "Add device dialog renders enrollment command")
+  debug_assert(t.get(view::Role::TextField, label=msg("settings_devices_install_command")).value == "curl -fsSL https://comma.surf/install.sh | sh -s -- --token=demo", "Add device dialog renders enrollment command")
   debug_assert(shows(t, msg("settings_devices_install_expires", args=[("time", time_hm_of(1796590000L * 1000L))])), "Add device dialog shows HH:MM UTC expiration time")
   t.click(view::Role::Button, label=msg("common_close"))
   t.run_for(300.0)
@@ -522,12 +522,12 @@ test "Wave 5 Settings parity: About System category, General rows, Condensed Wor
   debug_assert(mw.settings.get() == Some(comma_app_state::SettingsTab::General), "Web redirects OpenSettings(About) to General")
 }
 
-test "Wave 7: Voice Settings full flow (voice picker, ability-gated preview, custom voice, router calls, 2-step add number cancel/reopen, PIN, new key CLI example, readiness)" {
+test "Wave 7: Voice Settings full flow (voice picker, ability-gated preview, custom voice, router calls, 2-step add number cancel/reopen, PIN, the key made with its commands, readiness)" {
   let vf = comma_app_state::VoiceView::{
     ..comma_app_state::voice_view_empty,
     lines: ["+14155550100"],
-    numbers: [("+14155550199", true, false)],
-    keys: [("vk-1", "Desk phone", "cvk_1", true)],
+    numbers: [comma_app_state::VoiceNumberRow::{ e164: "+14155550199", pin_set: false, verified_ms: 1719950000000L, locked_until_ms: 0L }],
+    keys: [comma_app_state::VoiceKeyRow::{ id: "vk-1", name: "Desk phone", prefix: "cvk_1", active: true, created_ms: 1719950000000L, used_ms: 0L }],
     ready: false,
     call_ready: true,
     readiness_reason: "twilio_not_configured",
@@ -608,14 +608,14 @@ test "Wave 7: Voice Settings full flow (voice picker, ability-gated preview, cus
   debug_assert(sent(fx, comma_app_state::SettingsCmd::VoiceSetPin("+14155550199", "4321")), "Save PIN emits VoiceSetPin")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: ["voice:pin:+14155550199"] })))
   t.run_for(100.0)
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: [], failed: Some(("voice:pin:+14155550199", "pin_locked")) })))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: [], failed: Some(("voice:pin:+14155550199", "rate_limited")) })))
   t.run_for(200.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_pin_title")) is Some(_) && shows(t, msg("settings_voice_rate_limited")), "Set PIN dialog stays open with specific error on failure")
   t.click(view::Role::Button, label=msg("settings_voice_save_pin"))
   t.run_for(100.0)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: ["voice:pin:+14155550199"] })))
   t.run_for(100.0)
-  let vf_pin_set = comma_app_state::VoiceView::{ ..vf, numbers: [("+14155550199", true, true)] }
+  let vf_pin_set = comma_app_state::VoiceView::{ ..vf, numbers: [comma_app_state::VoiceNumberRow::{ e164: "+14155550199", pin_set: true, verified_ms: 1719950000000L, locked_until_ms: 0L }] }
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, voice: Some(vf_pin_set), busy: [], failed: None })))
   t.run_for(300.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_pin_title")) is None, "Set PIN dialog closes after retry settles")
@@ -628,18 +628,14 @@ test "Wave 7: Voice Settings full flow (voice picker, ability-gated preview, cus
   t.click(view::Role::MenuItem, label=msg("settings_voice_clear_pin"))
   t.run_for(150.0)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::VoiceSetPin("+14155550199", "")), "Clear PIN menu item emits VoiceSetPin empty")
-  // P2 #2: New Voice API key dialog displays shown-once badge, secret, CLI command example, Copy command, and clears on Done.
-  t.click(view::Role::Button, label=msg("settings_voice_new_key"))
-  t.run_for(300.0)
-  debug_assert(t.query(view::Role::Dialog, label=msg("settings_voice_new_key")) is Some(_), "New Voice API key dialog opens")
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, voice: Some(comma_app_state::VoiceView::{ ..vf, created_key_secret: "cvk_live_secret_99", created_key_readiness_url: "https://api.comma.surf/v1/agent-groups/g_9/voice" }) })))
+  // The key just made: a panel over the keys until Done, with the secret, the commands and a copy of each.
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, voice: Some(comma_app_state::VoiceView::{ ..vf, created_key_name: "Studio", created_key_secret: "cvk_live_secret_99", created_key_readiness_url: "https://api.comma.surf/v1/agent-groups/g_9/voice" }) })))
   t.run_for(250.0)
-  debug_assert(shows(t, "cvk_live_secret_99"), "Created voice key displays secret")
-  debug_assert(shows(t, msg("settings_inbound_api_shown_once")), "Created voice key displays shown-once badge")
-  debug_assert(shows(t, "export COMMA_VOICE_GROUP='g_9'") && shows(t, "comma-voice check --key-file ~/.comma-voice-key && comma-voice call --key-file ~/.comma-voice-key") && shows(t, msg("settings_voice_copy_command")), "Created voice key displays CLI command and copy button")
-  t.click(view::Role::Button, label=msg("settings_inbound_api_done"))
+  debug_assert(shows(t, "Studio") && shows(t, "cvk_live_secret_99") && shows(t, msg("settings_inbound_api_shown_once")), "the key made, once")
+  debug_assert(shows(t, "export COMMA_VOICE_GROUP='g_9'") && shows(t, msg("settings_voice_copy_command")), "its commands")
+  vp_press(t, view::Role::Button, msg("settings_inbound_api_done"))
   t.run_for(300.0)
-  debug_assert(sent(fx, comma_app_state::SettingsCmd::ClearVoiceCreatedKey), "Closing key dialog clears plaintext secret")
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::ClearVoiceCreatedKey) && !shows(t, "cvk_live_secret_99"), "Done lets it go")
   t.dispose()
 }
 
@@ -673,12 +669,11 @@ test "Wave 8A: chat_issue_label parity, Session History sidebar entry, Public Ta
   debug_assert(chat_issue_label("missing_account") == msg("chat_billing_account_missing"), "missing_account")
   debug_assert(chat_issue_label("unknown_future_code") == msg("chat_issue_unknown"), "unknown fallback")
 
-  // 2) Voice server error code alignment (`voice_number_in_use`, `voice_not_configured`, `http_409`, `http_429`).
+  // 2) Voice server error code alignment (`numberErrorMessage`, `customVoiceError`).
   debug_assert(voice_number_error_msg("voice_number_in_use") == msg("settings_voice_number_in_use"), "voice_number_in_use")
-  debug_assert(voice_number_error_msg("http_409") == msg("settings_voice_number_in_use"), "http_409")
   debug_assert(voice_number_error_msg("voice_not_configured") == msg("settings_voice_not_ready_not_configured"), "voice_not_configured")
-  debug_assert(voice_number_error_msg("http_429") == msg("settings_voice_rate_limited"), "http_429")
-  debug_assert(voice_custom_error_msg("http_429") == msg("settings_voice_custom_rate_limited"), "custom http_429")
+  debug_assert(voice_number_error_msg("rate_limited") == msg("settings_voice_rate_limited") && voice_custom_error_msg("rate_limited") == msg("settings_voice_custom_rate_limited"), "too many tries")
+  debug_assert(voice_number_error_msg("invalid_code") == msg("settings_voice_code_invalid") && voice_number_error_msg("internal_error") == msg("settings_voice_verify_failed"), "a wrong code, anything else")
 
   // 3) Public Task Share & Document Share render Markdown, task_ref, download buttons, and never expose raw token in a11y label.
   set_locale(comma_i18n::Locale::En)
@@ -710,7 +705,7 @@ test "Wave 8A: chat_issue_label parity, Session History sidebar entry, Public Ta
     comma_app_state::PublicShareState::PublicShareDocument("spec.md", 18L, 1720000000000L, "# Spec Heading\nBody".to_bytes(), "text/markdown", false),
   ))))
   t0.run_for(250.0)
-  debug_assert(shows(t0, "spec.md") && shows(t0, "Spec Heading"), "Public share document markdown preview rendered")
+  debug_assert(shows(t0, "spec.md") && t0.query(view::Role::Heading, label="Spec Heading") is Some(_), "Public share document markdown preview rendered")
   t0.click(view::Role::Button, label=msg("share_view_download"))
   t0.run_for(200.0)
   debug_assert(fx0.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::DownloadPublicDocument(tok))), "Download button dispatches DownloadPublicDocument")
@@ -1791,10 +1786,10 @@ test "Labels RV13 color failure goes back to the saved one, twice" {
 test "Labels RV14 states: loading, error with retry, no match" {
   let l = label_fixture()
   let (m, t, fx) = opened(comma_app_state::SettingsTab::Labels)
-  debug_assert(shows(t, msg("settings_labels_loading")), "loading")
+  debug_assert(t.query(view::Role::Status, label=msg("settings_labels_loading")) is Some(_), "loading")
   debug_assert(t.query(view::Role::Button, label=msg("settings_labels_new"), disabled=true) is Some(_), "New waits for the catalog")
   label_test_load(m, t, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels_failed: true })
-  debug_assert(shows(t, msg("settings_labels_error")) && !shows(t, msg("settings_labels_loading")), "error")
+  debug_assert(shows(t, msg("settings_labels_error")) && t.query(view::Role::Status, label=msg("settings_labels_loading")) is None, "error")
   fx.clear()
   t.tap_text(msg("tasks_archive_retry"))
   t.run_for(100.0)

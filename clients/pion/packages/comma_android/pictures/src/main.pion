@@ -1,0 +1,65 @@
+// Every page of the Android app, light and dark, at a phone's 411 × 914 dp (1080 × 2400 at 420 dpi).
+
+import "comma_android"
+import "comma_app"
+import "comma_i18n"
+import "comma_phone"
+import "comma_ui"
+import "film"
+import "host"
+import "mobile_tokens"
+import "signals"
+import "ui"
+import "view"
+
+fn phone_page(root : view::View, page : String, zh : Bool) -> Unit {
+  let _ = root.box(fn(p : view::View) -> Unit {
+    let _ = p.fill()
+    mobile_tokens::provide_platform(p, mobile_tokens::MobilePlatform::Android)
+    mobile_tokens::provide_safe_area(p, 24.0, 24.0)
+    let (_app, b) = comma_phone::mobile_demo(android=true)
+    let phone = comma_android::Phone::new(b.model, platforms=comma_phone::fixture_platforms())
+    comma_android::open_demo_page(b, phone, page)
+    comma_android::android_app(p, b, phone)
+    if zh {
+      // (the demo's account speaks English: put back before a frame that would say so)
+      let _ = ui::on_before_frame(fn() { if signals::untracked(comma_app::locale) != comma_i18n::Locale::ZhCn { comma_app::set_locale(comma_i18n::Locale::ZhCn) } })
+    }
+  })
+}
+
+// The tab bar's tabs tapped one by one, then faster than one lands.
+let tabs_tapped : String = "wait 1500\ntapxy 137 868\nwait 900\ntapxy 208 868\nwait 900\ntapxy 279 868\nwait 900\ntapxy 67 868\nwait 90\ntapxy 137 868\nwait 90\ntapxy 208 868\nwait 90\ntapxy 67 868\nwait 1200"
+
+fn main() -> Int {
+  host::install()
+  comma_app::order_names_as_host()
+  let dir = ui::env("ANDROID_SHOTS")
+  let only = ui::env("ANDROID_SHOTS_ONLY")
+  let zh = ui::env("ANDROID_SHOTS_ZH") == "1"
+  let mut bad = 0
+  // (`ANDROID_FILM=<dir>`: the tab bar moving, at a phone's 120 frames a second)
+  let films = ui::env("ANDROID_FILM")
+  if films != "" {
+    for dark in [false, true] {
+      comma_ui::set_dark(Some(dark))
+      let out = "\{films}/tabs-\{if dark { "dark" } else { "light" }}.mp4"
+      if !film::film(fn(root : view::View) { phone_page(root, "home", zh) }, script=tabs_tapped, out~, w=411.0, h=914.0, scale=2.0, platform=2, dark~, fps=120) { bad = bad + 1 }
+    }
+    return bad
+  }
+  for page in comma_android::demo_pages() {
+    if only != "" && !("," + only + ",").contains("," + page + ",") {
+      continue
+    }
+    for dark in [false, true] {
+      let tag = if dark { "dark" } else { "light" }
+      let path = "\{dir}/\{page}-\{tag}.png"
+      comma_ui::set_dark(Some(dark))
+      let ok = film::picture(fn(root : view::View) { phone_page(root, page, zh) }, path~, w=411.0, h=914.0, scale=2.625, platform=2, dark~, script="", at=1200.0)
+      film::say("\{path} \{if ok { "ok" } else { "FAILED" }}")
+      if !ok { bad = bad + 1 }
+    }
+  }
+  bad
+}

@@ -407,10 +407,22 @@ export async function fetchSkydiveRelease({
 
   if (hostSrc) {
     atomicCopyFile(hostSrc, hostOut, 0o755);
+    let noticesPath;
+    if (spec.notices) {
+      const siblingNotices = join(dirname(hostSrc), spec.notices);
+      if (existsSync(siblingNotices)) {
+        const noticesStat = statSync(siblingNotices);
+        if (noticesStat.isFile() && noticesStat.size > 0) {
+          noticesPath = join(outDir, spec.notices);
+          atomicCopyFile(siblingNotices, noticesPath, 0o644);
+        }
+      }
+    }
     return {
       tag: SKYDIVE_RELEASE_TAG,
       archive: spec.archive,
       hostPath: hostOut,
+      ...(noticesPath ? { noticesPath } : {}),
       source: "override",
     };
   }

@@ -159,6 +159,7 @@ test "sync gate: idle syncs move nothing; Tasks, Inbox marks, together, language
   debug_assert(host.respond("GET", "/v1/comma/groups/g_c/conversations?", 200, "{\"data\":[" + svg_task("t-c1", "active", 500).replace("g_a", "g_c") + "]}"), "ws_c list")
   settle()
   debug_assert(svg_ids(m) == "t-c1" && svg_inbox(m).0 == "t-c1", "the other account's Tasks and Inbox: \{svg_ids(m)} / \{svg_inbox(m).0}")
+  b.assert_current()
 }
 
 test "background SSE and typing reuse Home and Router threads through sync" {
@@ -212,6 +213,7 @@ test "background SSE and typing reuse Home and Router threads through sync" {
   debug_assert(said(r.b.model.chat.get(), "xx"), "Home streams into the model")
   r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "reply"))))
   debug_assert(r.b.model.draft_for("home") == "reply" && h.core.drafts().contains(("home:ws_demo", "reply")), "workspace draft")
+  r.b.assert_current()
 }
 
 test "Home's cached cards still follow a plugin's install" {
@@ -231,6 +233,7 @@ test "Home's cached cards still follow a plugin's install" {
   r.b.sync()
   let want = h.core.plugin_activity("ws_demo", "linear")
   debug_assert(want != "idle" && activity() == want, "the card says \{activity()}, the core \{want}")
+  r.b.assert_current()
 }
 
 // (one sync over what the core did, nothing more answered)
@@ -266,6 +269,7 @@ test "Home follows its workspace: gone from the list there is no Home, listed ag
   r.app.settle()
   debug_assert(core.current_workspace() == Some("ws_team"), "worked in again")
   at("r-team", "listed again")
+  r.b.assert_current()
 }
 
 test "Home's cached cards still follow the Agent's browser: a request for it shows, asks for the browser once it is another's, and ends" {
@@ -295,6 +299,7 @@ test "Home's cached cards still follow the Agent's browser: a request for it sho
   debug_assert(asked(r, "GET", browsers) == polled + 1, "read again for the request: \{asked(r, "GET", browsers) - polled}")
   request("cancelled")
   debug_assert(!(rp_ask(r.b.model.chat.get(), "rq:rq-br") is Some((a, _)) && a.end(0L) == comma_app_state::AskEnd::AskOpen), "no longer asked")
+  r.b.assert_current()
 }
 
 let SVG_THREAD_REQUEST : String = "{\"id\":\"rq-gh\",\"type\":\"oauth_authorization\",\"status\":\"pending\",\"created_at\":10,\"source_message_id\":\"a-3\",\"oauth\":{\"provider\":\"cli\",\"alias\":\"gh\",\"reason\":\"To open the pull request\",\"authorization_url\":\"https://github.com/login/device\",\"input\":{\"kind\":\"device\",\"code\":\"ABCD-1234\"}}}"
@@ -321,6 +326,7 @@ test "Home's cached cards still follow its threads: a request whose thread becom
   let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::thread_replies_in_main_pref, "true"))))
   r.b.home_from_core()
   debug_assert(rp_ask(m.chat.get(), "rq:rq-gh") is Some(_), "replies shown in the chat: asked there again")
+  r.b.assert_current()
 }
 
 test "Home's cached marks still follow the thread that opens: a question of it answered before shows answered" {
@@ -338,6 +344,7 @@ test "Home's cached marks still follow the thread that opens: a question of it a
   debug_assert(versions() == before, "the core had the whole thread: nothing of it moved")
   let card = must_card(rtb_pane(r).replies, "a-2")
   debug_assert(m.card_state(card).answer == comma_app_state::CardAnswer::Picked("w2"), "its question shows its answer")
+  r.b.assert_current()
 }
 
 test "Home's cached cards still count down: a request's deadline passes with nothing new in the core" {
@@ -361,6 +368,7 @@ test "Home's cached cards still count down: a request's deadline passes with not
   svg_sync(r)
   debug_assert((h.core.home_chat_version(), h.core.version_cards()) == before, "nothing new in the core")
   debug_assert(end() == comma_app_state::AskEnd::AskExpired, "its time is up at \{m.ask_now()}")
+  r.b.assert_current()
 }
 
 test "Home's question refused, then sent again where the core takes no answer, opens again" {
@@ -387,6 +395,7 @@ test "Home's question refused, then sent again where the core takes no answer, o
   r.b.act(comma_app_state::AppAction::CardSubmit(card))
   debug_assert(posted(r, "r-demo").length() == sent, "nothing sent")
   debug_assert(open(), "open for another try, not left as if answered")
+  r.b.assert_current()
 }
 
 test "Home's cached cards still follow the language" {
@@ -405,4 +414,144 @@ test "Home's cached cards still follow the language" {
   let (zh, want) = (title(), comma_app::msg("agent_request_plugin_title", args=[("name", "Linear")]))
   comma_app::set_locale(comma_i18n::Locale::En)
   debug_assert(zh == want && zh != en, "\{en} -> \{zh}")
+  r.b.assert_current()
+}
+
+// (thread u-1 folded in Home's chat, its reply a-2 raising `request`)
+fn svg_folded(request : String) -> (Run, String, String) {
+  let sum = rtb_sum("u-1", 1, "a-2", 2, unread=true, pending=true)
+  let root = rtb_msg("u-1", 1, "user", "Make the issue", summary=sum)
+  let r = rtb_home([root])
+  debug_assert(r.app.host.stream_push(RP_HOME_REQUESTS, "event: snapshot\ndata: {\"data\":[" + request + "]}\n\n"), "the request streamed")
+  r.app.settle()
+  (r, root, sum)
+}
+
+fn svg_ask_of(msgs : Array[comma_app_state::Message], id : String) -> comma_app_state::AgentAsk {
+  match rp_ask(msgs, id) {
+    Some((a, _)) => a
+    None => panic()
+  }
+}
+
+test "a folded thread's plugin card follows the install at once, in the dock and in its open thread" {
+  for open in [false, true] {
+    let (r, root, sum) = svg_folded(HOME_REQUEST.replace("m-hq", "a-2"))
+    let h = r.app.host
+    if open {
+      rtb_open(r, "u-1", root, [rtb_msg("a-2", 2, "agent", "Install Linear first.", root="u-1")], sum)
+    }
+    let activity = fn() { svg_ask_of(if open { rtb_pane(r).replies } else { r.b.model.rt.folded_cards.get() }, "rq:rq-linear").activity }
+    debug_assert(activity() == "idle", "open \{open}: not started: \{activity()}")
+    h.cmd(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask("ws_demo", "linear")))
+    svg_sync(r)
+    let want = h.core.plugin_activity("ws_demo", "linear")
+    debug_assert(want != "idle" && activity() == want, "open \{open}: the card says \{activity()}, the core \{want}")
+  }
+}
+
+test "a folded thread's card is worded in the language at once, in the dock and in its open thread" {
+  let (r, root, sum) = svg_folded(HOME_REQUEST.replace("m-hq", "a-2"))
+  rtb_open(r, "u-1", root, [rtb_msg("a-2", 2, "agent", "Install Linear first.", root="u-1")], sum)
+  let titles = fn() { [svg_ask_of(r.b.model.rt.folded_cards.get(), "rq:rq-linear").title, svg_ask_of(rtb_pane(r).replies, "rq:rq-linear").title] }
+  let en = titles()
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
+  r.b.home_from_core()
+  r.b.rt_from_core()
+  let (zh, want) = (titles(), comma_app::msg("agent_request_plugin_title", args=[("name", "Linear")]))
+  comma_app::set_locale(comma_i18n::Locale::En)
+  debug_assert(zh == [want, want] && zh != en, "\{en.join(",")} -> \{zh.join(",")}")
+  r.b.assert_current()
+}
+
+test "a folded thread's browser card shows in the dock and in its open thread, and asks for the browser once it is another's" {
+  let request = "{\"id\":\"rq-br\",\"type\":\"browser_control\",\"status\":\"pending\",\"source_message_id\":\"a-2\",\"browser\":{\"agent_id\":\"ag\",\"session_id\":\"s-1\",\"url\":\"https://example.com/table\",\"title\":\"Table\"}}"
+  let sum = rtb_sum("u-1", 1, "a-2", 2, unread=true, pending=true)
+  let root = rtb_msg("u-1", 1, "user", "Book the table", summary=sum)
+  let r = rtb_home([root])
+  let h = r.app.host
+  let browsers = "/v1/comma/workspaces/ws_demo/browsers?conversation_id=r-demo&participant_id=p_9"
+  let binding = fn(session : String, control : String) {
+    debug_assert(h.respond("GET", browsers, 200, "{\"browsers\":[{\"agent_id\":\"ag\",\"session_id\":\"\{session}\",\"status\":\"ready\",\"control\":\"\{control}\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-09T10:00:00Z\"}]}"), "the browser read: \{session}")
+    svg_sync(r)
+  }
+  debug_assert(h.stream_push(HOME_EVENTS, "event: participant_status\ndata: {\"type\":\"participant_status\",\"conversation_id\":\"r-demo\",\"participant_id\":\"p_9\",\"state\":\"active\"}\n\n"), "the Router's participant")
+  svg_sync(r)
+  h.advance(comma_protocol::SESSION_BROWSER_POLL_MS + 1L)
+  binding("s-1", "handoff_pending")
+  let before = asked(r, "GET", browsers)
+  debug_assert(h.stream_push(RP_HOME_REQUESTS, "event: snapshot\ndata: {\"data\":[" + request + "]}\n\n"), "the request streamed")
+  svg_sync(r)
+  let shown = svg_ask_of(r.b.model.rt.folded_cards.get(), "rq:rq-br")
+  debug_assert(rp_ask(r.b.model.chat.get(), "rq:rq-br") is None && asked(r, "GET", browsers) == before, "in the dock alone; its browser is known")
+  h.advance(comma_protocol::SESSION_BROWSER_POLL_MS + 1L)
+  let polled = asked(r, "GET", browsers)
+  binding("s-2", "agent")
+  debug_assert(polled == before + 1 && asked(r, "GET", browsers) == polled + 1, "read again once for the request: \{asked(r, "GET", browsers) - polled}")
+  // (the browser moved: the card says what it said)
+  debug_assert(svg_ask_of(r.b.model.rt.folded_cards.get(), "rq:rq-br") == shown, "the dock's card as it was")
+  rtb_open(r, "u-1", root, [rtb_msg("a-2", 2, "agent", "Take over the browser.", root="u-1")], sum)
+  debug_assert(svg_ask_of(rtb_pane(r).replies, "rq:rq-br") == shown, "the thread's as the dock's")
+  r.b.assert_current()
+}
+
+// (Task t-smoke open in the Chat Sidebar beside Home, its Agent asking for Linear)
+fn svg_side() -> Run {
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t-smoke")))
+  r.app.settle()
+  let request = "{\"id\":\"rq-side\",\"type\":\"plugin_install\",\"status\":\"pending\",\"plugin\":{\"id\":\"linear\",\"name\":\"Linear\",\"reason\":\"To file the issue\",\"workspace_id\":\"ws_demo\"}}"
+  debug_assert(r.app.host.stream_push("/v1/comma/groups/g_demo/conversations/t-smoke/requests/events", "event: snapshot\ndata: {\"data\":[" + request + "]}\n\n"), "the request streamed")
+  r.app.settle()
+  r
+}
+
+test "a plugin's card in the Chat Sidebar's Task follows the install at once" {
+  let r = svg_side()
+  let h = r.app.host
+  let activity = fn() { svg_ask_of(r.b.model.thread_messages("t-smoke"), "rq:rq-side").activity }
+  debug_assert(activity() == "idle", "not started: \{activity()}")
+  h.cmd(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask("ws_demo", "linear")))
+  svg_sync(r)
+  let want = h.core.plugin_activity("ws_demo", "linear")
+  debug_assert(want != "idle" && activity() == want, "the card says \{activity()}, the core \{want}")
+  r.b.assert_current()
+}
+
+test "a card in the Chat Sidebar's Task is worded in the language at once" {
+  let r = svg_side()
+  let title = fn() { svg_ask_of(r.b.model.thread_messages("t-smoke"), "rq:rq-side").title }
+  let en = title()
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
+  r.b.side_chat_from_core()
+  let (zh, want) = (title(), comma_app::msg("agent_request_plugin_title", args=[("name", "Linear")]))
+  comma_app::set_locale(comma_i18n::Locale::En)
+  debug_assert(zh == want && zh != en, "\{en} -> \{zh}")
+  r.b.assert_current()
+}
+
+// (looks alone, nothing judged between them: each finds what its step left stale. A sign-in's timed check moves no
+// version, and shows as its answer comes: it is no step here)
+test "nothing kept is stale at any step of a plugin's install, its card in the dock, a thread's pane and the Chat Sidebar's Task" {
+  let steps = fn(r : Run) {
+    let h = r.app.host
+    let install = "/v1/comma/workspaces/ws_demo/plugins/linear/install"
+    r.b.assert_current()
+    h.cmd(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask("ws_demo", "linear")))
+    r.b.assert_current()
+    debug_assert(h.respond("POST", install, 200, "{\"plugin\":" + pcb_plugin("linear", false) + ",\"authorization\":{\"state\":\"s2\",\"authorizationUrl\":\"https://example.com/a\"}}"), "a sign-in to wait on")
+    r.b.assert_current()
+    h.advance(comma_protocol::PLUGIN_CHECK_EVERY_MS + 1L)
+    debug_assert(h.respond("POST", install, 200, "{\"plugin\":" + pcb_plugin("linear", true) + ",\"authorization\":null}"), "installed")
+    r.b.assert_current()
+  }
+  for open in [false, true] {
+    let (r, root, sum) = svg_folded(HOME_REQUEST.replace("m-hq", "a-2"))
+    if open {
+      rtb_open(r, "u-1", root, [rtb_msg("a-2", 2, "agent", "Install Linear first.", root="u-1")], sum)
+    }
+    steps(r)
+  }
+  steps(svg_side())
 }

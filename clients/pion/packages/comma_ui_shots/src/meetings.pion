@@ -1,0 +1,231 @@
+// The Meeting Recorder, in the app and in its own window, and the meetings due over Home.
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+import "view"
+
+fn meeting_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // (Meeting Recorder complete parity: detected max-480, live waveform + mic/discard menus, Settings › Meeting recovery)
+    ("38-meeting-detected", 1440.0, 900.0, 175),
+    ("38-meeting-window-detected-on-light", 560.0, 200.0, 344),
+    ("38-meeting-window-detected-on-dark", 560.0, 200.0, 345),
+    ("38-meeting-window-recording-on-light", 560.0, 200.0, 346),
+    ("38-meeting-window-recording-on-dark", 560.0, 200.0, 347),
+    ("38-meeting-recording", 1440.0, 900.0, 176),
+    ("38-meeting-recording-menus", 1440.0, 900.0, 177),
+    ("38-settings-meeting-recovery", 1440.0, 900.0, 178),
+    // (the cloud meeting bot's card in the recorder (PersonalMeetingBotBar.tsx): joining with its wait, in the meeting
+    // with View task, failed with Retry and Record locally, failed with View task and Retry where this device cannot
+    // record)
+    ("38-meeting-bot-joining", 1440.0, 900.0, 340),
+    ("38-meeting-bot-in-meeting", 1440.0, 900.0, 341),
+    ("38-meeting-bot-failed", 1440.0, 900.0, 342),
+    ("38-meeting-bot-failed-view-task", 1440.0, 900.0, 343),
+  ]
+}
+
+fn dock_meeting_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // Home's dock led by its newest open question with nine Tasks to review, a meeting due in 12 minutes at the top
+    // right; the dock led by a Task to review with three meetings due (the deck's peek, the split capture); a due
+    // meeting recorded from its reminder (224-226)
+    ("45-home-dock-question-meeting", 1280.0, 800.0, 224),
+    ("45-home-dock-review-meetings", 1280.0, 800.0, 225),
+    ("45-home-meeting-recording", 1280.0, 800.0, 226),
+  ]
+}
+
+// (a picture of these drawn on a page of its own: whether `which` was one)
+fn meetings_own_page(root : view::View, which : Int, w : Double, h : Double) -> Bool {
+  if which >= 224 && which <= 226 {
+    dock_meeting_shot_page(root, which, w, h)
+    return true
+  }
+  if which >= 344 && which <= 347 {
+    meeting_window_shot_page(root, which)
+    return true
+  }
+  if (which >= 175 && which <= 178) || (which >= 340 && which <= 343) {
+    meeting_recorder_shot_page(root, which, w, h)
+    return true
+  }
+  false
+}
+
+// (what is done to picture `name` before it is taken, as a person would; "" nothing)
+fn meetings_script(name : String) -> String {
+  match name {
+    // (the pointer on the recording card, collapsed at the foot (1197..1424, 842..884), so it opens)
+    "38-meeting-recording" => "move 1310 863\nwait 400"
+    "38-meeting-recording-menus" => "move 1310 863\nwait 400\ntap " + comma_app::msg("ui_meeting_recorder_choose_microphone") + "\nwait 500"
+    _ => ""
+  }
+}
+
+// (the recorder's own window over another app: a meeting offered (344, 345) and recording (346, 347), the app under it
+// light (344, 346) or dark (345, 347), so the card's edge is seen on either; the window is the card's size, no edge of
+// its own)
+fn meeting_window_shot_page(root : view::View, which : Int) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=560.0, h=200.0, platform=comma_app_state::Platform::MacOS)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(1065000L))
+  if which <= 345 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingFound("Zoom"))))
+  } else {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000000L))))
+  }
+  // (another app's window under it, not Comma's: a light page or a dark meeting)
+  let under = if which == 344 || which == 346 { 0xF5F5F5FFL } else { 0x1C1C1EFFL }
+  let _ = root.fill().ground(view::Live::Is(under)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+  let _ = root.box(fn(win : view::View) -> Unit {
+    let side = comma_app::RecorderWindowSide::{ drag: fn(_k : view::DragIs, _x : Double, _y : Double) { () }, card: fn(_w : Double, _h : Double, _menu : Bool, _laid : Option[(Double, Double)]) { () }, hit_card: fn(_w : Double, _h : Double) { () }, lies: fn() { view::Lies::Middle } }
+    comma_app::meeting_recorder_window(win, m, side)
+  })
+}
+
+fn meeting_recorder_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w~, h~, platform=comma_app_state::Platform::MacOS)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingDevices(["MacBook Pro Microphone", "Studio USB Mic"], ""))))
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(1065000L))
+  if which == 175 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingFound("Microsoft Teams Enterprise Meeting"))))
+  } else if which == 176 || which == 177 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000000L))))
+  } else if which == 178 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingPendingSyncs([
+      comma_app_state::MeetingPendingSync::{
+        id: "sync-1",
+        title: "Weekly Product Sync",
+        file_name: "recording-1796740000-1.wav",
+        local_path: "/tmp/recording-1796740000-1.wav",
+        cloud_path: "",
+        workspace_id: "ws-team",
+        workspace_name: "Acme Design",
+        workspace_kind: "team",
+        status: "error",
+        archive: "",
+        error: "Network unreachable",
+        uploaded_parts: 0,
+        total_parts: 1,
+        task_id: "",
+      },
+      comma_app_state::MeetingPendingSync::{
+        id: "sync-2",
+        title: "Architecture Review",
+        file_name: "recording-1796736000-2.wav",
+        local_path: "/tmp/recording-1796736000-2.wav",
+        cloud_path: "/meetings/recording-1796736000-2.wav",
+        workspace_id: "ws-team",
+        workspace_name: "Acme Design",
+        workspace_kind: "team",
+        status: "error",
+        archive: "error",
+        error: "Summary generation timed out",
+        uploaded_parts: 1,
+        total_parts: 1,
+        task_id: "t-arch",
+      },
+      comma_app_state::MeetingPendingSync::{
+        id: "sync-3",
+        title: "Q4 Planning Kickoff",
+        file_name: "recording-1796730000-3.wav",
+        local_path: "/tmp/recording-1796730000-3.wav",
+        cloud_path: "",
+        workspace_id: "ws-personal",
+        workspace_name: "",
+        workspace_kind: "personal",
+        status: "pending",
+        archive: "missing",
+        error: "",
+        uploaded_parts: 1,
+        total_parts: 1,
+        task_id: "t-q4",
+      },
+    ]))))
+    let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Meeting))
+  } else if which >= 340 && which <= 343 {
+    // (made-up meeting; the personal workspace, the bot on)
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+    let bot = comma_app_state::PersonalMeetingBot::{ meeting_id: "m-shot", status: "joining", meet_url: "https://meet.google.com/abc-defg-hij", meet_code: "abc-defg-hij", conversation_id: "", title: "Design review", started_ms: 1065000L - 23000L, reason_code: "", error_reason: "" }
+    if which == 340 {
+      let _ = m.dispatch(comma_app_state::AppAction::PersonalMeetingBotsLoaded([bot]))
+    } else if which == 341 {
+      let _ = m.dispatch(comma_app_state::AppAction::PersonalMeetingBotsLoaded([comma_app_state::PersonalMeetingBot::{ ..bot, status: "in_meeting", conversation_id: "t-shot" }]))
+    } else if which == 343 {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::app_menu]))))
+    }
+    let failed = if which >= 342 { Some(comma_app_state::PersonalMeetingBot::{ ..bot, status: "failed", conversation_id: "t-shot", reason_code: "admission_denied" }) } else { None }
+    let _ = m.dispatch(comma_app_state::AppAction::PersonalMeetingFailedLoaded(failed, false, true))
+  }
+  comma_app::app_root(root, m)
+  if which == 176 || which == 177 {
+    for lv in [0.12, 0.25, 0.42, 0.18, 0.55, 0.78, 0.48, 0.30, 0.65, 0.85, 0.52, 0.36, 0.22, 0.60, 0.74, 0.40, 0.28, 0.50] {
+      comma_app::meeting_level_heard(lv)
+    }
+  }
+}
+
+// (Home with what waits over its composer and the meetings due at the window's top right: 224 its newest open
+// question leads the dock over nine Tasks to review, one meeting 12 minutes off; 225 a Task to review leads it, three
+// meetings due with the bot offered beside recording; 226 the first meeting in progress, recorded from its card)
+fn dock_meeting_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let now = comma_app_state::fixture_now_ms
+  let tasks : Array[comma_app_state::TaskItem] = [
+    comma_app_state::TaskItem::{ id: "t-run", title: "Upload the launch video to Drive and share it", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: now, report: "Uploading" },
+  ]
+  let review_titles = [
+    "Fix the mention chip's auto space and trailing space", "Approve the outage summary", "Review the billing export",
+    "Check the staging release notes", "Confirm the onboarding copy", "Answer the support escalation",
+    "Sign off the Q4 roadmap", "Review the crash triage", "Approve the design tokens",
+  ]
+  for i, t in review_titles {
+    tasks.push(comma_app_state::TaskItem::{ id: "t-r\{i}", title: t, state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: now - (i + 1).to_int64() * 1000L, report: "" })
+  }
+  let m = comma_app_state::AppModel::new(tasks~, clock=now, w~, h~)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
+  let chat : Array[comma_app_state::Message] = []
+  for i in 0..<10 {
+    chat.push(comma_app_state::Message::{
+      id: "n\{i}",
+      from: if i % 2 == 0 { "Comma" } else { "" },
+      at_ms: now - (20 - i).to_int64() * 60000L,
+      parts: [comma_app_state::Part::Markdown(if i % 2 == 0 { "The stand-up starts soon. Three things worth having ready: the recurring production alert, the stuck workspace report, and the acceptance checklist for the native rebuild." } else { "Thanks, keep going." })],
+    })
+  }
+  if which == 224 {
+    let q = comma_app_state::Card::Question("q-ui", "Should I fix these two interface issues now, or file them for later?", [
+      comma_app_state::Choice::{ id: "now", label: "Fix them now", detail: "", recommended: true },
+      comma_app_state::Choice::{ id: "later", label: "File them for later", detail: "", recommended: false },
+    ], comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss: true })
+    chat.push(comma_app_state::Message::{ id: "qc", from: "Comma", at_ms: now - 60000L, parts: [comma_app_state::Part::Card(q)] })
+  }
+  chat.push(comma_app_state::Message::{ id: "tail", from: "Comma", at_ms: now - 30000L, parts: [comma_app_state::Part::Markdown("Google flagged a new sign-in on lin@example.com, and two account alerts are still open. Did you just sign in from a new machine?"), comma_app_state::Part::TaskCard("t-run")] })
+  let _ = m.dispatch(comma_app_state::AppAction::ChatLoaded("home", chat))
+  let meet = comma_app_state::UpcomingMeetingItem::{ id: "standup", occurrence_key: "standup:1", title: "Cue Team's Stand-up Meeting", start_ms: now + 12L * 60000L, end_ms: now + 42L * 60000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 6 }
+  let meetings = if which == 224 {
+    [meet]
+  } else {
+    let first = if which == 226 { comma_app_state::UpcomingMeetingItem::{ ..meet, start_ms: now - 3L * 60000L } } else { meet }
+    [
+      first,
+      comma_app_state::UpcomingMeetingItem::{ id: "design", occurrence_key: "design:1", title: "Design review", start_ms: now + 14L * 60000L, end_ms: now + 44L * 60000L, meeting_url: "https://zoom.us/j/123", meeting_platform: "zoom", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 },
+      comma_app_state::UpcomingMeetingItem::{ id: "plan", occurrence_key: "plan:1", title: "Q4 planning", start_ms: now + 15L * 60000L, end_ms: now + 45L * 60000L, meeting_url: "", meeting_platform: "", html_link: "https://calendar.google.com/calendar/event?eid=p1", source_toolkit: "googlecalendar", bot_eligible: false, attendee_count: 0 },
+    ]
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: meetings, loading: false, error: false }))
+  if which == 225 {
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  }
+  if which == 226 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManualFor(now - 65000L, "standup:1"))))
+  }
+  comma_app::app_root(root, m)
+  if which == 226 {
+    for lv in [0.12, 0.25, 0.42, 0.18, 0.55, 0.78, 0.48, 0.30, 0.65, 0.85, 0.52, 0.36, 0.22, 0.60, 0.74, 0.40, 0.28, 0.50] {
+      comma_app::meeting_level_heard(lv)
+    }
+  }
+}

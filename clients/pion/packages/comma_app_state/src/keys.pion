@@ -159,8 +159,12 @@ pub fn Shortcut::slug(self : Shortcut) -> String {
 }
 
 ///|
-/// A shortcut's default keys on `platform` (appShortcutRegistry.ts `createDefaultAppShortcutBindings`).
-pub fn default_binding(s : Shortcut, platform : Platform) -> Binding {
+/// A shortcut's default keys on `platform` (appShortcutRegistry.ts `createDefaultAppShortcutBindings`): New Task has
+/// none in a `browser`, whose own ⌘N and Ctrl+N no page can take.
+pub fn default_binding(s : Shortcut, platform : Platform, browser~ : Bool = false) -> Binding {
+  if browser && s == Shortcut::NewTask {
+    return Binding::Unbound
+  }
   let mac = platform == Platform::MacOS
   match chord_of(s) {
     Some((code, alt)) => Binding::Chord(KeyPress::{ code, meta: mac, control: !mac, alt, shift: false })
@@ -237,7 +241,9 @@ pub fn bindings_conflict(a : Binding, b : Binding) -> Bool {
 ///|
 /// The shortcuts' keys on `platform` with the saved changes (appShortcutSettings.ts `resolveAppShortcutBindings`): a
 /// change is taken unless it conflicts with one taken before it; a default that conflicts with a change is dropped.
-pub fn shortcut_bindings(saved : String, platform : Platform) -> Array[(Shortcut, Binding)] {
+/// `global`: an accelerator the system holds for Comma (Open Comma's; "" none): the shortcut with the same keys has
+/// none (commaAppShortcuts.tsx `disableGlobalShortcutConflict`).
+pub fn shortcut_bindings(saved : String, platform : Platform, browser~ : Bool = false, global~ : String = "") -> Array[(Shortcut, Binding)] {
   let changed : Array[(Shortcut, Binding)] = []
   for p in pieces(saved, ",") {
     let kv = pieces(p, "=")
@@ -264,7 +270,7 @@ pub fn shortcut_bindings(saved : String, platform : Platform) -> Array[(Shortcut
   }
   let out : Array[(Shortcut, Binding)] = []
   for s in shortcuts() {
-    let mut b = default_binding(s, platform)
+    let mut b = default_binding(s, platform, browser~)
     let mut overridden = false
     for c in changed {
       if c.0 == s {
@@ -279,6 +285,10 @@ pub fn shortcut_bindings(saved : String, platform : Platform) -> Array[(Shortcut
         }
       }
     }
+    match b {
+      Binding::Chord(k) => if global != "" && accel_of(k) == global { b = Binding::Unbound }
+      _ => ()
+    }
     out.push((s, b))
   }
   out
@@ -286,10 +296,10 @@ pub fn shortcut_bindings(saved : String, platform : Platform) -> Array[(Shortcut
 
 ///|
 /// `table` as the preference keeps it: only the shortcuts not at their default.
-pub fn shortcuts_saved(table : Array[(Shortcut, Binding)], platform : Platform) -> String {
+pub fn shortcuts_saved(table : Array[(Shortcut, Binding)], platform : Platform, browser~ : Bool = false) -> String {
   let parts : Array[String] = []
   for e in table {
-    if e.1 != default_binding(e.0, platform) {
+    if e.1 != default_binding(e.0, platform, browser~) {
       parts.push(e.0.slug() + "=" + binding_text(e.1))
     }
   }
@@ -369,6 +379,25 @@ pub fn binding_caps(b : Binding, platform : Platform) -> Array[String] {
 }
 
 ///|
+/// A binding as a screen reader says it (appKeybinding.ts `formatAppKeybindingAria`): "Command + K", "G then C".
+pub fn binding_words(b : Binding, platform : Platform) -> String {
+  match b {
+    Binding::Unbound => ""
+    Binding::Sequence(_, _, _) => binding_caps(b, platform).join(" then ")
+    Binding::Chord(k) => {
+      let out : Array[String] = []
+      let mac = platform == Platform::MacOS
+      if k.control { out.push("Control") }
+      if k.alt { out.push(if mac { "Option" } else { "Alt" }) }
+      if k.shift { out.push("Shift") }
+      if k.meta { out.push(if mac { "Command" } else if platform == Platform::Windows { "Windows" } else { "Super" }) }
+      out.push(code_cap(k.code))
+      out.join(" + ")
+    }
+  }
+}
+
+///|
 /// A key code a binding may take (appKeybinding.ts `AppKeyCode`: letters, digits, `,`, `[`, `]`).
 pub fn bindable_code(code : String) -> Bool {
   (code.starts_with("Key") && code.length() == 4) || (code.starts_with("Digit") && code.length() == 6) || code == "Comma" || code == "BracketLeft" || code == "BracketRight"
@@ -400,9 +429,9 @@ pub fn sidebar_key(press : KeyPress, platform : Platform) -> Option[SidebarKey] 
 ///|
 /// What `press` at `now_ms` does on `platform` from `state`: the shortcut it completes (if one), and the state after.
 /// `typing` (the focus in a field) lets only chords through: a letter typed is never a sequence's start
-/// (useAppShortcutListener). `browser`: ⌘/Ctrl+N stays the browser's (new-task has no binding there).
+/// (useAppShortcutListener). `palette`: the command palette is open, whose field has the keys.
 /// `bindings` the shortcuts' keys (`shortcut_bindings`; empty: the defaults).
-pub fn key_step(state : KeyState, press : KeyPress, now_ms : Double, platform : Platform, typing~ : Bool = false, modal~ : Bool = false, browser~ : Bool = false, bindings~ : Array[(Shortcut, Binding)] = []) -> (Option[Shortcut], KeyState) {
+pub fn key_step(state : KeyState, press : KeyPress, now_ms : Double, platform : Platform, typing~ : Bool = false, palette~ : Bool = false, bindings~ : Array[(Shortcut, Binding)] = []) -> (Option[Shortcut], KeyState) {
   if press.code == "Escape" && !press.meta && !press.control && !press.alt {
     return (Some(Shortcut::Escape), keys_idle)
   }
@@ -412,9 +441,9 @@ pub fn key_step(state : KeyState, press : KeyPress, now_ms : Double, platform : 
     for e in table {
       match e.1 {
         Binding::Chord(k) =>
-          // (⌘/Ctrl+N stays the browser's: new-task has no default there; while typing, only whitelisted primary-modifier
-          // chords are allowed. Like the macOS Settings shortcut, ⌘, / Ctrl+, never edits text.)
-          if k == press && !(browser && e.0 == Shortcut::NewTask && e.1 == default_binding(e.0, platform)) {
+          // (while typing, only whitelisted primary-modifier chords are allowed. Like the macOS Settings shortcut, ⌘, /
+          // Ctrl+, never edits text.)
+          if k == press {
             if !typing || (primary_held && (e.0 == Shortcut::GoSettings || e.0 == Shortcut::GoSearch || e.0 == Shortcut::NewTask || e.0 == Shortcut::ToggleCommaChat)) {
               return (Some(e.0), keys_idle)
             }
@@ -424,7 +453,7 @@ pub fn key_step(state : KeyState, press : KeyPress, now_ms : Double, platform : 
     }
     return (None, keys_idle)
   }
-  if typing || modal || press.shift {
+  if typing || palette || press.shift {
     return (None, keys_idle)
   }
   // (each key of a sequence within its time of the one before (useAppShortcutListener `armSequenceTimeout`): one it

@@ -1,0 +1,612 @@
+// Comma's Dropdown (packages/ui dropdown/Dropdown.tsx, SelectItem.tsx, select-primitives.tsx): a trigger in the input's
+// look saying the option chosen, and its list as macOS's pop-up button opens it: over the trigger, the chosen option's
+// row level with it and its words over the trigger's, the trigger itself out of sight while the list is there. The keys
+// and what is read out are Invar's list box's.
+
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "halt"
+import "headless"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+///|
+/// An option of a dropdown (Dropdown.tsx DropdownItem): `subtitle` a second line under its label ("" none); `disabled`
+/// it cannot be chosen; `face` the face its label is set in (`fontFamily`); `icon` (its row's ink)
+/// or `leading` what is drawn before its label, on the trigger too while it is the one chosen; `divided` a separator comes before it (`separatorBefore`); `group` the
+/// heading it is listed under ("" none), those of one group together.
+pub struct SelectItem {
+  id : String
+  label : String
+  subtitle : String
+  disabled : Bool
+  face : Option[Int]
+  icon : Option[comma_icons::Icon]
+  leading : Option[(view::View) -> Unit]
+  divided : Bool
+  group : String
+}
+
+///|
+/// An option of a dropdown.
+pub fn select_item(id : String, label : String, subtitle~ : String = "", disabled~ : Bool = false, face? : Int, icon? : comma_icons::Icon, leading? : (view::View) -> Unit, divided~ : Bool = false, group~ : String = "") -> SelectItem {
+  SelectItem::{ id, label, subtitle, disabled, face, icon, leading, divided, group }
+}
+
+///|
+/// What a dropdown says where nothing is chosen and it was given no words for that (Dropdown.tsx `ui_select_option`), set
+/// by the app in its language.
+pub let select_unchosen : signals::Ref[() -> String] = signals::ref_new(fn() { comma_i18n::format(comma_i18n::Locale::En, comma_i18n::require_key("ui_select_option"), []) })
+
+///|
+/// A dropdown's size, as its list's rows are (selectRowHeightClassName, selectPopoverMaxHeight).
+#derive(Eq)
+pub enum SelectRows {
+  RowsXs
+  RowsSm
+  RowsMd
+}
+
+///|
+/// How tall a row of one line is: `text-sm`'s line and `sm`, `md` or `md + xxs` over and under it.
+pub fn SelectRows::height(self : SelectRows) -> Double {
+  comma_tokens::type_small.line + 2.0 * (match self {
+    SelectRows::RowsXs => comma_tokens::space_sm
+    SelectRows::RowsSm => comma_tokens::space_md
+    SelectRows::RowsMd => comma_tokens::space_md + comma_tokens::space_xxs
+  })
+}
+
+// (the tallest its list grows: `max-h-80`, md `max-h-96`)
+fn SelectRows::most(self : SelectRows) -> Double {
+  if self == SelectRows::RowsMd { tw(96.0) } else { tw(80.0) }
+}
+
+// (`--comma-overlay-safe-top`: how far down from the window's top a list opened in it keeps, under what covers it there)
+let overlay_safe_top : ui::Context[Double] = ui::Context::new(fn() { 0.0 })
+
+///|
+/// The lists opened from what `root` holds keep `top` clear at the window's top (`[--comma-overlay-safe-top:…]`).
+pub fn provide_overlay_safe_top(root : view::View, top : Double) -> Unit {
+  overlay_safe_top.provide(root, view::Live::Is(top))
+}
+
+// (where a list goes: `top` in the window, `most` the tallest it is, `scrolled` how far down its rows it opens, `inset`
+// what it keeps clear of the window's top and foot)
+struct SelectPlace {
+  top : Double
+  most : Double
+  scrolled : Double
+  inset : Double
+}
+
+// (useSelectionAlignedPopover, constrainSelectPopoverOffsetToViewportTop and isSelectPopoverViewportConstrained: the
+// chosen row (`row_y` down the rows, `row_h` tall) level with the trigger (`trigger_y`, `trigger_h` in a window `window_h`
+// tall). Rows taller than `cap` in all (`rows_h`): the list scrolled to bring the row to its middle and moved down as
+// much. Past the window's top it is held there; where that would carry the row's foot off the window's it is scrolled by
+// as much too. `grown`: how far up it has grown since (`revealAllContent`). Then React Aria's cut at the window's foot.)
+fn select_place(trigger_y : Double, trigger_h : Double, row_y : Double, row_h : Double, rows_h : Double, cap : Double, window_h : Double, safe_top : Double, grown : Double) -> SelectPlace {
+  let at_least = fn(a : Double, b : Double) { if a > b { a } else { b } }
+  let at_most = fn(a : Double, b : Double) { if a < b { a } else { b } }
+  let middle = trigger_y + trigger_h / 2.0
+  let ideal = middle - row_y - row_h / 2.0
+  let constrained = ideal < at_least(comma_tokens::space_lg, safe_top) || ideal + rows_h > window_h - comma_tokens::space_lg
+  let inset = at_least(if constrained { 0.0 } else { comma_tokens::space_lg }, safe_top)
+  let cap_shift = at_most(at_least(0.0, rows_h - cap), at_least(0.0, row_y + row_h / 2.0 - cap / 2.0))
+  let aligned = ideal + cap_shift - grown
+  let top = at_least(aligned, inset)
+  let held = top - aligned
+  let scrolled = cap_shift + (if held > 0.0 && middle + row_h / 2.0 + held > window_h - inset - comma_tokens::space_xs - comma_tokens::border_width_default { held } else { 0.0 })
+  let tall = if scrolled > 0.0 { at_most(cap, rows_h - scrolled) } else { cap }
+  SelectPlace::{ top, most: at_least(0.0, at_most(tall, window_h - inset - top)), scrolled, inset }
+}
+
+// (an option's look in `r`, in its `px-sm` gutter (SelectItem.tsx: `rounded-sm px-md text-sm text-secondary` at the
+// size's row height, `py-md` with a subtitle; `bg-secondary` while the keys' focus shows on it or, not the chosen one,
+// under the pointer; the chosen one `text-primary` with its `size-4 text-fg-brand-primary` tick, whose slot every row
+// keeps; an unavailable one `opacity-50`))
+fn select_option_look(r : view::View, it : headless::ListOption, item : SelectItem, height : Double) -> Unit {
+  let _ = r
+  .row(view::Live::Is(true))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .gap(view::Live::Is(comma_tokens::space_md))
+  .radius(view::Live::Is(comma_tokens::radius_sm))
+  .cursor(view::Live::By(fn() { interactive_cursor(disabled=fn() { it.disabled() }) }))
+  .ground(view::Live::By(fn() { if it.focus_shown() || (!it.selected() && lit(r, fn() { !it.disabled() })) { colors().bg_secondary } else { 0L } }))
+  if item.subtitle == "" {
+    let _ = r.height(view::Live::Is(Some(height))).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+  } else {
+    let _ = r.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+  }
+  if item.disabled {
+    let _ = r.alpha(view::Live::Is(comma_tokens::opacity_disabled))
+  }
+  let inherited = fn() { let c = colors(); if it.selected() { c.text_primary } else { c.text_secondary } }
+  select_leading(r, item, inherited)
+  let _ = r.box(fn(w : view::View) -> Unit {
+    let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    let ink = if item.subtitle != "" { fn() { colors().text_primary } } else { inherited }
+    let look = words_in(comma_tokens::type_small, weight=if item.subtitle == "" { comma_tokens::weight_regular } else { comma_tokens::weight_medium }, max_lines=1)
+    let _ = w.box(fn(l : view::View) -> Unit {
+      match item.face {
+        Some(face) => { let _ = l.words_runs(view::Live::By(fn() { [text::span(item.label, face=Some(face), color=ink())] }), look~).allow_ellipsis(view::Live::Is(true)) }
+        None => { let _ = l.words(view::Live::Is(item.label), look~).ink(view::Live::By(ink)).allow_ellipsis(view::Live::Is(true)) }
+      }
+    })
+    if item.subtitle != "" {
+      // (`mt-xxs max-w-72 text-xs leading-4 text-tertiary whitespace-normal`)
+      let _ = w.box(fn(s : view::View) -> Unit {
+        let _ = s
+        .margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0)))
+        .max_width(view::Live::Is(Some(tw(72.0))))
+        .words(view::Live::Is(item.subtitle), look=words_in(comma_tokens::type_mini, wrap=true))
+        .ink(view::Live::By(fn() { colors().text_tertiary }))
+      })
+    }
+  })
+  let _ = r.box(fn(slot : view::View) -> Unit {
+    let _ = slot.width(view::Live::Is(Some(tw(4.0)))).height(view::Live::Is(Some(tw(4.0)))).shrink(view::Live::Is(0.0))
+    slot.show(fn() { it.selected() }, at_once=true, fn(t : view::View) -> Unit {
+      let _ = icon_node(t, comma_icons::outlined_checkmark_1, tw(4.0), fn() { colors().fg_brand_primary })
+    })
+  })
+}
+
+fn select_leading(r : view::View, item : SelectItem, ink : () -> Int64) -> Unit {
+  if !item.leads() {
+    return
+  }
+  let _ = r.box(fn(lead : view::View) -> Unit {
+    let _ = lead.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
+    match (item.leading, item.icon) {
+      (Some(draw), _) => draw(lead)
+      (None, Some(icon)) => { let _ = icon_node(lead, icon, tw(4.0), ink) }
+      _ => ()
+    }
+  })
+}
+
+fn SelectItem::leads(self : SelectItem) -> Bool {
+  self.leading is Some(_) || self.icon is Some(_)
+}
+
+// (what a list's rows say: made again only as this changes)
+fn select_items_key(items : Array[SelectItem]) -> String {
+  let b = StringBuilder::new()
+  for it in items {
+    b.write_string(it.id + "\u{1}" + it.label + "\u{1}" + it.subtitle + "\u{1}" + it.group + "\u{1}" + (if it.disabled { "d" } else { "-" }) + (if it.divided { "v" } else { "-" }) + "\u{2}")
+  }
+  b.to_string()
+}
+
+fn select_at(items : Array[SelectItem], id : String) -> Int {
+  for i, it in items {
+    if it.id == id {
+      return i
+    }
+  }
+  -1
+}
+
+// (the first option whose label begins with `typed` from the chosen one on, else from the top (React Aria's
+// `getKeyForSearch`); -1 none)
+fn select_search(items : Array[SelectItem], from : Int, typed : String) -> Int {
+  let find = picker_lower(typed)
+  let n = items.length()
+  let start = if from < 0 { 0 } else { from }
+  for d in 0..<n {
+    let i = (start + d) % n
+    if !items[i].disabled && picker_lower(items[i].label).starts_with(find) {
+      return i
+    }
+  }
+  -1
+}
+
+// (what opens a list: a press of the pointer's, or a key, which has the keys on the option chosen or else on the first
+// or the last)
+#derive(Eq)
+enum SelectBy {
+  ByPointer
+  ByFirst
+  ByLast
+}
+
+///|
+/// The list of a dropdown whose trigger is `trigger`, in `layer`, open while `open` says, and the trigger's own keys
+/// (SelectPopover: `rounded-xl border bg-primary shadow-lg`, at least as wide as its trigger and as wide as its options
+/// ask, over the trigger with the option `chosen` says level with it (the first where it says none); no motion as it
+/// opens, fading over menu-exit as it closes; many options scrolled in it, sm 320px and md 384px at most, faded
+/// `space-3xl` at an edge more goes on past, a chevron at its foot while more is under it: the pointer there grows the
+/// list up over the rest). `pick` with the id of an option chosen, the one chosen already too. While the list is there
+/// its trigger is out of sight. Closed, the trigger's ↓ ↑ open it, ← → choose the option before and after, and letters
+/// typed choose the option that begins with them; in the list ↓ ↑ Home End and letters go to an option (never round the
+/// ends), Enter chooses it, Escape closes. `loading`: what a row after the options says while more are on their way.
+pub fn select_list_node(layer : Layer, trigger : view::View, open : signals::Signal[Bool], items : () -> Array[SelectItem], chosen : () -> String, pick : (String) -> Unit, label~ : () -> String, rows~ : SelectRows = SelectRows::RowsSm, loading~ : () -> Option[String] = fn() { None }, narrow~ : () -> Bool = fn() { false }) -> Unit {
+  let by : signals::Ref[Option[SelectBy]] = signals::ref_new(None)
+  let close = fn(restore_visible : Bool) {
+    cause(fn() { open.set(false) })
+    by.v = None
+    let _ = trigger.ask_focus(visible=restore_visible)
+  }
+  // (`isOpen && "pointer-events-none opacity-0"`: gone and back at once)
+  let _ = trigger.alpha(view::Live::By(fn() { if open.get() { 0.0 } else { 1.0 } }))
+  let typed : signals::Ref[(String, Double)] = signals::ref_new(("", 0.0))
+  let _ = trigger.on_key(fn(k : view::Key) -> Bool {
+    if signals::untracked(fn() { open.get() }) {
+      return false
+    }
+    let all = signals::untracked(items)
+    if k.mods == 0 && (k.code == ui::key_code_down || k.code == ui::key_code_up) {
+      by.v = Some(if k.code == ui::key_code_down { SelectBy::ByFirst } else { SelectBy::ByLast })
+      cause(fn() { open.set(true) })
+      return true
+    }
+    let now = select_at(all, signals::untracked(chosen))
+    if k.mods == 0 && (k.code == ui::key_code_left || k.code == ui::key_code_right) {
+      let step = if k.code == ui::key_code_left { -1 } else { 1 }
+      let mut i = if now < 0 { 0 } else { now + step }
+      while i >= 0 && i < all.length() && all[i].disabled {
+        i += if now < 0 { 1 } else { step }
+      }
+      if i >= 0 && i < all.length() {
+        pick(all[i].id)
+      }
+      return true
+    }
+    let first = ui::key_of_char(' ')
+    if k.code > first && (k.mods == 0 || k.mods == ui::mod_shift_key) {
+      let c = (k.code - ui::key_of_char('\u{0}')).unsafe_to_char().to_string()
+      typed.v = (if typed.v.0 != "" && k.at - typed.v.1 <= select_typed_ms { typed.v.0 + c } else { c }, k.at)
+      let i = select_search(all, now, typed.v.0)
+      if i >= 0 && i != now {
+        pick(all[i].id)
+      }
+      return i >= 0
+    }
+    false
+  })
+  // (made in the layer as it first opens: a page's many dropdowns make nothing there until then)
+  let made : signals::Ref[Bool] = signals::ref_new(false)
+  trigger.reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
+    if !on || made.v {
+      return
+    }
+    made.v = true
+    let h = layer.holder(trigger)
+    escape_closes(h, fn() { open.get() }, fn() { close(true) })
+    h.show(fn() { open.get() }, fn(c : view::View) { closes_outside(c, fn() { close(false) }, close_label(signals::untracked(label))) })
+    h.show(fn() { open.get() }, leave=comma_tokens::ms_menu_exit, fn(m : view::View) -> Unit {
+      let how = match by.v {
+        Some(b) => b
+        None => if signals::untracked(fn() { trigger.focus_shown() }) { SelectBy::ByFirst } else { SelectBy::ByPointer }
+      }
+      select_panel(m, trigger, open, items, chosen, fn(id : String, by_key : Bool) {
+        close(by_key)
+        pick(id)
+      }, label, rows, loading, narrow, how)
+    })
+  })
+}
+
+// (useTypeSelect's TYPEAHEAD_DEBOUNCE_WAIT_MS)
+let select_typed_ms : Double = 1000.0
+
+fn select_panel(m : view::View, trigger : view::View, open : signals::Signal[Bool], items : () -> Array[SelectItem], chosen : () -> String, pick : (String, Bool) -> Unit, label : () -> String, rows : SelectRows, loading : () -> Option[String], narrow : () -> Bool, how : SelectBy) -> Unit {
+  let gone = Eased::new(1.0)
+  m.reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
+    if on { gone.go(m, 1.0, 1.0, comma_tokens::ease_sharp_in) } else { gone.go(m, 0.0, comma_tokens::ms_menu_exit, comma_tokens::ease_sharp_in) }
+  }, at_start=false)
+  face(m, fn() { comma_tokens::radius_xl }, fn() { colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+  let tallest : signals::Signal[Double] = signals::signal(rows.most())
+  let _ = m
+  .on_press(fn() { () })
+  .alpha(view::Live::By(fn() { gone.shown(m) }))
+  .min_width(view::Live::Is(Some(trigger.laid_window_now().2)))
+  .max_width(view::Live::By(fn() { Some(if narrow() { trigger.laid_window_now().2 } else { ui::window_size_now().0 - 2.0 * comma_tokens::space_lg }) }))
+  .max_height(view::Live::By(fn() { Some(tallest.get()) }))
+  let scroll = view::Scroll::new()
+  // (`contentRevealMode`: 0 not grown yet, 1 grown to hold all its rows, 2 grown as far as it goes)
+  let grown : signals::Signal[Int] = signals::signal(0)
+  let grown_by : signals::Ref[Double] = signals::ref_new(0.0)
+  let inset : signals::Ref[Double] = signals::ref_new(comma_tokens::space_lg)
+  let content : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let options : signals::Ref[Array[(SelectItem, view::View)]] = signals::ref_new([])
+  let place = fn(first : Bool) -> Unit {
+    guard content.v is Some(c) && m.alive() && trigger.alive() else { return }
+    let (tx, ty, tw_, th) = trigger.laid_window_now()
+    let (ww, wh) = signals::untracked(fn() { ui::window_size_now() })
+    let (_, cy, _, ch) = c.laid_window_now()
+    let now = signals::untracked(chosen)
+    let mut row = (comma_tokens::space_xs, rows.height())
+    for i, o in options.v {
+      if i == 0 || o.0.id == now {
+        let (_, y, _, h) = o.1.laid_window_now()
+        row = (y - cy, h)
+      }
+    }
+    let p = select_place(ty, th, row.0, row.1, ch, rows.most(), wh, signals::untracked(fn() { overlay_safe_top.get(trigger) }), grown_by.v)
+    inset.v = p.inset
+    tallest.set(p.most)
+    let room = ww - p.inset - m.laid_window_now().2
+    let x = if tx > room { room } else { tx }
+    let x = if x < p.inset { p.inset } else { x }
+    let _ = m.beside(trigger.id(), side=view::Side::Bottom, along=view::Along::Start, offset=0.0, padding=0.0, flip=false, piece=fn(_w : Double, _h : Double) { Some((x - tx, p.top - ty, tw_, 0.0)) })
+    if first {
+      scroll.put(p.scrolled)
+    }
+  }
+  let _ = m.beside(trigger.id(), side=view::Side::Bottom, along=view::Along::Start, offset=0.0, padding=0.0, flip=false)
+  // (`revealFromPointer`, `revealAllContent`: the pointer moved within the chevron's strip at its foot, once)
+  let reveal = fn() -> Unit {
+    guard signals::untracked(fn() { grown.get() }) == 0 && content.v is Some(c) && m.pointer_here() is Some((_, y)) else { return }
+    let (_, my, _, mh) = m.laid_window_now()
+    let more = c.laid_window_now().3 - mh
+    if mh - y > comma_tokens::space_4xl || more < 1.0 {
+      return
+    }
+    let mut by_ = more
+    for room in [my - inset.v, rows.most() - mh] {
+      let room = if room > 0.0 { room } else { 0.0 }
+      if room < by_ { by_ = room }
+    }
+    if by_ >= more - 1.0 {
+      scroll.put(0.0)
+      grown.set(1)
+    } else {
+      grown.set(2)
+    }
+    grown_by.v = by_
+    place(false)
+  }
+  // (another chosen tells the two rows it goes between alone)
+  let is_chosen = m.selected(fn() { Some(chosen()) })
+  let list = headless::listbox(m, label, is_chosen, fn(id : String) {
+    let mut by_key = false
+    for o in options.v {
+      by_key = by_key || signals::untracked(fn() { o.1.focus_shown() })
+    }
+    pick(id, by_key)
+  }, fn(v : view::View, lb : headless::Listbox[String]) -> Unit {
+    let _ = v.shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))
+    scroll_node(v, scroll, fn() { grown.get() != 1 }, fn(c : view::View) {
+      content.v = Some(c)
+      let _ = c.padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, comma_tokens::space_xs)))
+      c.switch_by(fn() { select_items_key(items()) }, fn(s : view::View, _k : String) -> Unit {
+        options.v = []
+        select_options(s, lb, signals::untracked(items), rows, options, reveal)
+      })
+      c.show(fn() { loading() is Some(_) }, at_once=true, fn(l : view::View) -> Unit {
+        // (`flex items-center gap-md text-sm text-tertiary` in a row's gutter, its circle `size-4 animate-spin`)
+        let _ = l.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).height(view::Live::Is(Some(rows.height()))).padding(view::Live::Is((comma_tokens::space_sm + comma_tokens::space_md, 0.0, comma_tokens::space_sm + comma_tokens::space_md, 0.0)))
+        let spin = icon_node(l, comma_icons::outlined_loading_circle, tw(4.0), fn() { colors().text_tertiary })
+        ui::cycle_spin(spin, 1000.0)
+        let _ = l.box(fn(w : view::View) -> Unit {
+          let _ = w.words(view::Live::By(fn() { loading().unwrap_or("") }), look=words_in(comma_tokens::type_small, max_lines=1)).ink(view::Live::By(fn() { colors().text_tertiary }))
+        })
+      })
+    })
+  }, multiple=true, typeahead_ms=select_typed_ms)
+  // (every press is told, the chosen option's too: `multiple` above; opened by the pointer with none chosen, the list
+  // itself has the keys, and the first arrow goes to its first or last option)
+  let _ = takes_typed_keys(list).focusable(view::Live::Is(true), keys=0, tab=false)
+  let edge = fn(last : Bool) -> Option[view::View] {
+    let mut found : Option[view::View] = None
+    for o in options.v {
+      if !o.0.disabled && (last || found is None) {
+        found = Some(o.1)
+      }
+    }
+    found
+  }
+  let _ = m.on_key(fn(k : view::Key) -> Bool {
+    if k.mods != 0 || !signals::untracked(fn() { list.focused() }) {
+      return false
+    }
+    let last = k.code == ui::key_code_up || k.code == ui::key_code_end
+    if !last && k.code != ui::key_code_down && k.code != ui::key_code_home {
+      return false
+    }
+    match edge(last) {
+      Some(o) => o.ask_focus(visible=true)
+      None => false
+    }
+  })
+  // (SelectionAlignedRevealIndicator: `h-4xl bg-inherit` over the list's foot while more is under it, a `size-4
+  // text-quaternary` chevron in its middle; it takes no press)
+  let _ = m.box(fn(s : view::View) -> Unit {
+    let corner = comma_tokens::radius_xl - comma_tokens::border_width_default
+    let side = comma_tokens::border_width_default
+    let _ = s
+    .over(view::Live::Is(true), edges=(Some(side), None, Some(side), Some(side)))
+    .points(view::Live::Is(false))
+    .height(view::Live::Is(Some(comma_tokens::space_4xl - side)))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .corners(view::Live::Is(Some((0.0, 0.0, corner, corner))))
+    .ground(view::Live::By(fn() { colors().bg_primary }))
+    .alpha(view::Live::By(fn() { if grown.get() != 1 && scroll.reach() - scroll.drawn(s.tree) >= 1.0 { 1.0 } else { 0.0 } }))
+    let _ = icon_node(s, comma_icons::outlined_chevron_down_small, tw(4.0), fn() { colors().text_quaternary })
+  })
+  // (laid out once, it is put where its rows' own places say, before it is first drawn; again as the window or what it
+  // holds changes size)
+  let _ = m.after_layout(fn() {
+    place(true)
+    let now = signals::untracked(chosen)
+    let mut on : Option[view::View] = None
+    for o in options.v {
+      if o.0.id == now && !o.0.disabled {
+        on = Some(o.1)
+      }
+    }
+    let on = match (on, how) {
+      (Some(v), _) => Some(v)
+      (None, SelectBy::ByPointer) => None
+      (None, _) => edge(how == SelectBy::ByLast)
+    }
+    let _ = match on {
+      Some(v) => v.ask_focus(visible=how != SelectBy::ByPointer)
+      None => list.ask_focus(visible=false)
+    }
+  })
+  m.reacts(fn() { (ui::window_size_now(), match content.v { Some(c) => c.laid_size_told(); None => None }) }, fn(_s : ((Double, Double), Option[(Double, Double)])) -> Unit {
+    let _ = m.after_layout(fn() { place(false) })
+  }, at_start=false)
+}
+
+// (the options in `s`: those of one group together under its heading (`px-lg pt-md pb-xs text-xs font-medium
+// text-tertiary`), a separator `mx-md my-xs border-t-0-5 border-primary` before one that says so)
+fn select_options(s : view::View, lb : headless::Listbox[String], all : Array[SelectItem], rows : SelectRows, options : signals::Ref[Array[(SelectItem, view::View)]], moved : () -> Unit) -> Unit {
+  let groups : Array[String] = []
+  for it in all {
+    if !groups.contains(it.group) {
+      groups.push(it.group)
+    }
+  }
+  for g in groups {
+    if g != "" {
+      let _ = s.box(fn(hd : view::View) -> Unit {
+        let _ = hd.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_xs))).words(view::Live::Is(g), look=words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1)).ink(view::Live::By(fn() { colors().text_tertiary }))
+      })
+    }
+    for it in all {
+      if it.group != g {
+        continue
+      }
+      let item = it
+      if item.divided {
+        let _ = divider_node(s, inset=comma_tokens::space_md)
+      }
+      let _ = s.box(fn(gutter : view::View) -> Unit {
+        let _ = gutter.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+        let o = lb.option(gutter, item.id, fn() { item.label }, fn(r : view::View, on : headless::ListOption) -> Unit {
+          select_option_look(r, on, item, rows.height())
+          let _ = r.on_pointer_moved(moved)
+        }, disabled=fn() { item.disabled })
+        options.v.push((item, o))
+      })
+    }
+  }
+}
+
+///|
+/// Comma's Dropdown in `parent`: its trigger (`rounded-md border border-primary bg-primary shadow-xs`, as tall as a row
+/// of its size `rows`, the chosen option's `leading` and label in `text-sm text-primary`, or `placeholder` in
+/// `text-disabled`, then a `size-4 text-quaternary` chevron) and its list (`select_list_node`), `label` shown over it
+/// (`text-sm font-medium text-secondary`, `gap-1.5`) where `label_shown`. `width`: as wide as that, else as its words or
+/// what holds it. `value`: what the trigger says of the option chosen, where that is not to be looked up in `items`;
+/// `press`: what a press on the trigger does instead of opening the list, true where it did it; `narrow`: its list
+/// no wider than the trigger, longer labels cut (`virtualized`); `open`: whether the list is open, where its caller opens
+/// it too. The trigger's node, read out a button named by `label` and what it says.
+pub fn select_node(parent : view::View, layer : Layer, items : () -> Array[SelectItem], chosen : () -> String, pick : (String) -> Unit, label~ : () -> String = fn() { "" }, label_shown~ : Bool = false, placeholder~ : () -> String = fn() { "" }, width? : Double, disabled~ : () -> Bool = fn() { false }, rows~ : SelectRows = SelectRows::RowsMd, loading~ : () -> Option[String] = fn() { None }, narrow~ : () -> Bool = fn() { false }, value? : () -> String, press~ : () -> Bool = fn() { false }, open? : signals::Signal[Bool]) -> view::View {
+  if label_shown {
+    let made : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let _ = parent.box(fn(c : view::View) -> Unit {
+      let _ = c.gap(view::Live::Is(tw(1.5)))
+      match width {
+        Some(w) => { let _ = c.width(view::Live::Is(Some(w))) }
+        None => ()
+      }
+      let _ = c.box(fn(l : view::View) -> Unit {
+        let _ = l.words(view::Live::By(label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { colors().text_secondary }))
+      })
+      made.v = Some(select_node(c, layer, items, chosen, pick, label~, placeholder~, disabled~, rows~, loading~, narrow~, value?=value, press~, open?=open))
+    })
+    return match made.v {
+      Some(t) => t
+      None => halt::saying("comma_ui.select_node: its trigger was not made")
+    }
+  }
+  let open = match open { Some(o) => o; None => signals::signal(false) }
+  let one = fn() -> Option[SelectItem] {
+    let all = items()
+    let i = select_at(all, chosen())
+    if i >= 0 { Some(all[i]) } else { None }
+  }
+  // (what it shows and whether it is unavailable, each worked out once for all of the trigger that reads it: on a page
+  // of dropdowns that reads one feed each is one reader of it)
+  let now = signals::broadcast_computed(fn(_was : Option[(String, String, Bool)]) { match one() { Some(it) => (it.id, it.label, it.leads()); None => ("", "", false) } }, loc="select.pion:now")
+  let off = signals::broadcast_computed(fn(_was : Option[Bool]) { disabled() }, loc="select.pion:off")
+  let disabled = fn() { off.get() }
+  let said = match value {
+    Some(v) => v
+    None => fn() { now.get().1 }
+  }
+  let shown = fn() { let v = said(); let p = if v == "" { placeholder() } else { v }; if p == "" { select_unchosen.v() } else { p } }
+  // (React Aria's useMenuTrigger, which its Select's trigger is: a mouse opens it as it goes down (`onPressStart`), its
+  // release then doing nothing more, on an option too; a finger, a key or a screen reader opens it by a whole press)
+  let by_down : signals::Ref[Bool] = signals::ref_new(false)
+  let trigger = headless::disclosure(parent, fn() { let (l, v) = (label(), shown()); if v == "" { l } else if l == "" { v } else { l + ": " + v } }, fn() { open.get() }, fn(_v : view::View) {
+    if by_down.v {
+      return
+    }
+    if !press() {
+      cause(fn() { open.set(!signals::untracked(fn() { open.get() })) })
+    }
+  }, disabled=disabled, fn(t : view::View, _d : headless::Disclosure) -> Unit {
+    t.reacts(fn() { t.pressed() }, fn(down : Bool) -> Unit {
+      if !down {
+        by_down.v = false
+      } else if !t.window_down_is_finger() && !signals::untracked(disabled) {
+        by_down.v = true
+        if !press() {
+          cause(fn() { open.set(true) })
+        }
+      }
+    }, at_start=false)
+    let _ = t
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_md))
+    .height(view::Live::Is(Some(rows.height())))
+    // (`ps-[calc(var(--spacing-lg)+var(--spacing-xxs))] pe-2.5`)
+    .padding(view::Live::Is((comma_tokens::space_lg + comma_tokens::space_xxs, 0.0, tw(2.5), 0.0)))
+    .cursor(view::Live::By(fn() { interactive_cursor(disabled~) }))
+    match width {
+      Some(w) => { let _ = t.width(view::Live::Is(Some(w))) }
+      None => ()
+    }
+    face(t, fn() { comma_tokens::radius_md }, fn() { let c = colors(); if disabled() { c.bg_disabled } else { c.bg_primary } }, edge=fn() { (comma_tokens::border_width_default, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    if value is None {
+      t.switch_by(fn() { let (id, _, leads) = now.get(); if leads { id } else { "" } }, fn(lead : view::View, _id : String) -> Unit {
+        match signals::untracked(one) {
+          Some(it) if it.leads() => {
+            let _ = lead.shrink(view::Live::Is(0.0))
+            select_leading(lead, it, fn() { colors().text_primary })
+          }
+          _ => { let _ = lead.laid_nowhere(view::Live::Is(true)) }
+        }
+      })
+    }
+    let _ = t.box(fn(w : view::View) -> Unit {
+      let _ = w
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      .words(view::Live::By(shown), look=words_in(comma_tokens::type_small, max_lines=1))
+      .ink(view::Live::By(fn() { let c = colors(); if disabled() || said() == "" { c.text_disabled } else { c.text_primary } }))
+      .allow_ellipsis(view::Live::Is(true))
+    })
+    let _ = icon_node(t, comma_icons::outlined_chevron_down_medium, tw(4.0), fn() { colors().text_quaternary })
+    let _ = t.focus_ring(view::Live::By(fn() { Some((focus_ring_width(), 0.0, focus_ink_brand())) }))
+    disabled_cursor_overlay(t, disabled)
+  })
+  select_list_node(layer, trigger, open, items, chosen, pick, label~, rows~, loading~, narrow~)
+  trigger
+}
+
+///|
+/// A Dropdown (`select_node`) of plain words, the one chosen by its place in `options` (`chosen`, -1 none).
+pub fn dropdown_node(parent : view::View, layer : Layer, options : Array[String], chosen : signals::Signal[Int], label~ : String = "", label_shown~ : Bool = false, placeholder~ : String = "", width? : Double, disabled~ : () -> Bool = fn() { false }, rows~ : SelectRows = SelectRows::RowsMd) -> view::View {
+  let all : Array[SelectItem] = []
+  for i, o in options {
+    all.push(select_item(i.to_string(), o))
+  }
+  select_node(parent, layer, fn() { all }, fn() { chosen.get().to_string() }, fn(id : String) {
+    let i = select_at(all, id)
+    cause(fn() { chosen.set(i) })
+  }, label=fn() { label }, label_shown~, placeholder=fn() { placeholder }, width?=width, disabled~, rows~)
+}

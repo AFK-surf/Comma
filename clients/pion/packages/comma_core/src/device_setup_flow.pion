@@ -178,6 +178,7 @@ pub fn credentials_json(c : DeviceCredentials, workspace : String, name : String
     (c.voice_server.starts_with("http://") || c.voice_server.starts_with("https://")) &&
     c.voice_server.length() > 8 &&
     bounded(c.connect_url, 159) &&
+    // nosem: javascript.lang.security.detect-insecure-websocket -- checks the server-built connect URL, whose scheme follows the server origin (https gives wss://)
     (c.connect_url.starts_with("ws://") || c.connect_url.starts_with("wss://")) &&
     c.connect_url.length() > 6 &&
     bounded(c.connector_token, 159) &&

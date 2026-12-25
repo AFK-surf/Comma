@@ -1,0 +1,387 @@
+// What stands beside a border: the room a box keeps for its own border, as thick as the screen lays that border out
+// (Electron's `--border-width-default`: 1px at 1x, half a point at 2x), and the few borders Electron keeps 1px on every
+// screen.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn li_line(scale : Double) -> Double {
+  if scale >= 2.0 { comma_tokens::border_width_0_5 } else { comma_tokens::border_width_default }
+}
+
+fn li_near(a : Double, b : Double) -> Bool {
+  (a - b).abs() < 0.01
+}
+
+fn li_tree(build : (view::View) -> Unit, scale : Double, w~ : Double = 700.0, h~ : Double = 300.0) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = root.lines_up(view::Live::Is(Some(view::Along::Start))); build(root) }, w~, h~, scale~, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  t
+}
+
+// (`words` as drawn: where they start and stand)
+fn li_words(t : ui::Tester, words : String) -> (Double, Double) {
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.5 {
+      return (d.x, d.y)
+    }
+  }
+  debug_assert(false, "'\{words}' is drawn: \{joined(drawn_words(t))}")
+  (0.0, 0.0)
+}
+
+// (`measure` at 1x and at 2x: at 2x less by half a point for each of its `lines` borders)
+fn li_less(what : String, lines : Double, measure : (Double) -> Double) -> Unit {
+  let one = measure(1.0)
+  let two = measure(2.0)
+  debug_assert(li_near(one - two, 0.5 * lines), "\{what}: \{one.to_string()} at 1x, \{two.to_string()} at 2x, not \{(0.5 * lines).to_string()} less")
+}
+
+fn li_label(id : String, name : String) -> comma_app_state::LabelRow {
+  comma_app_state::LabelRow::{ id, name, color: "blue", description: "", created_ms: 0L, task_count: Some(3) }
+}
+
+fn li_transfer(stage : comma_app_state::TransferStage) -> comma_app_state::Transfer {
+  comma_app_state::Transfer::{ id: 1, way: comma_app_state::TransferWay::Download, name: "plan.pdf", size: 2048L, file: "f-1", stage, batch: 0 }
+}
+
+fn li_labels(scale : Double) -> ui::Tester {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([li_label("lb-a", "Alpha"), li_label("lb-b", "Bravo"), li_label("lb-c", "Charlie")]) })))
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Labels))
+  let t = page(m, scale~)
+  t.run_for(500.0)
+  t
+}
+
+test "Settings labels: a row is as tall as its button, its room and its rule, at 1x and at 2x" {
+  for scale in [1.0, 2.0] {
+    let t = li_labels(scale)
+    let (a, b, c) = (li_words(t, "Alpha").1, li_words(t, "Bravo").1, li_words(t, "Charlie").1)
+    let want = comma_ui::Size::Medium.height() + 2.0 * comma_tokens::space_sm + li_line(scale)
+    debug_assert(li_near(b - a, want) && li_near(c - b, want), "at \{scale.to_string()}x: \{(b - a).to_string()}, \{(c - b).to_string()}, not \{want.to_string()}")
+    // (the rule over it a line thick, its words that much further down)
+    let mut rule = 0.0
+    for d in t.drawn() {
+      if d.words == "" && d.ground == comma_ui::colors().border_secondary && li_near(d.h, li_line(scale)) && d.y < b && d.y > a {
+        rule = d.y
+      }
+    }
+    debug_assert(rule > 0.0, "its rule a line thick at \{scale.to_string()}x")
+    t.dispose()
+  }
+  li_less("a label's words under the row's top", 1.0, fn(scale : Double) {
+    let t = li_labels(scale)
+    let y = li_words(t, "Alpha").1 - li_words(t, msg("settings_labels_column_name")).1
+    t.dispose()
+    y
+  })
+}
+
+test "Settings labels: the filter's box, a new label's sheets and the colour popover keep their border's room, at 1x and at 2x" {
+  li_less("the filter's box", 2.0, fn(scale : Double) {
+    let t = li_labels(scale)
+    let (x, y, w, h) = t.get(view::Role::TextField, label=msg("settings_labels_filter_placeholder")).rect
+    let mut tall = 0.0
+    for d in t.drawn() {
+      if d.edge.0 > 0.0 && d.x <= x && d.y <= y && d.x + d.w >= x + w && d.y + d.h >= y + h && (tall == 0.0 || d.h < tall) {
+        tall = d.h
+      }
+    }
+    t.dispose()
+    tall
+  })
+  li_less("a new label's sheet", 2.0, fn(scale : Double) {
+    let t = li_labels(scale)
+    t.click(view::Role::Button, label=msg("settings_labels_new"))
+    t.run_for(300.0)
+    let (x, y, w, h) = t.get(view::Role::TextField, label=msg("settings_labels_name_placeholder")).rect
+    let mut tall = 0.0
+    for d in t.drawn() {
+      if d.ground == comma_ui::colors().bg_popup_secondary && d.edge.0 > 0.0 && d.x < x && d.y < y && d.x + d.w > x + w && d.y + d.h > y + h && (tall == 0.0 || d.h < tall) {
+        tall = d.h
+      }
+    }
+    t.dispose()
+    tall
+  })
+  li_less("the colour popover", 1.0, fn(scale : Double) {
+    let t = li_labels(scale)
+    t.click(view::Role::Button, label=msg("settings_labels_new"))
+    t.run_for(300.0)
+    let mut at : Option[(Double, Double, Double, Double)] = None
+    for n in t.all(view::Role::Button, label=msg("settings_labels_color")) {
+      if at is None { at = Some(n.rect) }
+    }
+    match at {
+      Some((x, y, w, h)) => t.tap(x + w / 2.0, y + h / 2.0)
+      None => debug_assert(false, "a colour's button")
+    }
+    t.run_for(400.0)
+    let w = t.get(view::Role::Dialog, label=msg("settings_labels_color")).rect.2
+    t.dispose()
+    w
+  })
+}
+
+test "Settings: an API key's row keeps its rule's room, at 1x and at 2x" {
+  li_less("from one key to the next", 1.0, fn(scale : Double) {
+    let m = comma_app_state::AppModel::new(tasks=[])
+    let key = fn(id : String, name : String) { comma_app_state::InboundKey::{ id, name, prefix: "ck_live_ab", active: true, url: "", created_ms: 1719900000000L, last_used_ms: 0L, expires_ms: 0L } }
+    let f = Frame::{ model: m, layer: comma_ui::Layer::new() }
+    let t = li_tree(fn(root : view::View) {
+      let _ = root.box(fn(v : view::View) {
+        for k in [key("k1", "Nightly"), key("k2", "Weekly")] {
+          key_row(v, f, k, false, fn(_id : String, _name : String) { () })
+        }
+      })
+    }, scale)
+    let y = li_words(t, "Weekly").1 - li_words(t, "Nightly").1
+    t.dispose()
+    y
+  })
+}
+
+test "Chat dock: its questions, its review and its running Tasks start inside their border, at 1x and at 2x" {
+  let card = AttentionCard::{ id: "q", message: "m", title: "Which day works?", kind: "question", expires_at: None, priority: 0, in_folded_thread: false }
+  let run = comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], title: "Draft the plan", state: comma_app_state::TaskState::InProgress }
+  // (from the bar's left edge to the first thing in it: its mark, or its words)
+  let inset = fn(t : ui::Tester) -> Double {
+    let mut box_x = -1.0
+    let mut first = 10000.0
+    for d in t.drawn() {
+      if d.edge.0 > 0.0 && d.h > 30.0 && box_x < 0.0 { box_x = d.x }
+    }
+    for b in t.boxes_held() {
+      if b.x > box_x + 2.0 && b.x < first { first = b.x }
+    }
+    first - box_x
+  }
+  li_less("a question", 1.0, fn(scale : Double) {
+    let t = li_tree(fn(root : view::View) { let _ = running_bar(root, fn() { [] }, cards=fn() { [card] }) }, scale)
+    let x = inset(t)
+    t.dispose()
+    x
+  })
+  li_less("a running Task", 1.0, fn(scale : Double) {
+    let t = li_tree(fn(root : view::View) { let _ = running_bar(root, fn() { [run] }) }, scale)
+    let x = inset(t)
+    t.dispose()
+    x
+  })
+  li_less("a Task to review", 1.0, fn(scale : Double) {
+    let t = li_tree(fn(root : view::View) { let _ = running_bar(root, fn() { [comma_app_state::TaskItem::{ ..run, state: comma_app_state::TaskState::NeedsReview }] }) }, scale)
+    let x = inset(t)
+    t.dispose()
+    x
+  })
+}
+
+test "Drive transfers: a row and its Retry keep their border's room, the list as tall as its rows, at 1x and at 2x" {
+  for scale in [1.0, 2.0] {
+    let m = comma_app_state::AppModel::new()
+    for t0 in [li_transfer(comma_app_state::TransferStage::Moving), li_transfer(comma_app_state::TransferStage::Refused("offline"))] {
+      let t = li_tree(fn(root : view::View) { transfer_row(root, m, t0, None) }, scale)
+      let h = t.get(view::Role::Group, label="drive-transfer:" + t0.name).rect.3
+      let want = transfers_pane_height([t0], li_line(scale))
+      debug_assert(li_near(h, want), "at \{scale.to_string()}x: \{h.to_string()}, not \{want.to_string()}")
+      t.dispose()
+    }
+  }
+}
+
+test "Chat: the difference between two pictures is boxed a line outside each part, at 1x and at 2x; Compare keeps its border's room" {
+  // (the viewer's ground is the media preview's, the overlay at 80%: its title lies over the page's words while it
+  // fades in, as the Electron viewer's does)
+  ui::words_over_known([("", 4)])
+  li_less("a changed part's box", 2.0, fn(scale : Double) {
+    let (m, first) = compare_task()
+    first.dispose()
+    let t = page(m, scale~)
+    t.run_for(300.0)
+    t.click(view::Role::Button, label=msg("chat_image_compare_open", args=[("title", "checkout-before.png, checkout.png")]))
+    t.run_for(500.0)
+    t.tap_text(msg("chat_image_compare_mode_difference"))
+    t.run_for(300.0)
+    let mut tall = 0.0
+    for d in t.drawn() {
+      if d.edge.0 > 0.0 && d.edge.1 == comma_ui::dark_colors().border_brand && d.h > tall { tall = d.h }
+    }
+    t.dispose()
+    tall
+  })
+  li_less("Compare", 2.0, fn(scale : Double) {
+    let (m, first) = compare_task()
+    first.dispose()
+    let t = page(m, scale~)
+    t.run_for(300.0)
+    let h = t.get(view::Role::Button, label=msg("chat_image_compare_open", args=[("title", "checkout-before.png, checkout.png")])).rect.3
+    t.dispose()
+    h
+  })
+}
+
+// (a composer with `words` typed in it, `w` by `h`; how tall its shell is)
+fn li_composer(words : String, scale : Double, w : Double, h : Double) -> Double {
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = compact_composer(root, ui::Field::new(text=words), fn(_s : String) { () }, placeholder="", keeps_draft=false)
+  }, w~, h~, scale~, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(400.0)
+  let mut tall = 0.0
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.ground == comma_ui::colors().ai_input_panel_bg_input && d.w > 150.0 { tall = d.h }
+  }
+  t.dispose()
+  tall
+}
+
+test "Chat: a composer's words have the room its border leaves them, at 1x and at 2x" {
+  comma_ui::set_dark(Some(false))
+  // (across: the narrowest it holds the words in on its one line)
+  li_less("the narrowest pill", 2.0, fn(scale : Double) {
+    let mut w = 600.0
+    while w > 200.0 && li_composer("Please draft the plan for the offsite", scale, w - 20.0, 400.0) < 45.0 { w -= 20.0 }
+    while w > 200.0 && li_composer("Please draft the plan for the offsite", scale, w - 0.5, 400.0) < 45.0 { w -= 0.5 }
+    w
+  })
+  // (down: in a window half a point short of three lines with borders of 1px, two; with borders of half a point, three)
+  let short = composer_foot_room(comma_tokens::border_width_default) + 3.0 * comma_tokens::type_small.line - 0.5
+  let words = "1\n2\n3\n4\n5\n6"
+  debug_assert(li_near(li_composer(words, 2.0, 600.0, short) - li_composer(words, 1.0, 600.0, short), comma_tokens::type_small.line - 1.0), "a line more at 2x: \{li_composer(words, 1.0, 600.0, short).to_string()}, \{li_composer(words, 2.0, 600.0, short).to_string()}")
+}
+
+test "Drive: the selection's bar is measured with its pills' borders as the screen lays them out" {
+  for scale in [1.0, 2.0] {
+    set_drive_writer(Some(DriveWriter::{ delete: fn(_d : DriveDeletion, _done : (String) -> Unit) { () } }))
+    let (m, _fx, t) = dg_drive([dg_file("f-1", "one.txt")], w=960.0, h=800.0, scale~)
+    // (the rail so wide that the bar has no room beside it with borders of 1px, and has with borders of half a point)
+    let rail = (m.route_width() - drive_selection_bar_width(1, true, comma_tokens::border_width_default)).floor() + 1.0
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(drive_rail_pref, rail.to_int().to_string()))))
+    t.run_for(400.0)
+    debug_assert((t.get(view::Role::Group, label=msg("drive_spaces")).rect.2 - rail).abs() <= 1.0, "the rail \{rail.to_string()} wide: \{t.get(view::Role::Group, label=msg("drive_spaces")).rect.2.to_string()}")
+    let r = t.get(view::Role::Button, label="one.txt").rect
+    t.move_to(r.0 + 40.0, r.1 + r.3 / 2.0)
+    t.run_for(100.0)
+    t.click(view::Role::Checkbox, label=msg("drive_select_file", args=[("fileName", "one.txt")]))
+    t.run_for(500.0)
+    let mut names = 0
+    for d in t.drawn() {
+      if d.words == "Smoke Workspace" && d.alpha > 0.01 && d.w > 0.0 { names += 1 }
+    }
+    debug_assert(names == (if scale == 1.0 { 1 } else { 2 }), "at \{scale.to_string()}x the rail \{if names == 1 { "folded" } else { "stayed" }}")
+    set_drive_writer(None)
+    t.dispose()
+  }
+}
+
+test "Home: Daily's footer is as tall as the composer beside it, its border's room with it, at 1x and at 2x" {
+  li_less("the footer", 2.0, fn(scale : Double) {
+    let t = page(comma_app_state::AppModel::new(tasks=[hd_task("t-loop", "Weekly digest", comma_app_state::TaskState::Loops)]), scale~)
+    t.run_for(600.0)
+    let h = t.get(view::Role::Button, label=msg("home_daily_sources_add")).rect.3
+    t.dispose()
+    h
+  })
+}
+
+test "Tasks: a card's compact chip and an activity's hairline are laid out with the screen's line" {
+  li_less("the compact chip", 2.0, fn(scale : Double) {
+    let t = li_tree(fn(root : view::View) {
+      task_chips_compact.provide_is(root, true)
+      let _ = chip_node(root, fn(_c : view::View) { () }, "Bug")
+    }, scale)
+    let mut h = 0.0
+    for d in t.drawn() {
+      if d.edge.0 > 0.0 { h = d.h }
+    }
+    t.dispose()
+    h
+  })
+  for scale in [1.0, 2.0] {
+    let t = li_tree(fn(root : view::View) {
+      let _ = root.box(fn(li : view::View) { let _ = li.width(200.0).height(80.0); activity_hairline(li) })
+    }, scale)
+    let mut found = false
+    for d in t.drawn() {
+      if d.ground == comma_ui::colors().border_primary && li_near(d.w, li_line(scale)) && li_near(d.x + d.w / 2.0, comma_tokens::space_md) { found = true }
+    }
+    debug_assert(found, "a line thick, centred on the glyphs, at \{scale.to_string()}x")
+    t.dispose()
+  }
+}
+
+test "Chat: a done reminder's ring is two of the screen's lines, its dot four in on each side" {
+  for scale in [1.0, 2.0] {
+    let done = comma_app_state::MacAppItemCard::{
+      id: "mac:2", app: "reminders", item_id: "550e8400-e29b-41d4-a716-446655440000", title: "Ship the build", start: "", end: "", all_day: false, calendar: "", color: "#f97316", location: "",
+      due: "", completed: true, list: "Release", folder: "", detail: "", address: "", latitude: None, longitude: None, category: "",
+    }
+    let m = comma_app_state::AppModel::new(
+      route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")),
+      threads=[("t-smoke", [comma_app_state::Message::{ id: "m-mac", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Card(comma_app_state::Card::MacAppItem(done))] }])],
+      platform=comma_app_state::Platform::MacOS,
+    )
+    let t = page(m, scale~)
+    t.run_for(400.0)
+    let (x, y, w, _h) = t.get(view::Role::Image, label=msg("chat_mac_item_completed")).rect
+    let line = li_line(scale)
+    let mut ring = false
+    let mut dot = false
+    for d in t.drawn() {
+      if li_near(d.x, x) && li_near(d.y, y) && li_near(d.w, w) && li_near(d.edge.0, 2.0 * line) { ring = true }
+      if li_near(d.w, comma_tokens::space_xl - 8.0 * line) && d.x > x && d.x < x + w && d.y > y && d.y < y + w { dot = true }
+    }
+    debug_assert(ring && dot, "at \{scale.to_string()}x: ring \{ring}, dot \{dot}")
+    t.dispose()
+  }
+}
+
+test "Borders Electron keeps 1px on every screen: a meeting's cards, Back to bottom, a Task's float" {
+  for scale in [1.0, 2.0] {
+    // (the drawn box round `inner`, with an edge: the smallest)
+    let edge_round = fn(t : ui::Tester, inner : (Double, Double, Double, Double)) -> (Double, Double, Double) {
+      let (x, y, w, h) = inner
+      let mut got = (0.0, 0.0, 0.0)
+      for d in t.drawn() {
+        if d.edge.0 > 0.0 && d.edge.1 == comma_ui::colors().border_primary && d.x <= x + 0.01 && d.y <= y + 0.01 && d.x + d.w >= x + w - 0.01 && d.y + d.h >= y + h - 0.01 && (got.0 == 0.0 || d.h < got.2) {
+          got = (d.edge.0, d.w, d.h)
+        }
+      }
+      got
+    }
+    let m = comma_app_state::AppModel::new(tasks=[])
+    w4b_signed_in(m)
+    m.ui.workspace_id.set("ws_here")
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingPendingSyncs([w4b_sync("occ1", "ws_other", "Upload failed.")]))))
+    let t = page(m, scale~)
+    t.run_for(600.0)
+    let card = edge_round(t, t.get(view::Role::Group, label=msg("ui_meeting_recorder_block_sync_error")).rect)
+    debug_assert(card.0 == 1.0 && li_near(card.1, 240.0), "the meeting's card at \{scale.to_string()}x: \{card.0.to_string()}")
+    t.dispose()
+    let bot = comma_app_state::PersonalMeetingBot::{ meeting_id: "m-1", status: "in_meeting", meet_url: "https://meet.google.com/abc-defg-hij", meet_code: "abc-defg-hij", conversation_id: "t-1", title: "Design review", started_ms: 0L, reason_code: "", error_reason: "" }
+    let f0 = Frame::{ model: comma_app_state::AppModel::new(tasks=[]), layer: comma_ui::Layer::new() }
+    let cloud = li_tree(fn(root : view::View) { cloud_meeting_card(root, f0, bot, fn(_id : String, now : Double) { now }, fn(_d : view::Drag) { () }) }, scale)
+    let c = edge_round(cloud, cloud.get(view::Role::Group, label=msg("ui_meeting_recorder_label")).rect)
+    debug_assert(c.0 == 1.0 && li_near(c.1, 240.0), "the bot's card at \{scale.to_string()}x: \{c.0.to_string()}, \{c.1.to_string()} wide")
+    cloud.dispose()
+    let pill = li_tree(fn(root : view::View) { let _ = back_to_bottom(root, fn() { () }) }, scale)
+    let p = edge_round(pill, pill.get(view::Role::Button, label=msg("chat_back_to_bottom")).rect)
+    debug_assert(p.0 == 1.0, "Back to bottom at \{scale.to_string()}x: \{p.0.to_string()}")
+    pill.dispose()
+    let m2 = comma_app_state::AppModel::new()
+    let side = page(m2, w=1920.0, scale~)
+    side.run_for(300.0)
+    m2.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t-q4")))
+    side.run_for(400.0)
+    let button = side.get(view::Role::Button, label=msg("chat_task_open")).rect
+    let f = edge_round(side, button)
+    debug_assert(f.0 == 1.0 && li_near(f.2, button.3 + 2.0 * (comma_tokens::space_xxs + 1.0)), "a Task's float at \{scale.to_string()}x: \{f.0.to_string()}, \{f.2.to_string()} tall round \{button.3.to_string()}")
+    side.dispose()
+  }
+}

@@ -1,0 +1,576 @@
+// The draft preview's window (Demo, Image, Loading), Run on this Mac in it, and `/new-task`'s card in Home's chat.
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "pixels"
+import "view"
+
+fn draft_preview_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // `/new-task`'s card in Home's chat, its choices the New task window's (#7577, 9956)
+    ("99-p56-task-create-card", 1100.0, 760.0, 9956),
+    // Run on this Mac in the draft preview: the tool's and the folder's labels, the folder in its 36px box (#7611, 9957)
+    ("99-p57-local-cli-consent", 760.0, 640.0, 9957),
+    // Wave 2b: Proactive Draft Preview Window in Demo / Image / Loading modes
+    ("99-w2b-proactivity-demo", 840.0, 640.0, 10220),
+    ("99-w2b-proactivity-demo-narrow", 520.0, 640.0, 10221),
+    ("99-w2b-proactivity-image", 840.0, 640.0, 10222),
+    ("99-w2b-proactivity-loading", 840.0, 640.0, 10223),
+  ]
+}
+
+// (a picture of these drawn on a page of its own: whether `which` was one)
+fn draft_previews_own_page(root : view::View, which : Int, w : Double, h : Double) -> Bool {
+  if which == 9956 {
+    p56_task_create_shot_page(root, w, h)
+    return true
+  }
+  if which == 9957 {
+    p57_local_cli_shot_page(root)
+    return true
+  }
+  if which == 10220 || which == 10221 {
+    w2b_demo_shot_page(root)
+    return true
+  }
+  if which == 10222 {
+    w2b_image_shot_page(root)
+    return true
+  }
+  if which == 10223 {
+    w2b_loading_shot_page(root)
+    return true
+  }
+  false
+}
+
+// (#7577: the person's `/new-task`, and the Router's reply with the New task card waiting on its choices, a cloud model
+// read)
+fn p56_task_create_shot_page(root : view::View, w : Double, h : Double) -> Unit {
+  let now = comma_app_state::fixture_now_ms
+  let m = comma_app_state::AppModel::new(clock=now, w~, h~)
+  let prompt = "Refactor the login flow and add tests"
+  let card = comma_app_state::Card::Agent(comma_app_state::AgentAsk::{
+    ..comma_app_state::agent_ask("rq:p56", comma_app_state::AskKind::AskTaskCreate("", "", ""), comma_app::msg("agent_request_task_create_title"), reason=prompt),
+    icon: "ListChecksIcon",
+    name: prompt,
+  })
+  let chat : Array[comma_app_state::Message] = [
+    comma_app_state::Message::{ id: "u1", from: "", at_ms: now - 60000L, parts: [comma_app_state::Part::Markdown("/new-task " + prompt)] },
+    comma_app_state::Message::{ id: "a1", from: "Comma", at_ms: now - 50000L, parts: [comma_app_state::Part::Markdown("Choose where it runs and on what model, then create it."), comma_app_state::Part::Card(card)] },
+  ]
+  let _ = m.dispatch(comma_app_state::AppAction::ChatLoaded("home", chat))
+  m.home_conversation_said("c-home")
+  let _ = m.dispatch(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "claude-fable-5-2", name: "Claude Fable 5.2", vendor: "anthropic", family: "Claude", efforts: [], explicit: true, default: true },
+  ]))
+  comma_app::app_root(root, m)
+}
+
+// (#7611: Run on this Mac open in the draft preview, three tools and a folder remembered)
+fn p57_local_cli_shot_page(root : view::View) -> Unit {
+  let m = comma_app::ProactivePreviewWindowModel::new(
+    status=comma_app::ProactivePreviewStatus::Open,
+    draft=Some(comma_app::ProactivePreviewDraftModel::{
+      draft_id: "draft-p57",
+      draft_rev: 1,
+      title: "Login flow cleanup",
+      body_markdown: "## Summary\n- Split the login form into steps\n- Add tests for the error states",
+      kind: comma_app::ProactivePreviewKind::Prd,
+      image_mime: "",
+      image_dimensions: "",
+      image_bytes: Bytes::new(0),
+      image_content_hash: "",
+      image_verified_dims: None,
+      demo_html: "",
+      demo_has_external_resources: false,
+      snapshot_time_label: "14:20",
+      stale_unverified: false,
+      discussion_updated: false,
+      sources: [],
+    }),
+    local_run=comma_app::ProactivePreviewLocalRunModel::{
+      user_display: "Lin Chen",
+      workspace_name: "Acme Studio",
+      device_name: "Lin's MacBook Pro",
+      runtimes: [
+        comma_app::ProactiveLocalRuntimeOption::{ runtime: "claude", account_source: Some(comma_app::ProactiveLocalAccountSource::LocalCli) },
+        comma_app::ProactiveLocalRuntimeOption::{ runtime: "codex", account_source: Some(comma_app::ProactiveLocalAccountSource::Workspace) },
+      ],
+      remembered_runtime: Some("claude"),
+      remembered_dir: "/Users/lin/workspace/acme-app",
+    },
+  )
+  m.local_panel_open.set(true)
+  let _ = comma_app::proactivity_preview_window_node(root, m)
+}
+
+// (Wave 2b: Proactive Draft Preview Window in Demo mode; theme-aware Swiss frameless rollout planner filling 100% canvas)
+fn w2b_demo_shot_page(root : view::View) -> Unit {
+  let dark = comma_ui::is_dark()
+  let canvas_bg : Int64 = if dark { 0x141519FFL } else { 0xFFFFFFFFL }
+  let surface_tab : Int64 = if dark { 0x22242BFFL } else { 0xF3F4F6FFL }
+  let ink_primary : Int64 = if dark { 0xF3F4F6FFL } else { 0x17181CFFL }
+  let ink_secondary : Int64 = if dark { 0xB4B8C2FFL } else { 0x4B4E57FFL }
+  let ink_muted : Int64 = if dark { 0x7D8290FFL } else { 0x787C87FFL }
+  let rule_color : Int64 = if dark { 0x262830FFL } else { 0xEAECEFFFL }
+  let dot_ready : Int64 = if dark { 0xF3F4F6FFL } else { 0x17181CFFL }
+  let dot_queued : Int64 = if dark { 0x7D8290FFL } else { 0x8B909CFFL }
+  let dot_deferred : Int64 = if dark { 0x434754FFL } else { 0xC8CCD4FFL }
+  let role_thead = comma_tokens::TypeRole::{ size: 11.5, line: 16.0, tracking: 0.0 }
+  let role_metric_val = comma_tokens::TypeRole::{ size: 16.0, line: 22.0, tracking: -0.01 }
+  let col_owner = 98.0
+  let col_est = 44.0
+  let col_status = 78.0
+  comma_app::set_web_views(Some(fn(slot : view::View, what : comma_app::WebSlot) -> Bool {
+    match what {
+      comma_app::WebSlot::HtmlPreviewSlot(_, _, _) => {
+        // Inner fill surface respects host dark/light theme without altering html_preview_panel's real WKWebView host logic
+        let _ = slot.box(fn(canvas : view::View) -> Unit {
+          let _ = canvas.fill()
+            .ground(view::Live::Is(canvas_bg))
+            .padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_2xl, comma_tokens::space_3xl, comma_tokens::space_xl)))
+          // 1. Top row: quiet monochrome segmented tabs + tabular summary
+          let _ = canvas.box(fn(top : view::View) -> Unit {
+            let _ = top.fills_across(view::Live::Is(true))
+              .shrink(view::Live::Is(0.0))
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .gap(view::Live::Is(comma_tokens::space_md))
+              .padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_lg)))
+            let _ = top.box(fn(seg : view::View) -> Unit {
+              let _ = seg.row(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(comma_tokens::space_xs))
+              let seg_tab = fn(label : String, active : Bool) -> Unit {
+                let _ = seg.box(fn(tab : view::View) -> Unit {
+                  let _ = tab.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
+                  if active {
+                    comma_ui::face(tab, fn() { comma_tokens::radius_sm }, fn() { surface_tab })
+                  }
+                  let _ = comma_ui::text_node(
+                    tab,
+                    fn() { label },
+                    role=comma_tokens::type_scale_text_xs,
+                    weight=if active { comma_tokens::weight_medium } else { comma_tokens::weight_regular },
+                    ink=fn() { if active { ink_primary } else { ink_muted } },
+                    one_line=true,
+                  )
+                })
+              }
+              seg_tab("All (7)", true)
+              seg_tab("Ready (5)", false)
+              seg_tab("Review (2)", false)
+            })
+            let _ = top.box(fn(sp : view::View) -> Unit {
+              let _ = sp.grow(view::Live::Is(1.0))
+            })
+            let _ = comma_ui::text_node(
+              top,
+              fn() { "5 of 7 ready" },
+              role=comma_tokens::type_scale_text_xs,
+              weight=comma_tokens::weight_regular,
+              ink=fn() { ink_muted },
+              one_line=true,
+            ).words_tabular(view::Live::Is(Some(true)))
+          })
+          // 2. Swiss editorial metric strip (borderless columns framed by 0.5pt top & bottom hairlines)
+          let _ = canvas.box(fn(metrics : view::View) -> Unit {
+            let _ = metrics.fills_across(view::Live::Is(true))
+              .shrink(view::Live::Is(0.0))
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Start)))
+              .gap(view::Live::Is(comma_tokens::space_3xl))
+              .padding(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, comma_tokens::space_lg)))
+            let _ = metrics.box(fn(top_rule : view::View) -> Unit {
+              let _ = top_rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+                .height(view::Live::Is(Some(comma_tokens::border_width_0_5)))
+                .points(view::Live::Is(false))
+                .ground(view::Live::Is(rule_color))
+            })
+            let _ = metrics.box(fn(bot_rule : view::View) -> Unit {
+              let _ = bot_rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
+                .height(view::Live::Is(Some(comma_tokens::border_width_0_5)))
+                .points(view::Live::Is(false))
+                .ground(view::Live::Is(rule_color))
+            })
+            let metric_col = fn(label : String, value : String) -> Unit {
+              let _ = metrics.box(fn(mc : view::View) -> Unit {
+                let _ = mc.grow(view::Live::Is(1.0)).gap(view::Live::Is(comma_tokens::space_xxs))
+                let _ = comma_ui::text_node(
+                  mc,
+                  fn() { label },
+                  role=role_thead,
+                  weight=comma_tokens::weight_regular,
+                  ink=fn() { ink_muted },
+                  one_line=true,
+                )
+                let _ = comma_ui::text_node(
+                  mc,
+                  fn() { value },
+                  role=role_metric_val,
+                  weight=comma_tokens::weight_medium,
+                  ink=fn() { ink_primary },
+                  one_line=true,
+                ).words_tabular(view::Live::Is(Some(true)))
+              })
+            }
+            metric_col("Target cutoff", "Fri 15:00")
+            metric_col("Estimated effort", "5.0 days")
+            metric_col("Export scope", "PDF only")
+          })
+          // 3. Frameless Swiss hairline table (zero nested rounded boxes)
+          let _ = canvas.box(fn(table : view::View) -> Unit {
+            let _ = table.fills_across(view::Live::Is(true))
+              .padding(view::Live::Is((0.0, 10.0, 0.0, 0.0)))
+            // Table header
+            let _ = table.box(fn(thead : view::View) -> Unit {
+              let _ = thead.fills_across(view::Live::Is(true))
+                .height(view::Live::Is(Some(32.0)))
+                .row(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(comma_tokens::space_md))
+              let _ = comma_ui::text_node(
+                thead,
+                fn() { "Stage" },
+                role=role_thead,
+                weight=comma_tokens::weight_medium,
+                ink=fn() { ink_muted },
+                one_line=true,
+              ).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = comma_ui::text_node(
+                thead,
+                fn() { "Owner" },
+                role=role_thead,
+                weight=comma_tokens::weight_medium,
+                ink=fn() { ink_muted },
+                one_line=true,
+              ).width(view::Live::Is(Some(col_owner))).shrink(view::Live::Is(0.0))
+              let _ = comma_ui::text_node(
+                thead,
+                fn() { "Est." },
+                role=role_thead,
+                weight=comma_tokens::weight_medium,
+                ink=fn() { ink_muted },
+                one_line=true,
+              ).width(view::Live::Is(Some(col_est))).shrink(view::Live::Is(0.0))
+              let _ = comma_ui::text_node(
+                thead,
+                fn() { "Status" },
+                role=role_thead,
+                weight=comma_tokens::weight_medium,
+                ink=fn() { ink_muted },
+                one_line=true,
+              ).width(view::Live::Is(Some(col_status))).shrink(view::Live::Is(0.0))
+              let _ = thead.box(fn(rule : view::View) -> Unit {
+                let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
+                  .height(view::Live::Is(Some(comma_tokens::border_width_0_5)))
+                  .points(view::Live::Is(false))
+                  .ground(view::Live::Is(rule_color))
+              })
+            })
+            // 7 data rows (43pt each, 0.5pt hairline between rows, no trailing divider)
+            let rows = [
+              ("Margin reconciliation", "Lin Chen", "4h", "Ready", dot_ready),
+              ("PDF renderer QA", "Maya Ito", "1d", "Ready", dot_ready),
+              ("3pm leadership pack", "Sam Park", "4h", "Ready", dot_ready),
+              ("Release sign-off", "Elena Novak", "2h", "Ready", dot_ready),
+              ("Audit trail archive", "Noah Kim", "4h", "Ready", dot_ready),
+              ("Staging smoke pass", "Kenji Sato", "6h", "Review", dot_queued),
+              ("CSV Q1 follow-up", "Alex Wu", "2d", "Review", dot_deferred),
+            ]
+            for idx, item in rows {
+              let (stage_name, owner, est, status_label, dot_col) = item
+              let is_last = idx == rows.length() - 1
+              let _ = table.box(fn(tr : view::View) -> Unit {
+                let _ = tr.fills_across(view::Live::Is(true))
+                  .height(view::Live::Is(Some(43.0)))
+                  .row(view::Live::Is(true))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .gap(view::Live::Is(comma_tokens::space_md))
+                let _ = comma_ui::text_node(
+                  tr,
+                  fn() { stage_name },
+                  role=comma_tokens::type_scale_text_sm,
+                  weight=comma_tokens::weight_medium,
+                  ink=fn() { ink_primary },
+                  one_line=true,
+                ).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let _ = comma_ui::text_node(
+                  tr,
+                  fn() { owner },
+                  role=comma_tokens::type_scale_text_xs,
+                  weight=comma_tokens::weight_regular,
+                  ink=fn() { ink_secondary },
+                  one_line=true,
+                ).width(view::Live::Is(Some(col_owner))).shrink(view::Live::Is(0.0))
+                let _ = comma_ui::text_node(
+                  tr,
+                  fn() { est },
+                  role=comma_tokens::type_scale_text_xs,
+                  weight=comma_tokens::weight_regular,
+                  ink=fn() { ink_muted },
+                  one_line=true,
+                ).width(view::Live::Is(Some(col_est))).shrink(view::Live::Is(0.0)).words_tabular(view::Live::Is(Some(true)))
+                let _ = tr.box(fn(st : view::View) -> Unit {
+                  let _ = st.width(view::Live::Is(Some(col_status)))
+                    .shrink(view::Live::Is(0.0))
+                    .row(view::Live::Is(true))
+                    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                    .gap(view::Live::Is(comma_tokens::space_sm))
+                  let _ = st.box(fn(dot : view::View) -> Unit {
+                    let _ = dot.width(view::Live::Is(Some(comma_tokens::space_sm)))
+                      .height(view::Live::Is(Some(comma_tokens::space_sm)))
+                      .shrink(view::Live::Is(0.0))
+                    comma_ui::face(dot, fn() { comma_tokens::radius_full }, fn() { dot_col })
+                  })
+                  let _ = comma_ui::text_node(
+                    st,
+                    fn() { status_label },
+                    role=comma_tokens::type_scale_text_xs,
+                    weight=comma_tokens::weight_regular,
+                    ink=fn() { if status_label == "Ready" { ink_primary } else { ink_muted } },
+                    one_line=true,
+                  )
+                })
+                if !is_last {
+                  let _ = tr.box(fn(rule : view::View) -> Unit {
+                    let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
+                      .height(view::Live::Is(Some(comma_tokens::border_width_0_5)))
+                      .points(view::Live::Is(false))
+                      .ground(view::Live::Is(rule_color))
+                  })
+                }
+              })
+            }
+          })
+          // 4. Clean editorial footer line anchored at bottom of canvas
+          let _ = canvas.box(fn(sp : view::View) -> Unit {
+            let _ = sp.grow(view::Live::Is(1.0))
+          })
+          let _ = canvas.box(fn(foot : view::View) -> Unit {
+            let _ = foot.fills_across(view::Live::Is(true))
+              .shrink(view::Live::Is(0.0))
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .padding(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, 0.0)))
+            let _ = foot.box(fn(rule : view::View) -> Unit {
+              let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+                .height(view::Live::Is(Some(comma_tokens::border_width_0_5)))
+                .points(view::Live::Is(false))
+                .ground(view::Live::Is(rule_color))
+            })
+            let _ = comma_ui::text_node(
+              foot,
+              fn() { "All PDF stages verified against Fri 15:00 cutoff" },
+              role=comma_tokens::type_scale_text_xs,
+              weight=comma_tokens::weight_regular,
+              ink=fn() { ink_muted },
+              one_line=true,
+            ).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = comma_ui::text_node(
+              foot,
+              fn() { "rev 2" },
+              role=comma_tokens::type_scale_text_xs,
+              weight=comma_tokens::weight_regular,
+              ink=fn() { ink_muted },
+              one_line=true,
+            ).words_tabular(view::Live::Is(Some(true)))
+          })
+        })
+        true
+      }
+      _ => false
+    }
+  }))
+  let m = comma_app::ProactivePreviewWindowModel::new(
+    status=comma_app::ProactivePreviewStatus::Open,
+    draft=Some(comma_app::ProactivePreviewDraftModel::{
+      draft_id: "draft-w2b-demo",
+      draft_rev: 2,
+      title: "Q4 export rollout planner",
+      body_markdown: "Interactive rollout matrix drafted from #eng-release.",
+      kind: comma_app::ProactivePreviewKind::Demo,
+      image_mime: "",
+      image_dimensions: "",
+      image_bytes: Bytes::new(0),
+      image_content_hash: "",
+      image_verified_dims: None,
+      demo_html: "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <meta name=\"color-scheme\" content=\"light dark\">\n  <title>Q4 export rollout planner</title>\n  <style>\n    :root{--bg:#FFFFFF;--tab:#F3F4F6;--ink:#17181C;--ink2:#4B4E57;--muted:#787C87;--rule:#EAECEF;--dot-ready:#17181C;--dot-review:#8B909C}\n    @media(prefers-color-scheme:dark){:root{--bg:#141519;--tab:#22242B;--ink:#F3F4F6;--ink2:#B4B8C2;--muted:#7D8290;--rule:#262830;--dot-ready:#F3F4F6;--dot-review:#7D8290}}\n    *{box-sizing:border-box}\n    html,body{margin:0;padding:0;height:100%;font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif;font-size:13px;line-height:18px;color:var(--ink);background:var(--bg);-webkit-font-smoothing:antialiased}\n    main{min-height:100%;padding:22px 24px 16px;display:flex;flex-direction:column}\n    .top{display:flex;align-items:center;gap:12px;padding-bottom:14px}\n    .tabs{display:flex;align-items:center;gap:4px}\n    .tabs button{appearance:none;border:0;background:transparent;color:var(--muted);font:inherit;font-size:12px;line-height:16px;padding:5px 10px;border-radius:6px;cursor:pointer;font-variant-numeric:tabular-nums}\n    .tabs button:hover{color:var(--ink)}\n    .tabs button[aria-selected=\"true\"]{background:var(--tab);color:var(--ink);font-weight:500}\n    .summary{margin-left:auto;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}\n    .metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px;padding:16px 0;border-top:0.5px solid var(--rule);border-bottom:0.5px solid var(--rule)}\n    .metric-label{display:block;font-size:11.5px;line-height:16px;color:var(--muted);margin-bottom:2px}\n    .metric-val{display:block;font-size:16px;line-height:22px;font-weight:500;letter-spacing:-0.01em;font-variant-numeric:tabular-nums}\n    table{width:100%;border-collapse:collapse;margin-top:10px}\n    th{text-align:left;font-size:11.5px;line-height:16px;font-weight:500;color:var(--muted);height:32px;padding:0 12px 0 0;border-bottom:0.5px solid var(--rule)}\n    th:last-child,td:last-child{padding-right:0}\n    td{height:43px;padding:0 12px 0 0;border-bottom:0.5px solid var(--rule);vertical-align:middle;white-space:nowrap}\n    tbody tr:last-child td{border-bottom:0}\n    tbody tr.hidden{display:none}\n    .stage{font-size:13px;font-weight:500;color:var(--ink)}\n    .owner{font-size:12px;color:var(--ink2);width:108px}\n    .est{font-size:12px;color:var(--muted);width:52px;font-variant-numeric:tabular-nums}\n    .status{font-size:12px;width:82px;color:var(--muted)}\n    .status.ready{color:var(--ink)}\n    .dot{display:inline-block;width:6px;height:6px;border-radius:999px;margin-right:7px;vertical-align:1px;background:var(--dot-review)}\n    .status.ready .dot{background:var(--dot-ready)}\n    footer{margin-top:auto;padding-top:14px;border-top:0.5px solid var(--rule);display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}\n    @media(max-width:500px){main{padding:18px 16px 14px}.owner{display:none}}\n  </style>\n</head>\n<body>\n  <main>\n    <div class=\"top\">\n      <div class=\"tabs\" role=\"tablist\" aria-label=\"Filter stages\">\n        <button type=\"button\" role=\"tab\" data-filter=\"all\" aria-selected=\"true\">All (7)</button>\n        <button type=\"button\" role=\"tab\" data-filter=\"ready\" aria-selected=\"false\">Ready (5)</button>\n        <button type=\"button\" role=\"tab\" data-filter=\"review\" aria-selected=\"false\">Review (2)</button>\n      </div>\n      <span class=\"summary\" id=\"summary\">5 of 7 ready</span>\n    </div>\n    <section class=\"metrics\">\n      <div><span class=\"metric-label\">Target cutoff</span><strong class=\"metric-val\">Fri 15:00</strong></div>\n      <div><span class=\"metric-label\">Estimated effort</span><strong class=\"metric-val\">5.0 days</strong></div>\n      <div><span class=\"metric-label\">Export scope</span><strong class=\"metric-val\">PDF only</strong></div>\n    </section>\n    <table>\n      <thead><tr><th>Stage</th><th class=\"owner\">Owner</th><th class=\"est\">Est.</th><th class=\"status\">Status</th></tr></thead>\n      <tbody>\n        <tr data-state=\"ready\"><td class=\"stage\">Margin reconciliation</td><td class=\"owner\">Lin Chen</td><td class=\"est\">4h</td><td class=\"status ready\"><span class=\"dot\"></span>Ready</td></tr>\n        <tr data-state=\"ready\"><td class=\"stage\">PDF renderer QA</td><td class=\"owner\">Maya Ito</td><td class=\"est\">1d</td><td class=\"status ready\"><span class=\"dot\"></span>Ready</td></tr>\n        <tr data-state=\"ready\"><td class=\"stage\">3pm leadership pack</td><td class=\"owner\">Sam Park</td><td class=\"est\">4h</td><td class=\"status ready\"><span class=\"dot\"></span>Ready</td></tr>\n        <tr data-state=\"ready\"><td class=\"stage\">Release sign-off</td><td class=\"owner\">Elena Novak</td><td class=\"est\">2h</td><td class=\"status ready\"><span class=\"dot\"></span>Ready</td></tr>\n        <tr data-state=\"ready\"><td class=\"stage\">Audit trail archive</td><td class=\"owner\">Noah Kim</td><td class=\"est\">4h</td><td class=\"status ready\"><span class=\"dot\"></span>Ready</td></tr>\n        <tr data-state=\"review\"><td class=\"stage\">Staging smoke pass</td><td class=\"owner\">Kenji Sato</td><td class=\"est\">6h</td><td class=\"status\"><span class=\"dot\"></span>Review</td></tr>\n        <tr data-state=\"review\"><td class=\"stage\">CSV Q1 follow-up</td><td class=\"owner\">Alex Wu</td><td class=\"est\">2d</td><td class=\"status\"><span class=\"dot\"></span>Review</td></tr>\n      </tbody>\n    </table>\n    <footer><span>All PDF stages verified against Fri 15:00 cutoff</span><span>rev 2</span></footer>\n  </main>\n  <script>\n    (function(){\n      var tabs = document.querySelectorAll('[role=\"tab\"]');\n      var rows = document.querySelectorAll('tbody tr');\n      var summary = document.getElementById('summary');\n      function apply(filter){\n        for (var i = 0; i < tabs.length; i++) {\n          tabs[i].setAttribute('aria-selected', tabs[i].getAttribute('data-filter') === filter ? 'true' : 'false');\n        }\n        for (var j = 0; j < rows.length; j++) {\n          var st = rows[j].getAttribute('data-state');\n          rows[j].className = (filter === 'all' || st === filter) ? '' : 'hidden';\n        }\n        summary.textContent = filter === 'ready' ? 'Showing 5 ready' : (filter === 'review' ? 'Showing 2 in review' : '5 of 7 ready');\n      }\n      for (var k = 0; k < tabs.length; k++) {\n        tabs[k].addEventListener('click', function(){ apply(this.getAttribute('data-filter')); });\n      }\n    })();\n  </script>\n</body>\n</html>",
+      demo_has_external_resources: false,
+      snapshot_time_label: "14:20",
+      stale_unverified: false,
+      discussion_updated: false,
+      sources: [
+        comma_app::ProactivePreviewSourceItem::{
+          source_id: "src-1",
+          toolkit: "slack",
+          label: "#eng-release",
+          url: "https://example.com/slack/eng-release",
+          unread: false,
+        },
+      ],
+    }),
+    local_run=comma_app::ProactivePreviewLocalRunModel::{
+      user_display: "Lin Chen",
+      workspace_name: "Acme Studio",
+      device_name: "Lin's MacBook Pro",
+      runtimes: [
+        comma_app::ProactiveLocalRuntimeOption::{ runtime: "claude", account_source: Some(comma_app::ProactiveLocalAccountSource::LocalCli) },
+        comma_app::ProactiveLocalRuntimeOption::{ runtime: "codex", account_source: Some(comma_app::ProactiveLocalAccountSource::Workspace) },
+      ],
+      remembered_runtime: Some("claude"),
+      remembered_dir: "/Users/lin/workspace/acme-app",
+    },
+  )
+  let _ = comma_app::proactivity_preview_window_node(root, m)
+}
+
+// Fictional clean Swiss bar-chart PNG (1600 x 960, native 2x crisp) for ProactivePreviewKind::Image offscreen verification (zero real data).
+fn w2b_sample_chart_png(dark : Bool) -> Bytes {
+  let (w, h) = (1600, 960)
+  let px = FixedArray::make(w * h * 4, 255.to_byte())
+  let put = fn(x : Int, y : Int, r : Int, g : Int, b : Int) {
+    if x >= 0 && x < w && y >= 0 && y < h {
+      let i = (y * w + x) * 4
+      px[i] = r.to_byte()
+      px[i + 1] = g.to_byte()
+      px[i + 2] = b.to_byte()
+      px[i + 3] = 255.to_byte()
+    }
+  }
+  let fill_rect = fn(x0 : Int, y0 : Int, rw : Int, rh : Int, r : Int, g : Int, b : Int) {
+    for y in y0..<(y0 + rh) {
+      for x in x0..<(x0 + rw) {
+        put(x, y, r, g, b)
+      }
+    }
+  }
+  // Theme-aware paper canvas (#FAFAFB light / #16181D dark)
+  if dark {
+    fill_rect(0, 0, w, h, 22, 24, 29)
+  } else {
+    fill_rect(0, 0, w, h, 250, 250, 251)
+  }
+  // Top minimalist title & subtitle placeholders
+  if dark {
+    fill_rect(96, 84, 300, 22, 238, 240, 244)
+    fill_rect(96, 124, 440, 12, 118, 124, 138)
+    fill_rect(1016, 84, 148, 52, 33, 36, 44)
+    fill_rect(1042, 102, 96, 16, 228, 231, 238)
+    fill_rect(1184, 84, 148, 52, 33, 36, 44)
+    fill_rect(1210, 102, 96, 16, 76, 130, 255)
+    fill_rect(1352, 84, 152, 52, 33, 36, 44)
+    fill_rect(1378, 102, 100, 16, 228, 231, 238)
+  } else {
+    fill_rect(96, 84, 300, 22, 23, 24, 28)
+    fill_rect(96, 124, 440, 12, 158, 164, 176)
+    fill_rect(1016, 84, 148, 52, 241, 243, 246)
+    fill_rect(1042, 102, 96, 16, 23, 24, 28)
+    fill_rect(1184, 84, 148, 52, 241, 243, 246)
+    fill_rect(1210, 102, 96, 16, 32, 91, 255)
+    fill_rect(1352, 84, 152, 52, 241, 243, 246)
+    fill_rect(1378, 102, 100, 16, 23, 24, 28)
+  }
+  // Horizontal hairline gridlines
+  let chart_left = 96
+  let chart_right = 1504
+  let chart_bottom = 812
+  for row in 0..<5 {
+    let gy = 252 + row * 140
+    let gh = if row == 4 { 2 } else { 1 }
+    if dark {
+      let shade = if row == 4 { 66 } else { 42 }
+      fill_rect(chart_left, gy, chart_right - chart_left, gh, shade, shade + 3, shade + 9)
+    } else {
+      let shade = if row == 4 { 206 } else { 234 }
+      fill_rect(chart_left, gy, chart_right - chart_left, gh, shade, shade + 2, shade + 6)
+    }
+  }
+  // 7 crisp vertical bars (5 neutral slate, 1 primary Comma blue highlight, 1 high-contrast target)
+  let heights = [280, 354, 320, 420, 510, 454, 386]
+  let bar_w = 118
+  let gap = 76
+  let start_x = 148
+  for idx in 0..<heights.length() {
+    let bh = heights[idx]
+    let bx = start_x + idx * (bar_w + gap)
+    let by = chart_bottom - bh
+    if idx == 4 {
+      fill_rect(bx, by, bar_w, bh, 32, 91, 255)
+    } else if idx == 5 {
+      if dark {
+        fill_rect(bx, by, bar_w, bh, 224, 228, 236)
+      } else {
+        fill_rect(bx, by, bar_w, bh, 36, 39, 46)
+      }
+    } else if dark {
+      fill_rect(bx, by, bar_w, bh, 68, 73, 86)
+    } else {
+      fill_rect(bx, by, bar_w, bh, 206, 211, 220)
+    }
+    // Quiet x-axis tick label block below baseline
+    if dark {
+      fill_rect(bx + 24, chart_bottom + 26, 70, 12, 94, 100, 114)
+    } else {
+      fill_rect(bx + 24, chart_bottom + 26, 70, 12, 172, 177, 188)
+    }
+  }
+  pixels::png(w, h, px)
+}
+
+fn w2b_image_shot_page(root : view::View) -> Unit {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let dark = comma_ui::is_dark()
+  let m = comma_app::ProactivePreviewWindowModel::new(
+    status=comma_app::ProactivePreviewStatus::Open,
+    draft=Some(comma_app::ProactivePreviewDraftModel::{
+      draft_id: "draft-w2b-image",
+      draft_rev: 1,
+      title: "Q4 export latency comparison",
+      body_markdown: "Weekly p95 export latency across 7 rollout stages from #eng-release.",
+      kind: comma_app::ProactivePreviewKind::Image,
+      image_mime: "image/png",
+      image_dimensions: "",
+      image_bytes: w2b_sample_chart_png(dark),
+      image_content_hash: "",
+      image_verified_dims: None,
+      demo_html: "",
+      demo_has_external_resources: false,
+      snapshot_time_label: "14:20",
+      stale_unverified: false,
+      discussion_updated: false,
+      sources: [
+        comma_app::ProactivePreviewSourceItem::{
+          source_id: "src-1",
+          toolkit: "slack",
+          label: "#eng-release",
+          url: "https://example.com/slack/eng-release",
+          unread: false,
+        },
+      ],
+    }),
+    local_run=comma_app::ProactivePreviewLocalRunModel::{
+      user_display: "Lin Chen",
+      workspace_name: "Acme Studio",
+      device_name: "Lin's MacBook Pro",
+      runtimes: [
+        comma_app::ProactiveLocalRuntimeOption::{ runtime: "claude", account_source: Some(comma_app::ProactiveLocalAccountSource::LocalCli) },
+        comma_app::ProactiveLocalRuntimeOption::{ runtime: "codex", account_source: Some(comma_app::ProactiveLocalAccountSource::Workspace) },
+      ],
+      remembered_runtime: Some("claude"),
+      remembered_dir: "/Users/lin/workspace/acme-app",
+    },
+  )
+  let _ = comma_app::proactivity_preview_window_node(root, m)
+}
+
+fn w2b_loading_shot_page(root : view::View) -> Unit {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let m = comma_app::ProactivePreviewWindowModel::new(status=comma_app::ProactivePreviewStatus::Loading)
+  let _ = comma_app::proactivity_preview_window_node(root, m)
+}

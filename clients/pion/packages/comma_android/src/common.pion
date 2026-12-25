@@ -1,0 +1,130 @@
+///| What the pages share: a pushed page (its bar with Back, one scroll under it), the head room of a tab's page, a menu
+///| grown out of the control pressed, an empty page, and the words of a page.
+
+import "comma_app"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+///| The words of catalog key `key`, followed.
+fn said(key : String) -> () -> String {
+  fn() { comma_app::msg(key) }
+}
+
+///| The page's Back.
+fn back_button(l : view::View, phone : Phone) -> Unit {
+  let _ = mobile_ui::IconButton(l, icon="chevron-left", label=said("shell_back"), on_press=fn() { let _ = phone.back() })
+}
+
+///| The room under the last row of a page with nothing over its foot.
+fn page_tail(v : view::View) -> Double {
+  mobile_tokens::foot_of(v) + mobile_tokens::sp_24
+}
+
+///| A page pushed over the tabs: `title` in its bar with Back at the start and `trailing` at the end, what `body` lays in
+///| one scroll under it.
+fn pushed_page(
+  v : view::View,
+  phone : Phone,
+  title : () -> String,
+  body : (view::View) -> Unit,
+  trailing? : (view::View) -> Unit,
+) -> Unit {
+  let _ = mobile_ui::screen(v)
+  let sc = view::Scroll::new()
+  let _ = mobile_ui::ScrollColumn(v, scroll=sc, top=fn(p) { mobile_ui::nav_bar_room(p) }, foot=page_tail, children=body)
+  let _ = mobile_ui::NavBar(v, title~, scrolled=fn() { sc.drawn_now() }, leading=fn(l) { back_button(l, phone) }, trailing?=trailing)
+}
+
+///| The room a tab's page keeps at its head for its large title (the shell's column clears the status bar already).
+fn tab_head(col : view::View) -> Unit {
+  let _ = mobile_ui::Spacer(col, h=fn() { mobile_ui::nav_bar_room(col, mode=mobile_ui::TitleMode::Large) - mobile_tokens::safe_top(col) })
+}
+
+///| A gap down a column.
+fn gap(col : view::View, step : mobile_tokens::Spacing) -> Unit {
+  let _ = mobile_ui::Gap(col, step~)
+}
+
+///| Where a menu grows from, kept as the control is made.
+fn anchor() -> signals::Ref[Option[view::View]] {
+  ui::ref_new(None)
+}
+
+///| `items` growing out of the control `at` holds.
+fn menu_from(phone : Phone, at : signals::Ref[Option[view::View]], items : () -> Array[mobile_ui::MenuItem]) -> Unit {
+  match at.v {
+    Some(v) => phone.menu.show(v, items)
+    None => ()
+  }
+}
+
+///| Nothing to show, in the middle of the room a page gives it.
+fn empty_page(parent : view::View, icon : String, title : () -> String, message? : () -> String, action? : (() -> String, () -> Unit)) -> Unit {
+  let _ = mobile_ui::PageInset(parent, side=mobile_ui::InsetSide::Flush, least=mobile_tokens::empty_least_h, children=fn(e : view::View) -> Unit {
+    let _ = mobile_ui::EmptyState(e, icon~, title~, message?=message, action?=action)
+  })
+}
+
+///| A field with its name over it, and under it `help` or, refused, why.
+fn named_field(
+  parent : view::View,
+  field~ : ui::Field,
+  label~ : () -> String,
+  placeholder~ : () -> String,
+  help~ : () -> String = fn() { "" },
+  error~ : () -> Option[String] = fn() { None },
+  keyboard? : Int,
+) -> Unit {
+  let _ = mobile_ui::FieldGroup(parent, label~, help~, error=fn() { error().unwrap_or("") }, children=fn(g : view::View) -> Unit {
+    let _ = mobile_ui::TextField(g, field~, label~, placeholder~, keyboard?=keyboard)
+  })
+}
+
+///| Shows the keyboard in `field` once the page `v` it is on is up (a page still coming in keeps it down).
+fn focus_on(v : view::View, field : ui::Field) -> Unit {
+  let _ = v.owns(v.at_moment(v.cause_at() + 1.0, fn() { field.focus() }))
+}
+
+///| How many rows of a long list are laid out: a page of them, one more each time the end comes near.
+struct Paging {
+  most : signals::Signal[Int]
+}
+
+let paging_step : Int = 40
+
+fn Paging::new() -> Paging {
+  Paging::{ most: signals::signal(paging_step) }
+}
+
+///| The first rows of `all` (followed).
+fn Paging::cut[T](self : Paging, all : Array[T]) -> Array[T] {
+  let most = self.most.get()
+  if all.length() <= most {
+    return all
+  }
+  let out : Array[T] = []
+  for i in 0..<most {
+    out.push(all[i])
+  }
+  out
+}
+
+///| Lays out a page more as `scroll` comes within a screen of the end of what is laid out, while there is more.
+fn Paging::follow(self : Paging, col : view::View, scroll : () -> Option[view::Scroll], count : () -> Int) -> Unit {
+  col.reacts(fn() {
+    match scroll() {
+      Some(s) => count() > self.most.get() && s.reach() - s.drawn_now() < paging_near
+      None => false
+    }
+  }, fn(near : Bool) {
+    if near {
+      self.most.set(self.most.untracked() + paging_step)
+    }
+  })
+}
+
+// (within a phone's height of the end)
+let paging_near : Double = 900.0

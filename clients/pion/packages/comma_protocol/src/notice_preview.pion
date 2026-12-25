@@ -43,7 +43,7 @@ pub fn notice_preview(text : String) -> String {
       first = false
     }
   }
-  np_utf16_prefix(sb.to_string(), NOTICE_PREVIEW_MAX)
+  utf16_prefix(sb.to_string(), NOTICE_PREVIEW_MAX)
 }
 
 // (`blockLines`)
@@ -238,8 +238,9 @@ fn np_next_char(s : String, i : Int) -> Int {
   if i + w > s.length() { s.length() } else { i + w }
 }
 
-// (the longest start of `s` of at most `max` UTF-16 code units, a character past U+FFFF counting two)
-fn np_utf16_prefix(s : String, max : Int) -> String {
+///|
+/// The longest start of `s` of at most `max` UTF-16 code units, a character past U+FFFF counting two (never split).
+pub fn utf16_prefix(s : String, max : Int) -> String {
   let mut units = 0
   let mut i = 0
   let n = s.length()

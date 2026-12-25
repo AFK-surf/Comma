@@ -45,4 +45,5 @@ test "bridge icon cache: cold-start LoadMedia hits disk cache, feeds MediaHere i
   debug_assert(b.wire.media_now(av_key) == Some(expected), "wire must record avatar MediaHere directly without MediaAsked")
   debug_assert(signals::untracked(fn() { b.model.media_of(org_key) }) == Some(expected), "model org icon must be MediaHere immediately")
   debug_assert(signals::untracked(fn() { b.model.media_of(av_key) }) == Some(expected), "model avatar must be MediaHere immediately")
+  b.assert_current()
 }

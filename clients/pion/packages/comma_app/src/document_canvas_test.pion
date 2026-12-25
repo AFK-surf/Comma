@@ -1,0 +1,407 @@
+// The document's page as one canvas (document_canvas.pion): a selection over blocks, one undo for the whole page, words
+// from an input method, copy and paste between blocks, a table's keys, and what an edit draws again.
+
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "utf16"
+import "view"
+
+fn cv_key(t : ui::Tester, letter : Int, shift~ : Bool = false) -> Unit {
+  t.key(1000 + letter, mods=if shift { ui::mod_cmd | ui::mod_shift_key } else { ui::mod_cmd })
+  t.run_for(50.0)
+}
+
+// (typed a key at a time)
+fn cv_type(t : ui::Tester, words : String) -> Unit {
+  for i in 0..<words.length() { t.type_text(words.slice(i, i + 1).to_string()) }
+}
+
+fn cv_same(e : DocEditing, want : String, why : String) -> Unit {
+  let got = e.markdown()
+  debug_assert(got == want, "\{why}:\n\{got}\nnot:\n\{want}")
+}
+
+// (words selected with the pointer from letter `a` of line `from` to letter `z` of line `to`)
+fn cv_drag(e : DocEditing, t : ui::Tester, from : Int, a : Int, to : Int, z : Int) -> Unit {
+  let at = fn(line : Int, off : Int) -> (Double, Double) {
+    match e.place_rect(ui::DocPos::new(de_line(e, line).key, off)) { Some((x, y, _, h)) => (x + 0.3, y + h / 2.0); None => abort("no place") }
+  }
+  let (x, y) = at(from, a)
+  let (x1, y1) = at(to, z)
+  t.run_for(600.0)
+  t.drag(x, y, x1, y1)
+  t.run_for(100.0)
+}
+
+test "document canvas: a selection drawn over three blocks is typed over, and one undo brings the page back" {
+  let md = "# Title\n\nFirst **bold** words\n\n- Item one\n- Item two\n\nLast\n"
+  let (e, t) = de_tree("cv-over", md)
+  cv_drag(e, t, 1, 6, 3, 5)
+  t.type_text("X")
+  t.run_for(300.0)
+  cv_same(e, "# Title\n\nFirst **X**two\n\nLast\n", "typed over")
+  cv_key(t, 0x7A)
+  cv_same(e, md, "undone")
+  cv_key(t, 0x7A, shift=true)
+  cv_same(e, "# Title\n\nFirst **X**two\n\nLast\n", "and again")
+  t.dispose()
+  doc_editing_close("cv-over")
+}
+
+test "document canvas: edits in different blocks are undone in the order they were made, one history for the page" {
+  let (e, t) = de_tree("cv-undo", "One\n\nTwo\n\n- [ ] Task\n")
+  de_tap(e, t, 0, 3)
+  t.type_text("a")
+  de_tap(e, t, 1, 3)
+  t.type_text("b")
+  t.run_for(700.0)
+  t.click(view::Role::Checkbox, label="Task")
+  t.run_for(100.0)
+  cv_same(e, "Onea\n\nTwob\n\n- [x] Task\n", "all three")
+  de_tap(e, t, 0, 0)
+  cv_key(t, 0x7A)
+  cv_same(e, "Onea\n\nTwob\n\n- [ ] Task\n", "the tick, though the caret is elsewhere")
+  cv_key(t, 0x7A)
+  cv_same(e, "Onea\n\nTwo\n\n- [ ] Task\n", "the second block's")
+  cv_key(t, 0x7A)
+  cv_same(e, "One\n\nTwo\n\n- [ ] Task\n", "the first's")
+  t.dispose()
+  doc_editing_close("cv-undo")
+}
+
+test "document canvas: Enter, Backspace and marks typed do what they do in the other client" {
+  let (e, t) = de_tree("cv-keys", "Start\n")
+  de_tap(e, t, 0, 5)
+  t.key(ui::key_enter)
+  cv_type(t, "- one")
+  t.key(ui::key_enter)
+  cv_type(t, "two")
+  t.key(ui::key_tab)
+  t.key(ui::key_enter)
+  t.key(ui::key_enter)
+  t.key(ui::key_enter)
+  cv_type(t, "## Head")
+  t.key(ui::key_enter)
+  cv_type(t, "so **bold** and `code`!")
+  t.run_for(300.0)
+  cv_same(e, "Start\n\n- one\n  - two\n\n## Head\n\nso **bold** and `code`!\n", "as typed")
+  // (a heading's start: joined to nothing it can be, the block before keeps its words)
+  de_tap(e, t, 3, 0)
+  t.key(ui::key_code_backspace)
+  t.run_for(100.0)
+  debug_assert(!e.markdown().contains("## Head") && e.markdown().contains("Head"), "the heading joined on:\n\{e.markdown()}")
+  t.dispose()
+  doc_editing_close("cv-keys")
+}
+
+test "document canvas: Chinese through an input method goes in once, an emoji is taken away whole" {
+  let (e, t) = de_tree("cv-ime", "你好 **世界**\n\n下一段\n")
+  de_tap(e, t, 0, 5)
+  t.ime_state("你好 世界zhong", 10, 10, ca=5, cb=10)
+  t.run_for(50.0)
+  debug_assert(!e.markdown().contains("zhong"), "not the document's while composed: \{e.markdown()}")
+  t.ime_state("你好 世界中", 6, 6)
+  t.ime_finish()
+  t.run_for(300.0)
+  cv_same(e, "你好 **世界中**\n\n下一段\n", "in once, bold as what it follows")
+  t.type_text("👨‍👩‍👧")
+  t.run_for(100.0)
+  debug_assert(de_words(e, 0) == "你好 世界中👨‍👩‍👧", de_words(e, 0))
+  t.key(ui::key_code_backspace)
+  t.run_for(100.0)
+  debug_assert(de_words(e, 0) == "你好 世界中", "the family gone at one press: \{de_words(e, 0)}")
+  t.key(ui::key_enter)
+  t.type_text("新")
+  t.run_for(100.0)
+  debug_assert(de_words(e, 1) == "新" && de_words(e, 2) == "下一段", "a block of its own")
+  t.dispose()
+  doc_editing_close("cv-ime")
+}
+
+test "document canvas: copied over blocks and pasted elsewhere the words keep their marks and their list; a list copied as text becomes one" {
+  let (e, t) = de_tree("cv-paste", "A **bold** word\n\n- one\n- two\n\nEnd\n")
+  cv_drag(e, t, 0, 2, 2, 3)
+  cv_key(t, 0x63)
+  debug_assert(t.clipboard() == "bold word\n\none\n\ntwo" || t.clipboard().contains("bold word"), "its words: \{t.clipboard()}")
+  // (the toolbar over the selection put away first: it stands over the last line)
+  t.key(ui::key_code_right)
+  de_tap(e, t, 3, 3)
+  t.key(ui::key_enter)
+  t.paste(t.clipboard())
+  t.run_for(300.0)
+  debug_assert(e.markdown().ends_with("End\n\n**bold** word\n\n- one\n- two\n"), "as it was copied:\n\{e.markdown()}")
+  t.dispose()
+  doc_editing_close("cv-paste")
+  let (e2, t2) = de_tree("cv-paste2", "Go\n")
+  de_tap(e2, t2, 0, 2)
+  t2.key(ui::key_enter)
+  t2.paste("1. first\n2. second")
+  t2.run_for(300.0)
+  cv_same(e2, "Go\n\n1. first\n2. second\n", "an ordered list")
+  t2.dispose()
+  doc_editing_close("cv-paste2")
+}
+
+test "document canvas: Tab goes from cell to cell and makes a row after the last; Up and Down go in and out of a table" {
+  let (e, t) = de_tree("cv-table", "Over\n\n| A | B |\n| --- | --- |\n| c | d |\n\nUnder\n")
+  de_tap(e, t, 1, 0)
+  t.key(ui::key_tab)
+  t.type_text("x")
+  t.run_for(100.0)
+  debug_assert(de_words(e, 2) == "x", "the next cell, its words selected: \{de_words(e, 2)}")
+  de_tap(e, t, 4, 1)
+  t.key(ui::key_tab)
+  t.type_text("new")
+  t.run_for(300.0)
+  cv_same(e, "Over\n\n| A | x |\n| --- | --- |\n| c | d |\n| new |  |\n\nUnder\n", "a row more")
+  t.key(ui::key_code_down)
+  t.run_for(50.0)
+  t.type_text("!")
+  t.run_for(100.0)
+  debug_assert(e.markdown().contains("!") && de_words(e, 7).contains("!"), "down out of its last row:\n\{e.markdown()}")
+  t.key(ui::key_code_up)
+  t.run_for(50.0)
+  t.type_text("?")
+  t.run_for(100.0)
+  debug_assert(de_words(e, 5).contains("?") || de_words(e, 6).contains("?"), "up into its last row:\n\{e.markdown()}")
+  t.dispose()
+  doc_editing_close("cv-table")
+}
+
+test "document canvas: a dividing line is selected by a press and taken away by a key; select all takes the page" {
+  let (e, t) = de_tree("cv-rule", "Over\n\n***\n\nUnder\n")
+  let r = t.get(view::Role::Separator, label=msg("file_preview_document_block_divider")).rect
+  t.tap(r.0 + r.2 / 2.0, r.1)
+  t.run_for(100.0)
+  t.key(ui::key_code_backspace)
+  t.run_for(100.0)
+  cv_same(e, "Over\n\nUnder\n", "the rule alone")
+  cv_key(t, 0x61)
+  t.type_text("New")
+  t.run_for(100.0)
+  cv_same(e, "New\n", "all of it")
+  t.dispose()
+  doc_editing_close("cv-rule")
+}
+
+test "document canvas: typing draws only its own line again, and a line put in leaves the others' where they are made" {
+  let md = StringBuilder::new()
+  for i in 0..<60 { md.write_string("Paragraph \{i}\n\n") }
+  let (e, t) = de_tree("cv-own", md.to_string())
+  let marks : Array[(String, view::View)] = []
+  for i in 0..<60 {
+    let key = de_line(e, i).key
+    match e.nodes.get(key) { Some(v) => marks.push((key, v)); None => abort("line \{i}") }
+  }
+  let told : Array[Int] = []
+  let watch = fn(at : Int) {
+    let l = de_line(e, at)
+    marks[at].1.reacts(fn() { l.told.get() }, fn(_n) { told.push(at) }, at_start=false)
+  }
+  for i in 0..<60 { watch(i) }
+  de_tap(e, t, 30, 3)
+  t.type_text("abc")
+  t.run_for(300.0)
+  debug_assert(told.length() > 0 && told.length() <= 3, "told: \{told.length()}")
+  for at in told { debug_assert(at == 30, "line \{at} was told of line 30's words") }
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  for m in marks {
+    let (key, v) = m
+    debug_assert(e.nodes.get(key) is Some(now) && now.same(v), "line \{key} was made again")
+  }
+  debug_assert(de_count(e) == 61, "one more")
+  t.dispose()
+  doc_editing_close("cv-own")
+}
+
+test "document canvas: the Markdown is written a quarter of a second after the last key, once, and at once as the page goes" {
+  let wrote : Array[String] = []
+  let e = doc_editing_open("cv-write", "One\n\n- [ ] Task\n", "v1", edited=fn(m : String) { wrote.push(m) })
+  let t = de_tree_open(e)
+  de_tap(e, t, 0, 3)
+  t.type_text("a")
+  t.run_for(150.0)
+  t.type_text("b")
+  t.run_for(150.0)
+  debug_assert(wrote.length() == 0, "not between keys")
+  t.run_for(200.0)
+  debug_assert(wrote == ["Oneab\n\n- [ ] Task\n"], "once: \{wrote.length()}")
+  t.type_text("c")
+  t.dispose()
+  debug_assert(wrote.length() == 2 && wrote[1].starts_with("Oneabc\n"), "the last key's too: \{wrote.length()}")
+  // (and an edit made with the keyboard elsewhere, the page closed by the app round it)
+  let shown = signals::signal(true)
+  let t1 = ui::Tester::tree(fn(r : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(r, layer)
+    r.show(fn() { shown.get() }, fn(p : view::View) -> Unit { document_editor_node(p, layer, e) })
+  }, w=900.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t1.run_for(300.0)
+  t1.click(view::Role::Checkbox, label="Task")
+  t1.run_for(50.0)
+  let n = wrote.length()
+  shown.set(false)
+  t1.run_for(50.0)
+  debug_assert(wrote.length() == n + 1 && wrote[n].contains("- [x] Task"), "the tick too: \{wrote.length()}, was \{n}")
+  t1.dispose()
+  doc_editing_close("cv-write")
+}
+
+test "document canvas: the app gone before its pages are, what was typed a moment ago is written, whichever page it is on" {
+  let wrote : Array[String] = []
+  for at in 0..<2 {
+    // (two documents open; the last letters in one of them, not yet written)
+    let es = [doc_editing_open("cv-quit", "One\n", "v1", edited=fn(m : String) { wrote.push(m) }), doc_editing_open("cv-quit-2", "One\n", "v1", edited=fn(m : String) { wrote.push(m) })]
+    let t = de_tree_open(es[at])
+    de_tap(es[at], t, 0, 3)
+    t.type_text("\{at}")
+    debug_assert(wrote.length() == at, "not yet: \{wrote.length()}")
+    doc_editings_write()
+    debug_assert(wrote.length() == at + 1 && wrote[at] == "One\{at}\n", "the page still there: \{wrote.length()}")
+    doc_editings_write()
+    t.dispose()
+    debug_assert(wrote.length() == at + 1, "once, nothing left for the page to write")
+    doc_editing_close("cv-quit")
+    doc_editing_close("cv-quit-2")
+  }
+}
+
+test "document canvas: a list's numbers, its levels' marks and a quote's bar follow an edit over them" {
+  let (e, t) = de_tree("cv-marks", "3. three\n4. four\n5. five\n")
+  for w in ["3.", "4.", "5."] { debug_assert(t.drawn_of(w) is Some(_), "shows \{w}") }
+  de_tap(e, t, 1, 0)
+  cv_drag(e, t, 1, 0, 2, 0)
+  t.key(ui::key_code_backspace)
+  t.run_for(300.0)
+  debug_assert(t.drawn_of("4.") is Some(_) && t.drawn_of("5.") is None, "counted again")
+  cv_same(e, "3. three\n4. five\n", "and written so")
+  t.dispose()
+  doc_editing_close("cv-marks")
+}
+
+test "document canvas: a press at a line's very start puts the caret there, not the menu of the handle beside it" {
+  let (e, t) = de_tree("cv-start", "First\n\nSecond\n\n- [ ] Task\n")
+  for at in 0..<3 {
+    de_tap(e, t, at, 0)
+    debug_assert(t.query(view::Role::Menu) is None, "no menu at line \{at}")
+    t.type_text("x")
+    t.run_for(100.0)
+  }
+  cv_same(e, "xFirst\n\nxSecond\n\n- [ ] xTask\n", "each at its start, nothing ticked")
+  t.dispose()
+  doc_editing_close("cv-start")
+}
+
+test "document canvas: the menu of a block's handle has the keys while it is up: nothing typed goes in the page, and its rows work" {
+  let (e, t) = de_tree("cv-handle-keys", "First\n\nSecond\n")
+  let up = fn() { t.query(view::Role::Menu, label=msg("file_preview_document_blocks")) is Some(_) }
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  // (the caret in the page first, whose keys these were)
+  de_tap(e, t, 1, 6)
+  let press = fn() {
+    let h = t.all(view::Role::Button, label=msg("file_preview_document_blocks"))[1].rect
+    t.tap(h.0 + h.2 / 2.0, h.1 + h.3 / 2.0)
+    t.run_for(300.0)
+  }
+  press()
+  debug_assert(up(), "open")
+  t.type_text("x")
+  t.run_for(300.0)
+  cv_same(e, "First\n\nSecond\n", "typed with the menu open")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(!up(), "Escape closes it")
+  cv_same(e, "First\n\nSecond\n", "Escape puts nothing in the page")
+  // (a row taken turns that block, and is one step back)
+  press()
+  let row = msg("file_preview_document_block_heading", args=[("level", "2")])
+  let r = match t.query(view::Role::MenuItemCheckbox, label=row) { Some(n) => n.rect; None => match t.query(view::Role::MenuItem, label=row) { Some(n) => n.rect; None => abort("no row") } }
+  t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  t.run_for(300.0)
+  debug_assert(!up(), "closed by the row")
+  cv_same(e, "First\n\n## Second\n", "the row's kind")
+  ui::set_pointing(None)
+  t.dispose()
+  doc_editing_close("cv-handle-keys")
+}
+
+test "document canvas: a line put in or taken away among lines that show moves those below at once, as one" {
+  let (e, t) = de_tree("cv-step", "# Title\n\nOne\n\n- a\n- b\n- c\n\n## Next\n\nLast\n")
+  let below = fn() -> Double { de_rect(e, de_count(e) - 1).1 }
+  de_tap(e, t, 2, 1)
+  let y = below()
+  t.key(ui::key_enter)
+  t.frame()
+  t.frame()
+  let y1 = below()
+  debug_assert(y1 > y, "room for the new item")
+  t.run_for(400.0)
+  debug_assert(below() == y1, "there at once: \{y1}, then \{below()}")
+  t.key(ui::key_code_backspace)
+  t.run_for(400.0)
+  // (a kind turned, undone, and a section folded and shown)
+  de_tap(e, t, 1, 0)
+  cv_type(t, "# ")
+  t.run_for(400.0)
+  cv_key(t, 0x7A)
+  t.run_for(400.0)
+  for _ in 0..<2 {
+    e.toggle_section(0)
+    t.run_for(400.0)
+  }
+  debug_assert(de_words(e, 0) == "Title", "all shown again")
+  t.dispose()
+  doc_editing_close("cv-step")
+  // (and in a long page)
+  let md = StringBuilder::new()
+  for i in 0..<100 { md.write_string("- Item \{i} with some words\n") }
+  let (e2, t2) = de_tree("cv-step2", md.to_string())
+  e2.pick(e2.ed.doc.near(e2.ed.doc.size / 2))
+  e2.focus()
+  t2.run_for(100.0)
+  for _ in 0..<20 {
+    t2.type_text("a")
+    t2.frame()
+  }
+  for _ in 0..<20 { e2.typed("b") }
+  e2.write()
+  t2.key(ui::key_enter)
+  t2.frame()
+  t2.run_for(300.0)
+  debug_assert(de_count(e2) == 102, "one more, and the page's last empty line: \{de_count(e2)}")
+  t2.dispose()
+  doc_editing_close("cv-step2")
+}
+
+test "document canvas: a block's handle shows as the pointer comes over its words, whose cursor is a text's" {
+  let (e, t) = de_tree("cv-hover", "First\n\nSecond\n")
+  let handles = t.all(view::Role::Button, label=msg("file_preview_document_blocks"))
+  debug_assert(handles.length() == 2, "two handles")
+  // (what is drawn in a handle's place, its ink in it)
+  let drawn = fn(at : Int) -> String {
+    let (x, y, w, h) = handles[at].rect
+    let sb = StringBuilder::new()
+    for d in t.drawn_instances() {
+      if d[2] > 0.0 && d[2] <= w && d[3] <= h && d[0] >= x && d[1] >= y && d[0] + d[2] <= x + w && d[1] + d[3] <= y + h {
+        for n in d { sb.write_string("\{n} ") }
+      }
+    }
+    sb.to_string()
+  }
+  t.move_to(5.0, 700.0)
+  t.run_for(300.0)
+  let away = [drawn(0), drawn(1)]
+  let (x, y, _, h) = de_rect(e, 1)
+  t.move_to(x + 20.0, y + h / 2.0)
+  t.run_for(300.0)
+  debug_assert(drawn(1) != away[1] && drawn(0) == away[0], "the second's comes, alone")
+  debug_assert(t.cursor() == view::Cursor::IBeam, "over words")
+  t.move_to(5.0, 700.0)
+  t.run_for(300.0)
+  debug_assert(drawn(1) == away[1], "and goes")
+  t.dispose()
+  doc_editing_close("cv-hover")
+}

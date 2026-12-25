@@ -149,6 +149,8 @@ fn cic_held(arrive : Bool) -> (Bool, Bool) {
     ctc_fed(m, comma_app_state::MoreFeed::Media("att:u-1:1", comma_app_state::MediaState::MediaAsked))
   }
   t.run_shown(600.0)
+  // (Copy's tooltip, open under the pointer, says Copied as the answer comes: as wide as its new words at once)
+  ui::sizes_across_known([("", 1)])
   (pending[0])(true)
   t.run_shown(100.0)
   let glyph = t.query(view::Role::Button, label="Image copied") is Some(_)

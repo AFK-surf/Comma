@@ -180,7 +180,7 @@ test "proactivity timeout: a request never answered ends by its timeout, and the
     })
     debug_assert(let_go == [true], name + ": the client let the connection go")
     debug_assert(got[0] == want, name + ": answered as timed out")
-    debug_assert(got[1] == ProactivityApiEv::DraftsListed("ws-1", 1, true, [].to_imm()), name + ": the next request got its 200")
+    debug_assert(got[1] == ProactivityApiEv::DraftsListed("ws-1", 1, true, ImmArray::new()), name + ": the next request got its 200")
     debug_assert(live.with_lock(fn(g : ProactivityLiveGate) -> Bool { g.api_call is None }), name + ": nothing left on the wire")
   }
 }
@@ -449,7 +449,7 @@ test "proactivity timeout: no call goes with another account's bearer, and no li
   let place = comma_host::Place::{ memory: true, dir: comma_store::temp_dir(), keychain_service: "test" }
   for moves in [false, true] {
     for c in [
-      (ProactivityApiCmd::ListDrafts("ws-1", 1), ProactivityApiEv::DraftsListed("ws-1", 1, false, [].to_imm())),
+      (ProactivityApiCmd::ListDrafts("ws-1", 1), ProactivityApiEv::DraftsListed("ws-1", 1, false, ImmArray::new())),
       (ProactivityApiCmd::PreviewDiscard(4, "ws-1", "draft-1", 2), ProactivityApiEv::PreviewDiscardDone(4, Err(PreviewApiError::{ error_code: "network", retryable: true }))),
     ] {
       let (cmd, dropped) = c

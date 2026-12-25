@@ -1,0 +1,438 @@
+// The warm-up of the ranker's own pool from Spotlight's record (proactivity_prewarm.pion), as Electron's
+// `spotlight-prewarm.test.ts` and `spotlight-prewarm-assembly.test.ts` hold it. No test asks a real index: the lines are
+// scripted in `mdfind -attr`'s format, and time and links are the test's.
+
+let PW_HOME : String = "/Users/lin"
+
+fn pw_ms(iso : String) -> Int64 { comma_protocol::parse_iso_timestamp_ms(iso).unwrap_or(-1L) }
+
+fn pw_paths(fs : Array[PrewarmedFile]) -> Array[String] {
+  let out : Array[String] = []
+  for f in fs { out.push(f.path) }
+  out
+}
+
+test "M-38: a line of mdfind gives its path and each of its dates, and anything that is no absolute path is refused" {
+  let both = ["kMDItemLastUsedDate", "kMDItemFSContentChangeDate"]
+  let read = fn(l : String) { parse_mdfind_line(l, both) }
+  debug_assert(read("/Users/a/My File   x.pdf   kMDItemLastUsedDate = 2026-12-10 19:58:59 +0900   kMDItemFSContentChangeDate = 2026-09-01 08:00:00 +0000") ==
+    Some(PrewarmedFile::{ path: "/Users/a/My File   x.pdf", opened_at_ms: Some(pw_ms("2026-12-10T10:58:59Z")), modified_at_ms: Some(pw_ms("2026-09-01T08:00:00Z")) }), "spaces in the path, an offset")
+  debug_assert(read("/Users/a/b.pdf   kMDItemLastUsedDate = (null)   kMDItemFSContentChangeDate = 2026-09-01 08:00:00 -0330") ==
+    Some(PrewarmedFile::{ path: "/Users/a/b.pdf", opened_at_ms: None, modified_at_ms: Some(pw_ms("2026-09-01T11:30:00Z")) }), "a date that is not there")
+  debug_assert(read("/Users/a/报告.pdf   kMDItemFSContentChangeDate = 2026-09-01 08:00:00 +0000   kMDItemLastUsedDate = 2026-12-10 10:00:00 +0000") ==
+    Some(PrewarmedFile::{ path: "/Users/a/报告.pdf", opened_at_ms: Some(pw_ms("2026-12-10T10:00:00Z")), modified_at_ms: Some(pw_ms("2026-09-01T08:00:00Z")) }), "the attributes in either order")
+  // (a file named like an attribute: only the last mark is one)
+  debug_assert(read("/Users/a/x   kMDItemLastUsedDate = y.pdf   kMDItemLastUsedDate = 2026-12-10 10:00:00 +0000") ==
+    Some(PrewarmedFile::{ path: "/Users/a/x   kMDItemLastUsedDate = y.pdf", opened_at_ms: Some(pw_ms("2026-12-10T10:00:00Z")), modified_at_ms: None }), "the last mark")
+  debug_assert(parse_mdfind_line("/Users/a/plain.pdf", ["kMDItemFSContentChangeDate"]) == Some(PrewarmedFile::{ path: "/Users/a/plain.pdf", opened_at_ms: None, modified_at_ms: None }), "no attribute at all")
+  for bad in ["relative.pdf", "", "   ", "   kMDItemLastUsedDate = 2026-12-10 10:00:00 +0000", "[UserQueryParser] Loading keywords"] {
+    debug_assert(read(bad) is None, "no absolute path: " + bad)
+  }
+  for bad in ["2026-12-10", "2026-12-10T10:00:00 +0000", "2026-13-10 10:00:00 +0000", "2026-12-10 25:00:00 +0000", "2026-12-10 10:00:00 +00:00", "2026-12-10 10:00:00 +0000 x"] {
+    debug_assert(read("/Users/a/b.pdf   kMDItemLastUsedDate = " + bad) == Some(PrewarmedFile::{ path: "/Users/a/b.pdf", opened_at_ms: None, modified_at_ms: None }), "no date: " + bad)
+  }
+}
+
+test "M-38: the three channels are read in order, once per file, and the files come oldest first" {
+  let answers = [
+    [
+      PW_HOME + "/Downloads/Q4-Review.pdf   kMDItemLastUsedDate = 2026-12-11 00:31:16 +0000   kMDItemFSContentChangeDate = 2026-09-20 10:00:00 +0000",
+      PW_HOME + "/Desktop/budget.xlsx   kMDItemLastUsedDate = 2026-12-01 08:00:00 +0000   kMDItemFSContentChangeDate = (null)",
+      PW_HOME + "/Projects/no-date.pdf   kMDItemLastUsedDate = (null)   kMDItemFSContentChangeDate = (null)",
+    ],
+    [PW_HOME + "/Downloads/plan.docx   kMDItemFSContentChangeDate = 2026-12-09 10:00:00 +0000"],
+    [
+      PW_HOME + "/Downloads/Q4-Review.pdf   kMDItemFSContentChangeDate = 2026-11-20 10:00:00 +0000",
+      PW_HOME + "/Downloads/contract.pdf   kMDItemFSContentChangeDate = 2026-11-15 10:00:00 +0000",
+    ],
+  ]
+  let calls : Array[Array[String]] = []
+  let asked : Array[String] = []
+  let run = fn(args : Array[String], on_line : (String) -> Bool, _over : () -> Bool) -> Unit {
+    calls.push(args)
+    for l in answers[calls.length() - 1] { let _ = on_line(l) }
+  }
+  let found = prewarm_recent_files(PW_HOME, [], run, fn(p) { asked.push(p); true }, fn() { 0L }, fn() { false })
+  let docs = "(kMDItemContentTypeTree == \"public.composite-content\" || kMDItemContentTypeTree == \"public.presentation\" || kMDItemContentTypeTree == \"public.spreadsheet\" || kMDItemContentTypeTree == \"public.plain-text\" || kMDItemContentTypeTree == \"public.image\")"
+  debug_assert(calls == [
+    ["-attr", "kMDItemLastUsedDate", "-attr", "kMDItemFSContentChangeDate", "-onlyin", PW_HOME, "kMDItemLastUsedDate >= $time.today(-30) && kMDItemContentTypeTree != \"public.folder\""],
+    ["-attr", "kMDItemFSContentChangeDate", "-onlyin", PW_HOME + "/Downloads", "kMDItemFSContentChangeDate >= $time.today(-7) && " + docs],
+    ["-attr", "kMDItemFSContentChangeDate", "-onlyin", PW_HOME + "/Downloads", "kMDItemFSContentChangeDate >= $time.today(-30) && " + docs],
+  ], "the queries; never one inside a folder macOS asks the person for")
+  debug_assert(asked == [PW_HOME + "/Downloads"], "only Downloads is looked for")
+  debug_assert(found == [
+    PrewarmedFile::{ path: PW_HOME + "/Projects/no-date.pdf", opened_at_ms: None, modified_at_ms: None },
+    PrewarmedFile::{ path: PW_HOME + "/Downloads/contract.pdf", opened_at_ms: None, modified_at_ms: Some(pw_ms("2026-11-15T10:00:00Z")) },
+    PrewarmedFile::{ path: PW_HOME + "/Desktop/budget.xlsx", opened_at_ms: Some(pw_ms("2026-12-01T08:00:00Z")), modified_at_ms: None },
+    PrewarmedFile::{ path: PW_HOME + "/Downloads/plan.docx", opened_at_ms: None, modified_at_ms: Some(pw_ms("2026-12-09T10:00:00Z")) },
+    // (opened lately, changed a quarter ago: the first channel knows both)
+    PrewarmedFile::{ path: PW_HOME + "/Downloads/Q4-Review.pdf", opened_at_ms: Some(pw_ms("2026-12-11T00:31:16Z")), modified_at_ms: Some(pw_ms("2026-09-20T10:00:00Z")) },
+  ], "oldest first, each once")
+  // Without a Downloads folder only the first channel runs.
+  let mut bare = 0
+  let none = prewarm_recent_files(PW_HOME, [], fn(_a, _l, _o) { bare += 1 }, fn(_p) { false }, fn() { 0L }, fn() { false })
+  debug_assert(bare == 1 && none.length() == 0, "one channel")
+}
+
+test "M-38: 500 files the pool would take end the reading; what it refuses takes no place" {
+  let mut calls = 0
+  let mut kept_on = 0
+  let run = fn(_args : Array[String], on_line : (String) -> Bool, over : () -> Bool) -> Unit {
+    calls += 1
+    for i in 0..<PREWARM_MAX_FILES {
+      let n = i.to_string()
+      for p in [PW_HOME + "/node_modules/pkg/f" + n + ".pdf", PW_HOME + "/.cache/f" + n + ".pdf", PW_HOME + "/Library/Caches/f" + n + ".pdf", "/opt/scratch/f" + n + ".pdf", PW_HOME + "/Downloads/setup" + n + ".dmg"] {
+        debug_assert(on_line(p), "a refused file ends nothing")
+      }
+    }
+    for i in 0..<(PREWARM_MAX_FILES + 10) { if on_line(PW_HOME + "/Documents/f" + i.to_string() + ".pdf") { kept_on += 1 } }
+    debug_assert(over(), "the process is told to end")
+  }
+  let found = prewarm_recent_files(PW_HOME, ["/opt/scratch"], run, fn(_p) { true }, fn() { 0L }, fn() { false })
+  debug_assert(found.length() == 500 && kept_on == 500 && calls == 1, "500, then no other channel")
+  for f in found { debug_assert(f.path.starts_with(PW_HOME + "/Documents/"), "only what the pool would take") }
+}
+
+test "M-38: the reading ends after 2 s with what it found, or at once when let go" {
+  let mut now = 5_000L
+  let mut calls = 0
+  let run = fn(_a : Array[String], on_line : (String) -> Bool, over : () -> Bool) -> Unit {
+    calls += 1
+    let _ = on_line(PW_HOME + "/Documents/early.pdf")
+    now += 1_999L
+    debug_assert(!over(), "1999 ms: still read")
+    now += 1L
+    debug_assert(over() && !on_line(PW_HOME + "/Documents/late.pdf"), "2000 ms: over")
+  }
+  debug_assert(pw_paths(prewarm_recent_files(PW_HOME, [], run, fn(_p) { true }, fn() { now }, fn() { false })) == [PW_HOME + "/Documents/early.pdf"] && calls == 1, "kept what was read before")
+  let mut stop = false
+  let mut runs = 0
+  let _ = prewarm_recent_files(PW_HOME, [], fn(_a, _l, over) { runs += 1; stop = true; debug_assert(over(), "let go: over at once") }, fn(_p) { true }, fn() { 0L }, fn() { stop })
+  debug_assert(runs == 1, "no other channel")
+}
+
+test "M-38: a process's lines, whatever its chunks; stopped at once when enough was read or the reading is over" (w : World) {
+  let l = ByteLines::new()
+  let all = "/a/报告.pdf\n\n/b".to_bytes()
+  let got : Array[String] = []
+  for i in 0..<all.length() { for x in l.push(bytes_slice(all, i, i + 1)) { got.push(x) } }
+  debug_assert(got == ["/a/报告.pdf", ""] && l.end() == Some("/b") && l.end() is None, "split inside a character")
+  debug_assert(l.push("x\ny\nz".to_bytes()) == ["x", "y"] && l.end() == Some("z"), "several in one chunk")
+  if desktop_os() == DesktopOs::Windows { return }
+  let read = fn(script : String, most : Int, over : () -> Bool) -> Array[String] {
+    let out : Array[String] = []
+    read_process_lines(w, ["/bin/sh", "-c", script], fn(x) { out.push(x); out.length() < most }, over)
+    out
+  }
+  let never = fn() { false }
+  debug_assert(read("printf 'one\\ntwo'", 9, never) == ["one", "two"], "the last line without its end")
+  debug_assert(read("echo said; echo noise >&2; exit 3", 9, never) == ["said"], "a failing one: what it wrote")
+  // (these two never end by themselves)
+  debug_assert(read("while :; do echo x; done", 3, never) == ["x", "x", "x"], "killed once enough was read")
+  let mut looks = 0
+  debug_assert(read("while :; do :; done", 9, fn() { looks += 1; looks > 2 }).length() == 0, "killed once the reading is over")
+  let none : Array[String] = []
+  read_process_lines(w, ["/nonexistent/mdfind"], fn(x) { none.push(x); true }, never)
+  debug_assert(none.length() == 0, "one that is not there says nothing")
+}
+
+// --- The service's side -------------------------------------------------------------------------------------------
+
+// (a Mac as the assembly test's `machine`: what the index answers, the links followed, and a hold on the worker)
+struct PwMac {
+  host : ProactivityHost
+  live : Mutex[ProactivityLiveGate]
+  batches : Array[String]
+  links : Array[String]
+  held : Array[(PrewarmCmd, (PrewarmEv) -> Unit)]
+  hold : signals::Ref[Bool]
+  answer : signals::Ref[Array[String]]
+  on_link : signals::Ref[(Int) -> Unit]
+  now : signals::Ref[Int64]
+  asked : Array[String]
+}
+
+fn PwMac::step(self : PwMac, cmd : PrewarmCmd, emit : (PrewarmEv) -> Unit) -> Unit {
+  proactivity_prewarm_step(self.live, cmd, emit, run=fn(args, on_line, _over) {
+    if args[args.length() - 2] != PW_HOME { return }
+    self.batches.push(self.answer.v.join(","))
+    for n in self.answer.v { let _ = on_line(PW_HOME + "/Projects/" + n + "   kMDItemLastUsedDate = 2026-11-25 10:00:00 +0000   kMDItemFSContentChangeDate = 2026-09-20 10:00:00 +0000") }
+  }, exists=fn(_p) { true }, realpath=fn(p) {
+    self.links.push(p)
+    (self.on_link.v)(self.links.length())
+    if p.ends_with("gone.pdf") { None } else if p.ends_with("link.pdf") { Some(PW_HOME + "/Docs/real.pdf") } else { Some(p) }
+  }, mono_ms=fn() { self.now.v })
+}
+
+// (the oldest command held, run now)
+fn PwMac::run_held(self : PwMac) -> Unit {
+  let (cmd, emit) = self.held.remove(0)
+  self.step(cmd, emit)
+}
+
+fn pw_mac(files : Array[String]) -> PwMac {
+  let live = proactivity_live_gate()
+  let now = signals::ref_new(1797840000000L) // 2026-12-21 UTC
+  let me : signals::Ref[Option[PwMac]] = signals::ref_new(None)
+  let asked : Array[String] = []
+  let worker : ui::Worker[PrewarmCmd, PrewarmEv] = ui::Worker::inline(fn(cmd, emit) {
+    if me.v is Some(m) { if m.hold.v { m.held.push((cmd, emit)) } else { m.step(cmd, emit) } }
+  })
+  let fs_st = ProactivityFsState::new(live~)
+  let fs : ui::Worker[ProactivityFsCmd, ProactivityFsEv] = ui::Worker::inline(fn(cmd, emit) {
+    proactivity_fs_step(fs_st, cmd, emit, stat_probe=fn(p) { Some(HotFileStat::{ inode_key: "1:" + p, mtime_ms: 1789898400000L, size_bytes: 9L }) }, mono_ms=fn() { now.v }, realpath=fn(p) { Some(p) })
+  })
+  let api : ui::Worker[ProactivityApiCmd, ProactivityApiEv] = ui::Worker::inline(fn(cmd, _emit) { if cmd is ProactivityApiCmd::FileDecide(_, _, body) { asked.push(body) } })
+  let host = ProactivityHost::new(None, None, supported=true, fs_worker=Some(fs), api_worker=Some(api), prewarm_worker=Some(worker), now_ms=fn() { now.v }, home_directory=PW_HOME, live~)
+  let m = PwMac::{ host, live, batches: [], links: [], held: [], hold: signals::ref_new(false), answer: signals::ref_new(files), on_link: signals::ref_new(fn(_n : Int) { () }), now, asked }
+  me.v = Some(m)
+  m
+}
+
+fn pw_cfg(session~ : String = "sess-1") -> ProactivityConfig {
+  ProactivityConfig::{
+    ..default_proactivity_config(),
+    proactivity_enabled: true,
+    sensor_enabled: true,
+    file_local_match_enabled: true,
+    file_cloud_rank_enabled: true,
+    workspace_id: "ws-1",
+    session_id: session,
+    device_id: "dev-1",
+    sole_member_personal: true,
+    automatic_messages: true,
+  }
+}
+
+fn PwMac::environment(self : PwMac, locked : Bool, ax~ : Bool = true) -> Unit {
+  self.host.handle_sensor_event(SensorToMain::Environment(locked, true, false, ax, false), self.now.v)
+  self.host.drain()
+}
+
+fn PwMac::hello(self : PwMac) -> Unit {
+  self.host.handle_sensor_admitted(7)
+  self.environment(false)
+}
+
+fn PwMac::types(self : PwMac, text : String, epoch : Int) -> Unit {
+  self.host.handle_sensor_event(SensorToMain::Focus(test_focus("com.tinyspeck.slackmacgap", value=Some(text), epoch~, elem_hash=Some(epoch.to_int64()))), self.now.v)
+  for _ in 0..<4 { self.now.v += 300L; self.host.drain() }
+}
+
+fn PwMac::pool(self : PwMac) -> Array[String] {
+  let out : Array[String] = []
+  for f in self.host.recall_pool.entries() { out.push(proactivity_basename(f.path)) }
+  out
+}
+
+test "M-38: the record is read once the sensor reports an unlocked Mac; its files are the ranker's alone, named with their dates" {
+  let m = pw_mac(["board review.key", "gone.pdf", "link.pdf"])
+  m.host.apply_config(pw_cfg())
+  debug_assert(m.batches.length() == 0, "signed in, but nothing may enter the pool yet")
+  m.host.handle_sensor_admitted(7)
+  m.host.drain()
+  debug_assert(m.batches.length() == 0, "the Mac's state is not known")
+  m.environment(true)
+  debug_assert(m.batches.length() == 0, "locked")
+  m.environment(false, ax=false)
+  debug_assert(m.batches.length() == 0, "no Accessibility")
+  m.environment(false)
+  debug_assert(m.batches.length() == 1 && m.pool() == ["real.pdf", "board review.key"], "read once it is unlocked; a link that leads nowhere is left out")
+  debug_assert(m.host.hot_pool.size() == 0 && m.host.visible_card() is None, "never local evidence, no card by itself")
+  match m.host.recall_pool.get(PW_HOME + "/Projects/board review.key") {
+    Some(f) => debug_assert(f.tier == HotFileTier::T1 && f.sources == [HotFileSource::SpotlightRecent] && f.source_edges == ["spotlight_recent"] && f.direct_path && f.opened_at_ms == Some(pw_ms("2026-11-25T10:00:00Z")) && f.modified_at_ms == Some(pw_ms("2026-09-20T10:00:00Z")), "its source and dates")
+    None => debug_assert(false, "in the ranker's pool")
+  }
+  debug_assert(m.host.recall_pool.get(PW_HOME + "/Docs/real.pdf") is Some(f) && !f.direct_path, "under its real path, not its own")
+  // (the ranker gets it: no age, as Spotlight's record is no act seen on this Mac)
+  m.answer.v = []
+  m.types("上个季度那份发你？", 2)
+  debug_assert(m.asked.length() == 1, "the ranker is asked once, got " + m.asked.length().to_string())
+  if m.asked.length() == 1 {
+    let b = m.asked[0]
+    debug_assert(b.contains("\"name\":\"board review.key\"") && b.contains("\"intent\":\"recent_doc\"") && b.contains("\"opened_date\":\"2026-11-25\"") && b.contains("\"modified_date\":\"2026-09-20\"") && !b.contains("age_sec"), "as recent_doc with its dates: " + b)
+  }
+  // (a lock keeps the pool, as Electron's; nothing is read again for it)
+  m.environment(true)
+  m.environment(false)
+  debug_assert(m.pool().length() == 2 && m.batches.length() == 1, "kept over a lock, read once")
+  m.host.dispose()
+}
+
+test "M-38: a batch caught by an account switch enters nothing, and the new account's starts once at its end" {
+  let m = pw_mac(["account a.pdf"])
+  m.hold.v = true
+  m.host.apply_config(pw_cfg())
+  m.hello()
+  debug_assert(m.held.length() == 1, "account A's batch asked")
+  // (A's batch read and followed its files, but no frame came before the switch)
+  m.run_held()
+  m.answer.v = ["account b.pdf"]
+  m.host.apply_config(pw_cfg(session="sess-2"))
+  debug_assert(m.held.length() == 0 && m.pool().length() == 0, "B may read now, but A's batch holds the one place")
+  m.host.drain()
+  debug_assert(m.pool().length() == 0 && m.held.length() == 1, "A's late file never enters B's pool; its end alone starts B's")
+  m.run_held()
+  m.host.drain()
+  m.host.drain()
+  debug_assert(m.pool() == ["account b.pdf"] && m.batches == ["account a.pdf", "account b.pdf"] && m.held.length() == 0, "once for B")
+  // (signed out: emptied, and nothing read for no one)
+  m.host.apply_config(pw_cfg(session=""))
+  m.host.drain()
+  debug_assert(m.pool().length() == 0 && m.held.length() == 0, "signed out")
+  m.host.dispose()
+}
+
+test "M-38: a batch let go runs no mdfind, follows no further link, and says it ended" {
+  let m = pw_mac(["a.pdf", "b.pdf", "c.pdf"])
+  m.hold.v = true
+  m.host.apply_config(pw_cfg())
+  m.hello()
+  m.on_link.v = fn(n) { if n == 2 { m.host.apply_config(pw_cfg(session="sess-2")) } }
+  m.run_held()
+  debug_assert(m.links.length() == 2, "the account changed at the second link: no third")
+  m.host.drain()
+  debug_assert(m.pool().length() == 0 && m.held.length() == 1, "none of it entered; B's batch asked")
+  // (paused before the worker came to it: not read at all, and read once after the pause)
+  m.on_link.v = fn(_n) { () }
+  m.host.apply_config(ProactivityConfig::{ ..pw_cfg(session="sess-2"), paused: true })
+  m.run_held()
+  debug_assert(m.batches.length() == 1, "no mdfind for a batch let go")
+  m.host.drain()
+  debug_assert(m.held.length() == 0, "nothing while paused")
+  m.host.apply_config(pw_cfg(session="sess-2"))
+  m.hello()
+  debug_assert(m.held.length() == 1, "owed again after the pause")
+  m.run_held()
+  m.host.drain()
+  m.environment(false)
+  debug_assert(m.pool().length() == 3 && m.batches.length() == 2 && m.held.length() == 0, "read once more, and only once")
+  m.host.dispose()
+}
+
+test "M-38: a lock or a private window mid-batch leaves files out, and they are read again once it ends" {
+  let m = pw_mac(["a.pdf", "b.pdf"])
+  m.hold.v = true
+  m.host.apply_config(pw_cfg())
+  m.hello()
+  // (locked as the second link is followed: the first is kept for the frame that comes, but nothing may enter then)
+  m.on_link.v = fn(n) { if n == 1 { m.host.handle_sensor_event(SensorToMain::Environment(true, true, false, true, false), m.now.v) } }
+  m.run_held()
+  m.host.drain()
+  debug_assert(m.links.length() == 1 && m.pool().length() == 0 && m.held.length() == 0, "no link followed on a locked Mac, nothing enters, nothing asked")
+  m.on_link.v = fn(_n) { () }
+  m.environment(false)
+  debug_assert(m.held.length() == 1, "read again once unlocked")
+  // (a password manager in front: the link already followed enters the ranker's pool, the next is not followed)
+  let front = fn(app : String, epoch : Int) { m.host.handle_sensor_event(SensorToMain::Focus(test_focus(app, epoch~)), m.now.v) }
+  m.links.clear()
+  m.on_link.v = fn(n) { if n == 1 { front("com.1password.1password", 3) } }
+  m.run_held()
+  m.host.drain()
+  debug_assert(m.links.length() == 1 && m.pool() == ["a.pdf"] && m.held.length() == 0, "nothing more under a privacy veto")
+  m.on_link.v = fn(_n) { () }
+  front("com.1password.1password", 4)
+  debug_assert(m.held.length() == 0, "still private")
+  front("com.tinyspeck.slackmacgap", 5)
+  debug_assert(m.held.length() == 1, "read again once it left the front")
+  m.run_held()
+  m.host.drain()
+  debug_assert(m.pool().length() == 2 && m.held.length() == 0, "the whole of it")
+  m.host.dispose()
+}
+
+test "M-38: an app taken out of suggestions while it is in front holds the warm-up; another account's front is its own" {
+  let m = pw_mac(["a.pdf"])
+  m.host.apply_config(pw_cfg())
+  m.hold.v = true
+  m.hello()
+  m.host.handle_sensor_event(SensorToMain::Focus(test_focus("com.google.Chrome", epoch=2)), m.now.v)
+  m.host.apply_config(ProactivityConfig::{ ..pw_cfg(), blocked_app_bundle_ids: ["com.google.Chrome"] })
+  m.run_held()
+  m.host.drain()
+  debug_assert(m.links.length() == 0 && m.pool().length() == 0 && m.held.length() == 0, "no link followed while it is in front, nothing asked again")
+  // (the new account has seen no front yet: nothing private)
+  m.host.apply_config(ProactivityConfig::{ ..pw_cfg(session="sess-2"), blocked_app_bundle_ids: ["com.google.Chrome"] })
+  debug_assert(m.held.length() == 1, "read for the new account")
+  m.run_held()
+  m.host.drain()
+  debug_assert(m.pool() == ["a.pdf"], "and entered")
+  m.host.dispose()
+}
+
+test "M-38: with the file switches off, or off a Mac, nothing is read" {
+  let m = pw_mac(["a.pdf"])
+  m.host.apply_config(ProactivityConfig::{ ..pw_cfg(), file_local_match_enabled: false, file_cloud_rank_enabled: false })
+  m.hello()
+  debug_assert(m.batches.length() == 0, "no file suggestions wanted")
+  m.host.apply_config(pw_cfg())
+  m.host.drain()
+  debug_assert(m.batches.length() == 1 && m.pool() == ["a.pdf"], "read as soon as they are")
+  m.host.dispose()
+  let mut asked = 0
+  let worker : ui::Worker[PrewarmCmd, PrewarmEv] = ui::Worker::inline(fn(_cmd, _emit) { asked += 1 })
+  let other = ProactivityHost::new(None, None, supported=false, prewarm_worker=Some(worker), now_ms=fn() { 0L }, home_directory=PW_HOME)
+  other.apply_config(pw_cfg())
+  other.handle_sensor_admitted(7)
+  other.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), 0L)
+  debug_assert(asked == 0, "never off a Mac")
+}
+
+test "M-38: the temporary folder is refused to the pools as Node says it" {
+  debug_assert(node_tmpdir("/opt/scratch/") == "/opt/scratch" && node_tmpdir("/opt/scratch") == "/opt/scratch" && node_tmpdir("/") == "/", "no last slash")
+  let h = ProactivityHost::new(None, None, supported=true, now_ms=fn() { 0L }, home_directory=PW_HOME, tmp_directories=["/opt/scratch"])
+  for pool in [h.hot_pool, h.recall_pool] {
+    debug_assert(pool.admit(HotFileAdmission::new("/opt/scratch/a.pdf", HotFileSource::SpotlightRecent)) is HotFileAdmitResult::Rejected(HotFileRejection::ExcludedDirectory), "a temporary file")
+  }
+  h.dispose()
+}
+
+test "M-38: what came to the front on a locked Mac holds nothing back once it is unlocked" {
+  let m = pw_mac(["a.pdf"])
+  m.host.apply_config(pw_cfg())
+  m.host.handle_sensor_admitted(7)
+  m.environment(true)
+  m.types("the report", 2)
+  debug_assert(m.batches.length() == 0, "locked")
+  m.environment(false)
+  debug_assert(m.batches.length() == 1 && m.pool() == ["a.pdf"], "read at once, with no other window brought to the front")
+  // (something private brought there meanwhile holds it, unlocked or not)
+  let p = pw_mac(["a.pdf"])
+  p.host.apply_config(pw_cfg())
+  p.host.handle_sensor_admitted(7)
+  p.environment(true)
+  p.host.handle_sensor_event(SensorToMain::Focus(test_focus("com.1password.1password", epoch=2)), p.now.v)
+  p.environment(false)
+  debug_assert(p.batches.length() == 0, "a password manager is in front")
+  m.host.dispose()
+  p.host.dispose()
+}
+
+test "a path not made real in its time is one that cannot be: the pools', Spotlight's and the warm-up's" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let long = 20_000L
+  debug_assert(STAT_PROBE_TIMEOUT_MS == 100L && LOCAL_DOCS_DEADLINE_MS == 200L, "Electron's times")
+  debug_assert(ls_realpath_within("/usr/../", long) == Some("/") && ls_realpath_within("/", 0L) is None, "in time, and too late")
+  debug_assert(ls_realpath_within("/nonexistent/x", long) is None && ls_realpath_within("", long) is None, "a path that is not there")
+  // (the fs worker's: a pool entry's own path)
+  let direct = fn(ms : Int64) -> Array[Bool] {
+    let out : Array[Bool] = []
+    proactivity_fs_prod_step(w, ProactivityFsState::new(), ProactivityFsCmd::Realpath(1, "/"), fn(ev) { if ev is ProactivityFsEv::Realpath(_, _, d) { out.push(d) } }, realpath_ms=ms)
+    out
+  }
+  debug_assert(direct(long) == [true] && direct(0L) == [false], "the fs worker's, answered either way")
+  let port = ls_local_doc_fs_port(realpath_ms=0L)
+  debug_assert((port.realpath)("/") is None && (ls_local_doc_fs_port(realpath_ms=long).realpath)("/") == Some("/"), "the documents'")
+  // (the warm-up's: the late one left out, the batch over all the same)
+  let warm = fn(ms : Int64) -> Array[String] {
+    let out : Array[String] = []
+    let live = proactivity_live_gate()
+    live.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.prewarm_id = 1; g.prewarm_open = true })
+    proactivity_prewarm_prod_step(w, live, PrewarmCmd::Read(1, "/usr", ImmArray::from_array([])), fn(ev) {
+      match ev { PrewarmEv::File(_, _, real, _, _) => out.push(real); PrewarmEv::Missed(_) => out.push("missed"); PrewarmEv::Done(_) => out.push("done") }
+    }, fn(args, on_line, _over) { if args[args.length() - 2] == "/usr" { let _ = on_line("/usr/bin/env") } }, realpath_ms=ms)
+    out
+  }
+  let real = ls_realpath_within("/usr/bin/env", long).unwrap_or("")
+  debug_assert(real != "" && warm(long) == [real, "done"] && warm(0L) == ["done"], "the warm-up's")
+}

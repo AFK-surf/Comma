@@ -30,18 +30,20 @@ pub fn picker_model(id : String, name : String, family~ : String = "", vendor~ :
 }
 
 ///|
-/// An account (a profile) that can run a model: its id, its name, a short state ("" none), whether that state warns.
+/// An account (a profile) that can run a model: its id, its name, a short state ("" none), whether that state warns, and
+/// its mark (ModelPickerAccount's `icon`: its provider's), drawn before its name.
 pub struct PickerAccount {
   id : String
   name : String
   note : String
   warning : Bool
+  mark : Option[(view::View) -> Unit]
 }
 
 ///|
 /// An account the picker offers.
-pub fn picker_account(id : String, name : String, note~ : String = "", warning~ : Bool = false) -> PickerAccount {
-  PickerAccount::{ id, name, note, warning }
+pub fn picker_account(id : String, name : String, note~ : String = "", warning~ : Bool = false, mark? : (view::View) -> Unit) -> PickerAccount {
+  PickerAccount::{ id, name, note, warning, mark }
 }
 
 ///|
@@ -115,6 +117,13 @@ pub fn ModelPicker::open_on(self : ModelPicker, value : ModelChoice) -> Unit {
   self.draft.set(value)
   self.awaiting_effort.set(false)
   self.open.set(true)
+}
+
+///|
+/// Its panel's action run (`runAction`): closed, a new model still waiting for its effort let go, never saved.
+pub fn ModelPicker::drop(self : ModelPicker) -> Unit {
+  self.awaiting_effort.set(false)
+  self.open.set(false)
 }
 
 ///|
@@ -232,6 +241,7 @@ pub struct PickerLabels {
   auto : String
   auto_note : String
   allow_paid : String
+  allow_paid_hint : String
   allow_paid_auto : String
   builtin : String
   search : String
@@ -249,6 +259,7 @@ pub fn picker_labels() -> PickerLabels {
     auto: "Automatic",
     auto_note: "Comma picks an account that can run it",
     allow_paid: "Allow pay-per-use keys",
+    allow_paid_hint: "Subscriptions first; API keys when quota runs out.",
     allow_paid_auto: "Pay-per-use is on: only API keys serve this model.",
     builtin: "Comma",
     search: "Search models",
@@ -258,7 +269,7 @@ pub fn picker_labels() -> PickerLabels {
 
 // (an option of a column, optionClass: `flex w-full items-center gap-sm rounded-md px-md py-xs text-left text-sm
 // text-primary`, `hover:bg-secondary`, chosen `bg-secondary font-medium`)
-fn picker_option(parent : view::View, label : String, chosen : () -> Bool, press : () -> Unit, vendor~ : String = "", icon? : comma_icons::Icon, note~ : String = "", warning~ : Bool = false) -> view::View {
+fn picker_option(parent : view::View, label : String, chosen : () -> Bool, press : () -> Unit, vendor~ : String = "", icon? : comma_icons::Icon, mark? : (view::View) -> Unit, note~ : String = "", note_wraps~ : Bool = false, warning~ : Bool = false) -> view::View {
   headless::button(parent, fn() { label }, fn(_v : view::View) { press() }, fn(b : view::View, _h : headless::Button) -> Unit {
     let hand = eased_by(b, fn() { lit(b, fn() { true }) || b.focus_shown() }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
     let _ = b
@@ -277,6 +288,15 @@ fn picker_option(parent : view::View, label : String, chosen : () -> Bool, press
         None => ()
       }
     }
+    match mark {
+      Some(draw) => {
+        let _ = b.box(fn(g : view::View) -> Unit {
+          let _ = g.shrink(view::Live::Is(0.0))
+          draw(g)
+        })
+      }
+      None => ()
+    }
     let _ = b.box(fn(col : view::View) -> Unit {
       let _ = col.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
       let _ = col.box(fn(w : view::View) -> Unit {
@@ -284,9 +304,28 @@ fn picker_option(parent : view::View, label : String, chosen : () -> Bool, press
       })
       if note != "" {
         let _ = col.box(fn(w : view::View) -> Unit {
-          let _ = w.words(view::Live::Is(note), look=words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { let c = colors(); if warning { c.text_warning_primary } else { c.text_tertiary } }))
+          // (an account's `truncate`; the system's choice says its whole)
+          let _ = w.allow_ellipsis(view::Live::Is(!note_wraps)).words(view::Live::Is(note), look=words_in(comma_tokens::type_mini, wrap=note_wraps)).ink(view::Live::By(fn() { let c = colors(); if warning { c.text_warning_primary } else { c.text_tertiary } }))
         })
       }
+    })
+  })
+}
+
+// (the panel's action, ModelPicker.tsx's `action` button: hovered or focused `bg-secondary text-primary`)
+fn picker_action(parent : view::View, words : String, press : () -> Unit) -> Unit {
+  let _ = headless::button(parent, fn() { words }, fn(_v : view::View) { press() }, fn(b : view::View, _h : headless::Button) -> Unit {
+    let on = fn() { lit(b, fn() { true }) || b.focus_shown() }
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_sm))
+    .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
+    .radius(view::Live::Is(comma_tokens::radius_md))
+    .ground(view::Live::By(fn() { if on() { colors().bg_secondary } else { 0L } }))
+    let _ = icon_node(b, comma_icons::outlined_plus_small, tw(4.0), fn() { colors().text_tertiary })
+    let _ = b.box(fn(w : view::View) -> Unit {
+      let _ = w.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).allow_ellipsis(view::Live::Is(true)).words(view::Live::Is(words), look=words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { if on() { colors().text_primary } else { colors().text_secondary } }))
     })
   })
 }
@@ -310,8 +349,11 @@ fn picker_heading(parent : view::View, words : String, weight~ : Int = comma_tok
 /// Read out a button named `label`, its panel a dialog. `button`: ModelPicker's `trigger` (its words and icon) drawn
 /// as a `secondary-gray` `sm` button (`settingsCompactButtonClassName`: `h-auto px-lg py-xs`) in place of the choice's
 /// look; `builtin`: the built-in model offered first (ModelPicker's `builtin`, none where it is not given).
+/// `action`: ModelPicker's `action`, a second way out of the model list (Add model account): a row at its foot
+/// (`gap-sm rounded-md px-md py-xs text-sm text-secondary`, a `plus-small` `size-4 text-tertiary`), its panel closed
+/// and nothing more saved, then what it does.
 /// `loading` (with `button`: `trigger.loading`): its icon a LoadingIndicator said as `loading_label` while it holds.
-pub fn model_picker_node(parent : view::View, layer : Layer, picker : ModelPicker, value : () -> ModelChoice, label~ : String = "Model", labels~ : PickerLabels = picker_labels(), builtin_icon? : comma_icons::Icon, fixed~ : Bool = false, disabled~ : () -> Bool = fn() { false }, button? : (String, comma_icons::Icon), builtin~ : Bool = true, loading~ : () -> Bool = fn() { false }, loading_label~ : String = "Loading") -> view::View {
+pub fn model_picker_node(parent : view::View, layer : Layer, picker : ModelPicker, value : () -> ModelChoice, label~ : String = "Model", labels~ : PickerLabels = picker_labels(), builtin_icon? : comma_icons::Icon, fixed~ : Bool = false, disabled~ : () -> Bool = fn() { false }, button? : (String, comma_icons::Icon), builtin~ : Bool = true, loading~ : () -> Bool = fn() { false }, loading_label~ : String = "Loading", action? : (String, () -> Unit)) -> view::View {
   let accounts_open : signals::Signal[Bool] = signals::signal(false)
   let close = fn() { cause(fn() { accounts_open.set(false); picker.close() }) }
   let toggle = fn() {
@@ -338,7 +380,7 @@ pub fn model_picker_node(parent : view::View, layer : Layer, picker : ModelPicke
       })
     None => picker_choice_trigger(parent, picker, value, label, labels, builtin_icon, fixed, disabled, toggle)
   }
-  model_picker_panel(layer, trigger, picker, label, labels, builtin_icon, builtin, accounts_open, close)
+  model_picker_panel(layer, trigger, picker, label, labels, builtin_icon, builtin, accounts_open, close, action)
   trigger
 }
 
@@ -427,7 +469,7 @@ fn picker_choice_trigger(parent : view::View, picker : ModelPicker, value : () -
 }
 
 // (the panel under `trigger`: the models, their efforts, the accounts)
-fn model_picker_panel(layer : Layer, trigger : view::View, picker : ModelPicker, label : String, labels : PickerLabels, builtin_icon : Option[comma_icons::Icon], builtin : Bool, accounts_open : signals::Signal[Bool], close : () -> Unit) -> Unit {
+fn model_picker_panel(layer : Layer, trigger : view::View, picker : ModelPicker, label : String, labels : PickerLabels, builtin_icon : Option[comma_icons::Icon], builtin : Bool, accounts_open : signals::Signal[Bool], close : () -> Unit, action : Option[(String, () -> Unit)]) -> Unit {
   let h = layer.holder(trigger)
   escape_closes(h, fn() { picker.open.get() }, close)
   h.show(fn() { picker.open.get() }, fn(c : view::View) { closes_outside(c, close, close_label(label)) })
@@ -485,7 +527,9 @@ fn model_picker_panel(layer : Layer, trigger : view::View, picker : ModelPicker,
                   let fam = if m.family == "" { m.name } else { m.family }
                   if fam == f {
                     let id = m.id
-                    let _ = picker_option(group, m.name, fn() { draft_model() == Some(id) }, fn() { if picker.pick_model(Some(id)) { close() } }, vendor=m.vendor, icon?=m.icon)
+                    // (`title={model.id}`)
+                    let option = picker_option(group, m.name, fn() { draft_model() == Some(id) }, fn() { if picker.pick_model(Some(id)) { close() } }, vendor=m.vendor, icon?=m.icon)
+                    tooltip_node(layer, option, fn() { id })
                   }
                 }
               })
@@ -505,6 +549,23 @@ fn model_picker_panel(layer : Layer, trigger : view::View, picker : ModelPicker,
           })
         } else {
           let _ = list.box(options)
+        }
+        match action {
+          Some((words, run)) => {
+            let _ = list.box(fn(foot : view::View) -> Unit {
+              // (`pt-xs`, `border-t border-secondary` unless the account row's own line is under it)
+              let ruled = fn() { !(picker.choose_account && picker.model(picker.draft.get().model) is Some(_)) }
+              let _ = foot.padding(view::Live::By(fn() { (0.0, comma_tokens::space_xs + (if ruled() { comma_tokens::border_width_default } else { 0.0 }), 0.0, 0.0) }))
+              foot.show(ruled, fn(line : view::View) -> Unit {
+                let _ = line.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_default))).points(view::Live::Is(false)).ground(view::Live::By(fn() { colors().border_secondary }))
+              })
+              picker_action(foot, words, fn() {
+                cause(fn() { accounts_open.set(false); picker.drop() })
+                run()
+              })
+            })
+          }
+          None => ()
         }
       })
       cols.show(fn() { match picker.model(picker.draft.get().model) { Some(m) => m.efforts.length() > 0; None => false } }, fn(col : view::View) -> Unit {
@@ -566,10 +627,14 @@ fn model_picker_panel(layer : Layer, trigger : view::View, picker : ModelPicker,
           let _ = ap.box(fn(ap : view::View) -> Unit {
           let _ = ap.gap(view::Live::Is(comma_tokens::space_xxs)).alpha(view::Live::By(fn() { words_share(ae.shown(outer)) }))
           picker_heading(ap, labels.account)
-          let _ = picker_option(ap, labels.auto, fn() { picker.draft.get().profile is None }, fn() { picker.choose_profile(None) }, note=labels.auto_note)
+          let _ = picker_option(ap, labels.auto, fn() { picker.draft.get().profile is None }, fn() { picker.choose_profile(None) }, note=labels.auto_note, note_wraps=true)
           ap.show(fn() { picker.draft.get().profile is None }, fn(sw : view::View) -> Unit {
             let _ = sw.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
             let _ = toggle_node(sw, fn() { picker.draft.get().allow_paid }, fn(v : Bool) { picker.set_allow_paid(v) }, fn() { labels.allow_paid }, show_label=true)
+            // (`mt-xxs pl-10 text-xs text-tertiary`: under the switch's words)
+            let _ = sw.box(fn(h : view::View) -> Unit {
+              let _ = h.padding(view::Live::Is((tw(10.0), comma_tokens::space_xxs, 0.0, 0.0))).words(view::Live::Is(labels.allow_paid_hint), look=words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { colors().text_tertiary }))
+            })
           })
           // (the accounts of the model chosen now, made again as it changes)
           ap.pick(fn() { picker.draft.get().model }, fn(rows : view::View, model : Option[String]) {
@@ -582,7 +647,7 @@ fn model_picker_panel(layer : Layer, trigger : view::View, picker : ModelPicker,
                   picker.choose_profile(Some(id))
                   cause(fn() { accounts_open.set(false) })
                   let _ = acct.ask_focus()
-                }, note=a.note, warning=a.warning)
+                }, note=a.note, warning=a.warning, mark?=a.mark)
               }
             }
             None => ()

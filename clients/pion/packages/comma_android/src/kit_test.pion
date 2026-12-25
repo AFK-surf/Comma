@@ -1,0 +1,110 @@
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_phone"
+import "comma_ui"
+import "ui"
+import "view"
+
+///| The app over the demo core (comma_bridge's scripted API, no network), as an Android phone shows it.
+struct Drive {
+  app : comma_bridge::DemoApp
+  b : comma_bridge::Bridge
+  phone : Phone
+  t : ui::Tester
+}
+
+fn drive(page : String, w~ : Double = 411.0, h~ : Double = 914.0, dark~ : Bool = false, scale~ : Double = 1.0, history~ : Array[(String, String)] = comma_phone::demo_router_history()) -> Drive {
+  comma_ui::set_dark(Some(dark))
+  let (app, b) = comma_phone::mobile_demo(android=true, history~)
+  let phone = Phone::new(b.model, platforms=comma_phone::fixture_platforms())
+  open_demo_page(b, phone, page)
+  let t = ui::Tester::tree(fn(root : view::View) { android_app(root, b, phone) }, w~, h~, dark~, theme=comma_ui::ui_theme, platform=2)
+  ui::set_system_bars(24.0, 24.0, 0.0, 0.0)
+  if scale != 1.0 {
+    t.set_font_scale(scale)
+  }
+  t.run_shown(1200.0)
+  Drive::{ app, b, phone, t }
+}
+
+fn Drive::rest(self : Drive) -> Unit {
+  self.t.run_shown(900.0)
+}
+
+fn Drive::tap(self : Drive, words : String) -> Unit {
+  self.t.tap_text(words)
+  self.rest()
+}
+
+///| Presses the control named `label`, by a finger on its middle.
+fn Drive::press(self : Drive, role : view::Role, label : String) -> Unit {
+  self.t.click(role, label~)
+  self.rest()
+}
+
+fn Drive::done(self : Drive) -> Unit {
+  self.t.dispose()
+  comma_ui::set_dark(None)
+}
+
+///| The words a person can see now.
+fn Drive::seen(self : Drive) -> Array[String] {
+  let out : Array[String] = []
+  for d in self.t.drawn() {
+    if d.words != "" && d.alpha > 0.5 && d.x + d.w > 0.0 && d.x < 1000.0 && d.y + d.h > 0.0 && d.y < 914.0 {
+      out.push(d.words)
+    }
+  }
+  out
+}
+
+fn Drive::sees(self : Drive, words : String) -> Bool {
+  for w in self.seen() {
+    if w.contains(words) {
+      return true
+    }
+  }
+  false
+}
+
+///| Holds that `words` can be seen, saying all that can when not.
+fn Drive::must_see(self : Drive, words : String) -> Unit {
+  debug_assert(self.sees(words), "\{words} is not on the screen: " + self.seen().join(" | "))
+}
+
+fn Drive::must_not_see(self : Drive, words : String) -> Unit {
+  debug_assert(!self.sees(words), "\{words} is on the screen: " + self.seen().join(" | "))
+}
+
+///| How many requests `method path` the server got.
+fn Drive::posted(self : Drive, method : String, path : String) -> Int {
+  let mut n = 0
+  for s in self.app.host.sent {
+    if s.req.method == method && (s.req.path == path || s.req.path.starts_with(path + "?")) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn Drive::route(self : Drive) -> comma_app_state::Route {
+  self.b.model.route.untracked()
+}
+
+///| What the field named `label` holds.
+fn Drive::typed(self : Drive, label : String) -> String {
+  for f in self.t.all(view::Role::TextField, label~) {
+    return f.value
+  }
+  "(no field \{label})"
+}
+
+///| The names of the controls of `role` told now.
+fn Drive::names(self : Drive, role : view::Role) -> String {
+  let out : Array[String] = []
+  for x in self.t.all(role) {
+    out.push(x.label)
+  }
+  out.join(" | ")
+}

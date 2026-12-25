@@ -48,8 +48,8 @@ test "S6 Board neighbour moves continuously on release unless motion is reduced"
     let by = rs_mid(tbg_card(t, "Two card")).1
     let end = s5_word(t, "One card").1
     let lower = s5_word(t, "Two card").1
-    t.hold_drag(x, y, x, by)
-    t.run_for(100.0)
+    t.hold_drag(x, y, x, by, steps=1)
+    t.run_for(80.0)
     let start = s5_word(t, "Two card").1
     t.release(x, by)
     let path : Array[Double] = []
@@ -57,7 +57,7 @@ test "S6 Board neighbour moves continuously on release unless motion is reduced"
       t.frame(ms=16.0)
       let a = s5_word(t, "One card")
       let b = s5_word(t, "Two card")
-      debug_assert((a.1 - lower).abs() < 0.5 && b.1 + b.3 <= a.1, "drop frame \{i}")
+      debug_assert((a.1 - lower).abs() < 0.5 && b.1 + b.3 <= a.1, "drop frame \{i}: \{a.1} of \{lower}, \{b.1} + \{b.3}")
       path.push(b.1)
     }
     if reduced { s5_path(path, lower, end, true, "board") } else { rtg_assert_way(path, start, end, "board") }
@@ -111,13 +111,18 @@ test "S6 Board a scrolled column keeps the viewport on drops across the first vi
     let t = page(tbg_board(s6_cards(30)))
     t.set_reduce_motion(false)
     t.run_for(500.0)
-    let (cx, cy) = rs_mid(t.get(view::Role::ScrollArea, label=msg("tasks_done")))
+    let area = t.get(view::Role::ScrollArea, label=msg("tasks_done"))
+    let (cx, cy) = rs_mid(area)
     let span = rs_mid(tbg_card(t, "Card 1.")).1 - rs_mid(tbg_card(t, "Card 0.")).1
     t.wheel(cx, cy, span * 5.0)
     t.run_for(600.0)
     let (a, b) = if down { ("Card 5.", "Card 6.") } else { ("Card 6.", "Card 5.") }
     let (x, y) = rs_mid(tbg_card(t, a))
-    let by = rs_mid(tbg_card(t, b)).1
+    // (up, let go lower in the slot than its middle, its top past it: a card held within 56 of the column's top
+    // scrolls it)
+    let slot = tbg_card(t, b).rect
+    let by = if down { rs_mid(tbg_card(t, b)).1 } else { area.rect.1 + 57.0 }
+    debug_assert(down || by - slot.3 * 0.5 < slot.1 + slot.3 * 0.5, "its top past the slot's middle")
     let rest = s5_word(t, "Card 8.").1
     let end = s5_word(t, a).1
     t.hold_drag(x, y, x, by, steps=1)

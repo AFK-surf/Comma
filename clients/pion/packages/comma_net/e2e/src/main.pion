@@ -207,7 +207,7 @@ fn serve(w : World, srv : Server, fd : Int) -> Unit {
   } else if method == "PUT" && target.starts_with("/v1/comma/groups/g_1/uploads/up_e2e/parts/") {
     let n = target.slice(42, target.length()).to_int().unwrap_or(0)
     let raw = body.to_bytes()
-    srv.upload_parts.with_lock(fn(m : Map[Int, Bytes]) -> Unit { m.set(n, raw) })
+    srv.upload_parts.with_lock(fn(m : Map[Int, Bytes]) -> Unit { m.set(n, move raw) })
     respond(w, fd, "200 OK", "{\"etag\":\"e" + n.to_string() + "\"}")
   } else if method == "POST" && target == "/v1/comma/groups/g_1/uploads/up_e2e/complete" {
     srv.upload_complete.with_lock(fn(xs : Array[String]) -> Unit { xs.push(body) })
@@ -352,7 +352,7 @@ fn http_file_checks(world : World, failures : Array[String]) -> Unit {
   let port = tcp_local_port(world, lfd)
   let stop = AtomicInt::new(0)
   let init_reqs : Array[(String, String, String)] = []
-  let reqs : Mutex[Array[(String, String, String)]] = Mutex::new(init_reqs)
+  let reqs : Mutex[Array[(String, String, String)]] = Mutex::new(move init_reqs)
   let calls : Channel[comma_net::NetEvent] = Channel::new(0)
   let answers : Channel[(Int, Int, String)] = Channel::new(0)
   let ready : Channel[Bool] = Channel::new(1)
@@ -580,7 +580,7 @@ fn drive_response_limit_e2e(world : World, failures : Array[String]) -> Unit {
         base: "http://127.0.0.1:" + port.to_string(),
         method: "GET",
         path: "/v1/comma/groups/g_demo/drive/file?path=audit.bin",
-        headers: [].to_imm(),
+        headers: ImmArray::new(),
         body: None,
         lease: None,
         credential: None,
@@ -679,12 +679,12 @@ pub fn main(world : World) -> Int {
   let srv = Server::{
     fd: lfd,
     port: tcp_local_port(world, lfd),
-    log: Mutex::new(empty),
+    log: Mutex::new(move empty),
     sent: AtomicInt::new(0),
     stop: AtomicInt::new(0),
-    hang_closed: Mutex::new(no_times),
-    upload_parts: Mutex::new(init_parts),
-    upload_complete: Mutex::new(init_complete),
+    hang_closed: Mutex::new(move no_times),
+    upload_parts: Mutex::new(move init_parts),
+    upload_complete: Mutex::new(move init_complete),
   }
   let api = "http://127.0.0.1:" + srv.port.to_string()
   io_println("mock Comma API on " + api)

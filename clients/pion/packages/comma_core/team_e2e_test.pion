@@ -61,13 +61,30 @@ test "document share: read by its name, published for a message's attachment, li
   }
   h.cmd(tx(TeamCmd::ListDocumentShares("g_1", false)))
   debug_assert(h.respond("GET", "/v1/comma/groups/g_1/document-shares", 200, "{\"data\":[{\"url\":\"https://share.example.com/d/1\",\"file_name\":\"Q3 plan.docx\",\"conversation\":{\"id\":\"t1\",\"title\":\"Planning\"},\"shared_at\":2}],\"has_more\":true,\"next_cursor\":\"c2\"}"), "page 1")
+  debug_assert(!h.core.document_shares_loading(), "read")
   h.cmd(tx(TeamCmd::ListDocumentShares("g_1", true)))
+  h.cmd(tx(TeamCmd::ListDocumentShares("g_1", true)))
+  debug_assert(h.core.document_shares_loading(), "the next on its way, asked once")
   debug_assert(h.respond("GET", "/v1/comma/groups/g_1/document-shares?cursor=c2", 200, "{\"data\":[{\"url\":\"https://share.example.com/d/2\",\"file_name\":\"b.pdf\",\"conversation\":{\"id\":\"t2\",\"title\":\"Other\"},\"shared_at\":1}],\"has_more\":false,\"next_cursor\":null}"), "page 2")
   let (rows, more) = h.core.document_shares()
   debug_assert(omo(rows, 0, fn(r : Array[comma_protocol::DocumentShareRow]) { r.length() }) == 2 && !more, "both pages, no more")
+  debug_assert(!h.core.document_shares_loading() && !h.respond("GET", "/v1/comma/groups/g_1/document-shares?cursor=c2", 200, "{}"), "asked once")
   h.cmd(tx(TeamCmd::RevokeDocumentShare("g_1", "t1", "Q3 plan.docx")))
   debug_assert(h.respond("DELETE", base + "?file_name=Q3%20plan.docx", 200, "{\"revoked\":true}"), "revoked")
   debug_assert(omo(h.core.document_shares().0, 0, fn(r : Array[comma_protocol::DocumentShareRow]) { r.length() }) == 1, "left the list")
+}
+
+test "document share: a list read again drops the answer to the read before it" {
+  let h = wx_host()
+  let path = "/v1/comma/groups/g_1/document-shares"
+  let page = fn(name : String) { "{\"data\":[{\"url\":\"https://share.example.com/d/1\",\"file_name\":\"" + name + "\",\"conversation\":{\"id\":\"t1\",\"title\":\"Planning\"},\"shared_at\":1}],\"has_more\":false,\"next_cursor\":null}" }
+  h.cmd(tx(TeamCmd::ListDocumentShares("g_1", false)))
+  h.cmd(tx(TeamCmd::ListDocumentShares("g_1", false)))
+  debug_assert(h.respond("GET", path, 200, page("old.docx")), "the first read's answer")
+  debug_assert(h.core.document_shares().0 is None && h.core.document_shares_loading(), "dropped, the second still on its way")
+  debug_assert(h.respond("GET", path, 200, page("new.docx")), "the second's")
+  let rows = h.core.document_shares().0.unwrap_or([])
+  debug_assert(rows.length() == 1 && rows[0].file_name == "new.docx" && !h.core.document_shares_loading(), "shown")
 }
 
 test "team workspace: a slug checked when in format, made under one key the server resumes, then selected" {
@@ -205,6 +222,8 @@ test "sandbox: a Task's eligibility and seats read; kept on for 1..30 days; ende
 // written. `fail_root` is a root answered 500.
 struct SfServer {
   files : Map[String, String]
+  // (a file's `modified_at`, in seconds; not given where not here)
+  times : Map[String, Int64]
   mut instructions : String
   mut fail_root : String
   page : Int
@@ -213,7 +232,7 @@ struct SfServer {
 }
 
 fn sf_server(page : Int) -> SfServer {
-  SfServer::{ files: Map::new(), instructions: "Be brief", fail_root: "", page, listed: [] }
+  SfServer::{ files: Map::new(), times: Map::new(), instructions: "Be brief", fail_root: "", page, listed: [] }
 }
 
 fn sf_hash(content : String) -> String {
@@ -299,7 +318,12 @@ fn SfServer::serve(self : SfServer, h : FakeHost) -> Int {
           let mut k = 0
           while k < under.length() && k < self.page {
             let c = self.files.get(under[k]).unwrap_or("")
-            rows.push(comma_protocol::jobj([("path", comma_protocol::jstr(under[k])), ("size", comma_protocol::jint(c.length().to_int64())), ("hash", comma_protocol::jstr(sf_hash(c)))]))
+            let row = [("path", comma_protocol::jstr(under[k])), ("size", comma_protocol::jint(c.length().to_int64())), ("hash", comma_protocol::jstr(sf_hash(c)))]
+            match self.times.get(under[k]) {
+              Some(at) => row.push(("modified_at", comma_protocol::jint(at)))
+              None => ()
+            }
+            rows.push(comma_protocol::jobj(row))
             k = k + 1
           }
           let next = if under.length() > self.page { comma_protocol::jstr(under[self.page - 1]) } else { json::Json::Null }
@@ -642,4 +666,56 @@ test "P-344 create refusal supersedes the availability reply for that URL" {
     debug_assert(h.respond("GET", "/v1/comma/me/team-workspaces/slug-availability?slug=acme", 200, "{\"slug\":\"acme\",\"available\":true}"), "stale check")
     debug_assert(omo(h.core.slug_availability("acme"), "", fn(a : comma_protocol::SlugAvailability) { a.reason.unwrap_or("") }) == pair.1, "create decides availability")
   }
+}
+
+fn sf_file(h : FakeHost, path : String) -> comma_protocol::SystemFile {
+  for f in h.core.system_files().files.unwrap_or([]) {
+    if f.path == path {
+      return f
+    }
+  }
+  comma_protocol::SystemFile::{ path: "", size: -1.0, hash: None, modified_at: None }
+}
+
+test "P-664 system files: a save is the file's time now, the instructions' too; a file read newer than its listing takes its size and hash" {
+  let h = wx_host()
+  let sv = sf_server(20)
+  sv.files.set("/memory/index.md", "x")
+  sv.files.set("/memory/semantic/user.md", "Lin")
+  h.cmd(tx(TeamCmd::LoadSystemFiles))
+  let _ = sv.serve(h)
+  let now = Some(h.core.now_ms().to_double() / 1000.0)
+  debug_assert(sf_file(h, "/memory/index.md").modified_at is None && sf_file(h, SYSTEM_INSTRUCTIONS_PATH).modified_at is None, "no time given")
+  h.cmd(tx(TeamCmd::WriteSystemFile("/memory/index.md", "longer", sf_hash("x"))))
+  h.cmd(tx(TeamCmd::WriteSystemFile(SYSTEM_INSTRUCTIONS_PATH, "Be concise", sf_hash("Be brief"))))
+  let _ = sv.serve(h)
+  debug_assert(sf_file(h, "/memory/index.md").modified_at == now && sf_file(h, "/memory/index.md").size == 6.0, "the file saved now")
+  debug_assert(sf_file(h, SYSTEM_INSTRUCTIONS_PATH).modified_at == now, "the instructions too")
+  // (written by the Router since it was listed)
+  sv.files.set("/memory/semantic/user.md", "Lin leads")
+  h.cmd(tx(TeamCmd::ReadSystemFile("/memory/semantic/user.md")))
+  debug_assert(h.core.system_file_reading("/memory/semantic/user.md"), "on its way")
+  let _ = sv.serve(h)
+  let user = sf_file(h, "/memory/semantic/user.md")
+  debug_assert(!h.core.system_file_reading("/memory/semantic/user.md") && user.size == 9.0 && user.hash == Some(sf_hash("Lin leads")), "as it was read")
+}
+
+test "P-664 system files: a file read newer than its listing keeps the listing's time; the instructions read again are what the list has" {
+  let h = wx_host()
+  let sv = sf_server(20)
+  sv.files.set("/memory/semantic/user.md", "Lin")
+  sv.times.set("/memory/semantic/user.md", 1719900000L)
+  h.cmd(tx(TeamCmd::LoadSystemFiles))
+  let _ = sv.serve(h)
+  debug_assert(sf_file(h, "/memory/semantic/user.md").modified_at == Some(1719900000.0), "the time it is listed with")
+  // (both written by another client since the listing)
+  sv.files.set("/memory/semantic/user.md", "Lin leads")
+  sv.instructions = "Be brief and kind"
+  h.cmd(tx(TeamCmd::ReadSystemFile("/memory/semantic/user.md")))
+  h.cmd(tx(TeamCmd::ReadSystemFile(SYSTEM_INSTRUCTIONS_PATH)))
+  let _ = sv.serve(h)
+  let user = sf_file(h, "/memory/semantic/user.md")
+  debug_assert(user.size == 9.0 && user.modified_at == Some(1719900000.0), "its new size, the time it had")
+  let own = sf_file(h, SYSTEM_INSTRUCTIONS_PATH)
+  debug_assert(own.size == 17.0 && own.hash == Some(sf_hash("Be brief and kind")), "the instructions as read: \{own.size}")
 }

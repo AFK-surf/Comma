@@ -1,0 +1,265 @@
+// A dialog whose request is under way stays until it is answered, where the React dialog has `isDismissable={!pending}`:
+// Escape and a press beside it close nothing; Cancel waits with it only where the React one is disabled. Refused, it
+// keeps what was typed and says why; taken, it closes.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+fn dpt_open(t : ui::Tester, title : String) -> Bool {
+  t.query(view::Role::Dialog, label=title) is Some(_)
+}
+
+// (under way: Escape and a press on the scrim leave it open, its Cancel waiting or not)
+fn dpt_held(t : ui::Tester, title : String, cancel : String, cancel_waits~ : Bool) -> Unit {
+  t.run_for(300.0)
+  debug_assert(dpt_open(t, title), "open: \{title}: \{joined(drawn_words(t))}")
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(dpt_open(t, title), "Escape leaves it open while under way: \{title}")
+  t.tap(8.0, 450.0)
+  t.run_for(400.0)
+  debug_assert(dpt_open(t, title), "a press beside it leaves it open while under way: \{title}")
+  debug_assert(t.get(view::Role::Button, label=cancel).disabled == cancel_waits, "Cancel \{if cancel_waits { "waits" } else { "does not wait" }}: \{title}")
+}
+
+// (no longer under way: Escape closes it again)
+fn dpt_let_go(t : ui::Tester, title : String) -> Unit {
+  t.run_for(300.0)
+  debug_assert(dpt_open(t, title), "still open: \{title}")
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(!dpt_open(t, title), "Escape closes it again: \{title}")
+}
+
+fn dpt_settings(m : comma_app_state::AppModel, feed : comma_app_state::SettingsFeed) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
+}
+
+fn dpt_ended(m : comma_app_state::AppModel, op : String, ok : Bool, code : String, says : Array[(String, String)]) -> Unit {
+  more_fed(m, comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{ op, task: "t-q4", key: "", ok, code, status: if ok { 200 } else { 422 }, says, words: "" })))
+}
+
+// React: TaskRunDialog.tsx:146
+test "pending dialog: Run on another model stays while it switches" {
+  let (m, _fx, t) = tfd_task_page(1920.0)
+  let run = comma_app_state::TaskRunView::{ place: "station", device_id: "dev_1", place_name: "Mac Studio", sandbox_state: "", repo: "", model_kind: "runtime", model_name: "", model_provider: "claude", vendor: "anthropic" }
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), run: Some(run) })
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("task_panel_run_model_runtime_default", args=[("runtime", "claude")]) + " · " + msg("task_run_switch"))
+  t.run_for(400.0)
+  let title = msg("task_run_title")
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), run: Some(run), switching: true })
+  dpt_held(t, title, msg("task_run_cancel"), cancel_waits=true)
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), run: Some(run), refusal: "device_offline" })
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("task_run_refused_offline")), "why it was refused")
+  dpt_let_go(t, title)
+  t.dispose()
+}
+
+// React: RepoSnapshotDialog.tsx:197, RepoSnapshotPrDialog.tsx:335
+test "pending dialog: a repository's import and a change's pull request stay while they are made" {
+  let (m, _fx, t) = dip_page(true)
+  t.click(view::Role::Button, label=msg("task_panel_snapshot_import"))
+  t.run_for(400.0)
+  let title = msg("repo_snapshot_title")
+  let choices = comma_app_state::RepoChoices::{ status: "ready", repos: [("acme", "web", "main")], branches_for: "acme/web", branches: Some(["main"]) }
+  more_fed(m, comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Repos(choices)))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("repo_snapshot_confirm"))
+  dpt_held(t, title, msg("settings_profile_cancel"), cancel_waits=true)
+  dpt_ended(m, "repo_import", false, "repository_too_large", [("name", "acme/web")])
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("repo_snapshot_too_large")), "why it was refused: \{joined(drawn_words(t))}")
+  dpt_let_go(t, title)
+  // (the sandbox's change, reviewed and opened)
+  let file = comma_app_state::TaskFileRow::{ key: "snap", message: "", index: 0, name: "web", mime: "", image: false, size: 10L, at_ms: 0L }
+  let row = comma_app_state::RepoSnapshotRow::{ slug: "acme-web", owner: "acme", repo: "web", reference: "main", sha: "abc1234", size: 10L, removable: true, file }
+  let change = "/task/t-q4/web.patch"
+  more_fed(m, comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Folders([comma_app_state::TaskFilesView::{ task: "t-q4", status: "ready", files: [], team: true, repos: [row], docs: [], changes: [(change, "")], busy: [] }])))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("repo_snapshot_pr_entry"))
+  t.run_for(400.0)
+  let pr = msg("repo_snapshot_pr_title")
+  more_fed(m, comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Review(Some(comma_app_state::ChangeReview::{ task: "t-q4", slug: "acme-web", changes: change, loading: false, proposal: "p1", base: "main", sha: "abc1234", files: [comma_app_state::ChangedFile::{ path: "a.txt", status: "modified", additions: 1, deletions: 0, binary: false, truncated: false, patch: Some("@@ -1 +1,2 @@\n a\n+b") }], refused: None }))))
+  t.run_for(300.0)
+  t.act(view::Role::TextField, view::Action::SetText("Fix the page"), label=msg("coding_pr_field_title"))
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("repo_snapshot_pr_submit"))
+  dpt_held(t, pr, msg("coding_pr_cancel"), cancel_waits=true)
+  dpt_ended(m, "change_open", false, "github_failed", [])
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("repo_snapshot_pr_github_failed")) && t.get(view::Role::TextField, label=msg("coding_pr_field_title")).value == "Fix the page", "why, the title kept: \{joined(drawn_words(t))}")
+  dpt_let_go(t, pr)
+  t.dispose()
+}
+
+// React: useUsageBillingCategory.tsx:540, useModelsCategory.tsx:1454,1484,1614, usePersonalMeetingSettings.tsx:317
+test "pending dialog: a plan's change, a rename, an account's removal and the bot's name stay while saved; the instructions may be left" {
+  let quote = comma_app_state::PlanQuote::{ plan: "max-monthly", effect: "upgrade", amount_minor: 8000L, currency: "usd", period_end_ms: 0L }
+  let cancel = msg("settings_profile_cancel")
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Models)
+  let feed = m.settings_feed.get()
+  dpt_settings(m, { ..feed, quote: Some(quote) })
+  t.run_for(300.0)
+  dpt_settings(m, { ..feed, quote: Some(quote), busy: ["billing:change:max-monthly"] })
+  dpt_held(t, msg("settings_billing_confirm_change"), cancel, cancel_waits=true)
+  dpt_settings(m, { ..feed, quote: Some(quote) })
+  dpt_let_go(t, msg("settings_billing_confirm_change"))
+  dpt_settings(m, feed)
+  autofocus_dialog(m, t, comma_app_state::SettingsDialog::RenameAgent)
+  t.act(view::Role::TextField, view::Action::SetText("Echo"), label=msg("settings_providers_agent_name"))
+  dpt_settings(m, { ..feed, busy: ["model:rename"] })
+  dpt_held(t, msg("settings_providers_rename_agent"), cancel, cancel_waits=true)
+  debug_assert(t.get(view::Role::TextField, label=msg("settings_providers_agent_name")).disabled, "its field waits")
+  dpt_settings(m, { ..feed, failed: Some(("model:rename", "network")) })
+  t.run_for(200.0)
+  debug_assert(t.get(view::Role::TextField, label=msg("settings_providers_agent_name")).value == "Echo", "what was typed kept")
+  dpt_let_go(t, msg("settings_providers_rename_agent"))
+  dpt_settings(m, feed)
+  autofocus_dialog(m, t, comma_app_state::SettingsDialog::RenameProfile("p1"))
+  dpt_settings(m, { ..feed, busy: ["account:p1"] })
+  dpt_held(t, msg("settings_providers_rename_title"), cancel, cancel_waits=true)
+  debug_assert(t.get(view::Role::TextField, label=msg("settings_providers_profile_name")).disabled, "a profile's too")
+  t.dispose()
+  let bot = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, meeting_bot: Some(w4b_bot) }
+  let (m2, t2, _fx2) = opened(comma_app_state::SettingsTab::Meeting, feed=bot)
+  w4b_signed_in(m2)
+  m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  dpt_settings(m2, bot)
+  autofocus_dialog(m2, t2, comma_app_state::SettingsDialog::MeetingBotName)
+  dpt_settings(m2, { ..bot, busy: ["meeting:bot"] })
+  dpt_held(t2, msg("settings_meeting_cloud_bot_name_dialog_title"), cancel, cancel_waits=true)
+  t2.dispose()
+  // (RouterInstructionsDialog: `isDismissable`, whatever is under way)
+  let (m3, t3, _fx3) = opened(comma_app_state::SettingsTab::General)
+  autofocus_dialog(m3, t3, comma_app_state::SettingsDialog::SystemPrompt)
+  dpt_settings(m3, { ..comma_app_state::settings_feed_empty, busy: ["instructions"] })
+  dpt_let_go(t3, msg("settings_system_prompt"))
+  t3.dispose()
+}
+
+// React: CreateTeamWorkspaceDialog.tsx:164
+test "pending dialog: Create team workspace stays while it is made, says so, keeps what was typed when refused, and closes once made" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspaceRights(false, true)))
+  let t = page(m)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=m.account.get().workspace)
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("nav_workspace_switcher"))
+  t.run_for(500.0)
+  t.click(view::Role::MenuItem, label=msg("workspace_create_team"))
+  t.run_for(400.0)
+  let title = msg("workspace_create_title")
+  let team = fn(f : comma_app_state::TeamFeed) { more_fed(m, comma_app_state::MoreFeed::Team(f)) }
+  t.act(view::Role::TextField, view::Action::SetText("Acme Design"), label=msg("workspace_create_name_label"))
+  t.act(view::Role::TextField, view::Action::SetText("acme-design"), label=msg("workspace_create_slug_label"))
+  t.run_for(500.0)
+  team(comma_app_state::TeamFeed::{ ..comma_app_state::team_none, slug_check: Some(("acme-design", true, "")) })
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("workspace_create_submit"))
+  dpt_held(t, title, msg("settings_profile_cancel"), cancel_waits=true)
+  debug_assert(t.query(view::Role::Button, label=msg("workspace_create_submitting"), disabled=true) is Some(_), "it says it is being made")
+  team(comma_app_state::TeamFeed::{ ..comma_app_state::team_none, failed: "limit" })
+  t.run_for(400.0)
+  debug_assert(dpt_open(t, title) && shows(t, team_failed_words("limit")) && t.get(view::Role::TextField, label=msg("workspace_create_name_label")).value == "Acme Design", "why, over what was typed: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("workspace_create_submit"))
+  t.run_for(200.0)
+  team(comma_app_state::TeamFeed::{ ..comma_app_state::team_none, created: Some(("Acme Design", "acme-design")) })
+  t.run_for(400.0)
+  debug_assert(!dpt_open(t, title), "made: closed")
+  t.dispose()
+}
+
+// React: TeamLeaveDialog.tsx:99 (its Cancel may be pressed all the same)
+test "pending dialog: leaving the team stays while it is asked; its Cancel still closes it" {
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::TeamGeneral, feed=comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })
+  more_fed(m, comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{ ..comma_app_state::team_none, workspace: "ws-team", name: "Acme Studio", slug: "acme", role: "member", member_count: 2, seat_limit: 10 }))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("team_settings_leave_button"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("team_settings_leave_button"))
+  let title = msg("team_settings_leave_title")
+  dpt_held(t, title, msg("settings_profile_cancel"), cancel_waits=false)
+  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  t.run_for(400.0)
+  debug_assert(!dpt_open(t, title), "Cancel closes it")
+  t.dispose()
+}
+
+// React: TeamMemberDialogs.tsx:168,363,430 (their Cancels may be pressed all the same), TeamSeatDialog.tsx:155
+test "pending dialog: a member's invitation, limit and removal, and the seats, stay while they are saved" {
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true }
+  let cancel = msg("settings_profile_cancel")
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::TeamMembers, feed~)
+  tmg_team(m)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("team_settings_invite"))
+  t.run_for(400.0)
+  t.act(view::Role::TextField, view::Action::SetText("noa@example.com"), label=msg("team_settings_invite_email"))
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("team_settings_invite_send"))
+  dpt_held(t, msg("team_settings_invite_title"), cancel, cancel_waits=false)
+  tmg_team(m, failed=[("invite:noa@example.com", "already_member")])
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("team_settings_member_error_already_member")) && t.get(view::Role::TextField, label=msg("team_settings_invite_email")).value == "noa@example.com", "why, over the address: \{joined(drawn_words(t))}")
+  dpt_let_go(t, msg("team_settings_invite_title"))
+  let menu = fn(item : String) {
+    t.click(view::Role::Button, label=msg("team_settings_member_actions", args=[("name", "Kai")]))
+    t.run_for(300.0)
+    t.click(view::Role::MenuItem, label=msg(item))
+    t.run_for(400.0)
+  }
+  menu("team_settings_member_edit_cap")
+  t.act(view::Role::TextField, view::Action::SetText("12"), label=msg("team_settings_cap_amount"))
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("settings_profile_save"))
+  dpt_held(t, msg("team_settings_cap_title"), cancel, cancel_waits=false)
+  tmg_team(m, failed=[("cap:u2", "binding_provisioning")])
+  dpt_let_go(t, msg("team_settings_cap_title"))
+  menu("team_settings_member_remove")
+  t.click(view::Role::Button, label=msg("team_settings_remove_confirm"))
+  dpt_held(t, msg("team_settings_remove_title"), cancel, cancel_waits=false)
+  t.click(view::Role::Button, label=cancel)
+  t.run_for(400.0)
+  debug_assert(!dpt_open(t, msg("team_settings_remove_title")), "Cancel closes it")
+  t.dispose()
+  let (m2, t2, _fx2) = opened(comma_app_state::SettingsTab::TeamMembers, feed~)
+  tmg_seats(m2, 3, 1, 1)
+  t2.run_for(300.0)
+  t2.click(view::Role::Button, label=msg("team_settings_seats_add"))
+  t2.run_for(400.0)
+  t2.act(view::Role::TextField, view::Action::SetText("5"), label=msg("team_settings_seats_quantity"))
+  t2.run_for(100.0)
+  // (the page's own button says the same)
+  let same = t2.all(view::Role::Button, label=msg("team_settings_seats_change"))
+  let (x, y, w, h) = same[same.length() - 1].rect
+  t2.tap(x + w / 2.0, y + h / 2.0)
+  dpt_held(t2, msg("team_settings_seats_change"), cancel, cancel_waits=true)
+  t2.dispose()
+}
+
+// React: RepoSnapshotDialog.tsx (`virtualized={repos.length > 50}`)
+test "repository import: past 50 repositories their list is as wide as its dropdown, a longer name cut; up to 50 as wide as the names" {
+  for n in [50, 51] {
+    let (m, _fx, t) = dip_page(true)
+    t.click(view::Role::Button, label=msg("task_panel_snapshot_import"))
+    t.run_for(400.0)
+    let repos : Array[(String, String, String)] = [("acme", "web", "main"), ("acme", "a-repository-with-a-name-far-longer-than-the-dropdown-it-is-chosen-in-and-than-the-dialog-that-dropdown-is-in", "main")]
+    while repos.length() < n {
+      repos.push(("acme", "repo-\{repos.length()}", "main"))
+    }
+    more_fed(m, comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Repos(comma_app_state::RepoChoices::{ status: "ready", repos, branches_for: "acme/web", branches: Some(["main"]) })))
+    t.run_for(300.0)
+    let label = msg("coding_repo") + ": acme/web"
+    let trigger = t.get(view::Role::Button, label~).rect.2
+    t.click(view::Role::Button, label~)
+    t.run_for(400.0)
+    let list = t.get(view::Role::Listbox, label=msg("coding_repo")).rect.2
+    debug_assert(if n > 50 { (list - trigger).abs() <= 1.5 } else { list > trigger + 40.0 }, "\{n}: \{list} over \{trigger}")
+    t.dispose()
+  }
+}

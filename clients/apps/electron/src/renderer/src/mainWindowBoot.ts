@@ -24,7 +24,7 @@ export function showMainWindowBoot() {
   // The PageLoading mark, one size step larger.
   const mark = document.createElement("span");
   mark.className = "size-9 shrink-0 text-disabled";
-  // Build-time markup of the logo animation component, not external input.
+  // nosem: javascript.browser.security.insecure-document-method, javascript.browser.security.insecure-innerhtml -- build-time markup of the logo animation component, not external input
   mark.innerHTML = logoAnimationMarkup;
   boot.append(mark);
   document.body.append(boot);

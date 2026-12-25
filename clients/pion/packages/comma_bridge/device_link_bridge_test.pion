@@ -55,4 +55,5 @@ test "devices bridge e2e: each station's Connection as the mesh says it, none on
   app.host.mesh_via("st_box@ws_demo", "")
   app.settle()
   debug_assert(link("box-2") == "" && link("mac-1") == "salix", "gone: none")
+  b.assert_current()
 }

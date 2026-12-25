@@ -1,0 +1,415 @@
+// The inputs the React app focuses as they come, by `autoFocus` or by a ref, take typing without a press in the input:
+// each is opened as a person opens it, typed in at once, and its input read.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (typed at once: `42` at the end of what the input opened with, or in its place where that is selected)
+fn autofocus_typed(t : ui::Tester, label : String, selected~ : Bool = false) -> Unit {
+  t.run_for(400.0)
+  let before = if selected { "" } else { t.get(view::Role::TextField, label~).value }
+  t.type_text("42")
+  t.run_for(100.0)
+  let now = t.get(view::Role::TextField, label~).value
+  debug_assert(now == before + "42", "typed at once in \{label}: '\{now}'")
+}
+
+fn autofocus_dialog(m : comma_app_state::AppModel, t : ui::Tester, d : comma_app_state::SettingsDialog) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NoDialog)))
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(d)))
+  t.run_for(400.0)
+}
+
+fn autofocus_fed(m : comma_app_state::AppModel, feed : comma_app_state::SettingsFeed) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
+}
+
+// React: AppSettingsRoute.tsx:3471, EmailChangeDialog.tsx:102,143, AccountDeletionDialog.tsx:164,194
+test "autofocus: Profile's name, email change and account deletion take typing at each step that has an input" {
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Profile)
+  ui::words_over_known([("", 16)])
+  autofocus_dialog(m, t, comma_app_state::SettingsDialog::EditName)
+  autofocus_typed(t, msg("settings_profile_name"))
+  let feed = m.settings_feed.get()
+  autofocus_dialog(m, t, comma_app_state::SettingsDialog::ChangeEmail)
+  debug_assert(t.query(view::Role::TextField) is None || shows(t, msg("settings_change_email_send_code")), "the intro")
+  autofocus_fed(m, { ..feed, email_step: 1 })
+  autofocus_typed(t, msg("settings_change_email_code_label"))
+  autofocus_fed(m, { ..feed, email_step: 2 })
+  autofocus_typed(t, msg("settings_change_email_new_email_label"))
+  autofocus_fed(m, { ..feed, email_step: 3 })
+  autofocus_typed(t, msg("settings_change_email_code_label"))
+  autofocus_fed(m, feed)
+  autofocus_dialog(m, t, comma_app_state::SettingsDialog::DeleteAccount)
+  t.click(view::Role::Button, label=msg("settings_delete_account_continue"))
+  autofocus_typed(t, msg("settings_delete_account_type_email_label"))
+  autofocus_fed(m, { ..feed, deletion_sent: true })
+  autofocus_typed(t, msg("settings_delete_account_code_label"))
+  t.dispose()
+}
+
+// React: VoiceSettings.tsx:158,199,227,287
+test "autofocus: Voice's custom voice, number, code, PIN, new key and its rename take typing at once" {
+  let vf = comma_app_state::VoiceView::{ ..comma_app_state::voice_view_empty, lines: ["+14155550100"], numbers: [comma_app_state::VoiceNumberRow::{ e164: "+14155550199", pin_set: false, verified_ms: 1719950000000L, locked_until_ms: 0L }] }
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, voice: Some(vf) }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Voice, feed~)
+  ui::words_over_known([("", 16)])
+  autofocus_dialog(m, t, comma_app_state::SettingsDialog::VoiceCustom)
+  autofocus_typed(t, msg("settings_voice_custom_label"))
+  // (a PIN is never read out: what it holds is what Save sends)
+  autofocus_dialog(m, t, comma_app_state::SettingsDialog::VoiceSetPin("+14155550199"))
+  t.type_text("4242")
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("settings_voice_save_pin"))
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::VoiceSetPin("+14155550199", "4242")), "typed at once in the PIN")
+  autofocus_dialog(m, t, comma_app_state::SettingsDialog::VoiceNewKey)
+  autofocus_typed(t, msg("settings_inbound_api_name_label"))
+  autofocus_dialog(m, t, comma_app_state::SettingsDialog::VoiceRenameKey("vk-1", ""))
+  autofocus_typed(t, msg("settings_inbound_api_name_label"))
+  autofocus_dialog(m, t, comma_app_state::SettingsDialog::VoiceAddNumber("+14155550100"))
+  autofocus_typed(t, msg("settings_voice_number_label"))
+  autofocus_fed(m, { ..feed, voice: Some({ ..vf, verify_sent_e164: "+14155550199" }) })
+  autofocus_typed(t, msg("settings_voice_code_label"))
+  t.dispose()
+}
+
+// React: useModelsCategory.tsx:1629, useDeviceSettingsCategory.tsx:885, usePersonalMeetingSettings.tsx:326
+test "autofocus: renaming the agent, a profile, a device and the meeting bot takes typing at once" {
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Models)
+  ui::words_over_known([("", 16)])
+  autofocus_dialog(m, t, comma_app_state::SettingsDialog::RenameAgent)
+  autofocus_typed(t, msg("settings_providers_agent_name"))
+  autofocus_dialog(m, t, comma_app_state::SettingsDialog::RenameProfile("p1"))
+  autofocus_typed(t, msg("settings_providers_profile_name"))
+  t.dispose()
+  let (m2, t2, _fx2) = opened(comma_app_state::SettingsTab::Devices)
+  m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(devices_fixture())))
+  autofocus_dialog(m2, t2, comma_app_state::SettingsDialog::RenameDevice("mbp-2"))
+  autofocus_typed(t2, msg("settings_devices_name"))
+  t2.dispose()
+  let (m3, t3, _fx3) = opened(comma_app_state::SettingsTab::Meeting, feed=comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, meeting_bot: Some(w4b_bot) })
+  w4b_signed_in(m3)
+  m3.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  autofocus_dialog(m3, t3, comma_app_state::SettingsDialog::MeetingBotName)
+  autofocus_typed(t3, msg("settings_meeting_cloud_bot_name"))
+  t3.dispose()
+}
+
+// React: useComputeWorkloadsSection.tsx:512, RouterApiKeysSettings.tsx:293
+test "autofocus: a workload's rename and a new Inbound API key take typing at once" {
+  let asks : Array[WorkloadsAsk] = []
+  let (_m, t) = cw_opened(asks)
+  compute_workloads_feed(cw_page([cww("wl-00failed", phase="action_required")]))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Shell 00failed")]))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("compute_rename"))
+  autofocus_typed(t, msg("compute_name"))
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  t.dispose()
+  set_compute_workloads_ask(None)
+  let (m2, t2, _fx2) = opened(comma_app_state::SettingsTab::InboundApi)
+  m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Channels(comma_app_state::ChannelsFeed::{ ..comma_app_state::channels_none, workspace: "ws-1", keys: Some([]) }))))
+  t2.run_for(300.0)
+  t2.click(view::Role::Button, label=msg("settings_inbound_api_new"))
+  autofocus_typed(t2, msg("settings_inbound_api_name_label"))
+  t2.dispose()
+}
+
+// React: TeamSettingsGeneralTab.tsx:147,274
+test "autofocus: the team's name and URL pages take typing at once" {
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::TeamGeneral)
+  st_team_feed(m, comma_app_state::TeamFeed::{ ..comma_app_state::team_none, workspace: "ws-team-1", name: "Acme Labs", slug: "acme-labs", role: "owner", can_manage: true, loaded: true })
+  st_team_admin(m, st_base_admin())
+  t.run_for(300.0)
+  t.act(view::Role::Button, view::Action::Activate, label=msg("team_settings_name") + ": Acme Labs")
+  autofocus_typed(t, msg("team_settings_name"))
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  t.act(view::Role::Button, view::Action::Activate, label=msg("team_settings_slug") + ": comma.surf/acme-labs")
+  autofocus_typed(t, msg("team_settings_slug"))
+  t.dispose()
+}
+
+// React: TeamMemberDialogs.tsx:177,371, TeamSeatDialog.tsx:168
+test "autofocus: a member's invitation, their monthly limit and the seats take typing at once" {
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true }
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::TeamMembers, feed~)
+  tmg_team(m)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("team_settings_invite"))
+  autofocus_typed(t, msg("team_settings_invite_email"))
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("team_settings_member_actions", args=[("name", "Kai")]))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("team_settings_member_edit_cap"))
+  autofocus_typed(t, msg("team_settings_cap_amount"))
+  t.dispose()
+  let (m2, t2, _fx2) = opened(comma_app_state::SettingsTab::TeamMembers, feed~)
+  tmg_seats(m2, 3, 1, 1)
+  t2.run_for(300.0)
+  t2.click(view::Role::Button, label=msg("team_settings_seats_add"))
+  autofocus_typed(t2, msg("team_settings_seats_quantity"))
+  t2.dispose()
+}
+
+// React: CreateTeamWorkspaceDialog.tsx:190
+test "autofocus: Create team workspace takes the name at once" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspaceRights(false, true)))
+  let t = page(m)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=m.account.get().workspace)
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("nav_workspace_switcher"))
+  t.run_for(500.0)
+  t.click(view::Role::MenuItem, label=msg("workspace_create_team"))
+  autofocus_typed(t, msg("workspace_create_name_label"))
+  t.dispose()
+}
+
+// React: AcceptInviteDialog.tsx:122, PeopleRoute.tsx:837
+test "autofocus: People's invite link and invite by email take typing at once" {
+  let m = pp_model()
+  pp_load(m, pp_feed([pp_person("u_a", "Ann Lee", sends=Some(("g_a", false)))]))
+  let t = page(m)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("people_add"))
+  t.run_for(250.0)
+  t.click(view::Role::MenuItem, label=msg("people_add_enter"))
+  autofocus_typed(t, msg("task_requests_invite_link"))
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::OpenPerson(Some("u_a")))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("people_task_together"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("people_invite_email"))
+  autofocus_typed(t, msg("people_invite_email"))
+  t.dispose()
+}
+
+// React: useAirDropNameSetting.tsx:90
+test "autofocus: this device's AirDrop name takes typing as its dialog opens" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["airdrop"]))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("airDropName", "Lin Mac"))))
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  let t = page(m)
+  t.run_for(800.0)
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_airdrop_edit_name") + ": Lin Mac")
+  autofocus_typed(t, msg("settings_airdrop_name"))
+  t.dispose()
+}
+
+// React: DriveFolderNameDialog.tsx:46-50 (the name selected), DriveStopSharingDialog.tsx:33-35
+test "autofocus: Drive's rename opens with the name selected, so typing replaces it; deleting a space takes its name at once" {
+  let (_m, _fx, t) = sm_drive()
+  sm_more(t, "Documents")
+  t.click(view::Role::MenuItem, label=msg("drive_space_menu_rename"))
+  t.run_for(400.0)
+  debug_assert(t.get(view::Role::TextField, label=msg("drive_new_folder_name_label")).value == "Documents", "its name")
+  autofocus_typed(t, msg("drive_new_folder_name_label"), selected=true)
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  sm_more(t, "Documents")
+  t.click(view::Role::MenuItem, label=msg("drive_space_menu_delete"))
+  autofocus_typed(t, msg("drive_stop_sharing_confirm_label", args=[("name", "Documents")]))
+  t.dispose()
+}
+
+// React: AscKit.tsx:402-408 (AscAso.tsx:675, AscAppClips.tsx:78), AscAso.tsx:415-422
+test "autofocus: App Store Connect's reply, clip subtitle and metadata take typing at once" {
+  let (_m, t) = asc_show_detail("aso", asc_aso_sample("us", true, false, true, true), 460.0)
+  t.tap_by_name(msg("asc_aso_tab_reviews"))
+  t.run_for(300.0)
+  t.tap_by_name(msg("asc_aso_reply"))
+  autofocus_typed(t, msg("asc_aso_reply"))
+  t.dispose()
+  let (_m2, t2) = asc_show_detail("app-clips", asc_clips_sample(), 460.0)
+  let (x, y) = rs_mid(rs_named(t2, msg("asc_clip_edit"))[0])
+  t2.tap(x, y)
+  autofocus_typed(t2, msg("asc_clip_subtitle"))
+  t2.dispose()
+  // (the listing's Edit is for its name, the keywords' for them)
+  let (_m3, t3) = asc_show_detail("aso", asc_aso_sample("us", true, false, true, false), 460.0)
+  t3.tap_by_name(msg("asc_aso_edit_keywords"))
+  autofocus_typed(t3, msg("asc_aso_field_keywords"))
+  t3.key(ui::key_escape)
+  t3.run_for(400.0)
+  t3.tap_by_name(msg("asc_aso_tab_listing"))
+  t3.run_for(300.0)
+  t3.tap_by_name(msg("asc_aso_edit"))
+  autofocus_typed(t3, msg("asc_aso_field_name"))
+  t3.dispose()
+}
+
+// React: AgentBrowserPanel.tsx:191-195
+test "autofocus: the Agent Browser's address takes typing once control is taken on no page, never on one" {
+  for url in ["about:blank", "https://example.com/"] {
+    let m = ab_model_on_task()
+    m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+    let agent = comma_app_state::AgentBrowserState::{
+      ..m.agent_browser.get(),
+      tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "", url }],
+      tab: "t1",
+      status: comma_app_state::AgentBrowserStatus::Agent,
+      controlling: false,
+      error: None,
+      has_frame: true,
+    }
+    m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(agent)))
+    let t = page(m)
+    t.run_for(300.0)
+    let typed = fn() -> Bool {
+      t.type_text("42")
+      t.run_for(100.0)
+      t.get(view::Role::TextField, label=msg("chat_browser_address")).value.contains("42")
+    }
+    debug_assert(!typed(), "the agent's: \{url}")
+    debug_assert(!(t.focused() is Some(n) && n.label == msg("chat_browser_address")), "the agent's, the focus left where it was: \{url}")
+    m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated({ ..agent, status: comma_app_state::AgentBrowserStatus::Human, controlling: true })))
+    t.run_for(300.0)
+    debug_assert(typed() == (url == "about:blank"), "taken: \{url}")
+    t.dispose()
+  }
+}
+
+// React: TaskFeedEntryRow.tsx:323
+test "autofocus: a Feed entry's reply takes typing as it opens" {
+  let (_m, _fx, t) = tlf_feed_page([tlf_entry("r", comma_app_state::TaskState::NeedsReview, 5L, words="Ready for review", version=7L)])
+  t.click(view::Role::Button, label=msg("task_feed_reply"))
+  autofocus_typed(t, msg("task_feed_reply_placeholder"))
+  t.dispose()
+}
+
+// React focuses as the input mounts, and a read coming in mounts nothing: TeamSettingsGeneralTab.tsx:147,274
+test "autofocus: the team read again leaves the name and URL being edited, and the focus, as they are" {
+  for name in [true, false] {
+    let (m, t, _fx) = opened(comma_app_state::SettingsTab::TeamGeneral)
+    st_team_feed(m, comma_app_state::TeamFeed::{ ..comma_app_state::team_none, workspace: "ws-team-1", name: "Acme Labs", slug: "acme-labs", role: "owner", can_manage: true, loaded: true })
+    st_team_admin(m, st_base_admin())
+    t.run_for(300.0)
+    t.act(view::Role::Button, view::Action::Activate, label=if name { msg("team_settings_name") + ": Acme Labs" } else { msg("team_settings_slug") + ": comma.surf/acme-labs" })
+    let label = if name { msg("team_settings_name") } else { msg("team_settings_slug") }
+    let was = if name { "Acme Labs42" } else { "acme-labs42" }
+    autofocus_typed(t, label)
+    let reads = [{ ..st_base_admin(), reading: true }, { ..st_base_admin(), read_failed: "offline" }, st_base_admin()]
+    for ta in reads {
+      st_team_admin(m, ta)
+      t.run_for(300.0)
+      debug_assert(t.get(view::Role::TextField, label~).value == was, "kept the words: '\{t.get(view::Role::TextField, label~).value}'")
+    }
+    t.type_text("7")
+    t.run_for(100.0)
+    debug_assert(t.get(view::Role::TextField, label~).value == was + "7", "kept the focus")
+    t.key(ui::key_tab, mods=ui::mod_shift_key)
+    st_team_admin(m, { ..st_base_admin(), reading: true })
+    t.run_for(300.0)
+    t.type_text("z")
+    t.run_for(100.0)
+    debug_assert(t.get(view::Role::TextField, label~).value == was + "7", "the focus left where it went: '\{t.get(view::Role::TextField, label~).value}'")
+    // (named so meanwhile: nothing to save; another team: its own)
+    let save = fn() { !t.get(view::Role::Button, label=msg("settings_profile_save")).disabled }
+    let team = m.more.team.get()
+    if !name {
+      st_team_feed(m, comma_app_state::TeamFeed::{ ..team, slug_check: Some((was + "7", true, "")) })
+      t.run_for(100.0)
+    }
+    debug_assert(save(), "the new one can be saved")
+    st_team_admin(m, { ..st_base_admin(), name: "Acme Labs427", slug: "acme-labs427" })
+    t.run_for(300.0)
+    debug_assert(!save(), "named so already")
+    st_team_admin(m, { ..st_base_admin(), workspace: "ws-team-2", name: "Orchard", slug: "orchard" })
+    t.run_for(300.0)
+    debug_assert(t.get(view::Role::TextField, label~).value == (if name { "Orchard" } else { "orchard" }), "another team's own")
+    // (no longer one who can change it: the team's page)
+    st_team_feed(m, comma_app_state::TeamFeed::{ ..team, workspace: "ws-team-2", role: "member", can_manage: false })
+    st_team_admin(m, { ..st_base_admin(role="member"), workspace: "ws-team-2", name: "Orchard", slug: "orchard" })
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::TextField, label~) is None, "nothing to change it in")
+    t.dispose()
+  }
+}
+
+// React: usePersonalMeetingSettings.tsx:326
+test "autofocus: the meeting bot read again leaves the focus where it went, its new default name in the empty input" {
+  let bot = comma_app_state::MeetingBotView::{ ..w4b_bot, bot_name: None }
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, meeting_bot: Some(bot) }
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Meeting, feed~)
+  w4b_signed_in(m)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  autofocus_dialog(m, t, comma_app_state::SettingsDialog::MeetingBotName)
+  autofocus_fed(m, { ..m.settings_feed.get(), meeting_bot: Some({ ..bot, effective_name: "Orchard Notes" }) })
+  t.run_for(300.0)
+  let label = msg("settings_meeting_cloud_bot_name")
+  let hint = t.get(view::Role::TextField, label~).description
+  debug_assert(hint == "Orchard Notes", "the default name now: '\{hint}'")
+  autofocus_typed(t, label)
+  t.key(ui::key_tab)
+  autofocus_fed(m, { ..m.settings_feed.get(), meeting_bot: Some({ ..bot, language: "en-US" }) })
+  t.run_for(300.0)
+  t.type_text("z")
+  t.run_for(100.0)
+  debug_assert(t.get(view::Role::TextField, label~).value == "42", "the focus left where it went: '\{t.get(view::Role::TextField, label~).value}'")
+  t.dispose()
+}
+
+// React: HomeReviewContent.tsx:267-269
+test "autofocus: Add a note opens a decision's note with the focus, a drafted one waits for a press" {
+  for drafted in ["", "On track"] {
+    set_locale(comma_i18n::Locale::En)
+    let heard : signals::Ref[String] = signals::ref_new(drafted)
+    let shown = signals::signal(false)
+    let t = ui::Tester::tree(fn(root : view::View) {
+      root.show(fn() { shown.get() }, fn(card : view::View) { editable_draft(card, drafted, "Note", fn(s : String) { heard.v = s }) })
+    }, w=400.0, h=200.0, theme=comma_ui::ui_theme)
+    t.run_for(200.0)
+    shown.set(true)
+    t.run_for(200.0)
+    if drafted == "" {
+      t.click(view::Role::Button, label=msg("home_review_add_note"))
+      t.run_for(300.0)
+    }
+    t.type_text("42")
+    t.run_for(100.0)
+    debug_assert(heard.v == (if drafted == "" { "42" } else { drafted }), "typed: '\{heard.v}'")
+    t.dispose()
+  }
+}
+
+// React: HomeReviewContent.tsx:291-297
+test "autofocus: Escape in a card's note leaves the note, never while an input method composes; the next one closes what the card is in" {
+  set_locale(comma_i18n::Locale::En)
+  let closed = signals::signal(0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    comma_ui::escape_closes(root, fn() { true }, fn() { closed.set(closed.untracked() + 1) })
+    let _ = root.box(fn(card : view::View) { editable_draft(card, "On track", "Note", fn(_s : String) { () }) })
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme)
+  t.run_for(200.0)
+  let (x, y, w, h) = t.get(view::Role::TextField, label="Note").rect
+  t.tap(x + w / 2.0, y + h / 2.0)
+  t.run_for(100.0)
+  t.type_text("!")
+  debug_assert(t.focused() is Some(_), "typing in it")
+  t.ime_state("ni", 2, 2, ca=0, cb=2)
+  t.key(ui::key_escape)
+  t.run_for(100.0)
+  debug_assert(closed.untracked() == 0 && t.focused() is Some(_), "Escape while composing is the input method's: still in the note")
+  t.ime_finish()
+  t.run_for(50.0)
+  t.key(ui::key_escape)
+  t.run_for(100.0)
+  debug_assert(closed.untracked() == 0 && t.focused() is None, "out of the note, the queue still there: \{closed.untracked()}")
+  t.key(ui::key_escape)
+  t.run_for(100.0)
+  debug_assert(closed.untracked() == 1, "then the queue's own")
+  t.dispose()
+}

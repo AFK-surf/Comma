@@ -28,8 +28,9 @@ fn sign_in_cmd(c : comma_core::CoreCmd) -> String {
   }
 }
 
-fn sign_in_run(fault? : comma_protocol::ProblemCode) -> SignIn {
-  let host = comma_core::FakeHost::new(test_info())
+fn sign_in_run(fault? : comma_protocol::ProblemCode, web~ : Bool = false) -> SignIn {
+  let info = test_info()
+  let host = comma_core::FakeHost::new(if web { comma_core::HostInfo::{ ..info, client_kind: comma_protocol::ClientKind::Web } } else { info })
   host.vault_fault = fault
   let sig = comma_core::CoreSignals::new(host.core)
   let cmds : Array[String] = []
@@ -226,6 +227,32 @@ test "P1-114: an unreadable credential store shows the problem; Try again reads 
   (r.settle)()
   debug_assert(times_sent(r, "RetrySession") == 1 && r.host.vault_reads > reads, "the store read again")
   debug_assert(r.host.core.session().phase_name() == "signed_out" && r.b.model.session_gate.get() == comma_app_state::SessionGate::GateOpen, "now the sign-in page")
+}
+
+test "a server not reached: the page says it is connecting while it is tried again, then that it is not, till Try again" {
+  let r = sign_in_run(web=true)
+  let at = "/v1/comma/auth/session"
+  let gate = fn() { r.b.model.session_gate.get() }
+  debug_assert(gate() == comma_app_state::SessionGate::GateBooting, "the first ask")
+  debug_assert(r.host.fail("GET", at, "offline"), "no server")
+  (r.settle)()
+  debug_assert(gate() == comma_app_state::SessionGate::GateConnecting, "connecting")
+  for w in [0L, 1000L, 3000L, 10000L, 30000L] {
+    debug_assert(gate() == comma_app_state::SessionGate::GateConnecting, "still connecting before \{w}")
+    r.host.advance(w)
+    (r.settle)()
+    debug_assert(gate() == comma_app_state::SessionGate::GateConnecting, "and as it asks")
+    debug_assert(r.host.fail("GET", at, "offline"), "asked after \{w} ms")
+    (r.settle)()
+  }
+  debug_assert(gate() == comma_app_state::SessionGate::GateOffline, "given up")
+  r.b.act(comma_app_state::AppAction::RetrySession)
+  (r.settle)()
+  debug_assert(gate() == comma_app_state::SessionGate::GateConnecting, "Try again: connecting")
+  debug_assert(r.host.respond("GET", at, 401, "{\"error\":\"unauthorized\"}"), "asked at once")
+  (r.settle)()
+  debug_assert(gate() == comma_app_state::SessionGate::GateOpen, "the sign-in")
+  r.b.assert_current()
 }
 
 test "P1-053, P2-203, P2-044: a second Google press starts a new sign-in; Google's refusal is Google's; the page's language goes along" {

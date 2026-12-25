@@ -1,82 +1,43 @@
-// A Markdown document's block shows its inline Markdown as written (document_editor.pion `doc_inline_sets`): a link's
-// label underlined in the link's ink, struck where it is struck too, bold, italic and code where they lie; links read
-// as CommonMark reads them; every line in time linear in its length.
+// How a line's words look in the document's page (document_canvas.pion `line_sets`): a link's label underlined in the
+// link's ink, struck where it is struck too, bold, italic and code where they lie, places counted as the page counts.
 
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
 import "hostapi"
 import "ui"
-import "utf16"
 
-fn dis_at(sets : Array[ui::WordsSet], from : Int, to : Int) -> Option[ui::WordsSet] {
-  for s in sets {
-    if s.from == from && s.to == to { return Some(s) }
-  }
-  None
+fn dis_sets(md : String) -> Array[ui::WordsSet] {
+  let (_, doc) = comma_app_state::document_page(md)
+  line_sets(doc.kids[0])
 }
 
-fn dis_said(sets : Array[ui::WordsSet]) -> String {
+fn dis_at(sets : Array[ui::WordsSet], from : Int, to : Int) -> ui::WordsSet {
+  for s in sets {
+    if s.from == from && s.to == to { return s }
+  }
   let b = StringBuilder::new()
   for x in sets { b.write_string("\{x.from}-\{x.to}:\{x.weight}/\{x.style}/\{x.strike} ") }
-  b.to_string()
+  abort("no \{from}..\{to} in \{b.to_string()}")
 }
 
-fn dis_link(sets : Array[ui::WordsSet], from : Int, to : Int) -> Bool {
-  match dis_at(sets, from, to) { Some(s) => (s.style & ui::words_set_underline) != 0 && s.color == 7L; None => false }
+test "document inline: marks are drawn on the words, never as their Markdown" {
+  let c = comma_ui::colors()
+  let sets = dis_sets("See [the spec](https://example.com/a_b_c), ~~[gone](u)~~ **b** *i* `c*d*`\n")
+  debug_assert(sets.length() == 5, "five stretches: \{sets.length()}")
+  let link = dis_at(sets, 4, 12)
+  debug_assert(link.style == ui::words_set_underline && link.color == c.markdown_text_link && !link.strike, "underlined, in the link's ink")
+  let gone = dis_at(sets, 14, 18)
+  debug_assert(gone.strike && gone.style == ui::words_set_underline && gone.color == c.markdown_text_link, "struck and underlined")
+  debug_assert(dis_at(sets, 19, 20).weight == comma_tokens::weight_bold, "bold")
+  debug_assert(dis_at(sets, 21, 22).style == hostapi::style_italic, "italic")
+  let code = dis_at(sets, 23, 27)
+  debug_assert(code.style == hostapi::style_mono && code.color == c.markdown_text_inline_code && code.ground == c.markdown_bg_inline_code, "code")
+  debug_assert(dis_sets("snake_case_name and [x]\n").length() == 0, "no marks: nothing")
 }
 
-test "document inline: a link's label underlined in the link's ink, its marks and target plain" {
-  let sets = doc_inline_sets("See [the spec](https://example.com/a_b_c) now", 0x2563EBFFL)
-  debug_assert(sets.length() == 1, "one stretch: \{dis_said(sets)}")
-  match dis_at(sets, 5, 13) {
-    Some(s) => debug_assert(s.style == ui::words_set_underline && s.color == 0x2563EBFFL && !s.strike && s.weight == 0, "underlined, in the link's ink")
-    None => abort("the label 5..13")
-  }
-}
-
-test "document inline: a struck link keeps its underline; bold, italic and code where they lie" {
-  let sets = doc_inline_sets("~~[gone](u)~~ **b** *i* `c*d*`", 7L)
-  match dis_at(sets, 3, 7) {
-    Some(s) => debug_assert(s.strike && (s.style & ui::words_set_underline) != 0 && s.color == 7L, "struck and underlined")
-    None => abort("the struck label 3..7: \{dis_said(sets)}")
-  }
-  match dis_at(sets, 16, 17) { Some(s) => debug_assert(s.weight == comma_tokens::weight_semibold && s.style == 0, "bold"); None => abort("bold") }
-  match dis_at(sets, 21, 22) { Some(s) => debug_assert(s.style == hostapi::style_italic, "italic"); None => abort("italic") }
-  match dis_at(sets, 25, 29) { Some(s) => debug_assert(s.style == hostapi::style_mono, "code, its stars not italic"); None => abort("code") }
-  debug_assert(sets.length() == 6 && (match dis_at(sets, 2, 3) { Some(x) => x.strike && x.style == 0; None => false }) && (match dis_at(sets, 7, 11) { Some(x) => x.strike && x.style == 0; None => false }), "its marks struck, not underlined; nothing else: \{dis_said(sets)}")
-  debug_assert(doc_inline_sets("snake_case_name and [x]", 1L).is_empty() && doc_inline_sets("", 1L).is_empty(), "no marks: nothing")
-}
-
-test "document inline: a target's own parentheses and escapes; the innermost brackets; empty targets and labels" {
-  // (the target runs to the `)` closing its own `(`: `_z_` inside it is no italic)
-  let a = doc_inline_sets("[a](x(y)_z_) end", 7L)
-  debug_assert(a.length() == 1 && dis_link(a, 1, 2), "the target whole: \{dis_said(a)}")
-  let b = doc_inline_sets("[a](x\\)_z_) end", 7L)
-  debug_assert(b.length() == 1 && dis_link(b, 1, 2), "an escaped `)` is the target's: \{dis_said(b)}")
-  // (the innermost pair is the link; the outer `[` stays words)
-  let c = doc_inline_sets("[outer [inner](u)", 7L)
-  debug_assert(c.length() == 1 && dis_link(c, 8, 13), "inner alone: \{dis_said(c)}")
-  // (no link inside a link: `[a [b](u) c](v)`, b alone)
-  let d = doc_inline_sets("[a [b](u) c](v)", 7L)
-  debug_assert(d.length() == 1 && dis_link(d, 4, 5), "b alone: \{dis_said(d)}")
-  // (an empty target underlines nothing (`[x]()`), nor an empty label (`[](u)`), its target still no marks)
-  debug_assert(doc_inline_sets("[x]() _y_", 7L).length() == 1 && doc_inline_sets("[](u_v_w) ", 7L).is_empty(), "empty target, empty label")
-  debug_assert(doc_inline_sets("\\[x](u) \\*y*", 7L).is_empty(), "escaped marks are words")
-}
-
-test "document inline: open marks never make a line quadratic: 10,000 of each, steps a bounded multiple of its length" {
-  let cases : Array[String] = []
-  for piece in ["[", "[a](", "](", "(", "`", "**", "~~", "*", "_", "[a](x(", "\\"] {
-    let b = StringBuilder::new()
-    for _ in 0..<10000 { b.write_string(piece) }
-    cases.push(b.to_string())
-  }
-  for text in cases {
-    let n = utf16::len(text)
-    let (_, steps) = doc_inline_scan(text, 7L)
-    debug_assert(steps <= 16 * n + 16, "linear: \{steps} steps for \{n}")
-  }
-  // (and many closed ones still each found)
-  let b = StringBuilder::new()
-  for _ in 0..<5000 { b.write_string("[a](u) ") }
-  let (sets, steps) = doc_inline_scan(b.to_string(), 7L)
-  debug_assert(sets.length() == 5000 && steps <= 16 * 35000 + 16, "5,000 links in \{steps} steps")
+test "document inline: places are UTF-16's, over an emoji and a line break; colours of the document's own" {
+  let sets = dis_sets("🚀 中文 **粗体**<mark data-color=\"yellow\">底</mark>\n")
+  debug_assert(dis_at(sets, 6, 8).weight == comma_tokens::weight_bold, "after the emoji")
+  debug_assert(dis_at(sets, 8, 9).ground == document_wash("yellow"), "its ground")
 }

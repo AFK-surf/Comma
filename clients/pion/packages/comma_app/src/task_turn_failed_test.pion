@@ -209,7 +209,7 @@ test "task turn failed: cold switch reads run choices, repo sandbox hides switch
   debug_assert(t2.query(view::Role::Button, label=msg("task_run_switch")) is None, "repo sandbox hides Switch model")
   t2.dispose()
 
-  // 3. Home Right Sidebar task (WorkFeed::SideDetail) recognizes standing failure and offers recovery.
+  // 3. Home Right Sidebar task (WorkFeed::SideDetails) recognizes standing failure and offers recovery.
   let side_tf = comma_app_state::TurnFailure::{ reason: "auth", error: "sidebar token expired", code: "" }
   let m3 = comma_app_state::AppModel::new(
     threads=[("t-q4", [comma_app_state::Message::{ id: "m1", from: "Worker", at_ms: 1L, parts: [comma_app_state::Part::TurnFailed(side_tf)] }])],
@@ -218,7 +218,7 @@ test "task turn failed: cold switch reads run choices, repo sandbox hides switch
   m3.on_effect(fn(e : comma_app_state::Effect) { fx3.push(e) })
   let t3 = page(m3, w=1920.0)
   m3.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t-q4")))
-  tcm_work(m3, comma_app_state::WorkFeed::SideDetail(Some(ttf_detail("t-q4", Some(("m1", side_tf))))))
+  tcm_work(m3, comma_app_state::WorkFeed::SideDetails([ttf_detail("t-q4", Some(("m1", side_tf)))]))
   t3.run_for(500.0)
   debug_assert(shows(t3, "sidebar token expired"), "sidebar renders failure detail")
   debug_assert(t3.query(view::Role::Alert, label=msg("task_turn_failed_auth_title")) is Some(_), "sidebar failure has Alert role")

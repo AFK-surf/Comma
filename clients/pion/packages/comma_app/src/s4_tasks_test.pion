@@ -32,7 +32,7 @@ test "S4 Loop hover shows cadence without selecting the trigger" {
   debug_assert(x > 0.0, "scheduled chip")
   t.move_to(x, y)
   t.run_for(700.0)
-  debug_assert(t.query(view::Role::Group, label=msg("task_loop_scheduled")) is Some(_) && shows(t, cadence_words(comma_app_state::LoopCadence::Cron("0 9 * * *", "Asia/Shanghai"))) && !m.task_facets.get().narrows(), "preview")
+  debug_assert(t.query(view::Role::Group, label=msg("task_loop_scheduled")) is Some(_) && shows(t, loop_rule_words(comma_app_state::LoopCadence::Cron("0 9 * * *", "Asia/Shanghai"))) && !m.task_facets.get().narrows(), "preview")
   t.tap_text(msg("task_loop_scheduled"))
   t.run_for(300.0)
   debug_assert(m.task_facets.get().chosen(comma_app_state::task_by_schedule) == Some(["scheduled"]), "click still filters")

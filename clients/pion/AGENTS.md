@@ -21,7 +21,9 @@ to this file.
 - `comma_bridge`: what the desktop, browser and phone apps share without IO: keeps `AppModel` in step with `comma_core`. The bridge syncs before a frame when the model's `rev` changes, never inside the dispatch that made it. Each app gives what differs through `BridgePorts`.
 - `comma_desktop`: the desktop app. The render thread runs Invar's window and the core; one worker thread runs `comma_net::NetHost`; only `Send` values cross (`HostCall`, `NetEvent`), and a bearer never does. The OS integration goes through Invar's `hostapi` only. Optional helpers are found where they are, never pretended. On Windows the net worker starts once the window is up, so a second launch handing over never opens the vault or the cache. It needs Invar's native host: build it on its own, never in the pure packages' test run.
 - `comma_web`: the app in the browser on Invar's Web host (no DOM widgets). Sessions use HttpOnly cookies and any in-memory bearer stays in `VaultBook`; zero session credentials or device private keys (e.g. `stations.endpointKey`) are ever written to browser storage. Non-credential preferences and per-account UI caches persist in IndexedDB (`comma-web-store-v1`) under an explicit key allowlist (`comma_web/src/store.pion` + `web/store-bridge.mjs`). Standalone `/c/<token>` external email guest sessions keep their scoped guest token only in browser `sessionStorage` (`comma:collab-guest:v1:*`), use `credentials: "omit"` + `referrerPolicy: "no-referrer"`, and never touch account `VaultBook` or cookies.
-- `comma_mobile`: the phone app (iOS and Android, one code) laid out as the native iOS app; no IO and no native host in the package (`app/` is the entry). Secrets are kept by the platform (Keychain, Android Keystore-sealed file).
+- `comma_phone`: what both phone apps say and pick with no look of their own (the demo, Home's rows, words). It depends on no component library.
+- `comma_mobile`: the iOS app, laid out as the native iOS app; no IO and no native host in the package (`app/` is the entry). Secrets are kept in the Keychain.
+- `comma_android`: the Android app, on AFK-surf/invar-ui's `mobile_*` components; no IO and no native host in the package (`app/` is the entry). Secrets are kept in a file sealed with an Android Keystore key.
 - `comma_mesh`: this device's endpoint on the mesh, and `comma/mesh/1` on it, on the Pion iroh of `pion-packages`. Its end-to-end tests run against a station on the Rust iroh (`clients/packages/mesh/native/examples`).
 - `comma_host`: what the native apps share around the core: the net worker, the Mini App host (bundle served from memory under a strict CSP, calls only through comma_core's broker), the file picker and the desktop's window book.
 
@@ -51,7 +53,7 @@ to this file.
 - Comma's surfaces are solid on the desktop and in the browser (`comma_ui`, `comma_app`, as the React components):
   never glass there, but for the Windows tray menu, which stands on the system's acrylic where the host gives it
   (`tray_menu.pion`) and is solid where not.
-  The phone app (`comma_mobile`, iOS and Android) follows the iOS app: what floats over its content
+  The iOS app (`comma_mobile`) follows the native one: what floats over its content
   (the tab bar and the router's circle, Home's status switcher and task header's capsule, the composer, the bars'
   round buttons and capsules, the tab bar's menu and pull menus) is Liquid Glass, as `.commaGlass`
   (`Shared/Design/CommaGlass.swift`) is, built directly from Invar's native `lg` components
@@ -59,6 +61,10 @@ to this file.
   `lg::liquid_bar_pill_group_node`, `lg::liquid_pill_group_node`, `lg::liquid_panel_shell_node`, and
   `lg::liquid_scroll_edge_node`); its content (pages, rows, cards, bubbles) stays solid. Never call
   `paint::Glass::liquid` or `lg::liquid_capsule_decorate` directly, and never put glass in glass.
+- The Android app (`comma_android`) is solid: no `lg`, directly or through another package. Its pages lay out only
+  public `mobile_ui` components (no padding, ground, radius or color of their own) and take every size from
+  `mobile_tokens`; its icons are Invar's by name, and only a brand's mark is Comma's own (`brand.pion`).
+  What `mobile_ui` lacks is added there first. Its `mobile_audit` tests hold every page.
 - Pure packages (`comma_tokens`, `comma_icons`, `comma_i18n`, `comma_workspace`, `comma_ui`, `comma_app_state`, `comma_app`) depend only
   on Invar's pure packages, so `pionc test packages/<p>` runs on Linux without a GPU. Only `comma_ui_shots` depends on `host` and `film`. `pionc test .`
   runs the workspace's `default-members` (the packages without native code or a GPU); never `pionc test --workspace`.
@@ -88,8 +94,11 @@ python3 clients/pion/packages/comma_desktop/scripts/stub_api.py   # prints PORT 
 <dir>/comma_desktop --smoke-test http://127.0.0.1:<n>  # the whole app chain, no window; JSON, exit 0 if it held
 <dir>/comma_desktop --probe https://salix-staging.comma.surf  # one unauthenticated HTTPS exchange
 PIONC=<pionc2> clients/pion/packages/comma_web/scripts/build-web.sh <dir> [--channel staging|prod|dev] [--serve <port>] [--no-compress-report]  # wasm32 site, sizes (wrangler.staging.jsonc + PION_SPA=1 deployed via comma-pion-web-staging.yml)
-PIONC=<pionc2> PION_SRC=<pion src> clients/pion/packages/comma_mobile/scripts/build-mobile.sh <dir> [--shots]  # phone builds, sizes, simulator shots
+PIONC=<pionc2> PION_SRC=<pion src> clients/pion/packages/comma_mobile/scripts/build-mobile.sh <dir> [--shots]  # iOS builds, sizes, simulator shots
+PIONC=<pionc2> PION_SRC=<pion src> clients/pion/packages/comma_android/scripts/build-android-apk.sh <dir> [demo|staging|prod]  # debug-signed APK
 ```
+
+Invar-ui is pinned the same way, at a commit whose own Invar pin is the one here: raise both together.
 
 Every package is a member of the workspace (`pion.toml`) and takes each dependency from its `[workspace.dependencies]`
 (`{ workspace = true }`), never a `git` source of its own. The Invar pin is one `rev` there: change all of its lines

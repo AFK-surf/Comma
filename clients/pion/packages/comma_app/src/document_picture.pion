@@ -1,0 +1,289 @@
+// A document's own pictures and videos on its page (DocumentPictureView.tsx, DocumentEditor.tsx's DocumentImageView and
+// RawBlockView, documentPreview.css `.comma-document-image*`): each at its own size, no wider than the page, or as wide as
+// it was made, at its side; a skeleton while its file is read, its words where there is none. The one selected has a ring,
+// a bar over it for its side and a grip on each edge for its width.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "paint"
+import "player"
+import "signals"
+import "ui"
+import "ui_svg"
+import "view"
+
+// (a block kept as written that shows: whether it is the one selected, and whether its source is open)
+struct KeptMark {
+  line : comma_app_state::PageLine
+  chosen : signals::Signal[Bool]
+  open : signals::Signal[Bool]
+}
+
+fn DocEditing::is_chosen(self : DocEditing, l : comma_app_state::PageLine) -> Bool {
+  let sel = self.ed.sel
+  !self.reading && sel.kind == comma_app_state::PmSelKind::PmOne && sel.from() == l.at()
+}
+
+fn DocEditing::kept_told(self : DocEditing) -> Unit {
+  for k in self.kept {
+    k.chosen.set(self.is_chosen(k.line))
+  }
+}
+
+// (the block kept as written of `l`, drawn in `v`)
+fn DocEditing::kept_mark(self : DocEditing, v : view::View, l : comma_app_state::PageLine) -> KeptMark {
+  let mark = KeptMark::{ line: l, chosen: signals::signal(self.is_chosen(l)), open: signals::signal(!self.reading && opens_on_source(l.node.word)) }
+  self.kept.push(mark)
+  let _ = v.owns(fn() {
+    for i, k in self.kept {
+      if physical_equal(k, mark) {
+        let _ = self.kept.remove(i)
+        return
+      }
+    }
+  })
+  mark
+}
+
+// (`box-shadow: 0 0 0 spacing-xxs`: a ring outside `v`, whose corners are `radius-sm`)
+fn chosen_ring(v : view::View, on : () -> Bool, ink : () -> Int64) -> Unit {
+  let wide = comma_tokens::space_xxs
+  let _ = v.box(fn(ring : view::View) -> Unit {
+    let _ = ring.over(view::Live::Is(true), edges=(Some(-wide), Some(-wide), Some(-wide), Some(-wide))).points(view::Live::Is(false))
+    comma_ui::face(ring, fn() { comma_tokens::radius_sm + wide }, fn() { 0L }, edge=fn() { (wide, if on() { ink() } else { 0L }) })
+  })
+}
+
+// (documentVideoName)
+fn is_document_video(name : String) -> Bool {
+  match ascii_lower(extension(name)) { "webm" | "mp4" | "mov" => true; _ => false }
+}
+
+fn picture_words(p : DocPicture) -> String {
+  if p.alt != "" { p.alt } else { p.src }
+}
+
+// (the picture `l` holds, drawn in `parent`; `chosen`: it is the block selected)
+fn picture_block(parent : view::View, layer : Option[comma_ui::Layer], e : DocEditing, l : comma_app_state::PageLine, src : String, chosen : signals::Signal[Bool]) -> Unit {
+  let host = document_pictures.v
+  let read = fn() { match host { Some(h) => (h.read)(e.file, src); None => None } }
+  // (0 being read, 1 here, 2 the document has no such file here)
+  let state = fn() -> Int {
+    match host {
+      Some(h) => {
+        let _ = (h.seen)()
+        if read() is Some(_) { 1 } else if (h.gone)(e.file, src) { 2 } else { 0 }
+      }
+      None => 2
+    }
+  }
+  if signals::untracked(state) != 1 {
+    match host {
+      // (asked once the page is made, never while it is being made)
+      Some(h) => { let _ = ui::after(parent, 1.0, fn() { (h.ask)(e.file, src) }) }
+      None => ()
+    }
+  }
+  // (as the document says it now: its side, its width and its words)
+  let now = fn() -> DocPicture {
+    let _ = l.told.get()
+    doc_picture_of(l.node.word).unwrap_or(DocPicture::{ src, alt: "", title: "", align: "", width: 0 })
+  }
+  parent.switch_by(state, fn(slot : view::View, st : Int) -> Unit {
+    let _ = slot.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).points(view::Live::Is(true)).cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+    match (st, signals::untracked(read)) {
+      (1, Some(b)) if layer is Some(_) || !is_document_video(src) => picture_frame(slot, layer, e, l, src, now, b, chosen)
+      (0, _) => picture_skeleton(slot)
+      // (a video with nothing to play it over is named too)
+      _ => {
+        let _ = slot.box(fn(w : view::View) -> Unit {
+          let _ = w.fills_across(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg))).radius(view::Live::Is(comma_tokens::radius_sm)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+          let _ = words_node(w, fn() { picture_words(now()) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+        })
+      }
+    }
+  })
+}
+
+// (`.comma-document-image-skeleton[data-wait]`: 16 / 9, a band of light crossing it)
+fn picture_skeleton(parent : view::View) -> Unit {
+  let cross = comma_ui::curve(comma_tokens::ease_icon_swap)
+  let _ = parent.box(fn(s : view::View) -> Unit {
+    let _ = s.fills_across(view::Live::Is(true)).aspect(view::Live::Is(16.0 / 9.0)).radius(view::Live::Is(comma_tokens::radius_sm)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
+    let _ = s.show(fn() { !ui::reduced_motion() }, fn(band : view::View) -> Unit {
+      let _ = band.over(view::Live::Is(true)).points(view::Live::Is(false)).row(view::Live::Is(true))
+      // (`linear-gradient(90deg, transparent, bg-quaternary 50%, transparent)`)
+      for rises in [true, false] {
+        let _ = band.box(fn(half : view::View) -> Unit {
+          let _ = half.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).gradient(view::Live::By(fn() {
+            let lit = comma_ui::colors().bg_quaternary
+            let none = comma_ui::alpha(lit, 0.0)
+            Some(paint::linear_gradient(from=if rises { none } else { lit }, to=if rises { lit } else { none }, angle=90.0))
+          }))
+        })
+      }
+      let _ = band
+      .offset(view::Live::By(fn() {
+        let wide = match s.laid_size_told() { Some((w, _)) => w; None => 0.0 }
+        ((2.0 * cross(band.cycle_resident(comma_tokens::ms_loading_shine)) - 1.0) * wide, 0.0)
+      }))
+    }, at_once=true)
+  })
+}
+
+// (the picture as wide as it is (a drawing: as the page), or as it was made, the page's width at most, at its own ratio)
+fn picture_frame(parent : view::View, layer : Option[comma_ui::Layer], e : DocEditing, l : comma_app_state::PageLine, src : String, now : () -> DocPicture, bytes : Bytes, chosen : signals::Signal[Bool]) -> Unit {
+  let video = is_document_video(src)
+  let drawing = ascii_lower(extension(src)) == "svg"
+  let xml = if drawing { bytes.to_string() } else { "" }
+  let media = if video && layer is Some(_) { Some(player::Media::new(key="comma-document-video/" + e.file + "/" + src)) } else { None }
+  let sides = if drawing || video { None } else { picture_sides(bytes) }
+  // (its own width, 0 the page's)
+  let own = fn() -> Double {
+    match (media, sides) {
+      (Some(md), _) => md.status().width
+      (_, Some((w, h))) if w > 0 && h > 0 => w.to_double()
+      _ => 0.0
+    }
+  }
+  let ratio = match sides {
+    Some((w, h)) if w > 0 && h > 0 => w.to_double() / h.to_double()
+    _ => if drawing { svg_ratio(xml).unwrap_or(4.0 / 3.0) } else { 4.0 / 3.0 }
+  }
+  let dragged : signals::Signal[Option[Double]] = signals::signal(None)
+  let wide = fn() -> Double {
+    match dragged.get() { Some(d) => d; None => { let w = now().width; if w > 0 { w.to_double() } else { own() } } }
+  }
+  let _ = parent.box(fn(lane : view::View) -> Unit {
+    let _ = lane.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start)))
+    .lies_along(view::Live::By(fn() { match now().align { "center" => view::Lies::Middle; "right" => view::Lies::End; _ => view::Lies::Start } }))
+    let _ = lane.box(fn(frame : view::View) -> Unit {
+      let _ = frame
+      .width(view::Live::By(fn() { let w = wide(); if w > 0.0 { Some(w) } else { None } }))
+      .grow(view::Live::By(fn() { if wide() > 0.0 { 0.0 } else { 1.0 } }))
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      match (media, layer) {
+        (Some(md), Some(ly)) => {
+          md.open(bytes_track(src, media_mime(src), bytes, false), play=false)
+          let _ = comma_ui::media_player_node(frame, ly, md, kind=comma_ui::MediaKind::Video, label=signals::untracked(fn() { picture_words(now()) }), labels=fn() { pip_labels(src) }, pip=signals::signal(false))
+          let _ = frame.owns(fn() { md.close() })
+        }
+        _ => {
+          let _ = frame.box(fn(pic : view::View) -> Unit {
+            let _ = pic.fills_across(view::Live::Is(true)).aspect(view::Live::Is(ratio)).radius(view::Live::Is(comma_tokens::radius_sm)).clips(view::Live::Is(true))
+            .says(view::Live::By(fn() { Some(view::said(view::Role::Image, label=picture_words(now()))) }))
+            if drawing {
+              let _ = ui_svg::svg_node(pic, view::Live::Is(xml)).fill()
+            } else {
+              let key = "mem:comma-document/" + e.file + "/" + src
+              ui::add_image(key, bytes)
+              let _ = pic.owns(fn() { ui::forget_image(key) })
+              let _ = pic.image(view::Live::Is(Some((key, "", 0)))).image_contains(view::Live::Is(true)).image_fades(view::Live::Is(false))
+            }
+          })
+        }
+      }
+      // (where it is read none is chosen: is_chosen)
+      chosen_ring(frame, fn() { chosen.get() }, fn() { comma_ui::colors().fg_brand_primary })
+      match layer {
+        Some(ly) => {
+          let write = fn(p : DocPicture) {
+            if !e.held() {
+              let _ = e.ed.set_kept(l.at(), doc_picture_markdown(p), e.now())
+              e.did(sight=false)
+            }
+          }
+          let _ = frame.show(fn() { chosen.get() }, fn(slot : view::View) -> Unit {
+            let _ = slot.over(view::Live::Is(true)).points(view::Live::Is(false))
+            for end_side in [false, true] {
+              picture_grip(slot, end_side, src, fn() { frame.laid_size().0 }, fn() { lane.laid_size().0 }, now, dragged, write)
+            }
+            picture_bar(slot, ly, e, now, video, write)
+          }, at_once=true)
+        }
+        None => ()
+      }
+    })
+  })
+}
+
+// (`.comma-document-image-bar`: over the picture from its start, a picture at the right from its end)
+fn picture_bar(parent : view::View, layer : comma_ui::Layer, e : DocEditing, now : () -> DocPicture, video : Bool, write : (DocPicture) -> Unit) -> Unit {
+  let _ = parent.box(fn(bar : view::View) -> Unit {
+    let _ = bar
+    .over_edges(view::Live::By(fn() {
+      let right = now().align == "right"
+      (if right { view::Edge::Auto } else { view::Edge::Pt(0.0) }, view::Edge::Auto, if right { view::Edge::Pt(0.0) } else { view::Edge::Auto }, view::Edge::Share(1.0))
+    }))
+    .margin(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_md)))
+    .points(view::Live::Is(true))
+    .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Toolbar, label=picture_words(now()))) }))
+    bar_look(bar)
+    // (left is where a picture is with no side set)
+    for side in [("", "AlignLeftIcon", "file_preview_document_table_align_left"), ("center", "AlignCenterIcon", "file_preview_document_table_align_center"), ("right", "AlignRightIcon", "file_preview_document_table_align_right")] {
+      let (to, icon, name) = side
+      format_button(bar, layer, icon, name, fn() {
+        write(DocPicture::{ ..signals::untracked(now), align: to })
+        e.focus()
+      }, on=fn() { let a = now().align; (if a == "left" { "" } else { a }) == to }, tip=None)
+    }
+    format_rule(bar)
+    let open = signals::signal(false)
+    let more = "file_preview_document_format_more"
+    let btn = comma_ui::plain_button_node(bar, fn() { msg(more) }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(b : view::View) -> Unit {
+      let ink = button_look(b, fn() { false }, fn() { false })
+      let _ = comma_ui::icon_node(b, ic("MoreHorizontalIcon"), comma_tokens::space_xl, ink)
+    }, hover_ground=false)
+    let _ = btn.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg(more), expanded=open.get())) }))
+    tip_of(btn, layer, more, None, [], fn() { open.get() })
+    comma_ui::menu_node(layer, btn, open, fn() {
+      [comma_ui::menu_item(msg(if video { "file_preview_document_video_delete" } else { "file_preview_document_picture_delete" }), fn() {
+        if !e.held() {
+          let _ = e.ed.run(e.now(), fn(a) { a.delete_selection() })
+          e.did()
+          e.focus()
+        }
+      }, danger=true)]
+    }, label=msg(more), width=comma_ui::tw(44.0), along=view::Along::End)
+  })
+}
+
+// (`.comma-document-image-grip`: a pill centred on the picture's edge, half as tall as it is and `spacing-6xl` at most;
+// dragged, it sets the picture's width, written as it is let go)
+fn picture_grip(parent : view::View, end_side : Bool, src : String, wide : () -> Double, most : () -> Double, now : () -> DocPicture, dragged : signals::Signal[Option[Double]], write : (DocPicture) -> Unit) -> Unit {
+  let from : signals::Ref[(Double, Double)] = signals::ref_new((0.0, 0.0))
+  let thick = comma_tokens::space_sm
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.over_edges(view::Live::Is((view::Edge::Share(if end_side { 1.0 } else { 0.0 }), view::Edge::Pt(0.0), view::Edge::Auto, view::Edge::Pt(0.0))))
+    .offset(view::Live::Is((-thick / 2.0, 0.0))).width(view::Live::Is(Some(thick))).lies_along(view::Live::Is(view::Lies::Middle)).points(view::Live::Is(false))
+    let _ = slot.box(fn(grip : view::View) -> Unit {
+      let hand = comma_ui::eased_by(grip, fn() { dragged.get() is Some(_) || comma_ui::lit(grip, fn() { true }) }, comma_tokens::ms_state_change, css_ease)
+      // (dragged, so not said to point: View::points takes no drag)
+      let _ = grip.fills_across(view::Live::Is(true)).height_share(view::Live::Is(0.5)).max_height(view::Live::Is(Some(comma_tokens::space_6xl)))
+      .cursor(view::Live::Is(Some(view::Cursor::ResizeX)))
+      .says(view::Live::Is(Some(view::said(view::Role::Separator, label=(if end_side { "picture-width:" } else { "picture-width-start:" }) + src))))
+      .on_drag(fn(d : view::Drag) {
+        match d.kind {
+          view::DragIs::Down => from.v = (d.wx, wide())
+          view::DragIs::Moved => {
+            let (x, w) = from.v
+            dragged.set(Some(doc_picture_dragged(w, d.wx - x, most(), signals::untracked(now).align, end_side~).to_double()))
+          }
+          view::DragIs::Up => {
+            let to = signals::untracked(fn() { dragged.get() })
+            dragged.set(None)
+            match to {
+              Some(w) if w.round() != from.v.1.round() => write(DocPicture::{ ..signals::untracked(now), width: w.round().to_int() })
+              _ => ()
+            }
+          }
+          view::DragIs::Off => dragged.set(None)
+        }
+      }, captures=true)
+      comma_ui::face(grip, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.fg_primary, hand.shown(grip), c.fg_tertiary) }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().bg_primary) })
+    })
+  })
+}

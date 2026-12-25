@@ -1,6 +1,6 @@
 // Model & API's connect page for a provider with both a plan and a key (useModelsCategory.tsx's connect view), in the
 // category's place: asking which way in it says no key's words and offers no Connect; Back and Escape step back one
-// page at a time (the key's form, which way in, Choose a provider, the rows).
+// page at a time (the key's form, Choose a provider, the rows: `onBack` leaves both ways in alike).
 
 import "comma_app_state"
 import "ui"
@@ -29,7 +29,7 @@ test "connect page: asking which way in, no key's words and no Connect; a way ch
   t.run_for(250.0)
   debug_assert(shows(t, msg("settings_providers_connect_hint")), "the key's words once a key is the way")
   debug_assert(t.query(view::Role::Button, label=msg("settings_providers_connect")) is Some(_), "and its Connect")
-  debug_assert(t.query(view::Role::Button, label=title) is Some(_), "its way back: which way in")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_providers_pick")) is Some(_) && t.query(view::Role::Button, label=title) is None, "its way back: Choose a provider")
   t.dispose()
 }
 
@@ -42,13 +42,15 @@ test "connect page: Back and Escape step back one page at a time, to the rows" {
   t.run_for(250.0)
   t.click(view::Role::Button, label=msg("settings_providers_method_api"))
   t.run_for(250.0)
-  let title = msg("settings_providers_connect_title", args=[("name", preset_title(both))])
-  // (the key's form: Back to which way in)
-  t.click(view::Role::Button, label=title)
+  // (the key's form: Back to Choose a provider)
+  t.click(view::Role::Button, label=msg("settings_providers_pick"))
   t.run_for(250.0)
-  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsConnect("anthropic", ""), "Back: which way in")
-  debug_assert(shows(t, msg("settings_providers_method_api")) && !shows(t, msg("settings_providers_connect_hint")), "the two ways in again")
-  // (Escape: Choose a provider, then the rows; Settings stays open)
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsPick, "Back: Choose a provider")
+  // (the key's form again; Escape: Choose a provider, then the rows; Settings stays open)
+  choose_preset(m, both)
+  t.run_for(250.0)
+  t.click(view::Role::Button, label=msg("settings_providers_method_api"))
+  t.run_for(250.0)
   t.key(ui::key_escape)
   t.run_for(250.0)
   debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsPick, "Escape: Choose a provider")

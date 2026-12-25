@@ -88,7 +88,7 @@ defmodule Comma.ReleaseTest do
     # the Cloud VM, the Tenant directory is filled, failed Workspace
     # provisioning is requeued, and AI colleague prompt refreshes are queued.
     assert %{"stage" => "conversation_search"} = decode_transfer_cursor(cursor)
-    assert finish_transfer(cursor, 0) == "operator_prompt_refresh"
+    assert finish_transfer(cursor, 0) == "workspace_provisioning"
 
     # A later run of the job finds them done and runs no page: Task search has
     # no generation to open.
@@ -185,13 +185,7 @@ defmodule Comma.ReleaseTest do
 
     assert %{"stage" => "workspace_provisioning"} = decode_transfer_cursor(workspace_cursor)
 
-    assert %{"processed" => 0, "next_cursor" => refresh_cursor} =
-             run_transfer_page(workspace_cursor)
-
-    assert %{"stage" => "operator_prompt_refresh", "source" => nil} =
-             decode_transfer_cursor(refresh_cursor)
-
-    assert run_transfer_page(refresh_cursor) == %{
+    assert run_transfer_page(workspace_cursor) == %{
              "processed" => 0,
              "next_cursor" => nil,
              "cmft_protocol_activation_required" => true
@@ -401,97 +395,11 @@ defmodule Comma.ReleaseTest do
     assert_received {:marker_migration, ["comma-20260723000003"]}
   end
 
-  defmodule StubOperatorRetirement do
-    def retire_page(after_id, remaining_ms),
-      do: SystemsRuntime.get_env(:comma, :operator_retire_stub_fn).(after_id, remaining_ms)
-  end
-
-  test "operator_prompt_refresh retires colleagues page by page on a BFT node, within a duration it hands on" do
-    keys = [
-      {:comma, :operator_prompt_refresh_module},
-      {:comma, :operator_retire_stub_fn},
-      {:comma, :deployed_subsystems},
-      {:comma, :group_ownership_markers_bft_peer_fn},
-      {:comma_core, :cmft_control_bft_repo}
-    ]
-
-    orig = Enum.map(keys, fn {app, k} -> {app, k, SystemsRuntime.get_env(app, k)} end)
-
-    on_exit(fn ->
-      Enum.each(orig, fn
-        {app, k, nil} -> SystemsRuntime.delete_env(app, k)
-        {app, k, val} -> SystemsRuntime.put_env(app, k, val)
-      end)
-    end)
-
-    parent = SystemsRuntime.Proc.self()
-    all_subsystems = [:bridge_for_teams, :comma_product, :salix]
-    SystemsRuntime.put_env(:comma, :operator_prompt_refresh_module, StubOperatorRetirement)
-    SystemsRuntime.put_env(:comma, :deployed_subsystems, all_subsystems)
-
-    SystemsRuntime.put_env(:comma, :operator_retire_stub_fn, fn after_id, remaining_ms ->
-      SystemsRuntime.Proc.send(parent, {:retire_page, after_id, remaining_ms})
-
-      case after_id do
-        nil -> {:ok, %{processed: 2, next: "proj_2"}}
-        "proj_2" -> {:ok, %{processed: 1, next: nil}}
-      end
-    end)
-
+  test "retired operator_prompt_refresh cursor completes cleanly during rolling upgrades" do
     cursor =
-      Base.encode64(Jason.encode!(%{"stage" => "operator_prompt_refresh", "source" => nil}))
+      Base.encode64(Jason.encode!(%{"stage" => "operator_prompt_refresh", "source" => "proj_2"}))
 
-    # Run where BFT's repo runs: each page gets the whole 20 s.
-    assert %{"processed" => 2, "next_cursor" => next} = run_transfer_page(cursor)
-    assert_received {:retire_page, nil, 20_000}
-
-    assert %{"stage" => "operator_prompt_refresh", "source" => "proj_2"} =
-             decode_transfer_cursor(next)
-
-    assert %{"processed" => 1, "next_cursor" => nil} = run_transfer_page(next)
-    assert_received {:retire_page, "proj_2", 20_000}
-
-    # Elsewhere, on a BFT peer, with what is left of the 20 s.
-    SystemsRuntime.put_env(:comma_core, :cmft_control_bft_repo, :absent_bft_repo_for_retire_test)
-    SystemsRuntime.put_env(:comma, :group_ownership_markers_bft_peer_fn, fn -> node() end)
-    assert %{"processed" => 2} = run_transfer_page(cursor)
-    assert_received {:retire_page, nil, remaining_ms}
-    assert remaining_ms > 0 and remaining_ms <= 20_000
-
-    # Finding the peer took the whole budget: nothing is asked of it.
-    SystemsRuntime.put_env(:comma, :group_ownership_markers_bft_peer_fn, fn ->
-      SystemsClock.advance(20_000)
-      node()
-    end)
-
-    assert_raise RuntimeError, ~r/\{:operator_prompt_refresh, :page_budget_exhausted\}/, fn ->
-      Comma.Release.transfer_agent_configuration_page(cursor)
-    end
-
-    refute_received {:retire_page, _, _}
-
-    # No BFT node to run it on fails closed; BFT not deployed skips it.
-    SystemsRuntime.put_env(:comma, :group_ownership_markers_bft_peer_fn, fn -> nil end)
-
-    assert_raise RuntimeError, ~r/\{:operator_prompt_refresh, :bft_repo_unavailable\}/, fn ->
-      Comma.Release.transfer_agent_configuration_page(cursor)
-    end
-
-    SystemsRuntime.put_env(:comma, :deployed_subsystems, [:comma_product, :salix])
     assert %{"processed" => 0, "next_cursor" => nil} = run_transfer_page(cursor)
-    refute_received {:retire_page, _, _}
-
-    # A page that finished no colleague in time is an error, never a last page.
-    SystemsRuntime.put_env(:comma, :deployed_subsystems, all_subsystems)
-    SystemsRuntime.delete_env(:comma_core, :cmft_control_bft_repo)
-
-    SystemsRuntime.put_env(:comma, :operator_retire_stub_fn, fn _after, _remaining ->
-      {:error, :page_budget_exhausted}
-    end)
-
-    assert_raise RuntimeError, ~r/\{:operator_prompt_refresh, :page_budget_exhausted\}/, fn ->
-      Comma.Release.transfer_agent_configuration_page(cursor)
-    end
   end
 
   defp run_transfer_page(cursor) do

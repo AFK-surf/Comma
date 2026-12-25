@@ -1,0 +1,265 @@
+// Settings › Model & API as useModelsCategory.tsx has it: what went wrong said where it was made and kept until that
+// is changed again, a profile's row and its quota meters, a plan signed in again on its own page, a callback pasted,
+// a device code copied, a local server's form, and the model picker's way to Add profile.
+
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn smr_plan(percent : Int, status~ : String = "active", disabled~ : Bool = false) -> comma_app_state::ProfileRow {
+  comma_app_state::ProfileRow::{
+    ..comma_app_state::profile_row_empty,
+    id: "p1",
+    name: "Studio plan",
+    source: "codex",
+    provider: "OpenAI",
+    preset: "openai",
+    subscription: true,
+    status,
+    disabled,
+    plan: "pro",
+    windows: [
+      comma_app_state::QuotaRow::{ period: "5h", model: "", percent, reset_at: "2026-12-07T18:00:00Z" },
+      comma_app_state::QuotaRow::{ period: "week", model: "", percent: 62, reset_at: "" },
+    ],
+  }
+}
+
+fn smr_feed(profiles~ : Array[comma_app_state::ProfileRow] = [], f~ : (comma_app_state::SettingsFeed) -> comma_app_state::SettingsFeed = fn(x : comma_app_state::SettingsFeed) { x }) -> comma_app_state::SettingsFeed {
+  let base = sms_models_feed(profiles~)
+  let models = match base.models {
+    Some(v) => Some(comma_app_state::ModelsView::{ ..v, router_name: "Comma", router: ("gpt-new", "", "", false), task: ("gpt-new", "", "", false), models: [comma_app_state::PickModel::{ id: "gpt-new", name: "GPT New", family: "GPT", vendor: "openai", efforts: [], serving: ["p1"], listed: true }] })
+    None => None
+  }
+  f(comma_app_state::SettingsFeed::{ ..base, models })
+}
+
+fn smr_load(m : comma_app_state::AppModel, t : ui::Tester, feed : comma_app_state::SettingsFeed) -> Unit {
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
+  t.run_for(250.0)
+}
+
+fn smr_count(t : ui::Tester, w : String) -> Int {
+  let mut n = 0
+  for x in drawn_words(t) {
+    if x == w {
+      n += 1
+    }
+  }
+  n
+}
+
+test "models: an Agent's refused choice stays under its row through later reads, gone once it goes through; no Task place row" {
+  let (m, t) = sms_setup(comma_app_state::SettingsTab::Models)
+  let p = [smr_plan(80)]
+  smr_load(m, t, smr_feed(profiles=p))
+  for which in [("model:router", "authorization_expired", "settings_providers_signin_expired"), ("model:task", "pay_per_use_required", "settings_providers_allow_paid_required")] {
+    let words = msg(which.2)
+    smr_load(m, t, smr_feed(profiles=p, f=fn(x) { comma_app_state::SettingsFeed::{ ..x, busy: [which.0] } }))
+    smr_load(m, t, smr_feed(profiles=p, f=fn(x) { comma_app_state::SettingsFeed::{ ..x, failed: Some((which.0, which.1)) } }))
+    debug_assert(smr_count(t, words) == 1, "said: " + which.0)
+    smr_load(m, t, smr_feed(profiles=p))
+    debug_assert(smr_count(t, words) == 1, "kept through another read: " + which.0)
+    smr_load(m, t, smr_feed(profiles=p, f=fn(x) { comma_app_state::SettingsFeed::{ ..x, busy: [which.0] } }))
+    smr_load(m, t, smr_feed(profiles=p))
+    debug_assert(smr_count(t, words) == 0, "gone once it went through: " + which.0)
+  }
+  debug_assert(!shows(t, msg("settings_task_place")), "Electron's page has no Task place")
+  t.dispose()
+}
+
+test "models: a refused change of a profile is said over the profiles, and where there are none under Add profile" {
+  let (m, t) = sms_setup(comma_app_state::SettingsTab::Models)
+  let p = [smr_plan(80)]
+  let error = msg("settings_providers_conflict")
+  smr_load(m, t, smr_feed(profiles=p))
+  smr_load(m, t, smr_feed(profiles=p, f=fn(x) { comma_app_state::SettingsFeed::{ ..x, busy: ["account:p1"] } }))
+  smr_load(m, t, smr_feed(profiles=p, f=fn(x) { comma_app_state::SettingsFeed::{ ..x, failed: Some(("account:p1", "conflict")) } }))
+  smr_load(m, t, smr_feed(profiles=p))
+  debug_assert(smr_count(t, error) == 1 && shows(t, "Studio plan"), "over the profiles, kept")
+  smr_load(m, t, smr_feed())
+  debug_assert(smr_count(t, error) == 1 && shows(t, msg("settings_providers_empty_title")), "under the empty row")
+  t.dispose()
+}
+
+test "models: a profile's whole row opens its page; its meters say what is left and when it resets, and open nothing" {
+  let (m, t) = sms_setup(comma_app_state::SettingsTab::Models)
+  smr_load(m, t, smr_feed(profiles=[smr_plan(80)]))
+  let five = msg("settings_providers_quota_5h")
+  let left = msg("settings_providers_quota_left", args=[("percent", "80")])
+  debug_assert(shows(t, "80%") && shows(t, "62%"), "both windows")
+  let meter = five + " · " + left
+  t.click(view::Role::Button, label=meter)
+  t.run_for(400.0)
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsRoot, "a meter opens nothing")
+  let r = t.get(view::Role::Button, label=meter).rect
+  t.move_to(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  t.run_for(600.0)
+  let when = comma_app_state::keepalive_stamp(comma_app_state::iso_ms("2026-12-07T18:00:00Z"), false)
+  debug_assert(shows(t, msg("settings_providers_quota_reset", args=[("window", five), ("time", when)])) && shows(t, left), "when it resets, on this computer's clock, over what is left: " + drawn_words(t).join(" | "))
+  // (off, or its sign-in lapsed: no meters, its state in words)
+  smr_load(m, t, smr_feed(profiles=[smr_plan(80, disabled=true)]))
+  debug_assert(!shows(t, "80%") && shows(t, msg("settings_providers_off")), "off")
+  smr_load(m, t, smr_feed(profiles=[smr_plan(80, status="expired")]))
+  debug_assert(!shows(t, "80%") && shows(t, msg("settings_providers_problem_expired")), "lapsed")
+  // (the row itself is the button, its name on it)
+  let named = msg("settings_providers_open_named", args=[("name", "Studio plan")])
+  let row = t.get(view::Role::Button, label=named).rect
+  match t.find("Studio plan") {
+    Some((x, y)) => debug_assert(x > row.0 && y > row.1 && y < row.1 + row.3 && row.2 > comma_ui::tw(120.0), "the whole row")
+    None => debug_assert(false, "its name")
+  }
+  t.click(view::Role::Button, label=named)
+  t.run_for(300.0)
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsProfile("p1"), "pressed anywhere on it: its page")
+  t.dispose()
+}
+
+test "models: signing a lapsed plan in again is a page of its own, begun as it opens; done, the rows with no first-profile word" {
+  let (m, t) = sms_setup(comma_app_state::SettingsTab::Models)
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let p = [smr_plan(80, status="expired")]
+  smr_load(m, t, smr_feed(profiles=p))
+  sms_go(m, comma_app_state::ModelsPage::ModelsProfile("p1"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("settings_providers_reauth"))
+  t.run_for(300.0)
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsReauth("p1") && shows(t, msg("settings_providers_reauth_title", args=[("name", "Studio plan")])), "its page")
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SignInBegin("codex", "p1", ""))), "begun at once, for this profile")
+  // (failed: said there, Sign in again starts over)
+  smr_load(m, t, smr_feed(profiles=p, f=fn(x) { comma_app_state::SettingsFeed::{ ..x, sign_in_error: "authorization_expired" } }))
+  debug_assert(shows(t, msg("settings_providers_signin_expired")), "why it failed")
+  fx.clear()
+  t.click(view::Role::Button, label=msg("settings_providers_reauth"))
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SignInBegin("codex", "p1", ""))), "again")
+  // (its code pasted whole finishes it; typed or half of one waits for Finish)
+  let asked = fn(x : comma_app_state::SettingsFeed) { comma_app_state::SettingsFeed::{ ..x, sign_in: Some(comma_app_state::SubscriptionSignInView::{ id: "att", url: "https://auth.example.test/oauth", mode: "callback", user_code: "", provider: "codex" }) } }
+  smr_load(m, t, smr_feed(profiles=p, f=asked))
+  fx.clear()
+  let code = msg("settings_providers_callback_code")
+  t.click(view::Role::TextField, label=code)
+  t.run_for(60.0)
+  t.paste("half")
+  t.run_for(60.0)
+  debug_assert(!fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SignInComplete("att", "half"))), "not a whole callback")
+  debug_assert(!shows(t, "half") && t.get(view::Role::TextField, label=code).value == "", "dots, and nothing read out")
+  let whole = "http://localhost:1455/auth/callback?code=abc123&state=st"
+  t.paste(whole)
+  t.run_for(60.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SignInComplete("att", whole))), "a whole callback finishes on its own")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsRoot, "back to the rows")
+  t.dispose()
+}
+
+test "models: what counts as a whole callback" {
+  for yes in ["https://x.test/cb?code=a", "http://localhost/cb?state=s&code=ab", "https://x.test/#code=q", " abcdefgh#ijklmnop\n"] {
+    debug_assert(pasted_callback(yes), yes)
+  }
+  for no in ["", "abc", "https://x.test/cb?code=", "https://x.test/cb?code=&state=s", "abcdefg#ijklmnop", "abcdefgh#ijk lmnop", "abcdefgh#ijklmnop#q", "xcode=abc"] {
+    debug_assert(!pasted_callback(no), no)
+  }
+}
+
+test "models: a device code is copied before its page opens and says so; not copied, it says that and opens nothing" {
+  let (m, t) = sms_setup(comma_app_state::SettingsTab::Models)
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  sms_models(m)
+  sms_go(m, comma_app_state::ModelsPage::ModelsConnect("openai", "subscription"))
+  smr_load(m, t, smr_feed(f=fn(x) { comma_app_state::SettingsFeed::{ ..x, sign_in: Some(comma_app_state::SubscriptionSignInView::{ id: "att", url: "https://auth.example.test/device", mode: "device", user_code: "ABCD-1234", provider: "codex" }) } }))
+  let press = msg("settings_providers_copy_and_open", args=[("name", "OpenAI")])
+  let opened = fn() -> Int {
+    let mut n = 0
+    for e in fx {
+      if e is comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(_)) {
+        n += 1
+      }
+    }
+    n
+  }
+  t.clipboard_refuses(true)
+  t.click(view::Role::Button, label=press)
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("settings_providers_copy_and_open_failed")) && opened() == 0, "not copied: said, nothing opened")
+  t.clipboard_refuses(false)
+  t.click(view::Role::Button, label=press)
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("common_copied")) && t.clipboard() == "ABCD-1234" && opened() == 1, "copied, then its page")
+  t.dispose()
+}
+
+test "models: a local server's form names each Agent's protocol, forgets a refusal as a field changes, and says when this computer is not in the workspace" {
+  let (m, t) = sms_setup(comma_app_state::SettingsTab::Models)
+  sms_models(m)
+  let local = fn(error : String, action_error : String) {
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{ ..w4_local("none"), error, action_error })))
+    t.run_for(200.0)
+  }
+  local("", "")
+  sms_go(m, comma_app_state::ModelsPage::ModelsLocalConnect("claude", false))
+  t.run_for(250.0)
+  let address = msg("settings_providers_local_model_address")
+  t.click(view::Role::TextField, label=address)
+  t.type_text("localhost:1")
+  t.click(view::Role::Button, label=msg("settings_providers_connect"))
+  t.run_for(100.0)
+  let invalid = msg("settings_providers_local_model_invalid")
+  debug_assert(shows(t, invalid), "not an address")
+  t.click(view::Role::TextField, label=msg("settings_providers_key_optional"))
+  t.type_text("k")
+  t.run_for(100.0)
+  debug_assert(!shows(t, invalid), "a field changed: forgotten")
+  t.click(view::Role::Button, label=msg("settings_providers_local_model_agent") + ": Claude Code")
+  t.run_for(300.0)
+  debug_assert(shows(t, "Codex") && shows(t, local_protocol_name("codex")) && shows(t, local_protocol_name("claude")), "each Agent over its protocol")
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  local("WORKSPACE_MISSING", "")
+  debug_assert(shows(t, msg("settings_providers_local_model_workspace_missing")) && t.query(view::Role::Button, label=msg("common_retry")) is None, "said, nothing to try again: " + drawn_words(t).join(" | "))
+  debug_assert(t.get(view::Role::Button, label=msg("settings_providers_connect")).disabled, "and nothing to connect")
+  local("STATION_UNAVAILABLE", "")
+  debug_assert(t.query(view::Role::Button, label=msg("common_retry")) is Some(_), "not read: Retry")
+  debug_assert(server_address("HTTP://localhost:1") && !server_address("http://") && !server_address("http://a b") && !server_address("ftp://a"), "what an address is")
+  t.dispose()
+}
+
+test "models: the model picker leads to Add profile and saves nothing on the way" {
+  let (m, t) = sms_setup(comma_app_state::SettingsTab::Models)
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  smr_load(m, t, smr_feed(profiles=[smr_plan(80)]))
+  fx.clear()
+  t.click(view::Role::Button, label=msg("settings_providers_worker"))
+  t.run_for(300.0)
+  let panel = t.get(view::Role::Dialog, label=msg("settings_providers_worker"))
+  t.click(view::Role::Button, label=msg("settings_providers_add_profile"), within=panel)
+  t.run_for(300.0)
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsPick, "Choose a provider")
+  for e in fx {
+    debug_assert(!(e is comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetModel(_, _, _, _, _))), "nothing saved")
+  }
+  t.dispose()
+}
+
+test "models: a profile's model says the id it is known by, and the one its provider is asked for" {
+  let (m, t) = sms_setup(comma_app_state::SettingsTab::Models)
+  let model = fn(id : String, name : String, request : String) { comma_app_state::ServableModel::{ id, name, family: "GPT", vendor: "openai", request, off: false } }
+  smr_load(m, t, smr_feed(profiles=[comma_app_state::ProfileRow::{ ..smr_plan(80), source: "openai", subscription: false, windows: [], servable: [model("gpt-a", "GPT A", "gpt-a"), model("gpt-b", "GPT B", "azure-b")] }]))
+  sms_go(m, comma_app_state::ModelsPage::ModelsProfile("p1"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("settings_providers_models_choose"))
+  t.run_for(300.0)
+  let boxes = [t.get(view::Role::Checkbox, label="GPT A").rect, t.get(view::Role::Checkbox, label="GPT B").rect]
+  debug_assert((boxes[0].1 - boxes[1].1).abs() < 0.5 && (boxes[0].0 - boxes[1].0).abs() >= comma_ui::tw(40.0), "side by side in columns")
+  for want in [(0, "gpt-a"), (1, msg("settings_providers_model_ids_hover", args=[("id", "gpt-b"), ("request", "azure-b")]))] {
+    let r = boxes[want.0]
+    t.move_to(r.0 + 6.0, r.1 + r.3 / 2.0)
+    t.run_for(700.0)
+    debug_assert(shows(t, want.1), want.1 + ": " + drawn_words(t).join(" | "))
+  }
+  t.dispose()
+}

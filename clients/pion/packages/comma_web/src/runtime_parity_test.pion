@@ -89,6 +89,46 @@ test "P1-2 regression: reconcile network jitter (503 / offline) keeps SignedIn a
   debug_assert(app.core.session().phase_name() == "signed_in" && app.core.lease().is_some(), "503 reconcile keeps SignedIn and lease")
 }
 
+test "the browser back online: a connection given up is tried again" {
+  let _ = fake_fetch()
+  let app = WebApp::new("https://salix-staging.comma.surf", 7L, fn(_ : comma_core::Settings) { () })
+  app.start()
+  let fail = fn() -> Bool {
+    let mut at = -1
+    for id in app.reqs.keys() {
+      match app.reqs.get(id) {
+        Some(r) if r.path == "/v1/comma/auth/session" => at = id
+        _ => ()
+      }
+    }
+    if at >= 0 {
+      app.on_http(hostapi::HttpEvent::Error(at, "offline"))
+    }
+    at >= 0
+  }
+  debug_assert(fail(), "the first ask")
+  let mut n = 0
+  while !app.core.session_recovery_exhausted() && n < 10 {
+    n += 1
+    let due : Array[Int] = []
+    for id in app.timers.keys() {
+      due.push(id)
+    }
+    for id in due {
+      app.timers.remove(id)
+      app.input(comma_core::Input::TimerFired(id))
+    }
+    let _ = fail()
+  }
+  debug_assert(app.core.session_recovery_exhausted(), "given up")
+  // (a focus asks nothing here, as in the Electron app)
+  app.on_lifecycle_message("{\"kind\":\"reconcile\"}")
+  debug_assert(app.core.session_recovery_exhausted(), "a focus leaves it")
+  app.on_lifecycle_message("{\"kind\":\"online\"}")
+  debug_assert(!app.core.session_recovery_exhausted(), "tried again")
+  debug_assert(answer(app, "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}") && app.core.session().phase_name() == "signed_out", "at once")
+}
+
 test "Store allowlist, honest StoreKept(false), sequential StoreBatch/StoreKeep ordering, Dev ?api= merge, and legacy migration" {
   // 1) Allowlist rejects credentials, endpointKey, and unknown keys.
   debug_assert(is_persistable_web_store_key(comma_core::SETTINGS_KEY), "settings allowed")

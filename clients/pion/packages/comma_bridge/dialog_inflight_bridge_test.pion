@@ -1,0 +1,98 @@
+// A dialog's own request while another is under way (McpServers.tsx, TeamSettingsMcpTab.tsx, TeamMemberDialogs.tsx
+// `useWrite`): one left and opened again has asked nothing, asks beside the first, and follows its own answer; another
+// workspace shown, none of them holds what the one before asked.
+
+import "comma_app"
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn dfb_add(r : TmRun, url : String) -> Unit {
+  let t = r.t
+  t.click(view::Role::Button, label=comma_app::msg("team_settings_mcp_add_server"))
+  t.run_shown(400.0)
+  t.act(view::Role::TextField, view::Action::SetText(url), label=comma_app::msg("plugins_mcp_url"))
+  t.run_shown(100.0)
+}
+
+test "in flight: an MCP server's add left with its page; opened again, a second address is sent beside it and each dialog waits for its own answer" {
+  let r = dpb_mcp()
+  let t = r.t
+  let title = "team_settings_mcp_add_organization"
+  let add = comma_app::msg("team_settings_mcp_add")
+  dfb_add(r, "https://one.example.com/mcp")
+  t.click(view::Role::Button, label=add)
+  t.run_shown(200.0)
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
+  r.step()
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamMcp))
+  r.step()
+  let _ = r.srv.host.respond("GET", DPB_MCP, 200, dpb_list("Wiki"))
+  r.step()
+  debug_assert(!dpb_open(t, title), "gone with its page")
+  dfb_add(r, "https://two.example.com/mcp")
+  t.click(view::Role::Button, label=add)
+  t.run_shown(200.0)
+  let asked : Array[String] = []
+  for q in r.srv.host.waiting() {
+    if q.req.method == "POST" && q.req.path == DPB_MCP { asked.push(q.req.body.unwrap_or("")) }
+  }
+  debug_assert(asked.length() == 2 && asked[1].contains("https://two.example.com/mcp"), "the second sent beside the first: " + asked.join(" | "))
+  // (the first's answer is not this dialog's)
+  dpb_answer(r, "POST", DPB_MCP, 200, dpb_list("Wiki"))
+  debug_assert(dpb_open(t, title) && t.get(view::Role::Button, label=comma_app::msg("plugins_mcp_connecting")).disabled, "still waiting for its own: " + tm_words(t))
+  dpb_answer(r, "POST", DPB_MCP, 422, "{\"error\":\"mcp_server_unreachable\"}")
+  debug_assert(dpb_open(t, title) && t.query(view::Role::Alert, label=comma_app::msg("plugins_mcp_error_unreachable")) is Some(_) && t.get(view::Role::TextField, label=comma_app::msg("plugins_mcp_url")).value == "https://two.example.com/mcp", "its own refusal, over its own address: " + tm_words(t))
+  t.dispose()
+  r.b.assert_current()
+}
+
+test "in flight: another workspace shown while an MCP server is added, edited or deleted: the dialog is gone" {
+  for kind in ["add", "edit", "delete"] {
+    let r = dpb_mcp()
+    let t = r.t
+    let title = "team_settings_mcp_" + kind + "_organization"
+    if kind == "add" {
+      dfb_add(r, "https://one.example.com/mcp")
+      t.click(view::Role::Button, label=comma_app::msg("team_settings_mcp_add"))
+    } else if kind == "edit" {
+      dpb_row(r, "team_settings_mcp_edit")
+      t.click(view::Role::Button, label=comma_app::msg("settings_profile_save"))
+    } else {
+      dpb_row(r, "team_settings_mcp_delete")
+      t.click(view::Role::Button, label=comma_app::msg("team_settings_mcp_delete_confirm"))
+    }
+    t.run_shown(300.0)
+    debug_assert(dpb_open(t, title), "waiting: " + kind)
+    r.b.act(comma_app_state::AppAction::WorkspaceSwitched)
+    t.run_shown(500.0)
+    debug_assert(!dpb_open(t, title), "gone with the workspace: " + kind + ": " + tm_words(t))
+    t.dispose()
+  }
+}
+
+test "in flight: two MCP servers connected at once: each row's buttons come back with its own answer, refused or taken" {
+  let (r, t) = pib_open(pcb_plugin("linear", true))
+  let at = "/v1/comma/workspaces/ws_1/mcp-servers"
+  let list = "{\"servers\":[{\"id\":\"s1\",\"name\":\"Docs\",\"status\":\"needs_authorization\",\"tools\":0},{\"id\":\"s2\",\"name\":\"Wiki\",\"status\":\"failed\",\"tools\":0}]}"
+  pdt_click(r, t, view::Role::Tab, comma_app::msg("plugins_mcps"))
+  pdt_answer(r, t, "GET", at, 200, list)
+  let docs = comma_app::msg("plugins_mcp_sign_in")
+  let wiki = comma_app::msg("plugins_mcp_reconnect")
+  let waits = fn(label : String) { t.get(view::Role::Button, label~).disabled }
+  debug_assert(!waits(docs) && !waits(wiki), "neither asked")
+  for refused in [true, false] {
+    pdt_click(r, t, view::Role::Button, docs)
+    pdt_click(r, t, view::Role::Button, wiki)
+    debug_assert(r.asks("POST", at + "/s1/connect") == (if refused { 1 } else { 2 }) && waits(docs) && waits(wiki), "both asked, both wait")
+    let answer = fn(id : String) {
+      if refused { pdt_answer(r, t, "POST", at + "/" + id + "/connect", 500, "{\"error\":\"plugins_unavailable\"}") } else { pdt_answer(r, t, "POST", at + "/" + id + "/connect", 200, list) }
+    }
+    answer("s1")
+    debug_assert(!waits(docs) && waits(wiki), "the first answered: its own back, the other still waits (refused \{refused})")
+    answer("s2")
+    debug_assert(!waits(docs) && !waits(wiki), "both back (refused \{refused})")
+  }
+  t.dispose()
+  r.b.assert_current()
+}

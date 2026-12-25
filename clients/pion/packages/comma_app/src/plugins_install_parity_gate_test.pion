@@ -8,6 +8,7 @@ import "comma_app_state"
 import "comma_tokens"
 import "comma_ui"
 import "qrcode"
+import "signals"
 import "ui"
 import "view"
 
@@ -300,4 +301,77 @@ test "plugins install: a credential form in another's place asks for its own cre
   t.run_for(100.0)
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::SubmitPluginCredentials("w", "p1", 2, "second-value")), "its own words sent for it alone")
   t.dispose()
+}
+
+// (how many dialogs called `title` are drawn, one under another counted too: only the top one is read out)
+fn pip_dialogs(t : ui::Tester, title : String) -> Int {
+  let mut n = 0
+  for w in drawn_words(t) {
+    if w == title {
+      n = n + 1
+    }
+  }
+  if t.query(view::Role::Dialog, label=title) is Some(_) { n } else { 0 }
+}
+
+test "plugins install: started from a chat's card, the key's form and the scan's code open over the chat, and answer the install" {
+  // (AppLayout.tsx:172 `PluginInstallProvider`: over every page)
+  let ask = comma_app_state::AgentAsk::{ ..comma_app_state::agent_ask("rq:x", comma_app_state::AskKind::AskPlugin("p1", ""), msg("agent_request_plugin_title", args=[("name", "X")])), name: "X" }
+  let (m, fx, t) = rp_card_page(comma_app_state::Card::Agent(ask))
+  t.click(view::Role::Button, label=msg("plugins_add_to_comma"))
+  t.run_for(100.0)
+  pip_install(m, Some(pip_feed("credentials", label="API key")))
+  t.run_for(400.0)
+  let key = msg("plugins_credentials_title", args=[("name", "X")])
+  debug_assert(pip_dialogs(t, key) == 1, "the key's form, once: \{pip_dialogs(t, key)}")
+  t.act(view::Role::TextField, view::Action::SetText("abc"), label="API key")
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("plugins_credentials_connect"))
+  t.run_for(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::SubmitPluginCredentials("", "p1", 0, "abc")), "the key sent")
+  pip_install(m, None)
+  t.run_for(400.0)
+  debug_assert(pip_dialogs(t, key) == 0, "answered: closed")
+  pip_install(m, Some(pip_feed("scan", name="Feishu", url="https://open.feishu.example/scan/1")))
+  t.run_for(400.0)
+  debug_assert(pip_dialogs(t, msg("plugins_scan_title", args=[("name", "Feishu")])) == 1 && t.query(view::Role::Image, label=msg("plugins_scan_code", args=[("name", "Feishu")])) is Some(_), "the scan's code")
+  t.click(view::Role::Button, label=msg("plugins_personal_source_cancel"))
+  t.run_for(300.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::CancelPluginInstall("", "p1", 0)), "Cancel ends it")
+  t.dispose()
+}
+
+test "plugins install: a chat's card waiting on a scan says it installs, and shows no link of its own" {
+  // (AgentRequestCard.tsx: the scan is its dialog's alone)
+  let url = "https://open.feishu.example/scan/1"
+  let ask = comma_app_state::AgentAsk::{ ..comma_app_state::agent_ask("rq:x", comma_app_state::AskKind::AskPlugin("p1", ""), msg("agent_request_plugin_title", args=[("name", "Feishu")])), name: "Feishu", activity: "scanning", scan: Some(("", url)) }
+  let (_m, _fx, t) = rp_card_page(comma_app_state::Card::Agent(ask))
+  debug_assert(shows(t, msg("agent_request_plugin_installing")) && !shows(t, url), "\{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "plugins install: one dialog over the Plugins page and over the onboarding on it; in the onboarding's own sheet none in the window" {
+  let key = msg("plugins_credentials_title", args=[("name", "X")])
+  let (m, _fx, t) = pip_page()
+  pip_install(m, Some(pip_feed("credentials", label="API key")))
+  t.run_for(400.0)
+  debug_assert(pip_dialogs(t, key) == 1, "the Plugins page: \{pip_dialogs(t, key)}")
+  t.dispose()
+  let shown_in = fn(windowed : Bool) -> Int {
+    set_onboarding_windowed(windowed)
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
+    let _ = effects_of(m)
+    let t = page(m)
+    mac_onboarding(m)
+    t.run_for(1000.0)
+    debug_assert(signals::untracked(fn() { m.more.onboarding.get() }) is Some(_), "the onboarding runs")
+    pip_install(m, Some(pip_feed("credentials", label="API key")))
+    t.run_for(600.0)
+    let n = pip_dialogs(t, key)
+    t.dispose()
+    set_onboarding_windowed(false)
+    n
+  }
+  debug_assert(shown_in(false) == 1, "over the product's onboarding, once")
+  debug_assert(shown_in(true) == 0, "its own sheet shows it")
 }

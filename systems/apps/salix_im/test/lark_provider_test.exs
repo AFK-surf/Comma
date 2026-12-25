@@ -538,12 +538,6 @@ defmodule SalixIM.LarkProviderTest do
     defdelegate read_upload(agent_id, path, title), to: SalixIM.TestSupport.AgentWorkspace
   end
 
-  defmodule PausedSwarm do
-    @moduledoc "An AI colleague whose lead paused it (`SalixIM.Ports.CmftVoice`)."
-    def triage_voice(_group_id), do: {:ok, :paused}
-    def swarm_paused?(_group_id), do: {:ok, true}
-  end
-
   setup do
     previous = %{
       s3: SystemsRuntime.get_env(:salix_store, :s3_backend),
@@ -612,21 +606,6 @@ defmodule SalixIM.LarkProviderTest do
       },
       extra
     )
-  end
-
-  # The Group is an AI colleague's, and its lead paused it.
-  defp pause!(group_id) do
-    previous = SystemsRuntime.get_env(:salix_im, :cmft_voice_mod)
-    SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, PausedSwarm)
-    ExUnit.Callbacks.on_exit(fn -> restore(:salix_im, :cmft_voice_mod, previous) end)
-
-    {:ok, _group} =
-      SalixStore.CasRecord.update(
-        SalixStore.Keys.ctl_group(group_id),
-        &Map.put(&1, "operator", true)
-      )
-
-    :ok
   end
 
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
@@ -1208,15 +1187,6 @@ defmodule SalixIM.LarkProviderTest do
                "message_id" => "om_private",
                "sender_open_id" => @user
              }
-    end
-
-    # A paused AI colleague hears no person, and Lark is answered as for any
-    # ignored event: a 5xx would make Lark deliver the message again.
-    test "a paused AI colleague's Group takes a person's message without a retry", ctx do
-      pause!(ctx.group_id)
-      event = message_event("om_paused", @private, "p2p", "are you there?")
-      assert {:ok, %{"ok" => true}} = deliver(ctx, event)
-      assert router_inputs(ctx, "om_paused") == []
     end
 
     test "a delivery that failed is handled when Lark delivers it again", ctx do

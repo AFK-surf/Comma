@@ -56,6 +56,32 @@ test "task_participant_statuses: each participant's status as the server words i
   }
 }
 
+test "task_participant_statuses: each participant wears the maker of the model its Task runs on, none where that cannot be read" {
+  let vendor = fn(run : String) -> String {
+    match decode_task_participant_statuses(tc_json("{\"type\":\"task_participant_statuses\",\"group_id\":\"g\",\"conversation_id\":\"t\",\"participants\":[{\"conversation_id\":\"t\",\"participant_id\":\"w\",\"name\":\"Kai\",\"actor_role\":\"worker\",\"state\":\"active\",\"status\":\"\",\"updated_at\":1}]" + run + "}"), "$") {
+      Ok((_, ps)) => ps[0].vendor
+      Err(e) => e.to_string()
+    }
+  }
+  debug_assert(vendor(",\"run\":{\"place\":{\"kind\":\"salix\"},\"model\":{\"kind\":\"catalog\",\"name\":\"Opus\",\"vendor\":\"anthropic\"}}") == "anthropic", "the catalog model's")
+  debug_assert(vendor(",\"run\":{\"place\":{\"kind\":\"cloud_vm\"},\"model\":{\"kind\":\"platform\"}}") == "comma", "Comma's own model")
+  debug_assert(vendor("") == "" && vendor(",\"run\":{\"place\":{\"kind\":\"elsewhere\"}}") == "" && vendor(",\"run\":{\"place\":{\"kind\":\"salix\"}}") == "", "not told, not read, no model")
+}
+
+test "participant_status: the messaging channel it works in is read only while it works, and only one the app knows" {
+  let provider = fn(state : String, more : String) -> String {
+    match decode_conversation_event(tc_json("{\"type\":\"participant_status\",\"conversation_id\":\"c\",\"participant_id\":\"r\",\"state\":\"" + state + "\"" + more + "}"), "$") {
+      Ok(e) => match e.participant_status { Some(p) => p.working_provider; None => "no status" }
+      Err(e) => e.to_string()
+    }
+  }
+  for p in ["wechat", "telegram", "signal"] {
+    debug_assert(provider("active", ",\"working_provider\":\"" + p + "\"") == p, p)
+  }
+  debug_assert(provider("active", ",\"working_provider\":\"smoke\"") == "" && provider("active", ",\"working_provider\":null") == "" && provider("active", "") == "", "none known")
+  debug_assert(provider("stopped", ",\"working_provider\":\"wechat\"") == "", "not while stopped")
+}
+
 test "decode_task_worker: reads bound_worker and active state even when participants omits a waiting Worker" {
   debug_assert(task_participant_feed_path("g 1", "t/2", 30000) == "/v1/comma/groups/g%201/conversations/events?wait=30000&conversation_id=t%2F2", "feed path encodes group and conversation")
   match decode_task_worker(tc_json("{\"type\":\"task_participant_statuses\",\"group_id\":\"g\",\"conversation_id\":\"t\",\"bound_worker\":null,\"participants\":[]}"), "$") {
@@ -83,4 +109,15 @@ test "P-338 subscription funding choices survive status decoding" {
   let available = status("{\"profile_id\":\"p1\",\"credits\":true}")
   debug_assert(available != None && available != status("{\"profile_id\":\"p1\",\"credits\":false}"), "P-338 credit eligibility")
   debug_assert(available != status("{\"profile_id\":\"p2\",\"credits\":true}"), "P-338 profile identity")
+}
+
+test "a Task a station hosts may be archived by the status it shows, one of the server's by its word alone" {
+  let t = match decode_task(tc_json("{\"group_id\":\"g\",\"id\":\"t\",\"kind\":\"agent_task\",\"status\":\"completed\",\"title\":\"T\",\"archive_availability\":{\"allowed\":false,\"reason\":\"not_finished\"}}"), "$") {
+    Ok(t) => t
+    Err(_) => { debug_assert(false, "decoded"); return }
+  }
+  debug_assert(task_archive_availability(t) == (false, "not_finished"), "the server's word over the status")
+  let hosted = TaskConversation::{ ..t, station_host: Some(StationTaskHost::{ station_id: "s", device_id: None, thread: "x", runtime: None, model: None, rev: None }) }
+  debug_assert(task_archive_availability(hosted) == (true, ""), "a station's, finished: it may")
+  debug_assert(task_archive_availability(TaskConversation::{ ..hosted, status: "active" }) == (false, "not_finished"), "running again: it may not")
 }

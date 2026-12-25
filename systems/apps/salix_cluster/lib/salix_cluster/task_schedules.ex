@@ -482,6 +482,11 @@ defmodule SalixCluster.TaskSchedules do
         delete_ended(group_id, conversation_id, schedule_id, "not_found")
         {:ok, :inactive}
 
+      # The Task is there and its Group record is not: keep the definition and
+      # the window, and try it again on the next sweep.
+      {:error, :group_not_found} ->
+        {:ok, :blocked, :target_missing}
+
       {:error, _reason} = error ->
         error
 

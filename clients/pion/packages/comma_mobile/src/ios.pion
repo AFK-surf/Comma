@@ -18,6 +18,14 @@ pub let type_title3 : comma_tokens::TypeRole = comma_tokens::TypeRole::{ size: 2
 pub let type_body : comma_tokens::TypeRole = comma_tokens::TypeRole::{ size: 17.0, line: 22.0, tracking: -0.43 / 17.0 }
 
 ///|
+/// An agent's reply (`.body` with `CommaTheme.replyLineSpacing`: 17 on 25), read at length, so its lines stand apart.
+pub let type_reply : comma_tokens::TypeRole = comma_tokens::TypeRole::{ size: 17.0, line: 25.0, tracking: -0.43 / 17.0 }
+
+///|
+/// The person's own words (`.body` with `CommaTheme.personLineSpacing`: 17 on 23).
+pub let type_person : comma_tokens::TypeRole = comma_tokens::TypeRole::{ size: 17.0, line: 23.0, tracking: -0.43 / 17.0 }
+
+///|
 /// `.subheadline` (15 on 20): details, descriptions, errors, section headers, pills and chips.
 pub let type_subheadline : comma_tokens::TypeRole = comma_tokens::TypeRole::{ size: 15.0, line: 20.0, tracking: -0.23 / 15.0 }
 

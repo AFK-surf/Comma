@@ -107,11 +107,10 @@ defmodule SalixIM.OperatorInternalOnlyTest do
     end
   end
 
-  for {mod, voice} <- [{RouterVoice, :router}, {TriageVoice, :triage}, {OperatorVoice, :operator}] do
+  for {mod, voice} <- [{RouterVoice, :router}, {TriageVoice, :triage}] do
     defmodule mod do
       @moduledoc false
       def triage_voice(_group_id), do: {:ok, unquote(voice)}
-      def swarm_paused?(_group_id), do: {:ok, false}
     end
   end
 
@@ -188,7 +187,7 @@ defmodule SalixIM.OperatorInternalOnlyTest do
         "tenant_id" => tenant,
         "group_id" => group_id,
         "router_agent_id" => router_agent_id,
-        "router_conversation_id" => "cnv1_router_#{suffix}",
+        "router_conversation_id" => SalixStore.Ids.new_conversation_id(),
         "name" => "Test Group"
       }
       |> then(
@@ -203,7 +202,7 @@ defmodule SalixIM.OperatorInternalOnlyTest do
         "tenant_id" => tenant,
         "group_id" => group_id,
         "role" => "router",
-        "router_session_id" => "ses1_router_#{suffix}",
+        "router_session_id" => SalixStore.Ids.new_session_id(),
         "heartbeat_schedule_id" => "sch1_hb_#{suffix}"
       })
 
@@ -518,139 +517,96 @@ defmodule SalixIM.OperatorInternalOnlyTest do
     end
   end
 
-  describe "Group triage full-CMFT (:router voice) operator gate" do
-    test "hands off internal sender in mixed channel, silences guest, and leaves ordinary Swarm unaffected" do
-      owner = SystemsRuntime.Proc.self()
+  describe "Group triage of a Group still marked operator (:router voice)" do
+    test "a guest's batch is refused at the Router's inbound gate; the same batch of an ordinary Swarm is not" do
       route_slack_users()
-
-      handoff = fn group_id, _content, _metadata, _source_id, _opts ->
-        SystemsRuntime.Proc.send(owner, {:cmft_handoff, group_id})
-        {:ok, :queued}
-      end
-
-      watch = fn ctx, connect ->
-        {:ok, _} =
-          SlackTriageStore.upsert_source(%{
-            tenant_id: ctx.tenant_id,
-            provider: "slack",
-            connect_id: connect["connect_id"],
-            group_id: ctx.group_id,
-            router_agent_id: ctx.router_agent_id,
-            enabled: true
-          })
-
-        {:ok, _} =
-          SlackTriageStore.add_or_enable_chat(%{
-            tenant_id: ctx.tenant_id,
-            provider: "slack",
-            connect_id: connect["connect_id"],
-            group_id: ctx.group_id,
-            chat_id: "C_CMFT",
-            chat_name: "ext"
-          })
-      end
-
-      op_ctx = seed_group_and_router(operator: true)
-      op_connect = seed_slack_connect(op_ctx)
-      watch.(op_ctx, op_connect)
       now_s = div(SystemsClock.system_time(:millisecond), 1_000)
-      future = DateTime.add(SystemsClock.utc_now(), 60, :second)
 
-      :ok =
-        GroupTriage.Slack.observe_slack(op_connect, %{
-          "type" => "message",
-          "channel_type" => "channel",
-          "channel" => "C_CMFT",
-          "ts" => "#{now_s}.000100",
-          "user" => "U0GUEST",
-          "text" => "guest"
-        })
+      triage = fn ctx, senders ->
+        connect = seed_slack_connect(ctx)
 
-      assert [{batch_id, "applied"}] =
-               TriageWorker.process_once(
-                 now: future,
-                 voice_port: RouterVoice,
-                 router_handoff: handoff
-               )
+        source = %{
+          tenant_id: ctx.tenant_id,
+          provider: "slack",
+          connect_id: connect["connect_id"],
+          group_id: ctx.group_id
+        }
 
-      assert [["silence", "external_chat"]] =
-               Repo.query!(
-                 "SELECT decision_kind, reason_code FROM slack_group_triage_batches WHERE id = $1",
-                 [batch_id]
-               ).rows
+        {:ok, _} =
+          SlackTriageStore.upsert_source(
+            Map.merge(source, %{router_agent_id: ctx.router_agent_id, enabled: true})
+          )
 
-      refute_received {:cmft_handoff, _}
+        {:ok, _} =
+          SlackTriageStore.add_or_enable_chat(
+            Map.merge(source, %{chat_id: "C_CMFT", chat_name: "ext"})
+          )
 
-      :ok =
-        GroupTriage.Slack.observe_slack(op_connect, %{
-          "type" => "message",
-          "channel_type" => "channel",
-          "channel" => "C_CMFT",
-          "ts" => "#{now_s + 1}.000100",
-          "user" => "U001",
-          "text" => "emp"
-        })
+        for {sender, n} <- Enum.with_index(senders) do
+          :ok =
+            GroupTriage.Slack.observe_slack(connect, %{
+              "type" => "message",
+              "channel_type" => "channel",
+              "channel" => "C_CMFT",
+              "ts" => "#{now_s + n}.000100",
+              "user" => sender,
+              "text" => "any update?"
+            })
+        end
 
-      assert [{_, "applied"}] =
-               TriageWorker.process_once(
-                 now: future,
-                 voice_port: RouterVoice,
-                 router_handoff: handoff
-               )
+        # No `:router_handoff` seam: the real enqueue path decides.
+        [{id, _state}] =
+          TriageWorker.process_once(
+            now: DateTime.add(SystemsClock.utc_now(), 60, :second),
+            voice_port: RouterVoice
+          )
 
-      op_group_id = op_ctx.group_id
-      assert_received {:cmft_handoff, ^op_group_id}
+        hd(
+          Repo.query!(
+            "SELECT state, decision_kind, reason_code FROM slack_group_triage_batches WHERE id = $1",
+            [id]
+          ).rows
+        )
+      end
 
-      # The intake gate can silence a full-CMFT operator batch without a durable memory check.
-      :ok =
-        GroupTriage.Slack.observe_slack(op_connect, %{
-          "type" => "message",
-          "channel_type" => "channel",
-          "channel" => "C_CMFT",
-          "ts" => "#{now_s + 1}.000200",
-          "user" => "U001",
-          "text" => "emp peer chatter"
-        })
+      marked = fn -> seed_group_and_router(operator: true) end
+      assert triage.(marked.(), ["U0GUEST"]) == ["stale", "delegate", "audience_changed"]
+      assert triage.(marked.(), ["U001", "U0GUEST"]) == ["stale", "delegate", "audience_changed"]
 
-      assert [{silenced_op_id, "applied"}] =
-               TriageWorker.process_once(
-                 now: future,
-                 voice_port: RouterVoice,
-                 router_handoff: handoff,
-                 intake_gate: fn _req, _id -> {:silence, "no_useful_addition"} end
-               )
+      # The gate reads the sender of the batch's newest message only.
+      assert triage.(marked.(), ["U0GUEST", "U001"]) == ["applied", "delegate", "cmft_router"]
 
-      assert [["silence", "no_useful_addition"]] =
-               Repo.query!(
-                 "SELECT decision_kind, reason_code FROM slack_group_triage_batches WHERE id = $1",
-                 [silenced_op_id]
-               ).rows
+      ordinary = seed_group_and_router(operator: false)
+      assert triage.(ordinary, ["U0GUEST"]) == ["applied", "delegate", "cmft_router"]
+    end
+  end
 
-      refute_received {:cmft_handoff, _}
+  describe "Slack app sender classification" do
+    test "a classic webhook passes only in an unshared channel; foreign, deleted and unreadable apps never pass" do
+      connect = %{"workspace_id" => "T0INT", "bot_token" => "xoxb-test"}
+      unshared = %{"is_shared" => false, "is_ext_shared" => false, "is_org_shared" => false}
+      channel = Map.merge(unshared, %{"id" => "C_X", "is_channel" => true})
 
-      norm_ctx = seed_group_and_router(operator: false)
-      norm_connect = seed_slack_connect(norm_ctx)
-      watch.(norm_ctx, norm_connect)
+      classify = fn app, bot, channel ->
+        OperatorAudience.classify_slack_app_sender(
+          connect,
+          Map.put(app, :channel_id, "C_X"),
+          lookup_bot: fn _bot_id -> bot end,
+          fetch_channel: fn -> channel end,
+          lookup_user: fn _user_id -> nil end
+        )
+      end
 
-      :ok =
-        GroupTriage.Slack.observe_slack(norm_connect, %{
-          "type" => "message",
-          "channel_type" => "channel",
-          "channel" => "C_CMFT",
-          "ts" => "#{now_s + 2}.000100",
-          "user" => "U0GUEST",
-          "text" => "normal"
-        })
+      hook = %{bot_id: "B0HOOK"}
+      live = {:ok, %{"id" => "B0HOOK", "deleted" => false}}
 
-      assert [{_, "applied"}] =
-               TriageWorker.process_once(
-                 now: future,
-                 voice_port: RouterVoice,
-                 router_handoff: handoff
-               )
-
-      norm_group_id = norm_ctx.group_id
-      assert_received {:cmft_handoff, ^norm_group_id}
+      assert classify.(hook, live, channel) == :internal_only
+      assert classify.(hook, live, %{channel | "is_ext_shared" => true}) == :unknown
+      assert classify.(hook, {:ok, %{"id" => "B0HOOK", "deleted" => true}}, channel) == :unknown
+      assert classify.(hook, {:ok, %{}}, channel) == :unknown
+      assert classify.(hook, :error, channel) == :unknown
+      assert classify.(Map.put(hook, :bot_team_id, "T0OTHER"), live, channel) == :external
+      assert classify.(Map.put(hook, :bot_user_id, "U0ERR"), live, channel) == :unknown
     end
   end
 
@@ -992,7 +948,7 @@ defmodule SalixIM.OperatorInternalOnlyTest do
           chat_name: "Missing"
         })
 
-      for voice_mod <- [TriageVoice, RouterVoice, OperatorVoice] do
+      for voice_mod <- [TriageVoice, RouterVoice] do
         batch = %{
           batch_id: "b_#{inspect(voice_mod)}",
           tenant_id: tenant_id,

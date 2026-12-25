@@ -1,0 +1,84 @@
+///| A task's row on Home, in the Inbox, in search and in a chat: its state's mark, its title in two lines at most, how
+///| long ago it changed, and a dot while it is unread; and the mark itself.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_phone"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "view"
+
+///| The mark of a task's state: the ring of `mobile_ui` for one under way, done or cancelled; the set's own glyph for one
+///| waiting on a review and for a loop, which a ring has no state for.
+#render_thread
+pub fn TaskMark(parent : view::View, state~ : () -> comma_app_state::TaskState) -> view::View {
+  parent.box(fn(slot : view::View) -> Unit {
+    slot.switch_by(fn() { mark_kind(state()) }, fn(v : view::View, kind : Int) -> Unit {
+      match kind {
+        1 => { let _ = mobile_ui::Glyph(v, name="status-need", size=mobile_tokens::status_d, ink=mobile_ui::Ink::Warning) }
+        2 => { let _ = mobile_ui::Glyph(v, name="repeat", size=mobile_tokens::status_d, ink=mobile_ui::Ink::Secondary) }
+        _ => { let _ = mobile_ui::StatusIcon(v, status=fn() { ring_of(state()) }) }
+      }
+    })
+  })
+}
+
+fn mark_kind(s : comma_app_state::TaskState) -> Int {
+  match s {
+    comma_app_state::TaskState::NeedsReview => 1
+    comma_app_state::TaskState::Loops => 2
+    _ => 0
+  }
+}
+
+fn ring_of(s : comma_app_state::TaskState) -> mobile_ui::Status {
+  match s {
+    comma_app_state::TaskState::InProgress => mobile_ui::Status::InProgress
+    comma_app_state::TaskState::Done => mobile_ui::Status::Done
+    comma_app_state::TaskState::Cancelled => mobile_ui::Status::Canceled
+    _ => mobile_ui::Status::Todo
+  }
+}
+
+///| The row of `task` in `parent`, `on_press` opening it; `when` (`""` none) after it, `unread` its dot.
+#render_thread
+pub fn TaskRow(
+  parent : view::View,
+  task~ : () -> comma_app_state::TaskItem,
+  on_press~ : () -> Unit,
+  when~ : () -> String = fn() { "" },
+  unread~ : () -> Bool = fn() { false },
+) -> view::View {
+  mobile_ui::ListRow(
+    parent,
+    title=fn() { task().title },
+    leading=fn(l) { let _ = TaskMark(l, state=fn() { task().state }) },
+    trailing=fn(e) {
+      let _ = e.box(fn(end : view::View) -> Unit {
+        let _ = end.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(mobile_tokens::sp_6))
+        let _ = mobile_ui::Badge(end, kind=fn() { if unread() { mobile_ui::BadgeKind::Dot } else { mobile_ui::BadgeKind::NoBadge } })
+        let _ = mobile_ui::Footnote(end, text=when, lines=mobile_ui::Lines::One)
+      })
+    },
+    on_press~,
+  )
+}
+
+///| The rows of `tasks` down `col`, each opening its page.
+fn task_rows(col : view::View, phone : Phone, tasks : () -> Array[comma_app_state::TaskItem]) -> Unit {
+  col.each(tasks, fn(t : comma_app_state::TaskItem) -> String { t.id }, fn(row : view::View, t : signals::Signal[comma_app_state::TaskItem]) -> Unit {
+    let id = signals::untracked(fn() { t.get().id })
+    let _ = TaskRow(row, task=fn() { t.get() }, on_press=fn() { phone.open_task(id) })
+  })
+}
+
+///| How long ago `ms` was, by the app's clock (followed).
+fn ago(m : comma_app_state::AppModel, ms : Int64) -> String {
+  comma_app::relative_words(ms, m.clock.get())
+}
+
+///| A state's name.
+fn state_name(s : comma_app_state::TaskState) -> String {
+  comma_phone::bucket_label(s)
+}

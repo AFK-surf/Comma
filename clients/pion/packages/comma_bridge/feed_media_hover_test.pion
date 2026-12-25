@@ -49,7 +49,7 @@ test "feed bridge: direct FeedMedia attachment_id resolves via beside_media_sour
   settle()
   debug_assert(host.respond("GET", comma_protocol::task_feed_path("g_1", false, ""), 200, feed_media_json()), "task-feed answered: " + waiting_paths(host))
   settle()
-  debug_assert(b.open_conv == "" && b.wire.work.side == "", "feed task is neither routed nor side task")
+  debug_assert(b.open_conv == "" && b.wire.work.sides.length() == 0, "feed task is neither routed nor side task")
   let key = "att:m-feed-1:2"
   let expected = Some(comma_protocol::FileSource::Attachment("g_1", "t-feed-other", "m-feed-1", 2))
   debug_assert(b.beside_media_source(key) == expected, "beside_media_source resolves direct FeedMedia attachment_id")
@@ -61,6 +61,7 @@ test "feed bridge: direct FeedMedia attachment_id resolves via beside_media_sour
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadMediaSpan(key, 0L, 64))))
   settle()
   debug_assert(signals::untracked(fn() { b.model.media_spans_of(key) }).length() == 0, "ReadMediaSpan did not fail immediately as unknown")
+  b.assert_current()
 }
 
 test "feed bridge: lazy WorkCmd::ReadFiles syncs task_files_view for a Feed task and resolves loaded files in beside_media_source" {
@@ -87,6 +88,7 @@ test "feed bridge: lazy WorkCmd::ReadFiles syncs task_files_view for a Feed task
   }
   let expected = Some(comma_protocol::FileSource::Attachment("g_1", "t-smoke", "m-doc-1", 0))
   debug_assert(b.beside_media_source("att:m-doc-1:0") == expected, "beside_media_source resolves Feed task loaded file")
+  b.assert_current()
 }
 
 test "feed bridge R2: ReadMediaSpan Range 206 delivers bytes and Range 500 delivers SpanRefused" {
@@ -120,6 +122,7 @@ test "feed bridge R2: ReadMediaSpan Range 206 delivers bytes and Range 500 deliv
     }
   }
   debug_assert(refused, "500 range read delivers SpanRefused")
+  b.assert_current()
 }
 
 test "feed bridge R2: empty group_id never yields FileSource::Attachment" {
@@ -133,6 +136,7 @@ test "feed bridge R2: empty group_id never yields FileSource::Attachment" {
   debug_assert(b.beside_media_source("att:m-ng:0") is None, "empty group_id must not construct FileSource::Attachment")
   debug_assert(comma_app::feed_media_source_key("", "t-nogroup", "m-ng", 0) == "", "empty group_id produces empty context key")
   debug_assert(b.beside_media_source("feedatt:0:1:t1:m0") is None, "malformed empty group context key rejected")
+  b.assert_current()
 }
 
 test "feed bridge R2: context-carrying Feed media keys isolate identical msg:idx across two sessions" {
@@ -158,6 +162,7 @@ test "feed bridge R2: context-carrying Feed media keys isolate identical msg:idx
   let pb = match comma_protocol::file_source_path(comma_protocol::FileSource::Attachment("g_2", "t-b", "m-dup", 0), true) { Some(p) => p; None => "" }
   debug_assert(pa != "" && host.has_request("GET", pa), "LoadMedia(ka) fetches from (g_1, t-a): " + waiting_paths(host))
   debug_assert(pb != "" && host.has_request("GET", pb), "LoadMedia(kb) fetches from (g_2, t-b) member route: " + waiting_paths(host))
+  b.assert_current()
 }
 
 test "feed bridge R2: files_watched past 128 preserves active Feed task" {
@@ -181,6 +186,7 @@ test "feed bridge R2: files_watched past 128 preserves active Feed task" {
     Some(v) => debug_assert(v.status == "ready" && v.files.length() == 1, "active Feed task not evicted from files_watched")
     None => debug_assert(false, "active Feed task t-smoke was evicted from files_watched")
   }
+  b.assert_current()
 }
 
 test "feed bridge R3: feedatt empty-bytes retry bypasses 0-byte cache and always reaches terminal state; att keeps semantics" {
@@ -254,4 +260,5 @@ test "feed bridge R3: feedatt empty-bytes retry bypasses 0-byte cache and always
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(att_key))))
   settle()
   debug_assert(count_gets(host, path) == 1, "ordinary att: must not re-fetch after 0-byte MediaHere")
+  b.assert_current()
 }

@@ -54,6 +54,8 @@ test "list reads: Tasks pagination reports an unreachable upstream and retries t
   let failed = h.core.tasks_view()
   debug_assert(failed.error == Some("network_unavailable") && failed.more_failed, "unreachable Tasks page")
   h.cmd(CoreCmd::LoadMoreTasks)
+  let asking = h.core.tasks_view()
+  debug_assert(asking.error == None && !asking.more_failed, "asked again: the last failure goes with it")
   debug_assert(h.respond("GET", path, 200, lv_page(["b"], None)), "same cursor retried")
   let recovered = h.core.tasks_view()
   debug_assert(recovered.error == None && !recovered.more_failed && recovered.items.length() == 2, "retry cleared the error and kept both pages")

@@ -13,7 +13,7 @@
 #   90 s while the transition build's own start hands the fix to Update.exe. Shown: Update.exe gives up, current\ is
 #   as it was and the transition build is started again and works; then what the person sees, whether a later start
 #   tries again once the hold is gone, and whether the same apply succeeds then (Update.exe started as the button
-#   starts it: no button can be clicked on a runner).
+#   starts it; the button itself: restart-now.ps1).
 
 $Hop2HoldSeconds = 90
 $Hop2Packages = Join-Path $InstallRoot "packages"

@@ -2,6 +2,8 @@
 // target becomes the chat's activity; the participant's wait (tool, start) comes with its status; the round's idle frame
 // ends the activity, a failed one stays; a frame that breaks the public-prose contract is dropped.
 
+import "json"
+
 test "e2e: an Activity frame is the chat's live activity till its round's idle frame; the participant's wait comes with its status" {
   let h = signed_in_host()
   h.cmd(CoreCmd::OpenChat(GROUP, CONV))
@@ -286,4 +288,129 @@ test "e2e: activity v2 accepts integral float sequence 1.0 as watermark 1 (P-494
   debug_assert((match activity() { Some(a) => a.summary; None => "" }) == "FloatOne", "duplicate seq=1 rejected after float 1.0")
   let _ = h.stream_push(path, "event: activity\ndata: {\"type\":\"activity\",\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":2,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"StepTwo\"}\n\n")
   debug_assert((match activity() { Some(a) => a.summary; None => "" }) == "StepTwo", "seq=2 accepted after float 1.0")
+}
+
+// (Home's chat open on its stream, its snapshot said; what pushes a frame of `status` and what shows)
+fn act_open() -> (FakeHost, String) {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  debug_assert(h.answer_detail("g_1", "cnv_1", "{\"data\":[" + msg("m1", 1, "user", "hi", "") + "],\"has_older\":false}", kind="user_chat"), "history page")
+  let path = "/v1/comma/groups/g_1/conversations/cnv_1/events"
+  debug_assert(h.stream_accept(path + "?message_limit=24", 200, ""), "events stream")
+  (h, path)
+}
+
+fn act_push(h : FakeHost, path : String, seq : Int, status : String) -> Unit {
+  let copy = if status == "running" { ",\"action\":\"Thinking\",\"summary\":\"Thinking\"" } else { "" }
+  debug_assert(h.stream_push(path, "event: activity\ndata: {\"type\":\"activity\",\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":" + seq.to_string() + ",\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"generic\",\"phase\":\"thinking\",\"status\":\"" + status + "\"" + copy + "}\n\n"), "a frame")
+}
+
+fn act_shown(h : FakeHost) -> String {
+  match h.core.chat_view(CONV) {
+    Some(v) => match v.activity { Some(a) => a.status; None => "" }
+    None => "no chat"
+  }
+}
+
+fn act_snapshot(h : FakeHost, path : String, more : String) -> Unit {
+  debug_assert(h.stream_push(path, "event: snapshot\ndata: {\"type\":\"snapshot\",\"messages\":[]" + more + "}\n\n"), "a snapshot")
+}
+
+fn act_cleared(h : FakeHost, path : String, who : String, reason : String) -> Unit {
+  debug_assert(h.stream_push(path, "event: participant_status_cleared\ndata: {\"type\":\"participant_status_cleared\",\"conversation_id\":\"cnv_1\"" + who + ",\"reason\":\"" + reason + "\"}\n\n"), "a clear")
+}
+
+test "P-505: a running activity whose end never comes goes 150 s after its last frame; a failed one stays" {
+  let (h, path) = act_open()
+  act_snapshot(h, path, "")
+  act_push(h, path, 1, "running")
+  h.advance(100000L)
+  act_push(h, path, 2, "running")
+  h.advance(149999L)
+  debug_assert(act_shown(h) == "running", "149.999 s after its last frame: still shown, got '" + act_shown(h) + "'")
+  let ver = h.core.version_chats()
+  h.advance(1L)
+  debug_assert(act_shown(h) == "" && h.core.version_chats() > ver, "150 s: gone, and said changed; got '" + act_shown(h) + "'")
+  act_push(h, path, 3, "running")
+  act_push(h, path, 4, "failed")
+  h.advance(300000L)
+  debug_assert(act_shown(h) == "failed", "a failure stays, got '" + act_shown(h) + "'")
+}
+
+test "P-505: the owner gone ends the running activity and the status, whichever participant it names; a clear before the stream's snapshot or with no participant does nothing" {
+  let (h, path) = act_open()
+  let status = fn() { match h.core.chat_view(CONV) { Some(v) => v.participant_status is Some(_); None => false } }
+  let say = fn() {
+    debug_assert(h.stream_push(path, "event: participant_status\ndata: {\"type\":\"participant_status\",\"conversation_id\":\"cnv_1\",\"participant_id\":\"p1\",\"state\":\"active\",\"status\":\"working\",\"updated_at\":1720000000}\n\n"), "a status")
+  }
+  say()
+  act_cleared(h, path, ",\"participant_id\":\"p1\"", "owner_unavailable")
+  debug_assert(status(), "no snapshot yet: not this stream's to clear")
+  act_snapshot(h, path, "")
+  act_push(h, path, 1, "running")
+  act_cleared(h, path, "", "owner_unavailable")
+  act_cleared(h, path, ",\"participant_id\":\"p1\"", "released")
+  debug_assert(status() && act_shown(h) == "running", "no participant, or another reason: kept")
+  act_cleared(h, path, ",\"participant_id\":\"p2\"", "owner_unavailable")
+  debug_assert(!status() && act_shown(h) == "", "both gone, got '" + act_shown(h) + "'")
+  // (a failure of the round goes with its owner too)
+  act_push(h, path, 2, "failed")
+  act_cleared(h, path, ",\"participant_id\":\"p1\"", "owner_unavailable")
+  debug_assert(act_shown(h) == "", "a failed one too")
+}
+
+test "P-505: a snapshot saying the activity settled ends the running one and leaves a failed one; a new message clears either" {
+  let (h, path) = act_open()
+  act_snapshot(h, path, "")
+  act_push(h, path, 1, "running")
+  act_snapshot(h, path, ",\"activity_status\":\"running\"")
+  debug_assert(act_shown(h) == "running", "still at it")
+  for s in ["idle", "paused", "failed"] {
+    act_push(h, path, if s == "idle" { 2 } else if s == "paused" { 3 } else { 4 }, "running")
+    debug_assert(act_shown(h) == "running", "running again before " + s)
+    act_snapshot(h, path, ",\"activity_status\":\"" + s + "\"")
+    debug_assert(act_shown(h) == "", s + ": settled, got '" + act_shown(h) + "'")
+  }
+  act_push(h, path, 5, "failed")
+  act_snapshot(h, path, ",\"activity_status\":\"idle\"")
+  debug_assert(act_shown(h) == "failed", "a failure is the round's only word")
+  h.cmd(CoreCmd::SetComposer(CONV, "again"))
+  h.cmd(CoreCmd::Send(CONV))
+  debug_assert(act_shown(h) == "", "a new message: the last round's failure goes")
+}
+
+test "P-505: every new input clears the last round's activity, a card's answer and files too; a read of the conversation that says it settled ends a running one" {
+  let question = "{\"message_id\":\"mq\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"content\":[{\"type\":\"question\",\"prompt\":\"Pick\",\"multi_select\":false,\"allow_other\":false,\"skip_behavior\":\"dismiss\",\"choices\":[{\"id\":\"a\",\"label\":\"Alpha\"},{\"id\":\"b\",\"label\":\"Beta\"}]}]}"
+  let ways : Array[(String, (FakeHost) -> Unit)] = [
+    ("a card's answer", fn(h : FakeHost) { h.cmd(CoreCmd::AnswerCard(CONV, "mq", ["a"].to_imm(), None, false)) }),
+    ("a message with uploads", fn(h : FakeHost) { h.cmd(CoreCmd::SendAfterUploads(CONV, "see", [("a.txt", "k1")].to_imm())) }),
+    ("a message with local files", fn(h : FakeHost) { h.cmd(CoreCmd::SendLocalFiles(CONV, "see", [("ref-1", "a.txt", "text/plain", 12L)].to_imm())) }),
+  ]
+  for w in ways {
+    let h = signed_in_host()
+    h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+    debug_assert(h.answer_detail("g_1", "cnv_1", "{\"data\":[" + msg("m1", 1, "user", "hi", "") + "," + question + "],\"has_older\":false}", kind="user_chat"), "history page")
+    let path = "/v1/comma/groups/g_1/conversations/cnv_1/events"
+    debug_assert(h.stream_accept(path + "?message_limit=24", 200, ""), "events stream")
+    debug_assert(h.stream_push(path, "event: snapshot\ndata: {\"type\":\"snapshot\"}\n\n"), "a snapshot")
+    act_push(h, path, 1, "failed")
+    debug_assert(act_shown(h) == "failed", "the last round's failure")
+    w.1(h)
+    let c = match h.core.chats.get(CONV) { Some(x) => x; None => panic("missing chat") }
+    debug_assert(c.sends.length() == 1 && act_shown(h) == "", w.0 + ": gone, got '" + act_shown(h) + "'")
+  }
+  let (h, path) = act_open()
+  act_snapshot(h, path, "")
+  act_push(h, path, 1, "running")
+  let c = match h.core.chats.get(CONV) { Some(x) => x; None => panic("missing chat") }
+  let detail = fn(status : String) {
+    match json::parse("{\"group_id\":\"g_1\",\"id\":\"cnv_1\",\"kind\":\"user_chat\",\"title\":\"Home\",\"status\":\"active\",\"activity_status\":\"" + status + "\"}") {
+      Ok(v) => h.core.took_detail(c, v, "")
+      Err(_) => panic("detail")
+    }
+  }
+  detail("running")
+  debug_assert(act_shown(h) == "running", "still at it")
+  detail("idle")
+  debug_assert(act_shown(h) == "", "settled, got '" + act_shown(h) + "'")
 }

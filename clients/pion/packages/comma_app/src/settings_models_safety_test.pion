@@ -36,48 +36,24 @@ fn sms_go(m : comma_app_state::AppModel, p : comma_app_state::ModelsPage) -> Uni
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ModelsPage(p)))
 }
 
-test "models API key input masks plaintext, handles eye-toggle blur race, and re-masks on blur/reopen" {
+test "models API key: dots, never its plaintext drawn or read out, with no way to show it; what is sent is what was typed" {
   let (m, t) = sms_setup(comma_app_state::SettingsTab::Models)
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
   sms_models(m)
-  sms_go(m, comma_app_state::ModelsPage::ModelsConnect("endpoint", ""))
+  sms_go(m, comma_app_state::ModelsPage::ModelsConnect("openai", "api_key"))
   t.run_for(120.0)
   let key_label = msg("settings_providers_key")
-  let url_label = msg("settings_providers_base_url")
   t.click(view::Role::TextField, label=key_label)
   t.run_for(30.0)
   t.type_text("sk-abc")
   t.run_for(40.0)
-  // Masked by default: plaintext must not appear in drawn text or accessibility snapshot.
-  let masked_val = t.get(view::Role::TextField, label=key_label).value
-  debug_assert(!shows(t, "sk-abc") && !masked_val.contains("sk-abc"), "masked API key must not expose plaintext: " + masked_val)
-  // Clicking eye toggle while input is focused reveals the key without blur immediately re-masking it.
-  let show_lbl = en_zh("Show API key", "显示 API 密钥")
-  let hide_lbl = en_zh("Hide API key", "隐藏 API 密钥")
-  t.click(view::Role::Button, label=show_lbl)
+  let read = t.get(view::Role::TextField, label=key_label).value
+  debug_assert(!shows(t, "sk-abc") && !read.contains("sk-abc") && read == "", "dots, and nothing read out: " + read)
+  debug_assert(t.query(view::Role::Button, label=en_zh("Show API key", "显示 API 密钥")) is None, "a plain password field")
+  t.click(view::Role::Button, label=msg("settings_providers_connect"))
   t.run_for(40.0)
-  let revealed_val = t.get(view::Role::TextField, label=key_label).value
-  debug_assert(revealed_val == "sk-abc", "toggling eye reveals typed API key: " + revealed_val)
-  debug_assert(t.query(view::Role::Button, label=hide_lbl) is Some(_), "eye button switches to Hide label")
-  // Clicking eye toggle again hides it cleanly.
-  t.click(view::Role::Button, label=hide_lbl)
-  t.run_for(40.0)
-  debug_assert(!t.get(view::Role::TextField, label=key_label).value.contains("sk-abc"), "second eye click re-masks key")
-  // Reveal again, focus input, then blur to the address field -> auto re-masks.
-  t.click(view::Role::Button, label=show_lbl)
-  t.run_for(40.0)
-  t.click(view::Role::TextField, label=key_label)
-  t.run_for(30.0)
-  t.click(view::Role::TextField, label=url_label)
-  t.run_for(40.0)
-  debug_assert(!t.get(view::Role::TextField, label=key_label).value.contains("sk-abc"), "blurring key field re-masks key")
-  // Leaving the page and coming back resets mask to hidden.
-  t.click(view::Role::Button, label=show_lbl)
-  t.run_for(40.0)
-  t.click(view::Role::Button, label=msg("settings_providers_pick"))
-  t.run_for(60.0)
-  sms_go(m, comma_app_state::ModelsPage::ModelsConnect("endpoint", ""))
-  t.run_for(100.0)
-  debug_assert(t.query(view::Role::Button, label=show_lbl) is Some(_), "reopen restores masked state")
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::AddProfile("openai", "sk-abc", "OpenAI"))), "the key as typed")
   t.dispose()
 }
 
@@ -100,9 +76,17 @@ test "models connect page keeps the key and error on 422 rejection, clears a sta
   t.run_for(150.0)
   debug_assert(m.models_page.get() == here, "page remains on 422")
   debug_assert(shows(t, msg("settings_providers_key_error", args=[("name", "OpenAI")])), "displays provider key rejection error")
-  t.click(view::Role::Button, label=en_zh("Show API key", "显示 API 密钥"))
+  // (the typed key is kept: a letter more is the key it had and that letter; the refusal goes as it changes)
+  t.click(view::Role::TextField, label=msg("settings_providers_key"))
+  t.key(ui::key_code_text_end)
+  t.type_text("2")
+  t.run_for(60.0)
+  debug_assert(!shows(t, msg("settings_providers_key_error", args=[("name", "OpenAI")])), "changed, its refusal gone")
+  let sent : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { sent.push(e) })
+  t.click(view::Role::Button, label=msg("settings_providers_connect"))
   t.run_for(40.0)
-  debug_assert(t.get(view::Role::TextField, label=msg("settings_providers_key")).value == "sk-bad-key", "the typed key is kept")
+  debug_assert(sent.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::AddProfile("openai", "sk-bad-key2", "OpenAI"))), "the typed key is kept")
   // Leaving and entering the page again clears the stale failed("model:profile") error.
   sms_go(m, comma_app_state::ModelsPage::ModelsRoot)
   t.run_for(150.0)
@@ -210,8 +194,8 @@ test "voice remove number and delete key require destructive confirmation with z
     voice: Some(comma_app_state::VoiceView::{
       ..comma_app_state::voice_view_empty,
       lines: ["+15550100100"],
-      numbers: [("+15550100200", true, true)],
-      keys: [("vk-1", "CLI Key", "cvk_1234", true)],
+      numbers: [comma_app_state::VoiceNumberRow::{ e164: "+15550100200", pin_set: true, verified_ms: 1719950000000L, locked_until_ms: 0L }],
+      keys: [comma_app_state::VoiceKeyRow::{ id: "vk-1", name: "CLI Key", prefix: "cvk_1234", active: true, created_ms: 1719950000000L, used_ms: 0L }],
       ready: true,
       call_ready: true,
     }),
@@ -231,12 +215,16 @@ test "voice remove number and delete key require destructive confirmation with z
   debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "Escape cancels remove number")
   debug_assert(!fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::RemoveVoiceNumber("+15550100200"))), "still zero RemoveVoiceNumber after Escape")
   // Clicking Delete key opens confirmation dialog with zero DELETE before confirm; confirming emits single DeleteVoiceKey.
-  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_inbound_api_delete"))
+  vp_press(t, view::Role::Button, msg("settings_inbound_api_actions"))
+  vp_press(t, view::Role::MenuItem, msg("settings_inbound_api_delete"))
   t.run_for(200.0)
   debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::VoiceDeleteKey("vk-1", "CLI Key"), "delete key opens confirmation")
   debug_assert(shows(t, msg("settings_voice_key_delete_title")), "delete key title shown")
   debug_assert(!fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::DeleteVoiceKey("vk-1"))), "zero DeleteVoiceKey before confirm")
   // 500 failure keeps dialog open with error.
+  t.click(view::Role::Button, label=msg("settings_inbound_api_delete"))
+  t.run_for(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::DeleteVoiceKey("vk-1"))), "confirming sends it")
   let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..m.settings_feed.get(),
     busy: ["voicekey:vk-1"],

@@ -94,8 +94,8 @@ fn asc_clip_dialog(p : view::View, m : comma_app_state::AppModel, layer : comma_
       b.switch_by(fn() { info.get() }, fn(v : view::View, d : ClipDlgState) {
         let _ = v.gap(view::Live::Is(comma_tokens::space_lg))
         asc_confirm_subject(v, msg("asc_subject_card"), d.lang, d.orig)
-        asc_field_wrap(v, msg("asc_clip_subtitle"), fn(g : view::View) { let _ = comma_ui::input_node(g, sub, label=msg("asc_clip_subtitle"), size=comma_ui::ControlSize::ControlSm, max_length=56) })
-        asc_field_wrap(v, msg("asc_clip_button"), fn(g : view::View) { let _ = comma_ui::dropdown_node(g, layer, labels, act_idx, label=msg("asc_clip_button"), size=comma_ui::ControlSize::ControlSm) })
+        asc_field_wrap(v, msg("asc_clip_subtitle"), fn(g : view::View) { let _ = comma_ui::input_node(g, sub, label=msg("asc_clip_subtitle"), size=comma_ui::ControlSize::ControlSm, max_length=56, autofocus=true) })
+        let _ = comma_ui::dropdown_node(v, layer, labels, act_idx, label=msg("asc_clip_button"), label_shown=true, width=comma_ui::tw(80.0), rows=comma_ui::SelectRows::RowsSm)
       })
     }, actions=fn(a : view::View) {
       let _ = comma_ui::dialog_action_node(a, fn() { msg("asc_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) }, keycap=false)
@@ -355,9 +355,11 @@ fn asc_xc_dialog(p : view::View, m : comma_app_state::AppModel, layer : comma_ui
         let _ = v.gap(view::Live::Is(comma_tokens::space_lg))
         asc_confirm_subject(v, msg(if a.is_rerun { "asc_subject_build" } else { "asc_subject_workflow" }), if a.is_rerun { "#" + a.run_num } else { a.wf_name }, if a.is_rerun { a.wf_name } else { "" })
         if !a.is_rerun && !a.refs.is_empty() {
-          let opts : Array[String] = []
-          for r in a.refs { opts.push(r.name + " (" + msg(if r.kind == "TAG" { "asc_xc_tag" } else { "asc_xc_branch" }) + ")") }
-          asc_field_wrap(v, msg("asc_xc_ref"), fn(g : view::View) { let _ = comma_ui::dropdown_node(g, layer, opts, ref_idx, label=msg("asc_xc_ref"), size=comma_ui::ControlSize::ControlSm) })
+          let refs : Array[comma_ui::SelectItem] = []
+          for i, r in a.refs { refs.push(comma_ui::select_item(i.to_string(), r.name, subtitle=msg(if r.kind == "TAG" { "asc_xc_tag" } else { "asc_xc_branch" }))) }
+          let _ = comma_ui::select_node(v, layer, fn() { refs }, fn() { ref_idx.get().to_string() }, fn(id : String) {
+            for i, _r in a.refs { if i.to_string() == id { ref_idx.set(i) } }
+          }, label=fn() { msg("asc_xc_ref") }, label_shown=true, width=comma_ui::tw(80.0), rows=comma_ui::SelectRows::RowsSm)
         }
         let _ = comma_ui::check_node(v, fn() { clean.get() }, fn(c : Bool) { clean.set(c) }, fn() { msg("asc_xc_clean") }, hint=msg("asc_xc_clean_hint"), show_label=true, size=comma_ui::ControlSize::ControlSm)
       })

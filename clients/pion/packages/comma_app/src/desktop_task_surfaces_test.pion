@@ -127,7 +127,7 @@ test "Desktop surfaces: selected zero-count rule keeps its translated cadence" {
   debug_assert(!rule_words(selected_rule("cron:broken")).contains("cron:"), "malformed selection")
 }
 
-test "Desktop surfaces: the reel blurs Home, composites its peers and keeps a symmetric footer" {
+test "Desktop surfaces: the reel blurs Home, composites its peers and keeps one 40px line at its foot" {
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = reel_page(m)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c", "text-list@1", [
@@ -149,11 +149,12 @@ test "Desktop surfaces: the reel blurs Home, composites its peers and keeps a sy
   debug_assert(blur && peer, "background blur \{blur}, translucent group \{peer}")
   let mut pill = false
   for d in t.drawn() {
-    if d.x <= field.0 && d.x + d.w >= field.0 + field.2 && d.y <= field.1 && d.y + d.h >= field.1 + field.3 && d.h == 40.0 && (d.x + d.w - 976.0).abs() < 1.0 && d.edge.0 > 0.0 { pill = true }
+    if d.x <= field.0 && d.x + d.w >= field.0 + field.2 && d.y <= field.1 && d.y + d.h >= field.1 + field.3 && d.h == 40.0 && d.x >= leave.0 + leave.2 && d.x + d.w <= ask.0 && d.edge.0 > 0.0 { pill = true }
   }
-  debug_assert(ask.3 == 40.0 && leave.3 == 40.0 && leave.2 == 40.0 && pill, "40px controls and 24px right inset")
-  debug_assert((ask.0 - 464.0).abs() < 1.0, "24px left inset")
-  debug_assert(shows(t,"Ask Comma") && ask.2 > 80.0 && ask.0 + ask.2 <= leave.0, "unclipped action \{ask.2} \{joined(drawn_words(t))}")
+  debug_assert(ask.3 == 40.0 && leave.3 == 40.0 && pill, "40px controls, the line to Comma between them")
+  // (home-desk.css `.comma-fp-card-footer`: `padding-inline: md xl`, the main action at its end)
+  debug_assert((leave.0 - 440.0 - comma_tokens::space_md).abs() < 1.0 && (ask.0 + ask.2 - 1000.0 + comma_tokens::space_xl).abs() < 1.0, "from one end to the other: \{leave.0} \{ask.0 + ask.2}")
+  debug_assert(shows(t,"Ask Comma") && ask.2 > 80.0, "unclipped action \{ask.2} \{joined(drawn_words(t))}")
   t.dispose()
 }
 

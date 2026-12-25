@@ -87,7 +87,7 @@ fn DeviceRecordStore::read(self : DeviceRecordStore, key : String) -> Result[Arr
         }
         _ => Err("Paired devices are unreadable")
       }
-    Err(e) => Err(e)
+    Err(e) => Err(e.why())
   }
 }
 

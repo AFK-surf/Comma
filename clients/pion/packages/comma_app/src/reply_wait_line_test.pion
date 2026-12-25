@@ -96,7 +96,7 @@ test "Reply wait: replaying the last round cannot interrupt Thinking before the 
   }
   let expect = fn(value : SlotLine, words : String) {
     match value {
-      SlotLine::SlotActive(summary, _, key) => debug_assert(summary == words && key == words, "expected " + words)
+      SlotLine::SlotActive(summary, _, key, _) => debug_assert(summary == words && key == words, "expected " + words)
       _ => debug_assert(false, "missing " + words)
     }
   }

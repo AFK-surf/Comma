@@ -33,7 +33,7 @@ pub struct ChildLink {
 ///|
 pub fn ChildLink::new() -> ChildLink {
   let none : Array[String] = []
-  ChildLink::{ stdin: Mutex::new(none), stop: AtomicInt::new(0) }
+  ChildLink::{ stdin: Mutex::new(move none), stop: AtomicInt::new(0) }
 }
 
 ///|
@@ -76,7 +76,7 @@ pub struct LanLink {
 ///|
 pub fn LanLink::new() -> LanLink {
   let none : Array[(Int, Int)] = []
-  LanLink::{ answers: Mutex::new(none), stop: AtomicInt::new(0) }
+  LanLink::{ answers: Mutex::new(move none), stop: AtomicInt::new(0) }
 }
 
 ///|

@@ -58,6 +58,7 @@ test "meeting bot card: a bot in progress with no due meeting of its own shows i
   t.run_shown(400.0)
   debug_assert(mb_count(t, comma_app::msg("personal_meeting_bot_leave_action")) == 1, "the reminder's card alone: one Leave")
   t.dispose()
+  r.b.assert_current()
 }
 
 // (a failed meeting as the list says it, ended `ago` ms before now; reason code and words as given)
@@ -74,6 +75,7 @@ test "meeting bot card: an old failure first seen failed is not shown; one that 
   mb_again(r, t, [mb_failed(r, "new", 60000L)])
   debug_assert(nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_failed")) && nt_drawn_has(t, comma_app::msg("personal_meeting_bot_failed_admission_denied")), "a fresh failure, no calendar: shown with why")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "meeting bot card: a meeting seen in progress this run, then failed long ago, is shown; a bot in progress comes first" {
@@ -83,6 +85,7 @@ test "meeting bot card: a meeting seen in progress this run, then failed long ag
   mb_again(r, t, [mb_meeting("m2", "joining"), mb_failed(r, "m1", 3600000L)])
   debug_assert(!nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_failed")) && nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_joining")), "one in progress: it, not the failure")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "meeting bot card: Retry, Record locally and View task all possible show Retry and Record locally alone; Record locally puts the failure away and starts this device's recording once; the close alone starts nothing, and a read again does not bring it back" {
@@ -116,6 +119,7 @@ test "meeting bot card: Retry, Record locally and View task all possible show Re
   debug_assert(starts() == 1 && !nt_drawn_has(t, comma_app::msg("personal_meeting_bot_status_failed")), "Record locally: put away, one recording started")
   debug_assert(started[0], "put away first, then the recording started")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "meeting bot card: no recording possible here shows View task beside Retry; no link, View task beside Record locally; Retry asks the bot again with its link and title, Retry held and spinning and Record locally held meanwhile" {
@@ -144,6 +148,7 @@ test "meeting bot card: no recording possible here shows View task beside Retry;
   debug_assert(body.contains(MB_URL) && body.contains("Design review"), "asked again with its link and title: " + body + " | " + seen.join(", "))
   debug_assert(t.get(view::Role::Button, label=retry).disabled, "Retry held while it is out")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "meeting bot card: joining with no start said counts from when the card first saw it, on into the waiting room; 45 s on it says it can take a while; a failed read says it retries first" {
@@ -162,6 +167,7 @@ test "meeting bot card: joining with no start said counts from when the card fir
   t.run_shown(400.0)
   debug_assert(nt_drawn_has(t, comma_app::msg("personal_meeting_bot_sync_retrying")), "it retries")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "meeting bot card: this device recording and a failed bot both shown, one above the other; recording while the reminder shows the bot in progress, the recorder keeps the recording alone (MeetingRecorderHost.tsx:198)" {
@@ -178,6 +184,7 @@ test "meeting bot card: this device recording and a failed bot both shown, one a
   debug_assert(t.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_stop")).is_some(), "the recording still in the recorder")
   debug_assert(mb_count(t, comma_app::msg("personal_meeting_bot_leave_action")) == 1, "the bot once: the reminder's")
   t.dispose()
+  r.b.assert_current()
 }
 
 // (the #7072 seat's probe: `canStart` read as it changes, as MeetingRecorderHost makes the card's actions each render)
@@ -199,4 +206,5 @@ test "meeting bot card: a recording begun elsewhere turns the failure's Record l
   t.run_shown(400.0)
   debug_assert(mb_count(t, local) == 1 && mb_count(t, task) == 0, "ended: Record locally again")
   t.dispose()
+  r.b.assert_current()
 }

@@ -2249,8 +2249,14 @@ defmodule SalixAgent.Tools do
     end
   end
 
-  def normalize_tool_params("im_api.slack.get_thread_replies", args) when is_map(args),
-    do: normalize_string_alias(args, "ts", :ts, "thread_ts", :thread_ts)
+  def normalize_tool_params("im_api.slack.get_channel_history", args) when is_map(args),
+    do: normalize_string_alias(args, "channel", :channel, "channel_id", :channel_id)
+
+  def normalize_tool_params("im_api.slack.get_thread_replies", args) when is_map(args) do
+    args
+    |> normalize_string_alias("channel", :channel, "channel_id", :channel_id)
+    |> normalize_string_alias("ts", :ts, "thread_ts", :thread_ts)
+  end
 
   def normalize_tool_params("im_api.slack.get_user_info", args) when is_map(args),
     do: normalize_string_alias(args, "user_id", :user_id, "user", :user)

@@ -1,0 +1,290 @@
+// A computer's or a phone's screen in the Chat Sidebar, what a Worker drives through computer use, Quick Chat listening, and
+// the sidebar browser's passkey dialog.
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "pixels"
+import "signals"
+import "ui"
+import "view"
+
+fn screen_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // A phone's screen in the Chat Sidebar driven (Control), its figures open; a simulator's watched (P-33, 9933, 9934)
+    ("99-p140-narrow", 320.0, 640.0, 10143),
+    ("99-p140-short", 480.0, 300.0, 10144),
+    ("99-p140-controls", 520.0, 760.0, 10140),
+    ("99-p140-menu", 520.0, 760.0, 10141),
+    ("99-p140-confirm", 520.0, 760.0, 10142),
+    ("99-p33-screen-android-control", 520.0, 760.0, 9933),
+    // The screen a Worker drives through computer use, in its card over the chat's top end corner (the Debug switch
+    // on), and under the pointer with its actions (P-75, 9975)
+    ("99-p75-computer-use-card", 1440.0, 900.0, 9975),
+    ("99-p75-computer-use-card-hover", 1440.0, 900.0, 9975),
+    ("99-p33-screen-simulator-watch", 520.0, 760.0, 9934),
+    // A simulator driven with its debug bar under the picture (recording, dark), Watch and Control on the stage; the bar
+    // wrapping in a narrow panel; Watch, no bar (P-33 slice 3A, 9935-9937)
+    ("99-p33a-screen-simulator-debug", 520.0, 760.0, 9935),
+    ("99-p33a-screen-android-debug-narrow", 168.0, 760.0, 9936),
+    ("99-p33a-screen-simulator-debug-watch", 520.0, 760.0, 9937),
+    // A screenshot taken, in the stage's corner; pressed, the frame held, an area dragged round and a few words by it
+    // (P-33 slice 3B, 9938, 9939)
+    ("99-p33b-screen-frame-mark", 520.0, 760.0, 9938),
+    ("99-p33b-screen-shot-thumb", 520.0, 760.0, 9939),
+    // Quick Chat on the Mac as the native host draws it, over a made-up desktop: listening with no words (9980), with
+    // words as said (9981), the words open for editing (9982) (P-92)
+    ("99-p92-quick-chat-listening", 1440.0, 900.0, 9980),
+    ("99-p92-quick-chat-words", 1440.0, 900.0, 9981),
+    ("99-p92-quick-chat-editing", 1440.0, 900.0, 9982),
+  ]
+}
+
+fn passkey_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // (a page of the sidebar's browser asked for a passkey from a phone (BrowserPasskeyDialog): 984 the QR code, Bluetooth
+    // not on this computer, the page also taking a security key; 985 connecting; 986 waiting on the phone; 987 failed)
+    ("48-browser-passkey-scan", 1440.0, 900.0, 984),
+    ("48-browser-passkey-connecting", 1440.0, 900.0, 985),
+    ("48-browser-passkey-phone", 1440.0, 900.0, 986),
+    ("48-browser-passkey-failed", 1440.0, 900.0, 987),
+  ]
+}
+
+// (a picture of these drawn on a page of its own: whether `which` was one)
+fn screens_own_page(root : view::View, which : Int, w : Double, h : Double) -> Bool {
+  if which == 9975 {
+    p75_computer_use_shot_page(root, w, h)
+    return true
+  }
+  if which == 10143 || which == 10144 {
+    p33_screen_shot_page(root, true, screen="android:emu-5554", devices=true, foldable=true)
+    return true
+  }
+  if which >= 10140 && which <= 10142 {
+    p33_screen_shot_page(root, true, debug=true, screen="simulator:7F3A9C21", tall=560.0, devices=true)
+    return true
+  }
+  if which == 9933 || which == 9934 {
+    p33_screen_shot_page(root, which == 9933)
+    return true
+  }
+  if which == 9938 || which == 9939 {
+    p33_screen_shot_page(root, true, debug=true, screen="simulator:7F3A9C21", tall=560.0)
+    return true
+  }
+  if which == 9935 || which == 9936 || which == 9937 {
+    p33_screen_shot_page(root, which != 9937, debug=true, screen=if which == 9936 { "android:emulator-5554" } else { "simulator:7F3A9C21" }, tall=if which == 9936 { 240.0 } else { 560.0 })
+    return true
+  }
+  if which >= 9980 && which <= 9982 {
+    p92_quick_chat_shot_page(root, which, w, h)
+    return true
+  }
+  if which >= 984 && which <= 987 {
+    passkey_shot_page(root, which, w, h)
+    return true
+  }
+  false
+}
+
+// (what is done to picture `name` before it is taken, as a person would; "" nothing)
+fn screens_script(name : String, which : Int) -> String {
+  // (the corner's screenshot, 59 × 128 at 445, 576: pressed at its middle)
+  let p33b = "wait 400\ntap " + comma_app::msg("remote_screen_debug_screenshot") + "\nmove 40 300\nwait 900"
+  if which == 10141 || which == 10142 {
+    "wait 400\ntap " + comma_app::msg("remote_screen_devices") + "\nwait 600" + (if which == 10142 { "\ntap " + comma_app::msg("remote_screen_shut_down_device", args=[("device", "iPhone 17")]) + "\nwait 700" } else { "" })
+  } else if name == "99-p75-computer-use-card-hover" {
+    "move 1260 160\nwait 600"
+  } else if name == "99-p33b-screen-shot-thumb" {
+    p33b
+  } else if name == "99-p33b-screen-frame-mark" {
+    p33b + "\ntapxy 474 640\nwait 400\ndrag 150 200 360 330 300\nwait 400\ntype Why is Bluetooth off?\nwait 600"
+  } else if name == "99-p33-screen-android-control" {
+    "wait 400\ntap " + comma_app::msg("remote_screen_stats") + "\nwait 1400"
+  } else {
+    ""
+  }
+}
+
+// (the sidebar's browser (09-chat-sidebar-browser) with the passkey dialog of its tab over it, as the desktop mounts it
+// (comma_desktop passkey_host.pion): one phase each, made-up site)
+fn passkey_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  app_page(root, 32, w, h)
+  let phase = if which == 984 { comma_app::BrowserPasskeyPhase::Scan } else if which == 985 { comma_app::BrowserPasskeyPhase::Connecting } else if which == 986 { comma_app::BrowserPasskeyPhase::Phone } else { comma_app::BrowserPasskeyPhase::Failed }
+  let prompt = comma_app::BrowserPasskeyPrompt::{
+    site: "example.com",
+    create: false,
+    phase,
+    qr: if which == 984 { "FIDO:/064761326369506941132196635817367045715076129656615309261485932746823659474011834762847004127724694996106571000111935910078432531307684700203776486671106107096654083076" } else { "" },
+    bluetooth: comma_app::BrowserPasskeyBluetooth::BluetoothUnsupported,
+    security_key: true,
+  }
+  let layer = match comma_app::chat_layer() {
+    Some(l) => l
+    None => comma_app::own_layer(root, None)
+  }
+  comma_app::browser_passkey_dialog_node(layer.node(), layer, comma_app::BrowserPasskeyPort::{ prompt: fn() { Some(prompt) }, dismiss: fn() { () } })
+}
+
+// (a simulator's screenshot as its station sends it: 540 × 1170, a settings list in dark, made up)
+fn p33_phone_png() -> Bytes {
+  let (w, h) = (540, 1170)
+  let px = FixedArray::make(w * h * 4, 0.to_byte())
+  for y in 0..<h {
+    for x in 0..<w {
+      let i = (y * w + x) * 4
+      // (rows 88 high from 180, a lighter card in each, a bar of words in it)
+      let row = (y - 180) / 88
+      let in_row = (y - 180) % 88
+      let card = y >= 180 && row < 9 && in_row >= 8 && x >= 24 && x < w - 24
+      let words = card && in_row >= 36 && in_row < 52 && x >= 48 && x < 48 + 120 + row * 26 % 180
+      let top = y >= 60 && y < 100 && x >= 32 && x < 240
+      let v = if words || top { 235 } else if card { 44 } else { 18 }
+      px[i] = v.to_byte()
+      px[i + 1] = v.to_byte()
+      px[i + 2] = (if card && !words { v + 4 } else { v }).to_byte()
+      px[i + 3] = 255.to_byte()
+    }
+  }
+  pixels::png(w, h, px)
+}
+
+// (P-75: the open Task's Worker drives Safari on a Mac through computer use, the Debug switch on: its card over the
+// chat, the picture a stand-in drawn as the host's decoded frames are (a browser window, made up), live)
+fn p75_computer_use_shot_page(root : view::View, w : Double, h : Double) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), w~, h~)
+  m.user_id.set("u_lin")
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("computerUseScreenEnabled", "true"))))
+  comma_app::set_screen_view(Some(comma_app::ScreenPort::{
+    mount: fn(_s : view::View, _d : String, _t : String, _x : String, _apps : Array[String]) { false },
+    now: fn(_d : String) { comma_app::ScreenNow::ScreenLive },
+    retry: fn(_d : String) { () },
+    control: fn(_d : String) { false },
+    choose: fn(_d : String, _on : Bool) { () },
+    refused: fn(_d : String) { "" },
+    again: fn(_d : String) { false },
+    stats: fn(_d : String) { None },
+    picture: fn(_d : String) { None },
+    copied: fn(_d : String) { (0, false) },
+    press: fn(_d : String, _s : String, _action : String) { () },
+    shutdown: fn(_d : String, _s : String, _i : String, done : (Bool) -> Unit) { done(false) },
+    facts: fn(_d : String) { comma_app::screen_facts_none() },
+    debug: None,
+    asks: None,
+    look: fn(slot : view::View, _d : String, _x : String, _a : Array[String]) {
+      // (a browser window as the Mac paints it: its bar, an address field, a heading and a few lines of a page)
+      let _ = slot.box(fn(win : view::View) {
+        let _ = win.over(view::Live::Is(true)).ground(view::Live::Is(comma_tokens::palette_base_white))
+        let _ = win.box(fn(bar : view::View) {
+          let _ = bar.height(view::Live::Is(Some(comma_tokens::space_4xl))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0))).ground(view::Live::Is(comma_tokens::palette_gray_cool_100))
+          for c in [0xFF5F57FFL, 0xFEBC2EFFL, 0x28C840FFL] {
+            let _ = bar.box(fn(d : view::View) { let _ = d.width(view::Live::Is(Some(10.0))).height(view::Live::Is(Some(10.0))).radius(view::Live::Is(5.0)).ground(view::Live::Is(c)) })
+          }
+          let _ = bar.box(fn(a : view::View) { let _ = a.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(comma_tokens::space_2xl))).margin(view::Live::Is((comma_tokens::space_4xl, 0.0, comma_tokens::space_4xl, 0.0))).radius(view::Live::Is(comma_tokens::radius_sm)).ground(view::Live::Is(comma_tokens::palette_gray_cool_200)) })
+        })
+        let _ = win.box(fn(page : view::View) {
+          let _ = page.grow(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_2xl, comma_tokens::space_xl, comma_tokens::space_2xl, 0.0))).gap(view::Live::Is(comma_tokens::space_md))
+          let _ = page.box(fn(t : view::View) { let _ = t.width(view::Live::Is(Some(150.0))).height(view::Live::Is(Some(14.0))).radius(view::Live::Is(3.0)).ground(view::Live::Is(comma_tokens::palette_gray_cool_400)) })
+          for wd in [230.0, 200.0, 220.0, 120.0] {
+            let _ = page.box(fn(l : view::View) { let _ = l.width(view::Live::Is(Some(wd))).height(view::Live::Is(Some(8.0))).radius(view::Live::Is(3.0)).ground(view::Live::Is(comma_tokens::palette_gray_cool_200)) })
+          }
+          let _ = page.box(fn(b : view::View) { let _ = b.width(view::Live::Is(Some(84.0))).height(view::Live::Is(Some(22.0))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::Is(comma_tokens::palette_blue_500)) })
+        })
+      })
+      Some(comma_app::ScreenLook::{ showing: fn() { None }, now: fn() { comma_app::ScreenNow::ScreenLive }, ratio: fn() { 16.0 / 10.0 }, control: fn() { false }, choose: fn(_on : Bool) { false }, refused: fn() { "" }, can: fn() { true }, listed: fn() { None }, gone: fn() { false } })
+    },
+  }))
+  if comma_ui::is_dark() {
+    let _ = m.dispatch(comma_app_state::AppAction::SetThemeChoice(comma_app_state::ThemeChoice::Dark))
+  }
+  comma_app::app_root(root, m)
+  // (its Worker working and its history read once the page is up: the route's own follow lets go of what was before)
+  m.more.participant_status.set(Some(comma_app_state::ParticipantStatusFeed::{ thread: "t-smoke", participant_id: "p_kai", state: "active", issue: "", trigger: "", source: "", profile_id: "", credits: false, profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake: false, working_provider: "", waiting: false, wait_tool: "", wait_started_ms: 0L, working: [], actor_role: "worker", tool_name: "", tool_goal: "", tool_target: "" }))
+  let call = comma_app_state::SessionHistoryRichRecord::{
+    id: "call_1:call", kind: "assistant", event_kind: "model", summary: "", summary_code: "", input_text: "", input_source: None, timestamp_ms: 1720000000000L, lane: "", duration_ms: 0L, live: false, execution: None,
+    tool_calls: [comma_app_state::SessionHistoryToolCall::{ id: "call_1", name: "env.computer_use", summary: "", operation: "", dest_id: "", dest_name: "", action: "" }],
+    call_id: "", is_tool_event: false, tool_name: "", operation: "", action: "", dest_id: "", dest_name: "", metrics: None,
+    raw_json: "{\"kind\":\"assistant\",\"content\":{\"tool_calls\":[{\"id\":\"call_1\",\"name\":\"env.computer_use\",\"args\":{\"device_id\":\"dev_mac\",\"action\":\"start\",\"args\":{\"apps\":[\"Safari\"]}}}]}}",
+  }
+  m.more.computer_use_history_rich.set(Some(comma_app_state::SessionHistoryRichFeed::{ conversation: "t-smoke", participant: "p_kai", records: [call, { ..call, id: "call_1:result", kind: "tool", event_kind: "result", tool_calls: [], call_id: "call_1", is_tool_event: true, tool_name: "env.computer_use", raw_json: "{}" }], recent_records: [], live_records: [], clock_offset_ms: 0L, stream_status: "live", loading: false, has_more: false, next_before: "", error: "" }))
+}
+
+// (P-33: a computer's device in the sidebar's screen panel over a port scripted here: live, its picture a stand-in drawn
+// in the stage as the host's decoded frames are fitted (a phone's 9 × 19.5), driven or watched, its figures as a
+// station on a weak link says them)
+fn p33_screen_shot_page(root : view::View, driven : Bool, debug~ : Bool = false, screen~ : String = "", tall~ : Double = 520.0, devices~ : Bool = false, foldable~ : Bool = false) -> Unit {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  comma_app::follow_device_prefs(root, m)
+  let control = signals::signal(driven)
+  let stats = comma_app::ScreenStats::{
+    ..comma_app::screen_stats_none(),
+    codec: "h265", width: 1080, height: 2340, frames: 0, bytes: 0L, rtt: Some(340.0), loss: Some(0.4), latency: Some((38.0, 9.0)), capture: "scrcpy", hardware: Some(true), rate: Some((60.0, 3600000.0)),
+  }
+  comma_app::set_screen_view(Some(comma_app::ScreenPort::{
+    mount: fn(slot : view::View, _device : String, _task : String, _screen : String, _apps : Array[String]) {
+      let _ = slot.box(fn(b : view::View) {
+        if foldable {
+          let key = "mem:comma-screen-fit"
+          ui::add_image(key, p33_phone_png())
+          let _ = b.owns(fn() { ui::forget_image(key) })
+          let _ = b.fill().image(view::Live::Is(Some((key, "", 0)))).image_contains(view::Live::Is(true)).image_fades(view::Live::Is(false))
+          return
+        }
+        if devices { let _ = b.fill() } else { let _ = b.over(view::Live::Is(true)) }
+        let _ = b.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+        let _ = b.box(fn(phone : view::View) {
+          let _ = phone.height(view::Live::Is(Some(tall))).aspect(view::Live::Is(1080.0 / 2340.0)).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::Is(comma_tokens::palette_gray_cool_900)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_4xl, comma_tokens::space_xl, comma_tokens::space_xl))).gap(view::Live::Is(comma_tokens::space_lg))
+          for line in ["9:41", "Settings", "Wi-Fi", "Bluetooth", "Display", "Battery"] {
+            let _ = phone.box(fn(r : view::View) { let _ = r.words(view::Live::Is(line), look=comma_ui::words_in(comma_tokens::type_small)).ink(view::Live::Is(comma_tokens::palette_base_white)) })
+          }
+        })
+      })
+      true
+    },
+    now: fn(_d : String) { comma_app::ScreenNow::ScreenLive },
+    retry: fn(_d : String) { () },
+    control: fn(_d : String) { control.get() },
+    choose: fn(_d : String, on : Bool) { control.set(on) },
+    refused: fn(_d : String) { "" },
+    again: fn(_d : String) { false },
+    // (60 frames a second at 3.6 Mbps)
+    stats: fn(_d : String) { Some(stats) },
+    picture: fn(_d : String) { None },
+    copied: fn(_d : String) { (0, false) },
+    press: fn(_d : String, _s : String, _action : String) { () },
+    shutdown: fn(_d : String, _s : String, _i : String, done : (Bool) -> Unit) { done(false) },
+    facts: fn(_d : String) {
+      if devices {
+        let phone = comma_app_state::ScreenChoice::{ id: screen, title: "iPhone 17", instance: "a", buttons: ["home", "lock", "volume", "rotate"], poses: [], agent: false, closable: true, phone: false }
+        if foldable {
+          return comma_app::ScreenFacts::{ ..comma_app::screen_facts_none(), pose: "closed", choices: [comma_app_state::ScreenChoice::{ ..phone, title: "Pixel Fold", poses: ["closed", "book", "open"] }] }
+        }
+        comma_app::ScreenFacts::{ ..comma_app::screen_facts_none(), choices: [phone, comma_app_state::ScreenChoice::{ ..phone, id: "android:emu-5554", title: "Pixel Fold", instance: "b", agent: true }] }
+      } else { comma_app::screen_facts_none() }
+    },
+    // (a simulator's station listing every action: a recording under way, in dark)
+    debug: if debug {
+      Some(comma_app::ScreenDebugPort::{
+        caps: fn(_d : String) { Some(comma_app::ScreenDebugCaps::{ actions: comma_app::screen_debug_order.copy(), install: [".app", ".ipa"], name: "iPhone 17", poses: false }) },
+        act: fn(_d : String, a : String, _q : Array[(String, String)], told : (Result[comma_app::ScreenDebugAnswer, String]) -> Unit) {
+          told(Ok(comma_app::ScreenDebugAnswer::{ recording: Some(true), appearance: "dark", app: "", name: "", body: if a == "screenshot" { p33_phone_png() } else { Bytes::new(0) }, saved: "" }))
+          fn() { () }
+        },
+        pick: fn(_d : String, _e : Array[String], c : (Option[comma_app::ScreenAppFile]) -> Unit) { c(None) },
+        save: fn(n : String, _b : Bytes, told : (Result[String, String]) -> Unit) { told(Ok(n)) },
+      })
+    } else {
+      None
+    },
+    asks: None,
+    look: fn(_s : view::View, _d : String, _x : String, _a : Array[String]) { None },
+  }))
+  let layer = comma_app::own_layer(root, None)
+  let _ = root.box(fn(p : view::View) {
+    let _ = p.fill()
+    comma_app::screen_panel_node(p, comma_app::Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: if screen != "" { screen } else if driven { "android:emulator-5554" } else { "simulator:7F3A9C21" }, apps: [] })
+  })
+}

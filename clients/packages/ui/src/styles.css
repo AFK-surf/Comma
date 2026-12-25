@@ -1499,7 +1499,8 @@
     > .markdown-renderer
     > .node-slot[data-node-type="heading"]
     + .node-slot {
-    margin-top: var(--spacing-lg);
+    /* A heading belongs to what it opens: far less room under it than over it. */
+    margin-top: var(--spacing-sm);
   }
 
   .markdown-stream
@@ -1586,6 +1587,25 @@
     )
     + .markdown-stream-code-block {
     margin-top: var(--spacing-xl) !important;
+  }
+
+  .markdown-stream
+    :where(
+      .markdown-stream-quote,
+      .markdown-stream-list-item,
+      .markdown-stream-surface,
+      dd
+    )
+    > .markdown-stream-heading
+    + :is(
+      .markdown-stream-copy,
+      .markdown-stream-heading,
+      .markdown-stream-list,
+      .markdown-stream-quote,
+      .markdown-stream-code-block,
+      .markdown-stream-surface
+    ) {
+    margin-top: var(--spacing-sm) !important;
   }
 
   .markdown-stream

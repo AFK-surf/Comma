@@ -1,6 +1,9 @@
 import "@comma/ui/styles.css";
 import "@comma/app/styles.css";
-import type { DeclarativeUiPayload } from "@comma/chat-contract/dynamic-ui-view";
+import type {
+  DeclarativeUiPayload,
+  ViewNode,
+} from "@comma/chat-contract/dynamic-ui-view";
 import { initializeCommaI18n } from "@comma/i18n";
 import { CommaI18nProvider } from "@comma/i18n/react";
 import { cleanup, render } from "@comma/test-utils/render";
@@ -27,6 +30,24 @@ function renderChart(payload: DeclarativeUiPayload, widthPx = 520) {
       </div>
     </CommaI18nProvider>
   );
+}
+
+function trafficTable(name: string): ViewNode {
+  return {
+    type: "table",
+    columns: [name, "Visitors", "Pageviews"],
+    rows: [
+      ["/a-long-enough-page-path", 48, 71],
+      ["/pricing", 12, 19],
+    ],
+  };
+}
+
+/** The height of an element's words as laid out, however many lines they take. */
+function inkHeight(el: HTMLElement) {
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  return range.getBoundingClientRect().height;
 }
 
 describe("DeclarativeUiView chart axis layout (real browser)", () => {
@@ -164,5 +185,54 @@ describe("DeclarativeUiView chart axis layout (real browser)", () => {
       expect(item).toBeDefined();
       expect(item!.getBoundingClientRect().right).toBeLessThanOrEqual(cardRight + 1);
     }
+  });
+
+  it("keeps the latest figure and table heads whole inside a message that wraps anywhere", async () => {
+    await page.viewport(640, 700);
+    const { container } = renderChart(
+      {
+        version: 4,
+        summary: "Traffic",
+        view: {
+          type: "surface",
+          children: [
+            {
+              type: "chart",
+              chart: "line",
+              labels: ["12/22", "12/23", "12/24"],
+              series: [
+                { name: "Visitors", values: [158, 179, 110] },
+                { name: "Pageviews", values: [283, 275, 169] },
+              ],
+            },
+            {
+              type: "grid",
+              cols: 2,
+              children: [trafficTable("Source"), trafficTable("Page")],
+            },
+          ],
+        },
+      },
+      440
+    );
+    // A chat message's words break anywhere; the card inherits that.
+    container.style.overflowWrap = "anywhere";
+    const mark = [...container.querySelectorAll<HTMLElement>("span")].find(
+      (el) => el.textContent === "110"
+    );
+    expect(mark).toBeDefined();
+    expect(inkHeight(mark!)).toBeLessThan(24);
+    // The line falls into its last point: the figure stands under it, off the line.
+    const point = [
+      ...container.querySelectorAll<HTMLElement>("span[aria-hidden]"),
+    ].find((el) => el.style.left !== "" && el.style.top === mark!.style.top);
+    expect(point).toBeDefined();
+    const dot = point!.getBoundingClientRect();
+    expect(mark!.getBoundingClientRect().top).toBeGreaterThanOrEqual(
+      dot.top + dot.height / 2 - 0.5
+    );
+    const heads = [...container.querySelectorAll<HTMLElement>("th")];
+    expect(heads).toHaveLength(6);
+    for (const head of heads) expect(inkHeight(head)).toBeLessThan(24);
   });
 });

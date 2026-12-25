@@ -10,9 +10,11 @@
 //   `~/Downloads` are never scanned unasked), their names checked against `SENSITIVE_FILENAME`;
 // - the device's name (`clean_hostname`).
 //
-// `OnboardingDiscovery` follows the workspace open on the render thread and, at most once per workspace every 30
-// minutes, scans on a worker of its own (never the render thread) and puts the result for that workspace
-// (`onboarding.reportComputerContext`). The file system, the clock and the scan are given, so tests inject them.
+// `OnboardingDiscovery` follows the account's own workspace (the `onboardingWorkspace` topic: what the bootstrap
+// answered, never the workspace open, so a team is never told). As that workspace becomes ready or another one, and
+// only then, it is scanned for on a worker of its own (never the render thread) and the result put for it
+// (`onboarding.reportComputerContext`), unless that was done in the last 30 minutes: nothing repeats on a clock. The
+// file system, the clock and the scan are given, so tests inject them.
 
 import "comma_bridge"
 import "comma_protocol"
@@ -533,14 +535,16 @@ pub fn discovery_step(w : World, cmd : DiscoveryCmd, emit : (DiscoveryEv) -> Uni
 }
 
 ///|
-/// The discovery on the render thread (`startOnboardingDiscovery`): the workspace open, the clock, the scan (started
-/// for a workspace, answered later with `scanned`) and the report are given.
+/// The discovery on the render thread (`startOnboardingDiscovery`): the account's own workspace ("" while not ready),
+/// the clock, the scan (started for a workspace, answered later with `scanned`) and the report are given.
 pub struct OnboardingDiscovery {
   workspace : () -> String
   now : () -> Int64
   scan : (String) -> Bool
   report : (String, comma_protocol::ComputerContext) -> Unit
   reported_at : Map[String, Int64]
+  // (the workspace last looked at: the topic speaks only as it changes)
+  mut seen : String
   mut in_flight : String
   mut stopped : Bool
 }
@@ -548,16 +552,21 @@ pub struct OnboardingDiscovery {
 ///|
 /// A discovery over those.
 pub fn OnboardingDiscovery::new(workspace : () -> String, now : () -> Int64, scan : (String) -> Bool, report : (String, comma_protocol::ComputerContext) -> Unit) -> OnboardingDiscovery {
-  OnboardingDiscovery::{ workspace, now, scan, report, reported_at: Map::new(), in_flight: "", stopped: false }
+  OnboardingDiscovery::{ workspace, now, scan, report, reported_at: Map::new(), seen: "", in_flight: "", stopped: false }
 }
 
 ///|
-/// Looks at the workspace open: one not reported in the last 30 minutes, and not being scanned, is scanned now.
+/// Looks at the account's own workspace: one just become ready, not reported in the last 30 minutes and not being
+/// scanned, is scanned now. The same one as before asks nothing, however long it stays.
 pub fn OnboardingDiscovery::tick(self : OnboardingDiscovery) -> Unit {
   if self.stopped {
     return
   }
   let ws = (self.workspace)()
+  if ws == self.seen {
+    return
+  }
+  self.seen = ws
   if ws == "" || self.in_flight == ws {
     return
   }
@@ -571,12 +580,13 @@ pub fn OnboardingDiscovery::tick(self : OnboardingDiscovery) -> Unit {
 }
 
 ///|
-/// A workspace's scan came back: put for that workspace (even when another is open now), its time kept.
+/// A workspace's scan came back: put for that workspace, its time kept; for no one when the account it was scanned for
+/// is not the one signed in any more (what this computer has is never sent under another's session).
 pub fn OnboardingDiscovery::scanned(self : OnboardingDiscovery, ws : String, c : comma_protocol::ComputerContext) -> Unit {
   if self.in_flight == ws {
     self.in_flight = ""
   }
-  if self.stopped {
+  if self.stopped || (self.workspace)() != ws {
     return
   }
   (self.report)(ws, c)
@@ -590,14 +600,20 @@ pub fn OnboardingDiscovery::stop(self : OnboardingDiscovery) -> Unit {
 }
 
 ///|
-/// The discovery over the bridge and its worker: ticked before each frame, its scans on `worker`.
-pub fn install_onboarding_discovery(bridge : comma_bridge::Bridge, worker : ui::Worker[DiscoveryCmd, DiscoveryEv], home : String, platform : String) -> OnboardingDiscovery {
-  let d = OnboardingDiscovery::new(
-    fn() { bridge.workspace_open() },
-    fn() { clock_monotonic_us() / 1000L },
-    fn(ws : String) { worker.send(DiscoveryCmd::DiscoveryScanFor(ws, home, platform)) },
+/// The discovery of the account signed in on `bridge`.
+fn bridge_discovery(bridge : comma_bridge::Bridge, now : () -> Int64, scan : (String) -> Bool) -> OnboardingDiscovery {
+  OnboardingDiscovery::new(
+    fn() { bridge.onboarding_workspace() },
+    now,
+    scan,
     fn(ws : String, c : comma_protocol::ComputerContext) { bridge.report_computer_context(ws, c) },
   )
+}
+
+///|
+/// The discovery over the bridge and its worker: looked at before each frame, its scans on `worker`.
+pub fn install_onboarding_discovery(bridge : comma_bridge::Bridge, worker : ui::Worker[DiscoveryCmd, DiscoveryEv], home : String, platform : String) -> OnboardingDiscovery {
+  let d = bridge_discovery(bridge, fn() { clock_monotonic_us() / 1000L }, fn(ws : String) { worker.send(DiscoveryCmd::DiscoveryScanFor(ws, home, platform)) })
   worker.bind(fn(ev : DiscoveryEv) {
     match ev {
       DiscoveryEv::DiscoveryScanned(ws, c) => d.scanned(ws, c)

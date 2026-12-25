@@ -7,7 +7,9 @@
 //
 // This computer is the one a host's own Connector runs as (useCommaConnectorScope's `deviceId`): a host with one says
 // its id through `Bridge::set_local_device`; without one (as the React app in a browser) none of the list is this
-// computer.
+// computer. A host that runs on the person's computer says so once (`Bridge::runs_on_computer`) and how its own
+// connection to each workspace stands (`Bridge::set_local_connector`): this computer's card is then in the list whether
+// or not the workspace lists it.
 
 import "comma_app_state"
 import "comma_core"
@@ -25,6 +27,11 @@ pub struct DevicesBridge {
   mut local_scope_async : Option[(String, String) -> Unit]
   mut local_access_err : String
   mut local_access_ws : String
+  // Whether the app runs on the person's computer, its own connection to each workspace (up, the access it gives), and
+  // the workspace an access change of its is under way in ("" none).
+  mut on_computer : Bool
+  connectors : Map[String, (Bool, String)]
+  mut scope_ws : String
   // The core's Bluetooth setup's version last seen (device_setup_wire.pion).
   mut setup_seen : Int
   // The workspace `local` is proven this computer's id in ("" none proven: a legacy file shared by every workspace).
@@ -32,7 +39,7 @@ pub struct DevicesBridge {
 }
 
 pub fn DevicesBridge::new() -> DevicesBridge {
-  DevicesBridge::{ seen: -1, open: false, ws: "", local: "", local_resolving: false, local_scope: None, local_scope_async: None, local_access_err: "", local_access_ws: "", setup_seen: -1, verified_ws: "" }
+  DevicesBridge::{ seen: -1, open: false, ws: "", local: "", local_resolving: false, local_scope: None, local_scope_async: None, local_access_err: "", local_access_ws: "", on_computer: false, connectors: Map::new(), scope_ws: "", setup_seen: -1, verified_ws: "" }
 }
 
 fn DevicesBridge::forget(self : DevicesBridge) -> Unit {
@@ -41,6 +48,64 @@ fn DevicesBridge::forget(self : DevicesBridge) -> Unit {
   self.ws = ""
   self.local_access_err = ""
   self.local_access_ws = ""
+  self.scope_ws = ""
+}
+
+///|
+/// This app runs on the person's computer (the desktop app): Settings › Devices always has its card, first.
+pub fn Bridge::runs_on_computer(self : Bridge) -> Unit {
+  let x = self.extra.devices
+  if !x.on_computer {
+    x.on_computer = true
+    self.devices_shown_again()
+  }
+}
+
+///|
+/// How this computer's own connection to workspace `ws` stands (connector-runtime's scope state): whether it is up, and
+/// the access it gives (`scope`: "" every operation, `local_file_read` files read only); None: it has none any more.
+pub fn Bridge::set_local_connector(self : Bridge, ws : String, state : Option[(Bool, String)]) -> Unit {
+  let x = self.extra.devices
+  if x.connectors.get(ws) == state {
+    return
+  }
+  match state {
+    Some(s) => {
+      x.connectors.set(ws, s)
+      // (up: what failed of it before is over, useCommaConnectorScope's `accept`)
+      if s.0 && x.local_access_ws == ws {
+        x.local_access_err = ""
+        x.local_access_ws = ""
+      }
+    }
+    None => x.connectors.remove(ws)
+  }
+  self.devices_shown_again()
+}
+
+///|
+/// Another session: nothing known of this computer's connections till the host says it again.
+pub fn Bridge::forget_local_connectors(self : Bridge) -> Unit {
+  let x = self.extra.devices
+  if x.connectors.length() > 0 {
+    x.connectors.clear()
+    self.devices_shown_again()
+  }
+}
+
+// The page's feed made again: something of it that is not the core's changed.
+fn Bridge::devices_shown_again(self : Bridge) -> Unit {
+  self.extra.devices.seen = -1
+  self.devices_from_core()
+}
+
+// (this computer as the app on it knows it, in `ws`: with no word of its connection yet, not up, files read only)
+fn DevicesBridge::this_app(self : DevicesBridge, ws : String) -> Option[comma_app_state::LocalComputer] {
+  if !self.on_computer {
+    return None
+  }
+  let (available, access) = self.connectors.get(ws).unwrap_or((false, comma_protocol::LOCAL_FILE_READ_SCOPE))
+  Some(comma_app_state::LocalComputer::{ available, access: if access == "" { "full" } else { "read" }, pending: self.scope_ws != "" && self.scope_ws == ws })
 }
 
 ///|
@@ -75,6 +140,13 @@ pub fn Bridge::on_local_connector_scope_async(self : Bridge, f : (String, String
 pub fn Bridge::local_connector_scope_done(self : Bridge, ws : String, access_scope : String, res : Result[Unit, String]) -> Unit {
   let x = self.extra.devices
   let cur_ws = self.ports.core.current_workspace().unwrap_or("")
+  if x.scope_ws == ws {
+    x.scope_ws = ""
+  }
+  match (res, x.connectors.get(ws)) {
+    (Ok(_), Some((up, _))) => x.connectors.set(ws, (up, access_scope))
+    _ => ()
+  }
   if ws != "" && cur_ws != "" && ws != cur_ws {
     return
   }
@@ -189,6 +261,7 @@ pub fn devices_feed_of(v : comma_core::SettingsDevicesView, via~ : (String) -> S
     manage_busy: v.manage_busy,
     manage_done: v.manage_done,
     manage_error: v.manage_error,
+    this_app: None,
   }
 }
 
@@ -202,7 +275,9 @@ fn Bridge::devices_from_core(self : Bridge) -> Unit {
   }
   x.seen = ver
   let shown = core.settings_devices()
-  let base = devices_feed_of(shown, via=fn(station) { core.station_via(shown.workspace, station) })
+  // (nothing read yet: this computer in the workspace the app is in)
+  let here = if shown.workspace != "" { shown.workspace } else { core.current_workspace().unwrap_or("") }
+  let base = comma_app_state::DevicesFeed::{ ..devices_feed_of(shown, via=fn(station) { core.station_via(shown.workspace, station) }), this_app: x.this_app(here) }
   let feed = if x.local_access_err != "" && x.local_access_ws == base.workspace && !base.access_failed {
     comma_app_state::DevicesFeed::{ ..base, access_failed: true, access_error: x.local_access_err }
   } else {
@@ -240,6 +315,7 @@ fn Bridge::devices_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> Un
   match c {
     comma_app_state::SettingsCmd::SetLocalConnectorScope(sc) => {
       let ws = self.ports.core.current_workspace().unwrap_or("")
+      x.scope_ws = ws
       match x.local_scope_async {
         Some(f) => {
           f(ws, sc)

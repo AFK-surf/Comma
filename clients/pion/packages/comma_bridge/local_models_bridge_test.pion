@@ -180,6 +180,7 @@ test "host rpc connector token strict local-file-refs validation and desktop loc
   debug_assert(post_body.contains(ref_id), "POST body carries opaque lfi1_ ref: " + post_body)
   debug_assert(!post_body.contains("/Users/alice") && !post_body.contains("private-vault") && !post_body.contains("workspace file:"), "POST body leaks zero host path: " + post_body)
   t.dispose()
+  r.b.assert_current()
 }
 
 fn mixed_attach_run() -> Run {
@@ -310,6 +311,8 @@ test "local-file snapshot SendReply preserves reply_to_message_id and mixed clou
   debug_assert(!mixed_body.contains("/Users/alice") && !mixed_body.contains("private-vault"), "mixed POST leaks zero host path: " + mixed_body)
   debug_assert(signals::untracked(fn() { r2.b.model.pasted_for("home").items.length() }) == 0, "all composer chips cleared after mixed send")
   t2.dispose()
+  r.b.assert_current()
+  r2.b.assert_current()
 }
 
 test "mixed send partial failure late callbacks never post partial message and retry sends both attachments" {
@@ -404,4 +407,5 @@ test "mixed send partial failure late callbacks never post partial message and r
   debug_assert(retry_body.contains(ref_retry), "Retry POST includes opaque lfi1_ PDF ref: " + retry_body)
   debug_assert(!retry_body.contains("/Users/alice") && !retry_body.contains("private-vault"), "Retry POST leaks zero host path: " + retry_body)
   t.dispose()
+  r.b.assert_current()
 }

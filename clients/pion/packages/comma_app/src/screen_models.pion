@@ -70,7 +70,7 @@ pub fn screen_model_row(model : comma_app_state::ScreenModel, current : String, 
   if model.runtime != "" { words.push(model.runtime) }
   if uses { words.push(msg("remote_screen_agent_using")) } else if !under && model.running is Some(_) && !shown { words.push(msg("remote_screen_device_running")) }
   let said = words.join(" · ")
-  comma_ui::menu_item(model.name, press, checked=shown, note=if under { "" } else { said }, detail=if under { said } else { "" }, section~, section_dot=dot, divided~, key=model.name + (match model.running { Some(r) => r.instance; None => "" }))
+  comma_ui::menu_item(model.name, press, checked=shown, mark=if under { comma_ui::MenuMark::MarkEnd(comma_icons::outlined_checkmark_1, comma_tokens::space_xl, false) } else { comma_ui::MenuMark::MarkCheck }, note=if under { "" } else { said }, detail=if under { said } else { "" }, section~, section_dot=dot, divided~, key=model.name + (match model.running { Some(r) => r.instance; None => "" }))
 }
 
 ///|
@@ -78,8 +78,8 @@ pub fn screen_model_row(model : comma_app_state::ScreenModel, current : String, 
 /// named `label` that opens them beside the menu.
 pub fn screen_models_menu(label : String, rows : Array[comma_ui::MenuRow], more : Array[comma_ui::MenuRow], divided~ : Bool = false, section~ : String = "") -> comma_ui::MenuRow {
   let all = rows.copy()
-  if more.length() > 0 { all.push(comma_ui::menu_submenu(msg("remote_screen_more_models"), more)) }
-  comma_ui::menu_submenu(label, all, divided~, section~)
+  if more.length() > 0 { all.push(comma_ui::menu_submenu(msg("remote_screen_more_models"), more, mark=comma_ui::MenuMark::MarkCheck)) }
+  comma_ui::menu_submenu(label, all, mark=comma_ui::MenuMark::MarkCheck, divided~, section~)
 }
 
 ///|

@@ -639,7 +639,39 @@ defmodule CommaWeb.ProactiveCheckTest do
     end
   end
 
-  test "signal decisions route only when grounded to the owner and never from the junk folder" do
+  test "imminent prep, expiring access, active risks, blocked replies and deadlines still hand off" do
+    due = @now |> DateTime.add(13_200) |> DateTime.to_iso8601()
+
+    for {message, extra, pool} <- [
+          {"Agenda changed", %{"decision" => "signal", "role" => "reference"}, "prep"},
+          {"Sign-in code 123456", %{"code" => true, "link" => "account"}, "code"},
+          {"Revoke the new token", %{"reversible" => false, "link" => "account"}, "reserve"},
+          {"Testing is blocked on your reply", %{"link" => "assigned"}, "ordinary"},
+          {"Release lead needs your go or hold decision", %{"link" => "named"}, "ordinary"},
+          {"Submit before the cutoff", %{"due" => due}, "reserve"}
+        ] do
+      matter = %{"id" => "one", "meeting_prep" => pool == "prep", "arrivedAt" => @now}
+
+      answer =
+        Map.merge(
+          %{
+            "id" => "one",
+            "decision" => "interrupt",
+            "role" => "act",
+            "link" => "named",
+            "message" => message,
+            "cost" => message,
+            "reversible" => true
+          },
+          extra
+        )
+
+      assert {:ok, {:handoff, item, ^message}} = ProactiveCheck.decide(answer, matter, @now)
+      assert ProactiveCheck.pool_for(item, @now) == pool
+    end
+  end
+
+  test "grounded signals settle with sanitized evidence and cannot promote codes" do
     matter = %{
       "id" => "i1",
       "url" => "https://outlook.office.com/mail/inbox/id/dex",
@@ -660,12 +692,10 @@ defmodule CommaWeb.ProactiveCheckTest do
       "message" => "Medalsmith 被 DEX 周刊 #373 收录推荐了。"
     }
 
-    assert {:ok, {:handoff, item, "Medalsmith 被 DEX 周刊 #373 收录推荐了。"}} =
+    assert {:ok,
+            {:settle, "signal",
+             %{"message" => "Medalsmith 被 DEX 周刊 #373 收录推荐了。", "signal" => true}}} =
              ProactiveCheck.decide(grounded_answer, matter, @now, [])
-
-    assert item["decision"] == "signal"
-    assert item["assessment"]["signal"] == true
-    refute ProactiveCheck.reserve_eligible?(item, @now)
 
     # Unowned subscribed/none or omitted/invalid links never route as signal,
     # even when matchedPortraitTerms is present.
@@ -681,15 +711,12 @@ defmodule CommaWeb.ProactiveCheckTest do
                )
     end
 
-    # Junk-folder signals require a direct link beyond subscribed/none (never bare
-    # matchedPortraitTerms), reuse the existing signal pool with assessment.junk = true,
-    # never enter reserve, and strip all non-mailbox URLs.
     junk_matter =
       matter
       |> Map.put("relationship", "in_your_junk_folder")
       |> Map.put("matchedPortraitTerms", ["nanobanana3"])
 
-    assert {:ok, {:handoff, junk_signal, cleaned_junk}} =
+    assert {:ok, {:settle, "signal", %{"junk" => true, "message" => cleaned_junk}}} =
              ProactiveCheck.decide(
                Map.put(
                  grounded_answer,
@@ -704,9 +731,6 @@ defmodule CommaWeb.ProactiveCheckTest do
                ]
              )
 
-    assert junk_signal["assessment"]["junk"] == true
-    assert ProactiveCheck.pool_for(junk_signal, @now) == "signal"
-    refute ProactiveCheck.reserve_eligible?(junk_signal, @now)
     assert cleaned_junk =~ "https://outlook.office.com/mail/inbox/id/dex"
     refute cleaned_junk =~ "https://evil.example/a"
     refute cleaned_junk =~ "https://seo.example/b"
@@ -720,11 +744,8 @@ defmodule CommaWeb.ProactiveCheckTest do
                []
              )
 
-    # Even if a model sets code=true on a signal, decide/5 forces code=false so it stays in the signal pool.
-    assert {:ok, {:handoff, signal_item, _}} =
+    assert {:ok, {:settle, "signal", %{"code" => false}}} =
              ProactiveCheck.decide(Map.put(grounded_answer, "code", true), matter, @now, [])
-
-    assert signal_item["assessment"]["code"] == false
 
     # Gmail Promotions rescues (mentions_your_work) are strictly signal-only and never spend interrupt/reserve.
     promo_matter = %{
@@ -1588,7 +1609,7 @@ defmodule CommaWeb.ProactiveCheckTest do
       "message" => "PR #418 is ready to merge in #acme-app."
     }
 
-    assert {:ok, {:handoff, _item, _msg}} =
+    assert {:ok, {:settle, "signal", _}} =
              ProactiveCheck.decide(signal_answer, matter, @now, [], member_identity: identity)
 
     # Home-tracked continuity (`continues` or `link: "conversation"`) still routes.
@@ -1905,7 +1926,6 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert {:ok, {:handoff, _item, _msg}} =
              ProactiveCheck.decide(conv_answer, matter, @now, [], member_identity: identity)
 
-    # Non-obligation `signal` still routes through the signal pool.
     signal_answer = %{
       "id" => "i-open-group",
       "decision" => "signal",
@@ -1917,7 +1937,7 @@ defmodule CommaWeb.ProactiveCheckTest do
       "message" => "Notable update in #project-alpha."
     }
 
-    assert {:ok, {:handoff, _item, _msg}} =
+    assert {:ok, {:settle, "signal", _}} =
              ProactiveCheck.decide(signal_answer, matter, @now, [], member_identity: identity)
 
     reversible_portrait = %{
@@ -1969,7 +1989,7 @@ defmodule CommaWeb.ProactiveCheckTest do
              ProactiveCheck.decide(reversible_portrait, matter, @now, [], member_identity: nil)
   end
 
-  test "slack_bystander_veto vetoes link=assigned across all bystander audiences and decisions while preserving addressed, non-Slack, and portrait signal handoffs" do
+  test "slack_bystander_veto vetoes link=assigned across all bystander audiences and decisions while preserving addressed, non-Slack, and quiet portrait updates" do
     identity = %{
       "name" => "Alex Chen",
       "email" => "alex@example.com",
@@ -2129,7 +2149,6 @@ defmodule CommaWeb.ProactiveCheckTest do
                member_identity: identity
              )
 
-    # Watched-channel portrait signal (`link: "portrait"`) still routes.
     {_, unaddressed_matter} = List.last(bystander_cases)
 
     portrait_signal = %{
@@ -2141,7 +2160,7 @@ defmodule CommaWeb.ProactiveCheckTest do
       "message" => "Notable portrait-grounded update in #team-eng."
     }
 
-    assert {:ok, {:handoff, _item, _msg}} =
+    assert {:ok, {:settle, "signal", _}} =
              ProactiveCheck.decide(portrait_signal, unaddressed_matter, @now, [],
                member_identity: identity
              )
@@ -2541,7 +2560,7 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert covered["id"] == "ical-1"
   end
 
-  test "decide/5 enforces closed quietReason for owned act briefings and preserves audit fields on server vetoes" do
+  test "decide/5 accepts optional quietReason for owned act briefings and preserves audit fields on server vetoes" do
     schema_enum =
       get_in(CommaWeb.RecommendationRenderer.attention_schema(), [
         "properties",
@@ -2573,17 +2592,8 @@ defmodule CommaWeb.ProactiveCheckTest do
       "message" => ""
     }
 
-    # Owned act + briefing with nil quietReason is rejected as invalid.
-    assert {:error, :invalid_attention_decision} =
+    assert {:ok, {:settle, "briefing", %{"role" => "act"}}} =
              ProactiveCheck.decide(Map.put(base_briefing, "quietReason", nil), matter, @now)
-
-    # tracked_future_due without a real due timestamp is rejected as invalid.
-    assert {:error, :invalid_attention_decision} =
-             ProactiveCheck.decide(
-               Map.put(base_briefing, "quietReason", "tracked_future_due"),
-               matter,
-               @now
-             )
 
     # tracked_future_due WITH a real future due timestamp settles cleanly.
     assert {:ok, {:settle, "briefing", tracked}} =
@@ -2896,7 +2906,7 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert settled_slack["veto"] == "other_users"
 
     # Portrait-grounded signal remains allowed on watched-channel bystander posts.
-    assert {:ok, {:handoff, _, _}} =
+    assert {:ok, {:settle, "signal", _}} =
              ProactiveCheck.decide(
                signal_answer.("slack-bystander-sig", "portrait"),
                other_user_slack,
@@ -3183,13 +3193,28 @@ defmodule CommaWeb.ProactiveCheckTest do
            ]
   end
 
+  test "a quiet action is checked again two hours before a same-day deadline" do
+    ten = DateTime.to_unix(~U[2026-12-24 10:00:00Z], :millisecond)
+    hour = 3_600_000
+
+    wake = fn due, at ->
+      assessment = %{"role" => "act", "due" => "2026-12-24T#{due}:00:00Z", "reversible" => true}
+      ProactiveCheck.due_wake_for(%{}, assessment, ten + at * hour)
+    end
+
+    assert wake.(15, 0) == ten + 3 * hour
+    assert wake.(20, 0) == ten + 4 * hour
+    assert wake.(20, 4) == ten + 8 * hour
+    assert wake.(20, 8) == ten + 10 * hour
+  end
+
   test "parse_due respects member timezone, due_wake stages multi-day wakeups, and Jev pregate bypasses wakeups and portrait-matched junk" do
     # Date-only deadlines map to 18:00 local workday end in the member's timezone.
     assert ProactiveCheck.parse_due("2026-12-24", "Asia/Shanghai") == "2026-12-24T10:00:00Z"
     assert ProactiveCheck.parse_due("2026-12-24", "America/Los_Angeles") == "2026-12-25T02:00:00Z"
     assert ProactiveCheck.parse_due("2026-12-24", "Etc/UTC") == "2026-12-24T18:00:00Z"
 
-    # 14-day reversible obligation wakes at T-3d -> T-24h -> T-6h -> T-0.
+    # 14-day reversible obligation wakes at T-3d -> T-24h -> T-6h -> T-2h -> T-0.
     due_iso = "2026-12-24T10:00:00Z"
     due_ms = DateTime.to_unix(~U[2026-12-24 10:00:00Z], :millisecond)
     matter = %{"id" => "vanta", "toolkit" => "gmail", "relationship" => "awaiting_your_reply"}
@@ -3205,7 +3230,9 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert ProactiveCheck.due_wake_for(matter, assessment, day13_ms) == due_ms - 6 * 3_600_000
 
     day14_noon_ms = due_ms - 6 * 3_600_000
-    assert ProactiveCheck.due_wake_for(matter, assessment, day14_noon_ms) == due_ms
+
+    assert ProactiveCheck.due_wake_for(matter, assessment, day14_noon_ms) ==
+             due_ms - 2 * 3_600_000
 
     # Woken item exposes priorAttention in view/model_view and bypasses Jev pregate.
     woken_record = %MemberSourceItem{
@@ -3842,7 +3869,6 @@ defmodule CommaWeb.ProactiveCheckAttributionTest do
   alias CommaWeb.{
     ProactiveBriefing,
     ProactiveCheck,
-    ProactiveDirectHome,
     ProactiveEvidence
   }
 
@@ -3934,7 +3960,7 @@ defmodule CommaWeb.ProactiveCheckAttributionTest do
     refute Enum.any?(linked, &(&1[:owner_thread] == @url))
     update = "PionRelay needs validation. [Thread](#{@url})"
 
-    assert {:ok, {:handoff, _, ^update}} =
+    assert {:ok, {:settle, "signal", %{"message" => ^update}}} =
              ProactiveCheck.decide(
                signal("portrait", update),
                Map.put(matter, "linked", linked),
@@ -3954,7 +3980,7 @@ defmodule CommaWeb.ProactiveCheckAttributionTest do
 
     update = "The rollout is ready for validation."
 
-    assert {:ok, {:handoff, _, ^update}} =
+    assert {:ok, {:settle, "signal", %{"message" => ^update}}} =
              ProactiveCheck.decide(
                signal("portrait", update),
                Map.put(item, "linked", linked),
@@ -4007,7 +4033,7 @@ defmodule CommaWeb.ProactiveCheckAttributionTest do
   end
 
   for link <- ~w(portrait named) do
-    test "a passive PR signal with link=#{link} reaches Home with the model update" do
+    test "a passive PR signal with link=#{link} retains the verified update without a handoff" do
       pr = passive_pr()
       update = "The PionRelay change [closed](#{pr["url"]}) before rollout."
 
@@ -4018,7 +4044,7 @@ defmodule CommaWeb.ProactiveCheckAttributionTest do
 
       ports = %{clock: %{at: @now}, llm: fn _, _ -> {:ok, signal(unquote(link), update)} end}
 
-      assert {{_, {:ok, {:handoff, item, message}}}, %{rounds: 1}} =
+      assert {{_, {:ok, {:settle, "signal", assessment}}}, %{rounds: 1}} =
                Pipeline.screen_one(
                  Map.put(pr, "linked", linked),
                  %{locale: "en"},
@@ -4026,24 +4052,9 @@ defmodule CommaWeb.ProactiveCheckAttributionTest do
                  ["PionRelay"]
                )
 
-      payload =
-        ProactiveDirectHome.build(%{
-          home: "home",
-          item: Map.put(item, "pool", "signal"),
-          message: message,
-          evidence: %{"linked" => linked},
-          locale: "en",
-          profile: %{},
-          read_recipe: nil,
-          channel: nil,
-          continues: nil,
-          snapshot_tail_seq: 1
-        })
-
-      assert [%{"type" => "text", "text" => visible}] = payload["content"]
-      assert visible == update
-      assert item["reason"] == update
-      assert item["assessment"]["link"] == unquote(link)
+      assert assessment["message"] == update
+      assert assessment["reason"] == update
+      assert assessment["link"] == unquote(link)
     end
   end
 
@@ -4051,7 +4062,7 @@ defmodule CommaWeb.ProactiveCheckAttributionTest do
     text = "Review the migration plan."
 
     for rel <- ~w(authored_by_you review_requested_from_you mentioned_you assigned_to_you) do
-      assert {:ok, {:handoff, _, ^text}} =
+      assert {:ok, {:settle, "signal", %{"message" => ^text}}} =
                ProactiveCheck.decide(
                  signal("named", text),
                  Map.put(passive_pr(), "relationship", rel),
@@ -4078,8 +4089,8 @@ defmodule CommaWeb.ProactiveCheckAttributionTest do
       })
 
     for matter <- [passive_pr(), slack_item()] do
-      assert {:ok, {:handoff, item, _}} = ProactiveCheck.decide(answer, matter, @now, [prior])
-      assert item["role"] == "waiting"
+      assert {:ok, {:settle, "signal", assessment}} =
+               ProactiveCheck.decide(answer, matter, @now, [prior])
 
       assert %{
                "role" => "waiting",
@@ -4087,7 +4098,7 @@ defmodule CommaWeb.ProactiveCheckAttributionTest do
                "cost" => "Release delay",
                "due" => ^due,
                "continues" => %{"key" => "rollout"}
-             } = item["assessment"]
+             } = assessment
     end
   end
 

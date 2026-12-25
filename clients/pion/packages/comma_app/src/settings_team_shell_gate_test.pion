@@ -85,10 +85,11 @@ test "Team General: overview failure shows reason + Retry; loaded shows locale, 
   debug_assert(settings_subpage_now(comma_app_state::SettingsTab::TeamGeneral) == None, "Esc popped subpage")
   debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::TeamGeneral), "Settings stayed open after Esc popped subpage")
 
-  // Push slug edit subpage and pop with Alt+Left (P2-244)
+  // Push slug edit subpage and pop with Alt+Left (P2-244), which the URL's field keeps while it has the focus
   t.act(view::Role::Button, view::Action::Activate, label=msg("team_settings_slug") + ": comma.surf/acme-labs")
   t.run_for(200.0)
   debug_assert(settings_subpage_now(comma_app_state::SettingsTab::TeamGeneral) == Some(SettingsSubpage::TeamGeneralEditSlug), "slug edit subpage pushed")
+  t.key(ui::key_tab, mods=ui::mod_shift_key)
   t.key(ui::key_code_left, mods=ui::mod_alt)
   t.run_for(200.0)
   debug_assert(settings_subpage_now(comma_app_state::SettingsTab::TeamGeneral) == None, "Alt+Left popped subpage")

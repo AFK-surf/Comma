@@ -38,12 +38,14 @@ pub fn context_submenu(label : String, rows : Array[MenuRow], divided~ : Bool = 
 pub struct ContextMenu {
   open : signals::Signal[Bool]
   at : signals::Signal[(Double, Double)]
+  // Which opening it is, counted: one that is still leaving is never the one opened after it.
+  turn : signals::Ref[Int]
 }
 
 ///|
 /// A context menu, closed.
 pub fn ContextMenu::new() -> ContextMenu {
-  ContextMenu::{ open: signals::signal(false), at: signals::signal((0.0, 0.0)) }
+  ContextMenu::{ open: signals::signal(false), at: signals::signal((0.0, 0.0)), turn: signals::ref_new(0) }
 }
 
 ///|
@@ -51,6 +53,7 @@ pub fn ContextMenu::new() -> ContextMenu {
 pub fn ContextMenu::open_at(self : ContextMenu, x : Double, y : Double) -> Unit {
   cause(fn() {
     self.at.set((x, y))
+    self.turn.v += 1
     self.open.set(true)
   })
 }
@@ -65,6 +68,28 @@ pub fn ContextMenu::close(self : ContextMenu) -> Unit {
 /// Whether it is open.
 pub fn ContextMenu::is_open(self : ContextMenu) -> Bool {
   self.open.get()
+}
+
+///|
+/// While it is open, in `h`: Escape and a press outside close it, a secondary press outside too, which then asks what is
+/// under it for its menu (useTextEditContextMenuState.ts `handleDocumentContextMenu`: one press moves on to another menu;
+/// where nothing under it has one, it only closes), and what `look` makes in a node of its own, given whether that
+/// opening still stands: each opening is made anew, one asked for while the last still leaves too
+/// (`RevivedPopoverContents`). `label` names the catcher of the presses outside.
+pub fn ContextMenu::floats(self : ContextMenu, h : view::View, label : String, look : (view::View, () -> Bool) -> Unit) -> Unit {
+  let close = fn() { self.close() }
+  escape_closes(h, fn() { self.open.get() }, close)
+  h.show(fn() { self.open.get() }, fn(c : view::View) {
+    closes_outside(c, close, label)
+    let _ = c.on_menu(fn(ev : view::Menu) {
+      close()
+      c.menu_behind(ev)
+    })
+  })
+  h.each(fn() { if self.open.get() { [self.turn.v] } else { [] } }, fn(turn : Int) { turn }, fn(m : view::View, turn : signals::Signal[Int]) -> Unit {
+    let mine = signals::untracked(fn() { turn.get() })
+    look(m, fn() { self.open.get() && self.turn.v == mine })
+  }, leave=comma_tokens::ms_menu_exit)
 }
 
 ///|
@@ -118,7 +143,7 @@ fn context_rows(m : view::View, menu : headless::Menu, layer : Layer, entries : 
         let _ = m.box(fn(g : view::View) -> Unit {
           let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0))).alpha(view::Live::By(words))
           let trigger = menu.sub_trigger(g, entry.sub, fn() { label }, fn(r : view::View, it : headless::MenuItem) -> Unit {
-            menu_row_look(r, it, MenuRow::{ label, press: fn() { () }, danger: false, checked: false, divided: false, disabled: false, icon: glyph, leading: None, face: None, shortcut: "", note: "", section: "", children: [], detail: "", end_icon: None, dot: false, sub_width: (0.0, 0.0), sub_bottom: false, key: "", heading: false, section_dot: false, toggles: None }, chevron=true, group=lv, entry=entry)
+            menu_row_look(r, it, MenuRow::{ label, press: fn() { () }, danger: false, checked: false, mark: MenuMark::MarkNone, divided: false, disabled: false, icon: glyph, leading: None, face: None, shortcut: "", note: "", section: "", children: [], detail: "", end_icon: None, dot: false, sub_width: (0.0, 0.0), sub_bottom: false, key: "", heading: false, section_dot: false, toggles: None, inset: 0.0, strong: false }, chevron=true, group=lv, entry=entry)
           })
           entry.panel(layer, trigger, fn(p : view::View, e : Eased) -> Unit {
             // (a submenu's panel beside its row, its first row level with it: the panel's `py-sm` above it)
@@ -146,7 +171,7 @@ fn context_rows(m : view::View, menu : headless::Menu, layer : Layer, entries : 
 /// flipped to its left and moved up to stay in the window where it has not the room; entering over menu-enter from
 /// `--motion-scale-menu-enter`, leaving over menu-exit to `--motion-scale-menu-exit`. Its first row takes the keys
 /// (`autoFocus="first"`); the arrows move between rows skipping disabled ones, → opens a submenu, Escape or a press
-/// outside closes it. Read out a menu named `label`; `min_width` a compact menu's least width (`min-w-44` by default);
+/// outside closes it (`ContextMenu::floats`). Read out a menu named `label`; `min_width` a compact menu's least width (`min-w-44` by default);
 /// `ground_first`: its ground whole before its rows show (menu_node's), for one that opens over words.
 pub fn context_menu_node(layer : Layer, anchor : view::View, cm : ContextMenu, entries : () -> Array[ContextEntry], label~ : String = "Context menu", compact~ : Bool = true, min_width~ : Double = tw(44.0), row_height~ : Double = tw(7.0), pad_y~ : Double = comma_tokens::space_xs, shadow~ : () -> Array[comma_tokens::ShadowLayer] = fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, ground_first~ : Bool = false) -> Unit {
   let close = fn() { cm.close() }
@@ -165,10 +190,8 @@ pub fn context_menu_node(layer : Layer, anchor : view::View, cm : ContextMenu, e
           close_submenus(subs)
         }
       }, at_start=false)
-      escape_closes(h, fn() { cm.open.get() }, close)
-      h.show(fn() { cm.open.get() }, fn(c : view::View) { closes_outside(c, close, close_label(label)) })
-      h.show(fn() { cm.open.get() }, leave=comma_tokens::ms_menu_exit, fn(m : view::View) -> Unit {
-        let e = opening(m, fn() { cm.open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
+      cm.floats(h, close_label(label), fn(m : view::View, open : () -> Bool) -> Unit {
+        let e = opening(m, open, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
         let _ = m.beside(anchor.id(), side=view::Side::Right, along=view::Along::Start, offset=comma_tokens::space_xs, piece=fn(_aw : Double, _ah : Double) {
           let (x, y) = signals::untracked(fn() { cm.at.get() })
           Some((x, y, 0.0, 0.0))
@@ -179,14 +202,14 @@ pub fn context_menu_node(layer : Layer, anchor : view::View, cm : ContextMenu, e
           let _ = m.width(view::Live::Is(Some(tw(60.0))))
         }
         let _ = m.padding(view::Live::Is((0.0, pad_y, 0.0, pad_y)))
-        panel_look(m, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, shadow, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { cm.open.get() })
+        panel_look(m, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, shadow, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open~)
         if ground_first {
           let _ = m.alpha(view::Live::By(fn() { ground_share(e.shown(m)) }))
         }
         let words = fn() { if ground_first { words_share(e.shown(m)) } else { 1.0 } }
         let first : signals::Ref[Option[view::View]] = signals::ref_new(None)
         subs.clear()
-        let _ = headless::menu(m, in_node=true, label=fn() { label }, on_close=close, fn(_n : view::View, menu : headless::Menu) -> Unit {
+        let _ = headless::menu(takes_typed_keys(m), in_node=true, label=fn() { label }, on_close=close, fn(_n : view::View, menu : headless::Menu) -> Unit {
           context_rows(m, menu, layer, signals::untracked(entries), close, row_height~, first~, subs~, words~)
         })
         // (`autoFocus="first"`: the first row that can act has the keys as it opens)

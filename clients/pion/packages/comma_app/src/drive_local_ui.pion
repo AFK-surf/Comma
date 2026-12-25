@@ -38,7 +38,7 @@ fn drive_local_toolbar_controls(
       }, fn(b : view::View) {
         let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
         let enabled = fn() { m.ui.drive_local.get().local_sync_enabled }
-        let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
+        let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0)).padding(comma_ui::inside_border(b, comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))
         comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary, hand.shown(b), c.button_secondary_bg) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().button_secondary_border) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
         b.switch_by(enabled, fn(ic_slot : view::View, on : Bool) -> Unit {
           let _ = comma_ui::icon_node(ic_slot, ic(if on { "CloudCheckIcon" } else { "CloudOffIcon" }), comma_tokens::space_xl, fn() {
@@ -48,15 +48,16 @@ fn drive_local_toolbar_controls(
         })
         let _ = b.box(fn(w : view::View) -> Unit {
           let _ = w.padding(view::Live::Is((comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs, 0.0)))
-          let _ = words_node(w, fn() { if enabled() { msg("drive_sync_on") } else { msg("drive_sync_off") } }, comma_ui::with_line(comma_tokens::type_mini, comma_tokens::type_small.line), fn() {
+          let _ = words_node(w, fn() { if enabled() { msg("drive_sync_on") } else { msg("drive_sync_off") } }, comma_tokens::type_mini, fn() {
             let c = comma_ui::colors()
             if enabled() { c.fg_success_primary } else { c.button_secondary_fg }
           }, weight=comma_tokens::weight_medium, max_lines=1)
         })
       })
-      // `DriveSyncPanel` popover (`w-[420px] flex-col gap-lg p-xl`)
+      // `DriveSyncPanel` popover (menuSurfaceClasses, `w-[420px] flex-col gap-lg p-xl shadow-2xl`, 4 under its pill), its
+      // `border-width-0-5` taking its room
       comma_ui::popup_node(f.layer, sync_btn, sync_open, fn(p : view::View) {
-        let _ = p.gap(view::Live::Is(comma_tokens::space_lg))
+        let _ = p.gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5)))
         // Title & description
         let _ = p.box(fn(hdr : view::View) -> Unit {
           let _ = words_node(hdr, fn() { msg("drive_sync_panel_title") }, comma_tokens::type_regular, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold)
@@ -86,7 +87,7 @@ fn drive_local_toolbar_controls(
                 }
               }
               if changes.length() > 0 {
-                m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalSetSpacesSynced(changes)))
+                m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalSetSpacesSynced(changes, comma_app_state::DriveSyncSay::SayNothing)))
               }
             }
           }, fn() { msg("drive_sync_panel_title") }, size=comma_ui::ControlSize::ControlSm, under=fn() { comma_ui::colors().bg_quaternary })
@@ -98,11 +99,15 @@ fn drive_local_toolbar_controls(
           let _ = loc_row.box(fn(txt : view::View) -> Unit {
             let _ = txt.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
             let _ = words_node(txt, fn() { msg("drive_sync_location_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-            let _ = words_node(txt, fn() { m.ui.drive_local.get().local_sync_root }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+            // (`truncate font-mono text-xs text-quaternary`)
+            let _ = txt.box(fn(w : view::View) -> Unit {
+              let _ = w.words_runs(view::Live::By(fn() { [text::Run::{ ..text::plain(m.ui.drive_local.get().local_sync_root), mono: true }] }), look=comma_ui::words_in(comma_tokens::type_mini, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+              .says(view::Live::By(fn() { Some(view::said(view::Role::Text, label=m.ui.drive_local.get().local_sync_root)) }))
+            })
           })
-          let _ = drive_button(loc_row, msg("drive_sync_location_open"), false, fn() {
+          let _ = comma_ui::button_node(loc_row, fn() { msg("drive_sync_location_open") }, fn() {
             m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalOpenRoot))
-          })
+          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
         })
         // Sync history row (`px-lg gap-lg`)
         let _ = p.box(fn(hist_row : view::View) -> Unit {
@@ -112,14 +117,14 @@ fn drive_local_toolbar_controls(
             let _ = txt.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
             let _ = words_node(txt, fn() { msg("drive_sync_history_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
           })
-          let _ = drive_button(hist_row, msg("drive_sync_history_view"), false, fn() {
+          let _ = comma_ui::button_node(hist_row, fn() { msg("drive_sync_history_view") }, fn() {
             comma_ui::cause(fn() {
               sync_open.set(false)
               sync_history_open.set(true)
             })
-          })
+          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
         })
-      }, label=msg("drive_sync_panel_title"), width=comma_ui::PopupWidth::PopupLg, ground_first=true)
+      }, label=msg("drive_sync_panel_title"), px=420.0, offset=comma_tokens::space_xs, menu_surface=true, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_2xl, comma_tokens::shadow_dark_2xl) }, ground_first=true)
     })
   })
 }
@@ -148,6 +153,13 @@ fn local_spaces_of(spaces : Array[comma_app_state::DriveSpace]) -> Array[comma_a
 /// `DriveSyncFoldersDialog`: choose which local Drive spaces to mirror on this device.
 fn drive_sync_folders_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel, open : signals::Signal[Bool]) -> Unit {
   let chosen : signals::Signal[Array[String]] = signals::signal([])
+  // (open until the node turned every folder on, nothing in it pressed meanwhile; refused, open for another try)
+  let pending = fn() { m.ui.drive_sync_pick.get() == comma_app_state::DriveSyncPick::PickWorking }
+  let _ = layer.node().reacts(fn() { m.ui.drive_sync_pick.get() }, fn(now : comma_app_state::DriveSyncPick) {
+    if now == comma_app_state::DriveSyncPick::PickDone {
+      comma_ui::cause(fn() { open.set(false) })
+    }
+  }, at_start=false)
   // Reset selection to all local spaces whenever the dialog opens (1:1 with DriveSyncFoldersDialog initial state).
   let _ = layer.node().reacts(fn() { open.get() }, fn(is_open : Bool) {
     if is_open {
@@ -255,7 +267,7 @@ fn drive_sync_folders_dialog(layer : comma_ui::Layer, m : comma_app_state::AppMo
       let _ = words_node(b, fn() { msg("drive_sync_pick_note") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
     },
     actions=fn(a : view::View) {
-      let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_sync_pick_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
+      let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_sync_pick_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) }, disabled=pending)
       let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_sync_pick_confirm") }, fn() {
         let picked = signals::untracked(fn() { chosen.get() })
         let changes : Array[(String, Bool)] = []
@@ -265,11 +277,8 @@ fn drive_sync_folders_dialog(layer : comma_ui::Layer, m : comma_app_state::AppMo
             changes.push((sp.id, want))
           }
         }
-        if changes.length() > 0 {
-          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalSetSpacesSynced(changes)))
-        }
-        comma_ui::cause(fn() { open.set(false) })
-      }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { chosen.get().length() == 0 })
+        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalSetSpacesSynced(changes, comma_app_state::DriveSyncSay::SayPicked(picked))))
+      }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { pending() || chosen.get().length() == 0 })
     },
   )
 }
@@ -293,7 +302,7 @@ fn sync_tab_button(parent : view::View, label : () -> String, active : () -> Boo
     let hd = comma_ui::hand(b)
     let _ = words_node(b, label, comma_tokens::type_small, fn() {
       let c = comma_ui::colors()
-      if active() { c.text_primary } else { hd.ink(c.text_quaternary, c.text_primary) }
+      if active() { c.text_primary } else { hd.ink(c.button_tertiary_fg, c.text_primary) }
     }, weight=comma_tokens::weight_medium)
   })
   seg.register(key, btn)
@@ -313,7 +322,8 @@ fn drive_sync_history_dialog(layer : comma_ui::Layer, m : comma_app_state::AppMo
       let _ = b.gap(view::Live::Is(comma_tokens::space_lg))
       // Tabs row
       let _ = b.box(fn(tabs : view::View) -> Unit {
-        let _ = tabs.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+        // (`-ml-md`: the first tab's words on the title's left edge)
+        let _ = tabs.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).margin(view::Live::Is((-comma_tokens::space_md, 0.0, 0.0, 0.0)))
         let seg = comma_ui::segmented_indicator_node(
           tabs,
           fn() { if tab.get() == 0 { "history" } else { "failures" } },
@@ -347,31 +357,32 @@ fn drive_sync_history_dialog(layer : comma_ui::Layer, m : comma_app_state::AppMo
             let _ = words_node(slot, fn() { if cur_tab == 1 { msg("drive_sync_history_failures_empty") } else { msg("drive_sync_history_empty") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary })
             return
           }
-          // Column header (`bg-quaternary`, DriveSyncHistoryDialog.tsx column widths: status 72, direction 150, operation 110, size 80, time 130)
+          // Column header (`bg-quaternary`, DriveSyncHistoryDialog.tsx column widths: status 72, direction 150, operation 110, size 80, time 130,
+          // each with its `pr-md` (the last `pr-lg`) inside it)
           let _ = slot.box(fn(th : view::View) -> Unit {
-            let _ = th.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary })).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, comma_tokens::space_lg, comma_tokens::space_sm))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
-            let _ = th.box(fn(c : view::View) -> Unit { let _ = c.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))); let _ = words_node(c, fn() { msg("drive_sync_history_column_name") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium) })
-            let _ = th.box(fn(c : view::View) -> Unit { let _ = c.width(view::Live::Is(Some(72.0))).shrink(view::Live::Is(0.0)); let _ = words_node(c, fn() { msg("drive_sync_history_column_status") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium) })
-            let _ = th.box(fn(c : view::View) -> Unit { let _ = c.width(view::Live::Is(Some(150.0))).shrink(view::Live::Is(0.0)); let _ = words_node(c, fn() { msg("drive_sync_history_column_direction") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium) })
-            let _ = th.box(fn(c : view::View) -> Unit { let _ = c.width(view::Live::Is(Some(110.0))).shrink(view::Live::Is(0.0)); let _ = words_node(c, fn() { msg("drive_sync_history_column_operation") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium) })
-            let _ = th.box(fn(c : view::View) -> Unit { let _ = c.width(view::Live::Is(Some(80.0))).shrink(view::Live::Is(0.0)); let _ = words_node(c, fn() { msg("drive_sync_history_column_size") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium) })
-            let _ = th.box(fn(c : view::View) -> Unit { let _ = c.width(view::Live::Is(Some(130.0))).shrink(view::Live::Is(0.0)); let _ = words_node(c, fn() { msg("drive_sync_history_column_time") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium) })
+            let _ = th.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary })).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, 0.0, comma_tokens::space_sm))).shrink(view::Live::Is(0.0))
+            let _ = th.box(fn(c : view::View) -> Unit { let _ = c.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_md, 0.0))); let _ = words_node(c, fn() { msg("drive_sync_history_column_name") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium) })
+            let _ = th.box(fn(c : view::View) -> Unit { let _ = c.width(view::Live::Is(Some(72.0))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_md, 0.0))); let _ = words_node(c, fn() { msg("drive_sync_history_column_status") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium) })
+            let _ = th.box(fn(c : view::View) -> Unit { let _ = c.width(view::Live::Is(Some(150.0))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_md, 0.0))); let _ = words_node(c, fn() { msg("drive_sync_history_column_direction") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium) })
+            let _ = th.box(fn(c : view::View) -> Unit { let _ = c.width(view::Live::Is(Some(110.0))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_md, 0.0))); let _ = words_node(c, fn() { msg("drive_sync_history_column_operation") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium) })
+            let _ = th.box(fn(c : view::View) -> Unit { let _ = c.width(view::Live::Is(Some(80.0))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_md, 0.0))); let _ = words_node(c, fn() { msg("drive_sync_history_column_size") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium) })
+            let _ = th.box(fn(c : view::View) -> Unit { let _ = c.width(view::Live::Is(Some(130.0))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_lg, 0.0))); let _ = words_node(c, fn() { msg("drive_sync_history_column_time") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium) })
           })
           let zh = zh_now()
           let _ = comma_ui::scroll_area_node(slot, fn(sc : view::View) {
             for e in rows {
               let _ = sc.box(fn(tr : view::View) -> Unit {
-                let _ = tr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, comma_tokens::space_lg, comma_tokens::space_sm))).gap(view::Live::Is(comma_tokens::space_md))
+                let _ = tr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
                 let _ = tr.box(fn(rule : view::View) -> Unit {
                   let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
                 })
                 // Name + optional failure reason
                 let _ = tr.box(fn(nc : view::View) -> Unit {
-                  let _ = nc.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+                  let _ = nc.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_md, 0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
                   let _ = comma_ui::icon_node(nc, ic(if e.folder { "Folder1Icon" } else { "FileIcon" }), comma_ui::tw(4.0), fn() { comma_ui::colors().text_quaternary })
                   let _ = nc.box(fn(col : view::View) -> Unit {
                     let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                    let _ = words_node(col, fn() { e.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+                    name_across(col, e.name, Some(layer))
                     if e.status == comma_app_state::DriveSyncStatus::SyncFailed {
                       let _ = words_node(col, fn() { msg("drive_sync_history_conflict_reason") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
                     }
@@ -379,7 +390,7 @@ fn drive_sync_history_dialog(layer : comma_ui::Layer, m : comma_app_state::AppMo
                 })
                 // Status
                 let _ = tr.box(fn(c : view::View) -> Unit {
-                  let _ = c.width(view::Live::Is(Some(72.0))).shrink(view::Live::Is(0.0))
+                  let _ = c.width(view::Live::Is(Some(72.0))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_md, 0.0)))
                   let ok = e.status == comma_app_state::DriveSyncStatus::SyncSuccess
                   let _ = words_node(c, fn() { if ok { msg("drive_sync_history_status_success") } else { msg("drive_sync_history_status_failed") } }, comma_tokens::type_small, fn() {
                     let col = comma_ui::colors()
@@ -388,24 +399,24 @@ fn drive_sync_history_dialog(layer : comma_ui::Layer, m : comma_app_state::AppMo
                 })
                 // Direction
                 let _ = tr.box(fn(c : view::View) -> Unit {
-                  let _ = c.width(view::Live::Is(Some(150.0))).shrink(view::Live::Is(0.0))
+                  let _ = c.width(view::Live::Is(Some(150.0))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_md, 0.0)))
                   let _ = words_node(c, fn() { if e.direction == comma_app_state::DriveSyncDirection::SyncDownload { msg("drive_sync_history_direction_download") } else { msg("drive_sync_history_direction_upload") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
                 })
                 // Operation
                 let _ = tr.box(fn(c : view::View) -> Unit {
-                  let _ = c.width(view::Live::Is(Some(110.0))).shrink(view::Live::Is(0.0))
+                  let _ = c.width(view::Live::Is(Some(110.0))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_md, 0.0)))
                   let _ = words_node(c, fn() { sync_history_operation_label(e) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
                 })
                 // Size
                 let _ = tr.box(fn(c : view::View) -> Unit {
-                  let _ = c.width(view::Live::Is(Some(80.0))).shrink(view::Live::Is(0.0))
+                  let _ = c.width(view::Live::Is(Some(80.0))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_md, 0.0)))
                   let sz = match e.size { Some(n) => comma_app_state::drive_size_label(n); None => "-" }
                   let _ = words_node(c, fn() { sz }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1, tabular=true)
                 })
                 // Time
                 let _ = tr.box(fn(c : view::View) -> Unit {
-                  let _ = c.width(view::Live::Is(Some(130.0))).shrink(view::Live::Is(0.0))
-                  let _ = words_node(c, fn() { comma_app_state::drive_stamp_short(e.at_ms, zh) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1, tabular=true)
+                  let _ = c.width(view::Live::Is(Some(130.0))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_lg, 0.0)))
+                  let _ = words_node(c, fn() { comma_app_state::drive_stamp_short_time(e.at_ms, zh) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1, tabular=true)
                 })
               })
             }
@@ -413,9 +424,8 @@ fn drive_sync_history_dialog(layer : comma_ui::Layer, m : comma_app_state::AppMo
         })
       })
     },
-    actions=fn(a : view::View) {
-      let _ = comma_ui::dialog_action_node(a, fn() { msg("common_close") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
-    },
+    close_button=true,
+    close_label=fn() { msg("common_close") },
   )
 }
 
@@ -513,104 +523,6 @@ fn drive_versions_panel(parent : view::View, m : comma_app_state::AppModel, fl :
   })
 }
 
-///|
-/// Dialog to create a new file in the active writable local Drive folder.
-fn drive_new_file_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel, open : signals::Signal[Bool]) -> Unit {
-  let name_field = ui::Field::new(text="")
-  let _ = layer.node().reacts(fn() { open.get() }, fn(is_open : Bool) {
-    if is_open {
-      name_field.set("untitled.md")
-    }
-  })
-  comma_ui::dialog_node(layer, open, fn() { msg("drive_new_file") }, body=fn(b : view::View) {
-    let _ = comma_ui::input_node(b, name_field, label=msg("drive_file_name"))
-  }, actions=fn(a : view::View) {
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_new_folder_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_new_folder_create") }, fn() {
-      let name = name_field.text().trim(" ").to_string()
-      if name != "" {
-        let at = signals::untracked(fn() { m.drive.get() })
-        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalNewFile(at.space, at.path, name, "")))
-      }
-      comma_ui::cause(fn() { open.set(false) })
-    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { name_field.text().trim(" ").to_string() == "" })
-  })
-}
-
-///|
-/// Dialog to rename a file or folder in a writable local Drive space.
-fn drive_rename_dialog(
-  layer : comma_ui::Layer,
-  m : comma_app_state::AppModel,
-  target : signals::Signal[Option[comma_app_state::DriveFile]],
-  open : signals::Signal[Bool],
-) -> Unit {
-  let name_field = ui::Field::new(text="")
-  let _ = layer.node().reacts(fn() { open.get() }, fn(is_open : Bool) {
-    if is_open {
-      match signals::untracked(fn() { target.get() }) {
-        Some(f) => name_field.set(f.name)
-        None => name_field.set("")
-      }
-    }
-  })
-  comma_ui::dialog_node(layer, open, fn() { msg("drive_rename_folder_title") }, body=fn(b : view::View) {
-    let _ = comma_ui::input_node(b, name_field, label=msg("drive_new_name"))
-  }, actions=fn(a : view::View) {
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_new_folder_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_rename_folder_confirm") }, fn() {
-      let next_name = name_field.text().trim(" ").to_string()
-      match signals::untracked(fn() { target.get() }) {
-        Some(f) if next_name != "" && next_name != f.name =>
-          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalRename(f.id, next_name)))
-        _ => ()
-      }
-      comma_ui::cause(fn() { open.set(false) })
-    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { name_field.text().trim(" ").to_string() == "" })
-  })
-}
-
-///|
-/// Dialog to move selected file(s) to another folder path inside the same local Drive space.
-fn drive_move_dialog(
-  layer : comma_ui::Layer,
-  m : comma_app_state::AppModel,
-  targets : signals::Signal[Array[comma_app_state::DriveFile]],
-  open : signals::Signal[Bool],
-) -> Unit {
-  let dest_field = ui::Field::new(text="")
-  let _ = layer.node().reacts(fn() { open.get() }, fn(is_open : Bool) {
-    if is_open {
-      let at = signals::untracked(fn() { m.drive.get() })
-      dest_field.set(at.path.join("/"))
-    }
-  })
-  comma_ui::dialog_node(layer, open, fn() { msg("drive_move_to_folder") }, description=fn() {
-    msg("drive_move_destination_hint")
-  }, body=fn(b : view::View) {
-    let _ = comma_ui::input_node(b, dest_field, label=msg("drive_move_destination"))
-  }, actions=fn(a : view::View) {
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_new_folder_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_move") }, fn() {
-      let raw = dest_field.text().trim(" /").to_string()
-      let segs : Array[String] = []
-      if raw != "" {
-        for part in raw.split("/") {
-          let p = part.trim(" ").to_string()
-          if p != "" && p != "." && p != ".." {
-            segs.push(p)
-          }
-        }
-      }
-      let fids = ids_of(signals::untracked(fn() { targets.get() }))
-      if fids.length() > 0 {
-        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalMove(fids, segs)))
-      }
-      comma_ui::cause(fn() { open.set(false) })
-    }, hierarchy=comma_ui::Hierarchy::Primary)
-  })
-}
-
 // (DriveToolbar.tsx `DriveFilterMenu`: one icon-only Filter2Icon button (`taskToolbarIconButtonClassName`), `bg-tertiary
 // text-primary` while the listing is read from a device other than this one or under the strict policy (`isFiltered`).
 // Its menu (`w-56 bg-popup-secondary px-sm py-sm shadow-2xl`, `spacing.xs` under it at its start) names what can be
@@ -641,7 +553,7 @@ fn drive_filter_menu(box : view::View, f : Frame) -> Unit {
     let _ = p.width(view::Live::Is(Some(comma_ui::tw(56.0)))).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
     filter_surface(p, e)
     subs.clear()
-    let _ = headless::menu(p, in_node=true, label=fn() { msg("drive_filters") }, on_close=close, fn(_n : view::View, menu : headless::Menu) -> Unit {
+    comma_ui::menu_with_keys(p, fn() { msg("drive_filters") }, close, fn(menu : headless::Menu) -> Unit {
       let level = comma_ui::SubmenuGroup::new(p, subs)
       let device_items = fn() {
         let loc = m.ui.drive_local.get()
@@ -752,10 +664,7 @@ fn drive_filter_panel(sp : view::View, sub : headless::Submenu, label : String, 
           .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
           .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(r)) }))
           .on_pointer_moved(fn() { if !it.focused() { let _ = r.ask_focus() } })
-          let _ = r.box(fn(c : view::View) -> Unit {
-            let _ = c.shrink(view::Live::Is(0.0)).alpha(view::Live::By(fn() { if it.checked() { 1.0 } else { 0.0 } }))
-            let _ = comma_ui::icon_node(c, comma_icons::outlined_checkmark_1, comma_tokens::space_xl, fn() { comma_ui::colors().fg_secondary })
-          })
+          comma_ui::menu_check_slot(r, fn() { it.checked() }, fn() { comma_ui::colors().text_secondary })
           let _ = r.box(fn(w : view::View) -> Unit {
             let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
             .words(view::Live::Is(name), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1))

@@ -1,0 +1,70 @@
+// The Tasks Feed's live parts (comma_app tasks.pion feed_live_step, FeedColumnTaskChat): a running Task's entry, what
+// its Worker does now first and alone, the same shown all, the live step the newest milestone's own words, and a Task
+// open in its column, live, beside the entry it came from. Made-up names.
+//
+//   feed-live-step-light.png, -steps-, -merged- and -chat- (and dark)
+
+import "comma_app"
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "film"
+import "view"
+
+fn fdl_entry(id : String, title : String, state : comma_app_state::TaskState, back_min : Int64, words : String, steps : Array[comma_app_state::FeedMilestone]) -> comma_app_state::FeedEntry {
+  let at = comma_app_state::fixture_now_ms - back_min * 60000L
+  comma_app_state::FeedEntry::{ id: "e-" + id, conversation: id, group: "g-1", title, state, origin: "", is_loop: false, loop_kind: "", task_updated_ms: at, occurred_ms: at, review_version: 0L, trigger_text: "", outcome_text: words, outcome_message_id: "", milestones: steps, milestone_count: steps.length(), media: [], files: [], pull: None }
+}
+
+fn fdl_model(w : Double, h : Double, now : String) -> comma_app_state::AppModel {
+  let ago = fn(min : Int64) { comma_app_state::fixture_now_ms - min * 60000L }
+  let said = fn(id : String, from : String, min : Int64, words : String) {
+    comma_app_state::Message::{ id, from, at_ms: ago(min), parts: [if from == "" { comma_app_state::Part::Said(words) } else { comma_app_state::Part::Markdown(words) }] }
+  }
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None), w=w, h=h, threads=[("t-q4", [
+    said("q-1", "", 40L, "Put the Q4 revenue of the three channels into one report. Check the numbers first."),
+    said("q-2", "Worker", 20L, "The channels are checked and add up:\n\n- Online 4.12M, up 18%\n- Stores 2.36M, flat\n- Partners 0.97M, down 6%\n"),
+    said("q-3", "Worker", 6L, "The report is ready to read."),
+  ])])
+  let fed = fn(f : comma_app_state::MoreFeed) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f))) }
+  let step = fn(id : String, title : String, min : Int64) { comma_app_state::FeedMilestone::{ title, at_ms: ago(min), message_id: id } }
+  fed(comma_app_state::MoreFeed::TaskFeed(comma_app_state::TaskFeedData::{ ..comma_app_state::task_feed_none, loaded: true, entries: [
+    fdl_entry("t-app", "Get the Android app through review", comma_app_state::TaskState::InProgress, 2L, "", [step("a-3", "Fixed the two failing tests", 2L), step("a-2", "Read the review notes", 14L), step("a-1", "Checked out the release branch", 25L)]),
+    fdl_entry("t-q4", "Q4 report", comma_app_state::TaskState::NeedsReview, 6L, "The report is ready to read.", []),
+  ] }))
+  fed(comma_app_state::MoreFeed::TaskSteps([("t-app", now)]))
+  m
+}
+
+fn fdl_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  let (w, h) = (1440.0, 900.0)
+  let earlier = match comma_i18n::key_named("task_feed_show_earlier_steps") { Some(k) => comma_i18n::plural(comma_app::locale(), k, 3, [("formattedCount", "3")]); None => "" }
+  let shots : Array[(String, String, String)] = [
+    ("step", "Running the unit tests", ""),
+    ("steps", "Running the unit tests", "tap " + earlier + "\nwait 900"),
+    ("merged", "Fixed the two failing tests", ""),
+    ("chat", "Running the unit tests", "tap Q4 report\nwait 1200"),
+  ]
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    for s in shots {
+      let name = "feed-live-\{s.0}-\{mode}"
+      if !wanted(name) {
+        continue
+      }
+      let path = "\{dir}/\{name}.png"
+      let ok = film::picture(fn(root : view::View) -> Unit {
+        comma_app::set_web_views(None)
+        comma_ui::set_theme(None)
+        comma_app::app_root(root, fdl_model(w, h, s.1))
+      }, path~, w~, h~, scale=2.0, dark~, script=s.2, at=1500.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+  }
+  failed
+}

@@ -63,7 +63,7 @@ fn asked_download(fx : Array[comma_app_state::Effect], id : String) -> Bool {
 
 // React: DriveRoute.test.tsx (DriveSelectionBar's Ask Comma Agent: the files attached to Home's composer,
 // `lease.channel.attachFiles`)
-test "drive: Ask Comma Agent attaches the checked files to Home's composer; clearing the bar unchecks select all" {
+test "drive: Ask Comma Agent hands the checked files to the host for Home's composer; clearing the bar unchecks select all" {
   let (m, fx, t) = dp_drive()
   t.click(view::Role::Checkbox, label=msg("drive_select_all"))
   t.run_for(300.0)
@@ -74,9 +74,14 @@ test "drive: Ask Comma Agent attaches the checked files to Home's composer; clea
   t.run_for(300.0)
   t.click(view::Role::Button, label=msg("drive_ask_comma_agent"))
   t.run_for(300.0)
-  // (old: "@smoke-brief.md @greet.ts" written into the draft; now each file read and attached, the draft untouched)
-  let attached = fn(id : String) { fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::AttachDriveFile("home", id, if id == "f-brief" { "smoke-brief.md" } else { "greet.ts" }))) }
-  debug_assert(m.router_open() && attached("f-brief") && attached("f-greet") && m.ui.draft.get().1 == "", "Floating Router opened with the files attached")
+  let asked : Array[String] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::AskDriveFiles(files)) => { for f in files { asked.push(f.1) } }
+      _ => ()
+    }
+  }
+  debug_assert(asked.contains("smoke-brief.md") && asked.contains("greet.ts") && m.ui.draft.get().1 == "", "each checked file, nothing written in the draft: " + asked.join(","))
   t.dispose()
 }
 
@@ -238,12 +243,12 @@ test "plugins: Add MCP server waits for a URL, stays while it is asked, keeps wh
   t.click(view::Role::Button, label=msg("plugins_mcp_connect"))
   t.run_for(300.0)
   // (the server judges the address; until it answers the dialog waits, its fields and Cancel disabled)
-  debug_assert(asked_more(fx, comma_app_state::MoreCmd::AddMcp("https://bad/mcp", "")), "asked")
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::AddMcp("https://bad/mcp", "", 1)), "asked")
   debug_assert(t.query(view::Role::Dialog, label=msg("plugins_mcp_add")) is Some(_), "still open while asked")
   debug_assert(t.get(view::Role::Button, label=msg("plugins_mcp_connecting")).disabled, "Connecting…")
   debug_assert(t.get(view::Role::TextField, label=msg("plugins_mcp_url")).disabled && t.get(view::Role::TextField, label=msg("plugins_mcp_name")).disabled, "its fields wait")
   debug_assert(t.get(view::Role::Button, label=msg("plugins_personal_source_cancel")).disabled, "Cancel waits")
-  more_fed(m, comma_app_state::MoreFeed::McpAdded("mcp_server_unreachable"))
+  more_fed(m, comma_app_state::MoreFeed::McpAdded(1, "mcp_server_unreachable"))
   t.run_for(300.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("plugins_mcp_add")) is Some(_), "refused: the form kept")
   debug_assert(t.query(view::Role::Alert, label=msg("plugins_mcp_error_unreachable")) is Some(_), "and why: \{joined(drawn_words(t))}")
@@ -259,10 +264,13 @@ test "plugins: Add MCP server waits for a URL, stays while it is asked, keeps wh
   t.click(view::Role::Button, label=msg("plugins_mcp_add"))
   t.run_for(400.0)
   debug_assert(t.query(view::Role::Alert, label=msg("plugins_mcp_error_unreachable")) is None, "no refusal of before")
+  debug_assert(t.get(view::Role::TextField, label=msg("plugins_mcp_url")).value == "", "a new form")
+  t.act(view::Role::TextField, view::Action::SetText("https://mcp.example.com/mcp"), label=msg("plugins_mcp_url"))
+  t.run_for(100.0)
   // (added: it closes)
   t.click(view::Role::Button, label=msg("plugins_mcp_connect"))
   t.run_for(200.0)
-  more_fed(m, comma_app_state::MoreFeed::McpAdded(""))
+  more_fed(m, comma_app_state::MoreFeed::McpAdded(2, ""))
   t.run_for(400.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("plugins_mcp_add")) is None, "added: closed")
   t.dispose()

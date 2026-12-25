@@ -714,6 +714,7 @@ pub fn MiniAppHost::mount(self : MiniAppHost, slot : view::View, id : String) ->
   // (the page is the host's to close, not its node's: it moves between its place and the cover over the window as the
   // app goes full screen; it closes as its place goes)
   let _ = slot.owns(fn() { page.close() })
+  silent_once_closed(slot, page)
   let cover = self.cover_of(ui::current_window_id())
   self.cover_node(slot, cover, id, page, phase)
   slot.switch_by(fn() { (page_lives(phase.get()), cover.away.get() == id) }, fn(s : view::View, now : (Bool, Bool)) -> Unit {

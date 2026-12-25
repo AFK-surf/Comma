@@ -2823,12 +2823,6 @@ defmodule SalixWeb.Router do
       {:error, {:ignored, reason}} when reason in [:external_chat, :audience_unknown] ->
         send_resp(conn, 200, "")
 
-      {:error, {:ignored, :swarm_paused}} ->
-        send_json(conn, 200, %{
-          response_type: "ephemeral",
-          text: "This AI colleague is paused. Ask its lead to resume its work."
-        })
-
       {:error, :ignored} ->
         send_json(conn, 200, %{
           response_type: "ephemeral",

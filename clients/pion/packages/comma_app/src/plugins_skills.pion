@@ -398,8 +398,9 @@ let skill_highlight_line : Int = 2000
 
 // (SkillFileSource: numbered lines, `grid-cols-[auto_minmax(0,1fr)] gap-x-lg font-mono text-sm text-secondary`, the
 // number `text-right tabular-nums text-quaternary` drawn (never picked), the line `whitespace-pre-wrap` wrapping under
-// it; coloured as the chat's code blocks are where the highlighter knows the file's language)
-fn skill_source(parent : view::View, path : String, words : String) -> Unit {
+// it; coloured as the chat's code blocks are where the highlighter knows the file's language). `over`: a line's words as
+// drawn, given where the line starts in `words`; `row_made`: a line's number, its row and its words once they are there.
+fn skill_source(parent : view::View, path : String, words : String, over~ : (Int, Array[text::Run]) -> Array[text::Run] = fn(_at : Int, runs : Array[text::Run]) { runs }, row_made~ : (Int, view::View, view::View) -> Unit = fn(_i : Int, _row : view::View, _w : view::View) { () }) -> Unit {
   let lines : Array[String] = []
   for l in words.split("\n") {
     lines.push(l.to_string())
@@ -430,9 +431,12 @@ fn skill_source(parent : view::View, path : String, words : String) -> Unit {
   let colored = if lang == Lang::Text { [] } else { highlight(words, lang) }
   let digits = lines.length().to_string().length()
   let role = comma_tokens::type_small
+  let mut next = 0
   let _ = parent.box(fn(col : view::View) -> Unit {
     let _ = col.min_width(view::Live::Is(Some(0.0)))
     for i, line in lines {
+      let at = next
+      next = next + line.length() + 1
       let toks : Array[(String, Tok)] = if i < colored.length() { colored[i] } else { [(line, Tok::Plain)] }
       let runs : Array[text::Run] = []
       let kinds : Array[Tok] = []
@@ -456,20 +460,21 @@ fn skill_source(parent : view::View, path : String, words : String) -> Unit {
           }
           let _ = num.shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).words_runs(view::Live::Is([text::Run::{ ..text::plain(pad + n.to_string()), mono: true }]), look=comma_ui::words_in(role)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
         })
-        let _ = r.box(fn(w : view::View) -> Unit {
+        let w = r.box(fn(w : view::View) -> Unit {
           let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
           let _ = w.words_runs(view::Live::By(fn() {
             if lang == Lang::Text {
-              return runs
+              return over(at, runs)
             }
             let theme = if comma_ui::is_dark() { code_theme_dark } else { code_theme_light }
             let out : Array[text::Run] = []
             for j, x in runs {
               out.push(text::Run::{ ..x, color: tok_color(kinds[j], theme) })
             }
-            out
+            over(at, out)
           }), look=comma_ui::words_in(role, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
         })
+        row_made(i, r, w)
       })
     }
   })

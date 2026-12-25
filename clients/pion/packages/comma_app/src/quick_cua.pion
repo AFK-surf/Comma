@@ -373,7 +373,14 @@ pub fn quick_cua_node(parent : view::View, over : () -> comma_app_state::QuickCu
       }
     })
     let _ = stage.on_key_first(fn(k : view::Key) -> Bool {
-      if !focused() || k.mods != 0 || !over().skydive || field.composing() { return false }
+      if !focused() || field.composing() { return false }
+      // (skydive-overlay-win.ts: Escape puts an overlay offering its actions away, the well open before it closed first;
+      // the actions stand on a run that is no Skydive's (`skydive_signed_out`), so before what follows asks for one)
+      if k.code == ui::key_escape && !composer.get() && over().phase != comma_app_state::QuickCuaPhase::CuaIdle && over().actions.length() > 0 {
+        (ui_.escape)()
+        return true
+      }
+      if k.mods != 0 || !over().skydive { return false }
       if composer.get() {
         if k.code == ui::key_escape { composer.set(false); return true }
         return false

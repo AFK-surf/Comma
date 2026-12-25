@@ -42,6 +42,7 @@ test "chat unavailable bridge: healthy route keeps empty error while floating Ho
   r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SendTask("side-1", "should drop")))
   r.app.settle()
   debug_assert(match r.app.host.core.chat_view("side-1") { Some(v) => v.composer == "keep side draft"; None => false }, "unavailable side task draft untouched")
+  r.b.assert_current()
 }
 
 test "chat unavailable bridge: router thread refusal clears AppState sending busy and restores draft" {
@@ -59,6 +60,7 @@ test "chat unavailable bridge: router thread refusal clears AppState sending bus
   r.b.sync()
   debug_assert(!r.b.model.rt.sending.get().contains("u-1"), "busy cleared on unavailable refusal")
   debug_assert(match r.b.model.rt.pane.get() { Some(p) => p.draft == "restore my reply"; None => false }, "draft restored on unavailable refusal")
+  r.b.assert_current()
 }
 
 fn cub_answer_detail(h : comma_core::FakeHost, path : String, status : Int, body : String) -> Bool {
@@ -126,6 +128,7 @@ test "chat unavailable bridge: local_models_wire restores files, draft (without 
   debug_assert(r.b.model.draft_for("t-loc") == "newer user draft", "newer draft preserved: " + r.b.model.draft_for("t-loc"))
   debug_assert(r.b.model.pasted_for("t-loc").items.length() == 0, "old local file not mixed into newer draft")
   debug_assert(match r.app.host.core.chat_view("t-loc") { Some(v) => v.reply_to is None; None => false }, "old reply_to not mixed into newer draft")
+  r.b.assert_current()
 }
 
 test "chat unavailable bridge: mixed local PDF + cloud PNG restores both in order when target turns 403 mid-upload and posts once on recovery" {
@@ -238,6 +241,8 @@ test "chat unavailable bridge: mixed local PDF + cloud PNG restores both in orde
   debug_assert(r3.b.model.draft_for("home") == "brand new draft", "new draft untouched")
   debug_assert(r3.b.model.pasted_for("home").items.length() == 0, "neither old PDF nor old PNG mixed into new draft")
   debug_assert(match r3.app.host.core.chat_view(conv3) { Some(v) => v.reply_to is None; None => false }, "old reply_to not mixed into new draft")
+  r2.b.assert_current()
+  r3.b.assert_current()
 }
 
 test "chat unavailable bridge: SendReply is blocked in AppState and Bridge without consuming draft, reply target, or attachments" {
@@ -287,6 +292,7 @@ test "chat unavailable bridge: SendReply is blocked in AppState and Bridge witho
   debug_assert(asked(r, "POST", msg_path) == before_posts, "zero HTTP POST")
   debug_assert(match r.app.host.core.chat_view("t-rep") { Some(v) => v.composer == "keep core draft" && v.reply_to == Some("m-existing"); None => false }, "core composer and reply_to untouched")
   debug_assert(r.b.model.pasted_for("t-rep").items.length() == 1, "staged local attachment untouched")
+  r.b.assert_current()
 }
 
 test "chat unavailable bridge: Quick Chat SendMessageAfterUploads real path preserves file snapshot and clears wait state on 403" {
@@ -359,6 +365,7 @@ test "chat unavailable bridge: Quick Chat SendMessageAfterUploads real path pres
   let first_f = retry_body.index_of("files/spec.png")
   debug_assert(asked(r, "POST", msg_path) == before_posts + 1 && retry_body.contains("qc real body") && first_f >= 0, "retry posts body + attachment: " + retry_body)
   debug_assert(!retry_body.slice(first_f + 14, retry_body.length()).contains("files/spec.png"), "attachment appears once: " + retry_body)
+  b.assert_current()
 }
 
 test "chat unavailable bridge: new attachment isolates unavailable restore, cloud_failed, and local_files_failed; interleaved PNG->PDF->PNG order is preserved" {
@@ -511,6 +518,10 @@ test "chat unavailable bridge: new attachment isolates unavailable restore, clou
   let idx_last = bodyC.index_of("/uploads/last.png")
   debug_assert(idx_first >= 0 && idx_last > idx_first && bodyC.contains(ref_pdf2), "POST preserves first.png before last.png with PDF ref: " + bodyC)
   tC.dispose()
+  rA.b.assert_current()
+  rB1.b.assert_current()
+  rB2.b.assert_current()
+  rC.b.assert_current()
 }
 
 test "chat unavailable bridge: AppState-only SetReplyTarget isolates pure local and mixed local_files_failed without restoring old PDF" {
@@ -575,4 +586,6 @@ test "chat unavailable bridge: AppState-only SetReplyTarget isolates pure local 
     }
   }
   debug_assert(post_body2.contains("\"reply_to_message_id\":\"m-b\"") && post_body2.contains("reply mix B") && !post_body2.contains("rpm.pdf") && !post_body2.contains("rpm.png") && !post_body2.contains("lfi1_"), "mixed reply POST clean: " + post_body2)
+  r.b.assert_current()
+  r2.b.assert_current()
 }

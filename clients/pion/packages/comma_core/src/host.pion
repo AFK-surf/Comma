@@ -335,6 +335,8 @@ pub enum CoreCmd {
   RetrySession
   // Non-disruptive Web Cookie session re-probe on focus/online/pageshow or cross-tab session broadcast.
   ReconcileSession
+  // The system says the network is back: a connection whose tries are spent is tried again.
+  NetworkBack
   SelectWorkspace(String)
   SetDesktopFlag(String, Bool)
   OpenChat(String, String)
@@ -370,7 +372,8 @@ pub enum CoreCmd {
   StartTask(String, String)
   // A new Collaborative Task in `workspace` (start.pion): its key, workspace ("" = current), invited people user ids,
   // and first message.
-  StartCollaboration(String, String, ImmArray[String], String)
+  // (and the title it is given, "" none)
+  StartCollaboration(String, String, ImmArray[String], String, String)
   // A Task together started from People (PeopleRoute.tsx StartTogether): its key, workspace ("" = current), People's
   // user ids, addresses of people not yet on Comma, and first message (`collaborations.start`).
   StartTogether(String, String, ImmArray[String], ImmArray[String], String)
@@ -389,8 +392,8 @@ pub enum CoreCmd {
   // Stops its streaming reply (the chat's `StopReply`).
   StopHomeReply
   RefreshRouterUnread
-  // Marks the Router chat's replies read up to its newest.
-  MarkHomeRead
+  // Router Chat read up to this message (`notifications.readRouter`).
+  MarkHomeRead(String)
   // --- The Inbox (inbox.pion); rows by id `<group>:<conversation>` ---
   // (Lists cross threads as `ImmArray`: a command is `Send`, comma_net's `NetEvent::Command` carries it.)
   AheadLists
@@ -465,6 +468,9 @@ pub enum CoreCmd {
   // A local file on this device streamed in chunks via `Effect::HttpFile` (key, workspace id, name, path, size):
   // never holds the file's bytes in core memory; accepts any file type up to 512 MiB.
   UploadGroupFilePath(String, String, String, String, Int64)
+  // A file sent into a Task together's own folder (chat/http.ts `uploadTaskFile`): its key, the Task's Group, the Task,
+  // its name, its path on this device ("" its bytes are given), its size and its bytes.
+  UploadTaskFile(String, String, String, String, String, Int64, ImmArray[Byte])
   // Cancel an active or queued group file upload by key, aborting any in-flight HTTP/HttpFile request.
   CancelGroupUpload(String)
   // Mark a preparing/pending upload key as failed (e.g. host worker refusal/EOF/cancel) when referenced by a queued send.

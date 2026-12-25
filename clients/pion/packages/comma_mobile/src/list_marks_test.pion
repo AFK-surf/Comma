@@ -1,0 +1,24 @@
+// A reply's list marks on the phone: its own letters (MarkdownViews.swift), never the browser's shapes and boxes.
+
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+test "a reply's lists on the phone keep the phone's own marks" {
+  set_dark(Some(false))
+  let base = comma_app_state::AppModel::new()
+  let said = comma_app_state::Message::{ id: "a-1", from: "delegator", at_ms: 0L, parts: [comma_app_state::Part::Markdown("- Freeze main\n- Tell the team\n\n9. Then\n10. Last\n\n- [x] Notes sent")] }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.padding(view::Live::Is((16.0, 80.0, 16.0, 16.0)))
+    let _ = agent_message(root, said, base, fn(_id : String) { () })
+  }, w=393.0, h=852.0, theme=comma_ui::ui_theme, platform=1)
+  t.run_for(300.0)
+  let words : Array[String] = []
+  for r in t.text_runs() {
+    words.push(r.text)
+  }
+  debug_assert(words.contains("•") && words.contains("☑") && words.contains("10."), "its marks: \{words.join(" | ")}")
+  debug_assert(t.query(view::Role::Checkbox, label="Notes sent") is None, "no browser's box")
+  t.dispose()
+}

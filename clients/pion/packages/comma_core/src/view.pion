@@ -43,6 +43,13 @@ pub fn Core::guest_imports(self : Core) -> Int {
 }
 
 ///|
+/// Whether a connection that needs recovering (an indeterminate, retryable session) had all its tries: false while they
+/// go on.
+pub fn Core::session_recovery_exhausted(self : Core) -> Bool {
+  self.recovery_exhausted
+}
+
+///|
 /// Whether a guest's sign-up is being handed over (`BeginGuestSignUp` sent, its answer not yet in).
 pub fn Core::guest_sign_up_pending(self : Core) -> Bool {
   self.guest_handoff_in_flight
@@ -106,6 +113,16 @@ pub fn Core::current_workspace(self : Core) -> Option[String] {
 
 pub fn Core::bootstrap_status(self : Core) -> BootstrapStatus {
   self.bootstrap
+}
+
+///|
+/// The account's own workspace once it is ready ("" before): what the server's bootstrap answered, never the workspace
+/// the app works in (workspaces.ts `onboardingWorkspace`).
+pub fn Core::onboarding_workspace(self : Core) -> String {
+  match self.bootstrap {
+    BootstrapStatus::Ready(id) => id
+    _ => ""
+  }
 }
 
 // One row of a chat as shown: a canonical message, a send not yet taken, or the streaming reply.

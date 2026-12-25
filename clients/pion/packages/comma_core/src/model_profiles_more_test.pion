@@ -56,8 +56,11 @@ test "more profiles: a refused page changes nothing and can be asked again" {
   let after = comma_protocol::model_profiles_after_path("ws_1", "x")
   debug_assert(h.respond("GET", after, 500, "{\"error\":\"internal\"}"), "refused")
   debug_assert(h.core.extra().profiles.length() == 1 && h.core.extra().profiles_more, "unchanged")
+  debug_assert(h.core.extra().failed is Some(("profiles_more", _)), "said")
   h.cmd(CoreCmd::Extra(ExtraCmd::MoreProfiles))
   debug_assert(h.has_request("GET", after), "asked again")
+  debug_assert(h.respond("GET", after, 200, more_page_json([mp_profile_json("p_b", "B", "v1")], "")), "answered")
+  debug_assert(h.core.extra().failed is None && h.core.extra().profiles.length() == 2, "read: nothing said")
 }
 
 test "more profiles: a page asked before a profile changed is dropped, the cursor kept" {

@@ -1185,6 +1185,17 @@ fn Core::requests_call_result(self : Core, c : ReqCall, r : Result[json::Json, S
         }
         Err(e) => self.requests_call_settled(id, Some(e))
       }
+    ExtraReq::IncomingRequestFound(ws, _) =>
+      // (`getIncoming`: a read, shown beside the pages of the workspace; as a later page's rows it is one that waited
+      // already, never one that arrived)
+      match then(r, fn(v : json::Json, path : String) { comma_protocol::decode_incoming_task_request(v, path) }) {
+        Ok(row) => {
+          self.extra.incoming_page_gen = self.extra.incoming_page_gen + 1
+          self.requests_update_incoming(ws, [row], None)
+          self.requests_call_settled(id, None)
+        }
+        Err(e) => self.requests_call_settled(id, Some(e))
+      }
     ExtraReq::IncomingRequestArchived(ws, _, req_id) =>
       // (`archiveIncoming` :1083-1107: dropped from the extras, then every page read again; refused, nothing read)
       match err_of(r) {
@@ -1343,6 +1354,7 @@ fn requests_change_key(cmd : ExtraCmd) -> Option[(Bool, String)] {
     ExtraCmd::AcceptTaskRequest(id, _) | ExtraCmd::DeclineTaskRequest(id, _) | ExtraCmd::AcceptTaskRequestOn(id, _) |
     ExtraCmd::ArchiveIncomingRequest(id) => Some((true, "task_request:" + id))
     ExtraCmd::MoreTaskRequests => Some((true, "task_requests_more"))
+    ExtraCmd::LookupTaskRequest(id) => Some((true, "task_request_lookup:" + id))
     ExtraCmd::ReplyCftRequest(id, _) => Some((true, "cft_reply:" + id))
     ExtraCmd::WithdrawSentRequest(id) | ExtraCmd::UpdateSentRequest(id, _) | ExtraCmd::HideSentRequest(id) => Some((true, "sent_request:" + id))
     ExtraCmd::CreateInvite => Some((true, "invite:create"))

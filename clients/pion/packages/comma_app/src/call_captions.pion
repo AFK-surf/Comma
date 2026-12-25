@@ -1,0 +1,407 @@
+// The live captions of a desktop voice call (`packages/app/src/components/voice/DesktopCall.tsx` `Captions`,
+// `CaptionTurn`, `pace`, `useCaptionSegments`; `desktopCall.css` `.comma-call-captions-*`, `.comma-call-turn-*`):
+// newest last, fading out at the top, following new words unless the person scrolled back. The turn being spoken is
+// lit and earlier ones recede (back while the pointer reads them); new words fade in as they come, and the lines glide
+// up to make room for them. Every way is drawn by its own start (`CaptionWay`): at rest it asks for no frame.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+///|
+/// How close to its foot (points) the captions still follow it (`onScroll`'s `< 24`).
+let captions_follow_within : Double = 24.0
+
+///|
+/// The captions' height (`.comma-call-captions-scroll`: `calc(var(--spacing-10xl) + var(--spacing-2xl))`).
+let captions_height : Double = comma_tokens::space_10xl + comma_tokens::space_2xl
+
+///|
+/// One stretch of a turn's words, as it came: `units` surface `stagger` ms apart from `begin` (a moment of the view's
+/// clock); one that shows at once has the one unit and began long ago.
+#derive(Eq)
+struct CaptionStretch {
+  text : String
+  units : Array[String]
+  begin : Double
+  stagger : Double
+}
+
+///|
+/// A turn's words as the stretches they came in, and how far they are written out (`useCaptionSegments`' state).
+#derive(Eq)
+struct CaptionWriting {
+  text : String
+  stretches : Array[CaptionStretch]
+  writing : Double
+  arrived : Option[Double]
+}
+
+///|
+/// Long ago: a way begun then is over.
+let captions_long_ago : Double = -1.0e12
+
+///|
+/// The whole character that starts at byte `i` of `s`: where it ends.
+fn caption_char_end(s : String, i : Int) -> Int {
+  let mut j = i + 1
+  while j < s.length() && (s.code_unit_at(j) & 0xC0) == 0x80 {
+    j += 1
+  }
+  j
+}
+
+///|
+/// What surfaces at a time (`captionUnits`): a Latin word or number whole, any other character alone.
+fn caption_units(s : String) -> Array[String] {
+  let latin = fn(c : Int) -> Bool { (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) }
+  let out : Array[String] = []
+  let mut i = 0
+  while i < s.length() {
+    let mut j = caption_char_end(s, i)
+    if latin(s.code_unit_at(i)) {
+      while j < s.length() && latin(s.code_unit_at(j)) {
+        j += 1
+      }
+    }
+    out.push(s.slice(i, j).to_string())
+    i = j
+  }
+  out
+}
+
+///|
+/// How a stretch of `units` that comes at `now` is written out (`pace`): after what is still being written, at the pace
+/// the words come; past a short backlog at once and three times as fast. Its delay and how far apart its units are.
+fn caption_pace(writing : Double, arrived : Option[Double], now : Double, units : Int) -> (Double, Double) {
+  let step = comma_tokens::ms_reveal_stagger
+  let behind = if writing > now { writing - now } else { 0.0 }
+  if behind > comma_tokens::ms_reply_thread_enter {
+    return (0.0, step / 3.0)
+  }
+  let spread = match arrived {
+    Some(at) if units > 0 => {
+      let s = (now - at) / units.to_double()
+      if s < step / 2.0 { step / 2.0 } else if s > step * 2.0 { step * 2.0 } else { s }
+    }
+    _ => step
+  }
+  (behind, spread)
+}
+
+///|
+/// `text` after what `was` showed (`useCaptionSegments`): what the two share keeps its stretches, what is new is a
+/// stretch of its own. Words of a turn that does not arrive, or that share nothing with what showed, show at once.
+/// `still`: motion reduced, every stretch at once.
+fn caption_written(was : Option[CaptionWriting], text : String, arrives : Bool, now : Double, still : Bool) -> CaptionWriting {
+  let at_once = fn(words : String) -> CaptionStretch {
+    CaptionStretch::{ text: words, units: [words], begin: captions_long_ago, stagger: 0.0 }
+  }
+  let mut writing = match was { Some(p) => p.writing; None => 0.0 }
+  let mut arrived : Option[Double] = match was { Some(p) => p.arrived; None => None }
+  let fresh = fn(words : String) -> CaptionStretch {
+    let units = caption_units(words)
+    let (delay, stagger) = caption_pace(writing, arrived, now, units.length())
+    writing = now + delay + units.length().to_double() * stagger
+    arrived = Some(now)
+    if still { at_once(words) } else { CaptionStretch::{ text: words, units, begin: now + delay, stagger } }
+  }
+  let mut shared = 0
+  match was {
+    Some(p) => {
+      while shared < text.length() && shared < p.text.length() && text.code_unit_at(shared) == p.text.code_unit_at(shared) {
+        shared += 1
+      }
+      // (never half a character)
+      while shared > 0 && shared < text.length() && (text.code_unit_at(shared) & 0xC0) == 0x80 {
+        shared -= 1
+      }
+    }
+    None => ()
+  }
+  let stretches : Array[CaptionStretch] = []
+  match was {
+    Some(p) if shared > 0 => {
+      let mut start = 0
+      for s in p.stretches {
+        if start < shared {
+          let left = shared - start
+          if s.text.length() <= left {
+            stretches.push(s)
+          } else {
+            let kept = s.text.slice(0, left).to_string()
+            stretches.push(CaptionStretch::{ ..s, text: kept, units: if s.units.length() == 1 { [kept] } else { caption_units(kept) } })
+          }
+          start += s.text.length()
+        }
+      }
+      if shared < text.length() {
+        stretches.push(fresh(text.slice(shared, text.length()).to_string()))
+      }
+    }
+    _ => stretches.push(if arrives && was.is_none() { fresh(text) } else { at_once(text) })
+  }
+  CaptionWriting::{ text, stretches, writing, arrived }
+}
+
+///|
+/// A way of the captions' look: how far along it is, on light-sweep over `ms` from when it began; over at first.
+struct CaptionWay {
+  view : view::View
+  begin : signals::Signal[Double]
+  ms : Double
+}
+
+///|
+fn CaptionWay::new(v : view::View, ms : Double, begun~ : Bool = false) -> CaptionWay {
+  CaptionWay::{ view: v, begin: signals::signal(if begun && !ui::reduced_motion() { v.logic_at() } else { captions_long_ago }), ms }
+}
+
+///|
+/// Off now (over at once with motion reduced).
+fn CaptionWay::go(self : CaptionWay) -> Unit {
+  self.begin.set(if ui::reduced_motion() { captions_long_ago } else { self.view.logic_at() })
+}
+
+///|
+/// How far along it is at `t`, 0 to 1.
+fn CaptionWay::at(self : CaptionWay, begin : Double, t : Double) -> Double {
+  if t >= begin + self.ms {
+    1.0
+  } else if t <= begin {
+    0.0
+  } else {
+    comma_ui::curve(comma_tokens::ease_light_sweep)((t - begin) / self.ms)
+  }
+}
+
+///|
+/// How far along it is as it is drawn, followed while it goes.
+fn CaptionWay::shown(self : CaptionWay) -> Double {
+  let begin = self.begin.get()
+  self.at(begin, self.view.drawn_while(fn(t : Double) { t < begin + self.ms }))
+}
+
+///|
+/// How far along it is at the logic's moment.
+fn CaptionWay::now(self : CaptionWay) -> Double {
+  self.at(self.begin.untracked(), self.view.logic_at())
+}
+
+///|
+/// The ink `ink(kind())`, on its way to the next as `kind` turns (`transition: color`), from where it is.
+fn caption_ink(v : view::View, kind : () -> Int, ink : (Int) -> Int64) -> () -> Int64 {
+  let way = CaptionWay::new(v, comma_tokens::ms_reply_thread_enter)
+  let shown_kind : signals::Signal[Int] = signals::signal(signals::untracked(kind))
+  let from : signals::Ref[Int64] = signals::ref_new(0L)
+  v.reacts(kind, fn(k : Int) {
+    from.v = comma_ui::mix(ink(shown_kind.untracked()), way.now(), from.v)
+    shown_kind.set(k)
+    way.go()
+  }, at_start=false)
+  fn() {
+    let to = ink(shown_kind.get())
+    let p = way.shown()
+    if p >= 1.0 { to } else { comma_ui::mix(to, p, from.v) }
+  }
+}
+
+///|
+/// One speaker's turn (`CaptionTurn`): who, then their words, each new stretch of them surfacing as it comes. `arrives`:
+/// it came after the captions opened. `read`: the pointer is over the captions.
+fn caption_turn_node(
+  row : view::View,
+  name : () -> String,
+  turn : signals::Signal[comma_app_state::DesktopCallTranscript],
+  current : () -> Bool,
+  read : () -> Bool,
+  arrives : Bool,
+) -> Unit {
+  let caller = turn.untracked().role == "caller"
+  let _ = row
+  .fills_across(view::Live::Is(true))
+  .gap(view::Live::Is(comma_tokens::space_xxs))
+  .lines_up(view::Live::Is(Some(if caller { view::Along::End } else { view::Along::Start })))
+  // (written as the words turn, never as they are drawn: when a stretch begins is the logic's moment)
+  let words : signals::Signal[CaptionWriting] = signals::signal(
+    caption_written(None, turn.untracked().text, arrives, row.logic_at(), ui::reduced_motion()),
+  )
+  row.reacts(fn() { turn.get().text }, fn(text : String) {
+    words.set(caption_written(Some(words.untracked()), text, arrives, row.logic_at(), ui::reduced_motion()))
+  }, at_start=false)
+  let come = CaptionWay::new(row, comma_tokens::ms_reply_thread_enter, begun=arrives)
+  let words_in = fn(parent : view::View, ink : () -> Int64) -> Unit {
+    let _ = parent.box(fn(w : view::View) -> Unit {
+      let _ = w
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      .words_runs(view::Live::By(fn() {
+        let c = ink()
+        let stretches = words.get().stretches
+        // (the person's words show as they come, never written out a unit at a time)
+        let end_of = fn(s : CaptionStretch) -> Double {
+          s.begin + (if caller { 0.0 } else { (s.units.length() - 1).to_double() * s.stagger }) + comma_tokens::ms_reply_thread_enter
+        }
+        let mut last = captions_long_ago
+        for s in stretches {
+          let e = end_of(s)
+          if e > last { last = e }
+        }
+        let t = w.drawn_while(fn(at : Double) { at < last })
+        let runs : Array[text::Run] = []
+        for s in stretches {
+          for i, unit in s.units {
+            let begin = s.begin + (if caller { 0.0 } else { i.to_double() * s.stagger })
+            let a = comma_ui::alpha(c, come.at(begin, t))
+            // (0 is the theme's ink, not none)
+            runs.push(text::span(unit, color=if a == 0L { 1L } else { a }))
+          }
+        }
+        runs
+      }), look=comma_ui::words_in(comma_tokens::type_small, wrap=true))
+    })
+  }
+  if caller {
+    // (the bubble says who it is; their name is for screen readers)
+    let _ = row.says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=msg("voice_call_you"))) }))
+    let lit = comma_ui::eased_by(row, fn() { current() || read() }, comma_tokens::ms_reply_thread_enter, comma_tokens::ease_light_sweep)
+    let _ = row.alpha(view::Live::By(fn() { 0.5 + 0.5 * lit.shown(row) }))
+    let _ = row.box(fn(bubble : view::View) -> Unit {
+      let _ = bubble
+      // (`max-width: 80%` of the card's inside)
+      .max_width(view::Live::Is(Some((comma_tokens::meeting_recorder_width - 2.0 * comma_tokens::space_xl) * 0.8)))
+      .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs)))
+      .radius(view::Live::Is(comma_tokens::radius_3xl))
+      .ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
+      // (it comes in whole with the first words)
+      .alpha(view::Live::By(fn() { come.shown() }))
+      .shift(view::Live::By(fn() { (0.0, comma_tokens::space_xs * (1.0 - come.shown())) }))
+      words_in(bubble, caption_ink(bubble, fn() { if current() && !turn.get().is_final { 1 } else { 0 } }, fn(k : Int) {
+        let white = comma_ui::colors().text_white
+        if k == 1 { comma_ui::alpha(white, 0.72) } else { white }
+      }))
+    })
+  } else {
+    let who = words_node(row, name, comma_tokens::type_mini, caption_ink(row, fn() { if current() { 0 } else if read() { 1 } else { 2 } }, fn(k : Int) {
+      let c = comma_ui::colors()
+      if k == 2 { c.text_quaternary } else { c.text_tertiary }
+    }), max_lines=1)
+    let _ = who.alpha(view::Live::By(fn() { come.shown() }))
+    words_in(row, caption_ink(row, fn() {
+      if current() { if turn.get().is_final { 0 } else { 1 } } else if read() { 2 } else { 3 }
+    }, fn(k : Int) {
+      let c = comma_ui::colors()
+      match k { 0 => c.text_primary; 1 => c.text_tertiary; 2 => c.text_secondary; _ => c.text_quaternary }
+    }))
+  }
+}
+
+///|
+/// How the captions' lines glide up as they grow: off `held` below where they rest at `begin`, when they were `tall`,
+/// and by all they have grown since. Grown by nothing, the glide before (`was`: from how far, since when) goes on.
+#derive(Eq)
+struct CaptionGlide {
+  tall : Double
+  held : Double
+  begin : Double
+  was : (Double, Double)
+}
+
+///|
+/// From how far below its rest it glides, and since when, `h` tall.
+fn CaptionGlide::way(self : CaptionGlide, h : Double) -> (Double, Double) {
+  if h > self.tall { (self.held + h - self.tall, self.begin) } else { self.was }
+}
+
+///|
+/// How far below its rest it is at `t`, `h` tall.
+fn CaptionGlide::off(self : CaptionGlide, h : Double, t : Double) -> Double {
+  let (from, begin) = self.way(h)
+  let p = (t - begin) / comma_tokens::ms_dialog_enter
+  if p >= 1.0 { 0.0 } else if p <= 0.0 { from } else { from * (1.0 - comma_ui::curve(comma_tokens::ease_light_sweep)(p)) }
+}
+
+///|
+/// The captions of `transcripts` in `parent`, `name` the one who answers.
+fn call_captions_node(
+  parent : view::View,
+  name : () -> String,
+  transcripts : () -> Array[comma_app_state::DesktopCallTranscript],
+) -> Unit {
+  // (the call's state turns with every sound level: what is read here is worked out again only as the words change)
+  let turns = signals::computed(fn(_was : Option[Array[comma_app_state::DesktopCallTranscript]]) { transcripts() })
+  let last = signals::computed(fn(_was : Option[(Int, String)]) {
+    let list = turns.get()
+    if list.length() == 0 { (-1, "") } else { let t = list[list.length() - 1]; (t.id, t.text) }
+  })
+  // Turns already there when the captions open show at once; only words said after it arrive.
+  let there : Array[Int] = []
+  for t in signals::untracked(fn() { turns.get() }) {
+    there.push(t.id)
+  }
+  let foot = Double::from_bits(0x7ff0000000000000L)
+  let sc = view::Scroll::new()
+  sc.put(foot)
+  let pinned = signals::ref_new(true)
+  let _ = parent.box(fn(sec : view::View) -> Unit {
+    let read = fn() { sec.pointed_in() }
+    let _ = sec
+    .fills_across(view::Live::Is(true))
+    .height(view::Live::Is(Some(captions_height)))
+    .shrink(view::Live::Is(0.0))
+    .clips(view::Live::Is(true))
+    .fades(view::Live::Is((0.0, comma_tokens::space_4xl, 0.0, comma_tokens::space_md)), smooth=false)
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Region, label=msg("voice_call_captions"))) }))
+    .scrolls(sc, fn(room : view::View) -> Unit {
+      let _ = room
+      .fills_across(view::Live::Is(true))
+      .min_height(view::Live::Is(Some(captions_height)))
+      .padding(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, comma_tokens::space_md)))
+      // On the captions' foot while they are shorter than it; it is what glides up as words come.
+      let _ = room.box(fn(content : view::View) -> Unit {
+        let still = Double::from_bits(0x7ff0000000000000L)
+        let glide = signals::signal(CaptionGlide::{ tall: still, held: 0.0, begin: captions_long_ago, was: (0.0, captions_long_ago) })
+        let _ = content
+        .fills_across(view::Live::Is(true))
+        .margin_auto(view::Live::Is((false, true, false, false)))
+        .shrink(view::Live::Is(0.0))
+        .gap(view::Live::Is(comma_tokens::space_lg))
+        .moved_by(
+          fn(_w : Double, h : Double, t : Double) { (0.0, glide.get().off(h, t)) },
+          fn(_w : Double, h : Double) { glide.get().way(h).1 + comma_tokens::ms_dialog_enter },
+        )
+        content.show(fn() { turns.get().length() == 0 }, at_once=true, fn(e : view::View) -> Unit {
+          let _ = words_node(
+            e,
+            fn() { msg("voice_call_captions_empty", args=[("name", name())]) },
+            comma_tokens::type_small,
+            fn() { comma_ui::colors().text_tertiary },
+            wrap=true,
+          )
+        })
+        content.each(fn() { turns.get() }, fn(t : comma_app_state::DesktopCallTranscript) { t.id }, fn(row : view::View, turn : signals::Signal[comma_app_state::DesktopCallTranscript]) -> Unit {
+          let id = turn.untracked().id
+          caption_turn_node(row, name, turn, fn() { last.get().0 == id }, read, !there.contains(id))
+        }, at_once=true)
+        // The content sits on the captions' foot: what it grew by, its lines moved up at once. They start where they
+        // were and glide there, from wherever an earlier glide had them. Scrolled back, nothing moves.
+        content.reacts(fn() { last.get() }, fn(_l : (Int, String)) {
+          let g = glide.untracked()
+          let tall = content.placed_now().3
+          let now = content.logic_at()
+          let follow = pinned.v && tall > 0.0 && !ui::reduced_motion()
+          glide.set(CaptionGlide::{ tall: if follow { tall } else { still }, held: g.off(tall, now), begin: now, was: if ui::reduced_motion() { (0.0, captions_long_ago) } else { g.way(tall) } })
+          if pinned.v {
+            sc.put(foot)
+          }
+        }, at_start=false)
+      })
+    })
+    sec.reacts(fn() { sc.reach() - sc.drawn(sec.tree) < captions_follow_within }, fn(near : Bool) { pinned.v = near })
+  })
+}

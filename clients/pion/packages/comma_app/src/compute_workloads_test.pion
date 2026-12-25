@@ -242,3 +242,36 @@ test "workloads: a deletion's receipt of the same version adds to the row; the r
   t.dispose()
   set_compute_workloads_ask(None)
 }
+
+test "workloads: a Shell's page says what uses it side by side, its notices on a wash, and turns while a check waits" {
+  let asks : Array[WorkloadsAsk] = []
+  let (m, t) = cw_opened(asks)
+  let a = { ..cww("wl-0000aaaa"), uses: [("meeting", "m1", "Review"), ("service", "s1", "")], uses_truncated: true, deletion: Some(WorkloadDeletion::{ request_id: "r1", phase: "cloud_cleanup", generation: 2L, error: "" }) }
+  compute_workloads_feed(cw_page([a]))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Shell 0000aaaa")]))
+  t.run_for(400.0)
+  let at = fn(s : String) -> (Double, Double) { match t.drawn_of(s) { Some(p) => p; None => panic("not drawn: " + s) } }
+  let (one, two) = (at("Review"), at(msg("compute_use_service")))
+  debug_assert((one.1 - two.1).abs() < 0.5 && one.0 < two.0, "side by side")
+  debug_assert(t.query(view::Role::Status, label=msg("compute_more_uses")) is Some(_), "more of them")
+  let notice = t.get(view::Role::Status, label=msg("compute_delete_cleanup_pending")).rect
+  let mut washed = false
+  for r in t.drawn_rects() { if r.4 == comma_ui::colors().bg_secondary && (r.0 - notice.0).abs() < 0.5 && (r.1 - notice.1).abs() < 0.5 && (r.2 - notice.2).abs() < 0.5 { washed = true } }
+  debug_assert(washed, "the notice on its wash")
+  // (a detail read that failed offers Check status; while another change waits its mark turns)
+  compute_workloads_feed(cw_page([a], answers=[(cw_last_ticket(asks), None, "failed", 0)]))
+  t.run_for(400.0)
+  debug_assert(!t.get(view::Role::Button, label=msg("compute_check_status")).disabled, "offered")
+  cw_pending.set(true)
+  t.run_for(400.0)
+  debug_assert(t.get(view::Role::Button, label=msg("compute_check_status")).disabled, "held")
+  check_loading_motion(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    compute_workloads_screen(root, Frame::{ layer, model: m })
+  })
+  cw_pending.set(false)
+  t.dispose()
+  set_compute_workloads_ask(None)
+}

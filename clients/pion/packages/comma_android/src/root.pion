@@ -1,0 +1,282 @@
+///| The app: sign-in, or the four tabs in the shell with their bars, the pages pushed over them, and over all of it the
+///| sheets, the menu, the confirmation and the toasts; the model's route kept with where the person is.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_i18n"
+import "comma_phone"
+import "comma_ui"
+import "hostapi"
+import "mobile_ui"
+import "signals"
+import "view"
+
+///| The app over `b`'s model, kept in step with the core.
+pub fn android_app(root : view::View, b : comma_bridge::Bridge, phone : Phone) -> Unit {
+  android_root(root, phone)
+  b.follow_model(root)
+  b.sync()
+}
+
+///| The app over the phone's model alone.
+pub fn android_root(root : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  comma_app::follow_device_prefs(root, m)
+  provide_comma_look(root)
+  // (the system's bars over the app: their icons light on a dark page and dark on a light one, whichever the system is)
+  root.reacts(fn() { comma_ui::is_dark() }, fn(dark : Bool) { hostapi::set_dark(dark) })
+  follow_route(root, phone)
+  let signed_out = fn() { m.route.get() == comma_app_state::Route::Login }
+  root.show(signed_out, fn(v : view::View) -> Unit {
+    let _ = v.fill()
+    login_screen(v, m)
+  })
+  root.show(fn() { !signed_out() }, fn(v : view::View) -> Unit {
+    let _ = v.fill()
+    signed_in(v, phone)
+  })
+  follow_notices(root, phone)
+  let _ = mobile_ui::ToastOverlay(root, host=phone.toast)
+}
+
+// The model's route and the phone's place, each following the other: where a sign-in or a link lands is gone to; else
+// the model is told where the person went. A task asked for opens as it is made.
+fn follow_route(root : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let mut was_login = true
+  let mut last_want : Option[comma_app_state::Route] = None
+  root.reacts(fn() { (phone.route_wanted(), m.route.get()) }, fn(t : (Option[comma_app_state::Route], comma_app_state::Route)) {
+    let (want, now) = t
+    if now == comma_app_state::Route::Login {
+      if !was_login {
+        phone.reset()
+      }
+      was_login = true
+      last_want = None
+      return
+    }
+    if signals::untracked(fn() { phone.requested.get() && m.new_task.get() == None }) {
+      phone.requested.set(false)
+      match now {
+        comma_app_state::Route::Tasks(_, _, Some(id)) => {
+          phone.open_task(id)
+          return
+        }
+        _ => ()
+      }
+    }
+    let landed = m.landing && (was_login || want == last_want)
+    was_login = false
+    if landed {
+      phone.adopt(now)
+    }
+    let after = if landed { signals::untracked(fn() { phone.route_wanted() }) } else { want }
+    last_want = after
+    match after {
+      Some(r) => if r != now { m.act(comma_app_state::AppAction::Navigate(r)) }
+      None => ()
+    }
+    match phone.after_landing.v {
+      Some(go) => {
+        phone.after_landing.v = None
+        go()
+      }
+      None => ()
+    }
+  })
+}
+
+// What the model says to the person, as a toast.
+fn follow_notices(root : view::View, phone : Phone) -> Unit {
+  root.reacts(fn() { phone.model.ui.notice.get() }, fn(n : Option[comma_app_state::Notice]) {
+    match n {
+      None => ()
+      Some(n) => {
+        let kind = match n.tone {
+          comma_app_state::NoticeTone::NoticeDone => mobile_ui::ToastKind::Success
+          comma_app_state::NoticeTone::NoticeFailed | comma_app_state::NoticeTone::NoticeWarning => mobile_ui::ToastKind::Failure
+          comma_app_state::NoticeTone::NoticeInfo => mobile_ui::ToastKind::Note
+        }
+let zh = fn() { comma_app::locale() == comma_i18n::Locale::ZhCn }
+        let title = fn() { if n.said != "" { comma_app::msg(n.said, args=comma_app::said_args_words(n.said_args)) } else if n.title_zh != "" && zh() { n.title_zh } else { n.title } }
+        let detail = fn() { if n.said_detail != "" { comma_app::msg(n.said_detail) } else if n.detail_zh != "" && zh() { n.detail_zh } else { n.detail } }
+        // (a phone's toast has room for one thing to do about it: the first)
+        let action = if n.actions.length() > 0 {
+          let (key, act) = n.actions[0]
+          Some((said(key), fn() { phone.model.act(act) }))
+        } else {
+          None
+        }
+        phone.toast.show(kind, title, detail~, action?=action, ms=notice_ms)
+      }
+    }
+  }, at_start=false)
+}
+
+let notice_ms : Double = 4000.0
+
+fn root_tabs(m : comma_app_state::AppModel) -> Array[mobile_ui::TabItem] {
+  [
+    mobile_ui::TabItem::new(comma_app::msg("nav_home"), icon="home"),
+    mobile_ui::TabItem::new(comma_app::msg("nav_inbox"), icon="inbox", badge=fn() { if comma_phone::inbox_has_unread(m) { mobile_ui::BadgeKind::Dot } else { mobile_ui::BadgeKind::NoBadge } }),
+    mobile_ui::TabItem::new(comma_app::msg("nav_people"), icon="users"),
+    mobile_ui::TabItem::new(comma_app::msg("file_preview_document_format_more"), icon="circle-more"),
+  ]
+}
+
+fn signed_in(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  follow_running_app(v, phone)
+  follow_settings(v, phone)
+  v.reacts(fn() { match m.settings_feed.get().failed { Some((k, _)) => if k.starts_with("archive:") { k } else { "" }; None => "" } }, fn(k : String) {
+    if k != "" {
+      phone.toast.show(mobile_ui::ToastKind::Failure, said("phone_couldnt_archive_the_task"), ms=notice_ms)
+    }
+  }, at_start=false)
+  let _ = mobile_ui::Screen(v, children=fn(root : view::View) -> Unit {
+    let _ = mobile_ui::NavStack(root, nav=phone.nav, root=fn(home : view::View) -> Unit { tabs_window(home, phone) }, page=fn(p : view::View, route : String) -> Unit { route_page(p, phone, route) })
+    new_task_sheet(root, phone)
+    inbox_filters(root, phone)
+    let _ = mobile_ui::ContextMenu(root, host=phone.menu)
+    let _ = mobile_ui::ConfirmationDialog(root, host=phone.dialog)
+    follow_app_prompt(root, phone)
+    follow_picked_picture(root, phone)
+  })
+}
+
+///| The tabs, each page under a bar of its own, beside the round button that opens the chat with Comma.
+fn tabs_window(home : view::View, phone : Phone) -> Unit {
+  let _ = mobile_ui::screen(home)
+  let _ = mobile_ui::MobileShell(
+    home,
+    tabs=fn() { root_tabs(phone.model) },
+    selected=fn() { phone.tab.get() },
+    on_select=fn(i) { phone.select(i) },
+    presence=phone.presence,
+    action=("chat-sparkle", said("tasks_chat_with_comma"), fn() { phone.open_router() }),
+    page=fn(col : view::View, tab : Int) -> Unit {
+      phone.scrolls[tab].find(col)
+      tab_head(col)
+      match tab {
+        0 => home_page(col, phone)
+        1 => inbox_page(col, phone)
+        2 => people_page(col, phone)
+        _ => more_page(col, phone)
+      }
+    },
+  )
+  let _ = mobile_ui::ScreenLayer(home, children=fn(layer : view::View) -> Unit {
+    for i in 0..<4 {
+      let tab = i
+      let _ = mobile_ui::ScreenLayer(layer, shown=fn() { phone.tab.get() == tab }, children=fn(b : view::View) -> Unit {
+        match tab {
+          0 => home_bar(b, phone)
+          1 => inbox_bar(b, phone)
+          2 => people_bar(b, phone)
+          _ => more_bar(b, phone)
+        }
+      })
+    }
+  })
+}
+
+///| The page `route` names, over `p`.
+fn route_page(p : view::View, phone : Phone, route : String) -> Unit {
+  let (word, id) = route_parts(route)
+  match word {
+    "task" => task_page(p, phone, id)
+    "router" => router_page(p, phone)
+    "search" => search_page(p, phone)
+    "apps" => apps_page(p, phone)
+    "app" => app_page(p, phone, id)
+    "drive" => drive_page(p, phone)
+    "plugins" => plugins_page(p, phone)
+    "settings" => settings_page(p, phone)
+    "profile" => profile_page(p, phone)
+    "workspaces" => workspaces_page(p, phone)
+    "sessions" => sessions_page(p, phone)
+    "category" => category_page(p, phone, id)
+    "prompt" => prompt_page(p, phone)
+    "name" => name_page(p, phone)
+    "email" => email_page(p, phone)
+    "delete" => delete_page(p, phone)
+    "label" => label_page(p, phone, id)
+    "botname" => bot_name_page(p, phone)
+    "meet" => meet_page(p, phone)
+    "channel" => channel_page(p, phone, id)
+    "device" => device_page(p, phone, id)
+    "devicename" => device_name_page(p, phone, id)
+    "voice" => own_voice_page(p, phone)
+    "voicenumber" => voice_number_page(p, phone, id)
+    "voicepin" => voice_pin_page(p, phone, id)
+    "voicekey" => voice_key_page(p, phone)
+    "fact" => fact_page(p, phone, id)
+    "apikey" => api_key_page(p, phone, id)
+    "tailnet" => tailnet_page(p, phone)
+    "request" => request_page(p, phone, id)
+    "invite" => invite_page(p, phone)
+    "chatlink" => chat_link_page(p, phone, id)
+    "swarm" => swarm_page(p, phone, id)
+    "teamname" => team_name_page(p, phone)
+    "teamslug" => team_slug_page(p, phone)
+    "teaminvite" => team_invite_page(p, phone)
+    "teamcap" => team_cap_page(p, phone, id)
+    "teamplugin" => team_plugin_page(p, phone, id)
+    "teammcp" => team_mcp_page(p, phone, id)
+    _ => ()
+  }
+}
+
+// The Mini App the model runs is the page on top, and its page gone it runs no more.
+fn follow_running_app(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  // (asked for before the apps are read, it opens as they come)
+  v.reacts(fn() { match m.app_running.get() { Some(a) if comma_app_state::find_app(m.apps.get(), a).is_some() => a; _ => "" } }, fn(now : String) {
+    if now != "" {
+      phone.push("app:" + now)
+    } else if route_parts(phone.top()).0 == "app" {
+      let _ = phone.back()
+    }
+  })
+  v.reacts(fn() { route_parts(phone.top_now()).0 == "app" }, fn(on : Bool) {
+    if !on && m.app_running.untracked() != None {
+      m.act(comma_app_state::AppAction::RunApp(None))
+    }
+  }, at_start=false)
+}
+
+// The category of Settings on the screen is the one the model reads the data of.
+fn follow_settings(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  v.reacts(fn() {
+    let (word, id) = route_parts(phone.top_now())
+    // (a page a category opens is still that category's: what it reads stays read)
+    match word {
+      "category" => Some(comma_app_state::settings_tab_of(id))
+      "prompt" => Some(comma_app_state::SettingsTab::General)
+      "profile" | "name" | "email" | "delete" => Some(comma_app_state::SettingsTab::Profile)
+      "label" => Some(comma_app_state::SettingsTab::Labels)
+      "botname" | "meet" => Some(comma_app_state::SettingsTab::Meeting)
+      "channel" => Some(comma_app_state::SettingsTab::Channels)
+      "device" | "devicename" => Some(comma_app_state::SettingsTab::Devices)
+      "voice" | "voicenumber" | "voicepin" | "voicekey" => Some(comma_app_state::SettingsTab::Voice)
+      "fact" => Some(comma_app_state::SettingsTab::CondensedWorkspace)
+      "apikey" => Some(comma_app_state::SettingsTab::InboundApi)
+      "tailnet" => Some(comma_app_state::SettingsTab::Tailscale)
+      "request" | "invite" | "chatlink" | "swarm" => Some(comma_app_state::SettingsTab::TaskRequests)
+      "teamname" | "teamslug" => Some(comma_app_state::SettingsTab::TeamGeneral)
+      "teaminvite" | "teamcap" => Some(comma_app_state::SettingsTab::TeamMembers)
+      "teamplugin" => Some(comma_app_state::SettingsTab::TeamPlugins)
+      "teammcp" => Some(comma_app_state::SettingsTab::TeamMcp)
+      _ => None
+    }
+  }, fn(want : Option[comma_app_state::SettingsTab]) {
+    if m.settings.untracked() != want {
+      match want {
+        Some(t) => m.act(comma_app_state::AppAction::OpenSettings(t))
+        None => m.act(comma_app_state::AppAction::CloseSettings)
+      }
+    }
+  })
+}

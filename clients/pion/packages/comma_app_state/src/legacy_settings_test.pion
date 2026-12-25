@@ -78,8 +78,9 @@ test "legacy settings: each file gives what the old app read from it, nothing fr
         debug_assert(ls_pref_of(got, k) == Some(value), r.name + ": " + k)
       }
     }
-    debug_assert(got.prefs.length() == r.prefs.length() + (if client { 2 } else { 0 }), r.name + ": only those keys, got \{got.prefs.length()}")
-    debug_assert(got.desk.length() == r.desk.length(), r.name + ": desktop keys")
+    debug_assert(got.prefs.length() == r.prefs.length() + (if client { 5 } else { 0 }), r.name + ": only those keys, got \{got.prefs.length()}")
+    // (and the Notch's width, in every file here)
+    debug_assert(got.desk.length() == r.desk.length() + (if r.valid { 1 } else { 0 }), r.name + ": desktop keys")
     for want in r.desk {
       let mut found = false
       for p in got.desk {
@@ -101,9 +102,9 @@ test "legacy settings: an app shortcut of three keys is taken whole, the rest to
   debug_assert(!got.skipped.contains("appShortcutOverrides.go-drive"), "the three-key sequence taken")
   // (was: `computerMesh` and `sidebarNavOrder` named as left too; now this app keeps both (`computerMesh` as said,
   // `railOrder`), as the settings-import review asked: only what this app has no place for is named)
-  for k in ["proactivity", "notchSideWidth"] {
-    debug_assert(got.skipped.contains(k), k + ": nothing here holds it")
-  }
+  // (was: `proactivity` and `notchSideWidth` named as left; this app holds both now, and an update from the Electron app
+  // lost them)
+  debug_assert(!got.skipped.contains("proactivity") && !got.skipped.contains("notchSideWidth"), "both taken, not left")
   debug_assert(!got.skipped.contains("computerMesh") && !got.skipped.contains("sidebarNavOrder"), "both kept, not left")
 }
 
@@ -171,6 +172,24 @@ test "legacy settings: staged for the core as what was taken, or as nothing for 
     Err(_) => debug_assert(false, "staged JSON")
   }
   debug_assert(legacy_settings_staged(legacy_settings("[]")) == "{\"valid\":false,\"prefs\":[],\"locale\":null}", "nothing")
+}
+
+test "legacy settings: Settings › Proactive suggestions and the Notch's width taken as this app keeps them" {
+  let from = "\"blockedAppBundleIds\": [],\n      \"blockedWindowPatterns\": []"
+  let to = "\"authorizedDocRoots\": [\"/Users/lin/Notes, old\"], \"blockedAppBundleIds\": [\"com.example.bank\", \"com.example.mail\"], \"blockedWindowPatterns\": []"
+  let got = legacy_settings(ls_client(2, from, to).replace("\"sensorEnabled\": false", "\"sensorEnabled\": true").replace("\"notchSideWidth\": 156", "\"notchSideWidth\": 88.0"))
+  debug_assert(got.valid, "valid")
+  debug_assert(ls_pref_of(got, "proactivitySensorEnabled") == Some("true") && ls_pref_of(got, "proactivityFileLocalMatchEnabled") == Some("true") && ls_pref_of(got, "proactivityFileCloudRankEnabled") == Some("false"), "the switches as said")
+  debug_assert(proactivity_list(ls_pref_of(got, proactivity_doc_roots_pref).unwrap_or("")) == ["/Users/lin/Notes, old"], "a folder with a comma is one folder")
+  debug_assert(proactivity_list(ls_pref_of(got, proactivity_blocked_apps_pref).unwrap_or("")) == ["com.example.bank", "com.example.mail"], "the excluded apps")
+  debug_assert(ls_pref_of(got, proactivity_blocked_windows_pref) is None, "an empty list: the default, nothing to add")
+  let mut width = ""
+  for kv in got.desk {
+    if kv.0 == "notchSideWidth" {
+      width = ls_json_text(kv.1)
+    }
+  }
+  debug_assert(width == "88", "a whole number, however written: " + width)
 }
 
 test "legacy settings: draft folders are optional strings" {

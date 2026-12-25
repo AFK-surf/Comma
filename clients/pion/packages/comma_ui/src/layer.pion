@@ -192,6 +192,31 @@ pub fn closes_outside_through(h : view::View, close : () -> Unit, keeps : () -> 
   })
 }
 
+///|
+/// A click anywhere in the window outside `keeps`, told as it is let go while `h` lives (a `document` click listener
+/// beside a `pointerdown` one: TaskFeedEntryRow.tsx's reply): not one that went down inside, was dragged (a selection, a
+/// scroll bar) or called off. What it landed on has taken it
+/// before.
+pub fn clicks_outside(h : view::View, keeps : () -> Array[view::View], clicked : () -> Unit) -> Unit {
+  let outside = signals::ref_new(false)
+  h.reacts(fn() { h.window_held() }, fn(down : Bool) {
+    if down {
+      let (x, y) = h.window_down_point()
+      outside.v = true
+      for k in signals::untracked(keeps) {
+        if press_lands_on(k, x, y) {
+          outside.v = false
+        }
+      }
+    } else if outside.v {
+      outside.v = false
+      if !h.window_up_moved() && !h.window_called_off() {
+        clicked()
+      }
+    }
+  }, at_start=false)
+}
+
 // (whether a press at (`x`, `y`) in the window lands on `k`: on what it holds, or within where it is drawn)
 fn press_lands_on(k : view::View, x : Double, y : Double) -> Bool {
   if !k.alive() || k.leaving() {

@@ -105,6 +105,14 @@ defmodule SalixAgent.ContextProviders do
         do: current,
         else: Map.put(current, SalixAgent.ScheduleContext.provider(), schedule_state)
 
+    {decisions_messages, decisions_state} =
+      SalixAgent.WorkspaceDecisionsContext.prepare(session, session_config, known)
+
+    current =
+      if empty_map?(decisions_state),
+        do: current,
+        else: Map.put(current, SalixAgent.WorkspaceDecisionsContext.provider(), decisions_state)
+
     {router_guidance_messages, router_guidance_state} =
       SalixAgent.RouterGuidanceContext.prepare(session, session_config, known)
 
@@ -154,6 +162,7 @@ defmodule SalixAgent.ContextProviders do
         workspace_messages ++
         catalog_messages ++
         schedule_messages ++
+        decisions_messages ++
         router_guidance_messages ++
         capability_baseline_messages ++ SalixAgent.UnsettledReplyNotice.prepare(session)
 

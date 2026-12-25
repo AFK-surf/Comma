@@ -1,8 +1,7 @@
 // What staging 0.1.112 showed wrong on Windows beside the Electron app: the window bar's own window buttons (WindowBar.tsx
 // WindowButtons) clear of Recent tasks and the Chat Sidebar toggle; a timestamp over each message that opens a new
 // interval (messageTimestamp.ts); Router Chat's open question first in the dock over its composer (ChatTaskPanel.tsx);
-// a To decide card's long source cut short with its arrow inside the card, and its Original button at the end of the
-// summary's last line (home-desk.css).
+// a To decide card's long source cut short with its arrow inside the card (home-desk.css).
 
 import "comma_app_state"
 import "comma_i18n"
@@ -313,41 +312,16 @@ test "to decide: a long source is cut short with its arrow inside the card; brie
     let title = hf_drawn_rect(t, "Investigate the production L4ES control plane /readyz multi-region probe failure")
     let mut card = (0.0, 0.0, 0.0, 0.0)
     for d in t.drawn() {
-      if d.ground == card_bg() && d.x <= title.0 && title.0 + title.2 <= d.x + d.w && d.y <= title.1 && d.w > card.2 {
+      if d.ground == comma_ui::colors().main_panel_bg && d.x <= title.0 && title.0 + title.2 <= d.x + d.w && d.y <= title.1 && d.w > card.2 {
         card = (d.x, d.y, d.w, d.h)
       }
     }
     debug_assert(card.2 > 0.0, "the card is drawn at \{w}")
-    debug_assert(hf_right(open) <= hf_right(card) - card_pad_x + 0.5, "the source and its arrow end inside the card's padding at \{w}: \{hf_r(open)} in \{hf_r(card)}")
-    debug_assert(open.2 <= card.2 * 0.48 + 0.5, "the source takes at most 48% of the head at \{w}: \{hf_r(open)}")
+    debug_assert(hf_right(open) <= hf_right(card) - comma_tokens::space_2xl + 0.5, "the source and its arrow end inside the card's padding at \{w}: \{hf_r(open)} in \{hf_r(card)}")
+    debug_assert(open.2 <= card.2 * 0.7 + 0.5 && open.1 + open.3 <= title.1, "the source takes at most 70% of its line, over the title at \{w}: \{hf_r(open)}")
     debug_assert(hf_apart(title, open), "the title and the source do not overlap at \{w}: \{hf_r(title)} \{hf_r(open)}")
     // Brief shows original message directly without an "Original" toggle (#7112).
     debug_assert(t.query(view::Role::Button, label=msg("home_review_brief_original_toggle")) is None, "no Original toggle at \{w}")
     t.dispose()
   }
-}
-
-test "inline end: a part after words goes on their last line where it fits, else on a line of its own" {
-  hf_reset()
-  // (the words measured as the window's host lays them out)
-  let t = ui::Tester::tree(fn(root : view::View) { let _ = words_node(root, fn() { "x" }, comma_tokens::type_small, fn() { 0L }) }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_for(50.0)
-  let look = comma_ui::words_in(role_of(12.5, 12.5 * 1.55), wrap=true)
-  let (x1, y1, alone1) = inline_end_place("Short words.", look, 400.0, 60.0, 4.0, 18.0)
-  debug_assert(!alone1 && x1 > 4.0 && x1 < 200.0 && y1 < 19.375, "one short line: right after it: \{x1} \{y1}")
-  let long = "A P1 production alert says L4ES /readyz is failing in at least two probe regions; it's unclear whether it's still firing or recovered."
-  let (x2, y2, alone2) = inline_end_place(long, look, 300.0, 60.0, 4.0, 18.0)
-  debug_assert(!alone2 || x2 == 0.0, "wrapped: \{x2} \{y2} \{alone2}")
-  debug_assert(y2 >= 19.0, "past the first line: \{y2}")
-  // (a word never splits across the last line: the part comes past the whole of its last word, at every width)
-  let (tail_w, _th) = ui::host_words_measure("recovered.", comma_ui::words_in(role_of(12.5, 12.5 * 1.55)), -1.0, 1.0)
-  let mut width = 160.0
-  while width <= 420.0 {
-    let (x, _y, alone) = inline_end_place(long, look, width, 50.0, 4.0, 18.0)
-    debug_assert(alone || x >= tail_w + 4.0 - 0.5, "past the whole last word at \{width}: \{x} < \{tail_w}")
-    width = width + 7.0
-  }
-  let (x3, _y3, alone3) = inline_end_place("Short words.", look, 400.0, 395.0, 4.0, 18.0)
-  debug_assert(alone3 && x3 == 0.0, "no room left on the line: a line of its own")
-  t.dispose()
 }

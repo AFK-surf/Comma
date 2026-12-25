@@ -579,6 +579,13 @@ class MessageLayoutPrecomputer(
         val sideMargin = dp(sideMarginDp)
         val maxTextWidth = (viewportWidthPx - sideMargin - oppositeBudget - horizontalPadding * 2)
             .coerceAtLeast(dp(120f))
+        // Lines past about 40 Chinese characters are hard to follow: on a wide screen a bubble's
+        // text wraps sooner. Tables, code and pictures keep the row's width.
+        val proseWidth = if (speakerBubble) {
+            maxTextWidth.coerceAtMost(dp(BUBBLE_MEASURE_DP) - horizontalPadding * 2)
+        } else {
+            maxTextWidth
+        }
         val blockGap = dp(BLOCK_GAP_DP)
         val imageHeight = dp(IMAGE_BOX_HEIGHT_DP)
         val maxImageHeight = dp(IMAGE_MAX_HEIGHT_DP)
@@ -594,7 +601,7 @@ class MessageLayoutPrecomputer(
         val bodyPaint = textPaint(
             role = role,
             palette = palette,
-            textSize = if (role == ChatRole.SYSTEM) sp(13f) else sp(BODY_TEXT_SP),
+            textSize = if (role == ChatRole.SYSTEM) sp(13f) else sp(ChatHeadings.BODY_SP),
             typeface = UiSansTypeface,
             alpha = if (pendingSend) PENDING_ALPHA else 1f,
         )
@@ -684,15 +691,14 @@ class MessageLayoutPrecomputer(
         val briefTitleTop = contentTop + bubblePad
         val briefContentTop = y
 
-        // h1–h6 以前是同一个 17.5sp，一级和六级长得一模一样。比例按常见编辑器的标题梯度
-        // 的标题梯度（26/22/17/15/13/11 相对 13px 正文），按本仓库 16sp 的正文基准折算。
-        val headingPaints = HEADING_SCALE.map { scale ->
+        val headingPaints = (1..6).map { level ->
+            val style = ChatHeadings.of(level)
             textPaint(
                 role = role,
                 palette = palette,
-                textSize = sp(BODY_TEXT_SP * scale),
+                textSize = sp(ChatHeadings.BODY_SP * style.scale),
                 typeface = uiSansAt(UiSansSemiBold),
-            )
+            ).apply { letterSpacing = style.letterSpacingEm }
         }
         val headingExtras = headingPaints.map { paint ->
             lineSpacingExtra(paint, paint.textSize * HEADING_LINE_HEIGHT)
@@ -797,9 +803,9 @@ class MessageLayoutPrecomputer(
             when (content) {
                 is MessageContent.Paragraph -> {
                     val laid = splitText(
-                        text = MarkdownSpans.spannable(content.text, inlineColors, inlineMath(bodyPaint, maxTextWidth)),
+                        text = MarkdownSpans.spannable(content.text, inlineColors, inlineMath(bodyPaint, proseWidth)),
                         paint = bodyPaint,
-                        width = maxTextWidth,
+                        width = proseWidth,
                         extra = bodyExtra,
                         y = y,
                         contentIndex = contentIndex,
@@ -810,12 +816,12 @@ class MessageLayoutPrecomputer(
                     widest = max(widest, laid.maxOf { widthOf(it) })
                 }
                 is MessageContent.Heading -> {
-                    val level = (content.level - 1).coerceIn(0, HEADING_SCALE.lastIndex)
+                    val level = (content.level - 1).coerceIn(0, headingPaints.lastIndex)
                     val laid = splitText(
                         text = MarkdownSpans.spannable(content.text, inlineColors,
-                            inlineMath(headingPaints[level], maxTextWidth)),
+                            inlineMath(headingPaints[level], proseWidth)),
                         paint = headingPaints[level],
-                        width = maxTextWidth,
+                        width = proseWidth,
                         extra = headingExtras[level],
                         y = y,
                         contentIndex = contentIndex,
@@ -834,9 +840,9 @@ class MessageLayoutPrecomputer(
                     val marker = if (content.ordered) "${content.index}." else BULLETS[depth].toString()
                     val laid = splitText(
                         text = MarkdownSpans.spannable(content.text, inlineColors,
-                            inlineMath(bodyPaint, (maxTextWidth - inset).coerceAtLeast(dp(80f)))),
+                            inlineMath(bodyPaint, (proseWidth - inset).coerceAtLeast(dp(80f)))),
                         paint = bodyPaint,
-                        width = (maxTextWidth - inset).coerceAtLeast(dp(80f)),
+                        width = (proseWidth - inset).coerceAtLeast(dp(80f)),
                         extra = bodyExtra,
                         y = y,
                         contentIndex = contentIndex,
@@ -864,9 +870,9 @@ class MessageLayoutPrecomputer(
                     val inset = quoteInset * depth
                     val laid = splitText(
                         text = MarkdownSpans.spannable(content.text, inlineColors,
-                            inlineMath(bodyPaint, (maxTextWidth - inset).coerceAtLeast(dp(80f)))),
+                            inlineMath(bodyPaint, (proseWidth - inset).coerceAtLeast(dp(80f)))),
                         paint = bodyPaint,
-                        width = (maxTextWidth - inset).coerceAtLeast(dp(80f)),
+                        width = (proseWidth - inset).coerceAtLeast(dp(80f)),
                         extra = bodyExtra,
                         y = y,
                         contentIndex = contentIndex,
@@ -904,7 +910,7 @@ class MessageLayoutPrecomputer(
                         val laid = splitText(
                             text = content.source,
                             paint = bodyPaint,
-                            width = maxTextWidth,
+                            width = proseWidth,
                             extra = bodyExtra,
                             y = y,
                             contentIndex = contentIndex,
@@ -920,12 +926,12 @@ class MessageLayoutPrecomputer(
                         yOffsetPx = y,
                         heightPx = ruleThickness,
                         contentIndex = contentIndex,
-                        widthPx = maxTextWidth,
+                        widthPx = proseWidth,
                         leftInsetPx = 0,
                     )
                     blocks.add(rule)
                     y += rule.heightPx
-                    widest = max(widest, maxTextWidth)
+                    widest = max(widest, proseWidth)
                 }
                 is MessageContent.Table -> {
                     val table = layoutTable(
@@ -1375,8 +1381,9 @@ class MessageLayoutPrecomputer(
         headingBottom: Int,
     ): Int = when {
         next is MessageContent.ListItem && previous is MessageContent.ListItem -> listGap
-        next is MessageContent.Heading -> headingTop
+        // A heading right under another opens the same part: it stays close, as on the other clients.
         previous is MessageContent.Heading -> headingBottom
+        next is MessageContent.Heading -> headingTop
         else -> blockGap
     }
 
@@ -1433,7 +1440,8 @@ class MessageLayoutPrecomputer(
             for (line in 0 until block.layout.lineCount) {
                 widest = max(widest, visibleLineWidth(block.layout, line, measurePaint, bounds))
             }
-            ceil(widest).toInt() + block.padPx * 2 + block.leftInsetPx
+            // The space a wrapped line ends with may hang past the layout; it takes no room.
+            min(ceil(widest).toInt(), block.layout.width) + block.padPx * 2 + block.leftInsetPx
         }
         is PreparedContentBlock.Image -> block.widthPx
         is PreparedContentBlock.Rule -> block.widthPx + block.leftInsetPx
@@ -1557,13 +1565,19 @@ class MessageLayoutPrecomputer(
         width: Int,
         lineSpacingExtra: Float,
         alignment: Layout.Alignment = Layout.Alignment.ALIGN_NORMAL,
-    ): StaticLayout = StaticLayout.Builder.obtain(text, start, end.coerceAtLeast(start), paint, width.coerceAtLeast(1))
-        .setAlignment(alignment)
-        .setBreakStrategy(LineBreaker.BREAK_STRATEGY_SIMPLE)
-        .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
-        .setIncludePad(false)
-        .setLineSpacing(lineSpacingExtra, 1f)
-        .build()
+    ): StaticLayout {
+        fun build() = StaticLayout.Builder.obtain(text, start, end.coerceAtLeast(start), paint, width.coerceAtLeast(1))
+            .setAlignment(alignment)
+            .setBreakStrategy(LineBreaker.BREAK_STRATEGY_SIMPLE)
+            .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
+            .setIncludePad(false)
+            .setLineSpacing(lineSpacingExtra, 1f)
+            .build()
+        var layout = build()
+        // Ends: each pass takes at least one space off, and none comes back.
+        while (HanLatinGap.trimLineEdges(text, layout)) layout = build()
+        return layout
+    }
 
     private fun buildKey(
         message: ChatMessage,
@@ -1638,12 +1652,13 @@ class MessageLayoutPrecomputer(
         private const val SAME_SPEAKER_GAP_DP = 6f
         private const val USER_TO_AGENT_GAP_DP = 12f
         private const val AGENT_TO_USER_GAP_DP = 20f
-        /** Message body: 16sp, with a looser line for the assistant than inside the user bubble. */
-        private const val BODY_TEXT_SP = 16f
+        /** Message lines: looser for the assistant than inside the user bubble. */
         private const val AGENT_LINE_SP = 27f
         private const val USER_LINE_SP = 22f
         private const val USER_BUBBLE_PAD_H_DP = 13f
         private const val USER_BUBBLE_PAD_V_DP = 12f
+        /** The widest a bubble of text gets, as on iOS and the desktop. */
+        private const val BUBBLE_MEASURE_DP = 600f
         /** Marks the cache key of a row laid out with its tail; see [withTails]. */
         private const val TAIL_KEY = ":tail"
         private const val USER_BUBBLE_MIN_WIDTH_DP = 50f
@@ -1682,8 +1697,11 @@ class MessageLayoutPrecomputer(
         /** 块与块之间。10dp 太挤——正文、代码、表格叠在一起时读不出段落边界。 */
         private const val BLOCK_GAP_DP = 17f
 
-        /** 同一条列表里相邻两项：比段落近，但不能贴死。 */
-        private const val LIST_ITEM_GAP_DP = 7f
+        /**
+         * 同一条列表里相邻两项：比段落近，但要比行距宽。一块文字的最后一行不带行距，助手正文因此少约 8dp，
+         * 这里不够大的话，两项之间看起来和折行一样。
+         */
+        private const val LIST_ITEM_GAP_DP = 13f
 
         /** 标题上面留得多、下面留得少，标题才跟它领起的内容是一体的。 */
         private const val HEADING_GAP_TOP_DP = 28f
@@ -1734,12 +1752,6 @@ class MessageLayoutPrecomputer(
 
         /** 引用最多画三条左边线。 */
         private const val MAX_QUOTE_DEPTH = 3
-
-        /**
-         * h1–h6 相对正文的倍率。按 26/22/17/15/13/11 相对
-         * 13px 正文，四舍五入到我们这边的 16sp 基准；h5 与正文同号，h6 略小。
-         */
-        private val HEADING_SCALE = floatArrayOf(1.6f, 1.4f, 1.2f, 1.1f, 1f, 0.9f)
 
         /** 标题行高。比正文的 1.55 紧——大字号不需要那么松。 */
         private const val HEADING_LINE_HEIGHT = 1.3f

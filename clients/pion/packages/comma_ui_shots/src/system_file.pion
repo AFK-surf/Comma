@@ -1,0 +1,53 @@
+// A System File's page in the Chat Sidebar over Home, a window 1440 by 900, light and dark: a document, a longer one, one
+// of tasks, a JSON file's tree, a table, and Download's menu.
+//
+//   system-file-{doc,rich,tasks,json,csv,menu}-{light,dark}.png
+
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "film"
+import "view"
+
+fn system_file_page(root : view::View, path : String, text : String) -> Unit {
+  comma_app::set_web_views(None)
+  comma_app::set_open_with(Some(comma_app::OpenWith::{ apps: fn(_n : String) { [("app.textedit", "TextEdit"), ("app.code", "Visual Studio Code")] }, open: fn(_f : String, _a : String) { () } }))
+  comma_app::set_file_reader(Some(fn(id : String) { if id == comma_app_state::system_file_tab(path) { Some(Ok(text.to_bytes())) } else { None } }))
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0)
+  shot_home_desk(m, 138)
+  if comma_ui::is_dark() {
+    let _ = m.dispatch(comma_app_state::AppAction::SetThemeChoice(comma_app_state::ThemeChoice::Dark))
+  }
+  comma_ui::set_theme(None)
+  comma_app::app_root(root, m)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenInComma("comma:system-file" + path, "")))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path, size: text.to_bytes().length().to_int64(), hash: "h1", modified_ms: 1719900000000L }], open: Some((path, text, "h1")) }))))
+}
+
+fn system_file_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  let doc = "# Memory\n\nLin owns the desktop release.\n\n## Rules\n\n- Staging deploys only from main.\n- The notes go out on Friday.\n"
+  let json = "{\"team\":\"acme\",\"channels\":[{\"name\":\"launch\",\"members\":4},{\"name\":\"support\",\"members\":9}],\"private\":false}"
+  let rich = "---\nname: release\ndescription: How a release goes out\n---\nA release goes out from **main** with the `ship` command. See [the notes](https://example.com/notes).\n\n## Steps\n\n### Before\n\n1. Freeze main.\n2. Check the build:\n   - on macOS\n   - on Windows\n     - both versions\n3. Tell the team.\n\n> Nothing ships on a Friday.\n\n```sh\nship --channel staging\n```\n\n| Channel | Owner |\n| --- | --- |\n| staging | Lin |\n| production | Ana |\n\n---\n\n#### After\n\n- [x] Notes sent\n- [ ] Tags pushed\n"
+  let csv = "name,team,seats\nLin,desktop,4\nAna,web,9\n"
+  let tasks = "#### After\n\n- [x] Notes sent\n- [ ] Tags pushed\n"
+  for dark in [false, true] {
+    for s in [("rich", "/memory/release.md", rich, ""), ("tasks", "/memory/release.md", tasks, ""), ("csv", "/imports/teams.csv", csv, ""), ("doc", "/memory/index.md", doc, ""), ("json", "/imports/slack/export.json", json, ""), ("menu", "/memory/index.md", doc, "tap " + comma_app::msg("drive_preview_download", args=[("fileName", "index.md")]) + "\nwait 900")] {
+      let (what, path, text, script) = s
+      let name = "system-file-\{what}-\{if dark { "dark" } else { "light" }}"
+      if !wanted(name) {
+        continue
+      }
+      comma_ui::set_dark(Some(dark))
+      let at = "\{dir}/\{name}.png"
+      let ok = film::picture(fn(root : view::View) { system_file_page(root, path, text) }, path=at, w=1440.0, h=900.0, scale=2.0, dark~, script~, at=1500.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{at} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+  }
+  comma_app::set_open_with(None)
+  comma_app::set_file_reader(None)
+  failed
+}

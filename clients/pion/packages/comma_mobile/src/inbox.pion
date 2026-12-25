@@ -13,17 +13,6 @@ import "comma_tokens"
 import "signals"
 import "view"
 
-///|
-/// Whether a row the Inbox shows is unread (the Inbox tab's dot).
-pub fn inbox_has_unread(m : comma_app_state::AppModel) -> Bool {
-  for t in comma_app_state::inbox_rows(m.inbox_tasks(), None) {
-    if m.unread(t.id) {
-      return true
-    }
-  }
-  false
-}
-
 fn day_title(d : comma_app_state::InboxDay) -> String {
   match d {
     comma_app_state::InboxDay::Today => comma_app::msg("inbox_today")

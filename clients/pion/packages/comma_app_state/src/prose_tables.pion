@@ -1,0 +1,502 @@
+// What keeps a table a table in the document editor (prosemirror-tables' `appendTransaction`): every row as wide as the
+// widest, and words selected in one cell at a time. See prose_node.pion for what this follows, and its licence.
+
+// (the tables a change made or changed, and where they begin (`changedDescendants`))
+fn changed_tables(old : Array[PmNode], now : Array[PmNode], from : Int, out : Array[(PmNode, Int)]) -> Unit {
+  let mut pos = from
+  let mut j = 0
+  for child in now {
+    let mut scan = j
+    let mut kept = false
+    while !kept && scan < old.length() && scan < j + 3 {
+      kept = physical_equal(old[scan], child)
+      scan += 1
+    }
+    if kept {
+      j = scan
+    } else {
+      if child.kind == PmKind::PmTable {
+        out.push((child, pos))
+      }
+      if j < old.length() && old[j].same_markup(child) {
+        changed_tables(old[j].kids, child.kids, pos + 1, out)
+      } else {
+        changed_tables([], child.kids, pos + 1, out)
+      }
+    }
+    pos += child.node_size()
+  }
+}
+
+// (gives the short rows of a table the cells they lack (`fixTable`); a table without any goes)
+fn PmTr::even_table(self : PmTr, table : PmNode, at : Int) -> Unit {
+  let mut wide = 0
+  for r in table.kids {
+    wide = if r.kids.length() > wide { r.kids.length() } else { wide }
+  }
+  if wide == 0 {
+    let pos = self.moved_from(0, at)
+    self.delete(pos, pos + table.node_size())
+    return
+  }
+  let mut first = -1
+  let mut last = -1
+  for i, r in table.kids {
+    if r.kids.length() < wide {
+      first = if first < 0 { i } else { first }
+      last = i
+    }
+  }
+  let mut pos = at + 1
+  for i, r in table.kids {
+    let end = pos + r.node_size()
+    if r.kids.length() < wide {
+      let kind = match r.first() { Some(c) => c.kind; None => PmKind::PmCell }
+      let cells : Array[PmNode] = []
+      for _j in r.kids.length()..<wide {
+        cells.push(pm_filled(kind))
+      }
+      self.insert(self.moved_from(0, if (i == 0 || first == i - 1) && last == i { pos + 1 } else { end - 1 }), cells)
+    }
+    pos = end
+  }
+}
+
+// (words selected from one cell into another are those of the block they begin in (`normalizeSelection`))
+fn sel_in_cell(doc : PmNode, sel : PmSel) -> Option[PmSel] {
+  if sel.kind == PmSelKind::PmOne {
+    // (a table, a row or a cell selected as one thing is its cells)
+    let at = sel.from()
+    let n = doc.resolve(at).node_after()?
+    return match n.kind {
+      PmKind::PmHead | PmKind::PmCell => doc.cells_between(at, at)
+      PmKind::PmRow => doc.cells_between(at + 1, at + n.node_size() - 1 - n.last()?.node_size())
+      PmKind::PmTable => doc.cells_between(at + 2, at + n.node_size() - 2 - n.last()?.last()?.node_size())
+      _ => None
+    }
+  }
+  if sel.kind != PmSelKind::PmWords || sel.empty() {
+    return None
+  }
+  let from = doc.resolve(sel.from())
+  let to = doc.resolve(sel.to())
+  if between_cells(from, to) {
+    return Some(pm_caret(from.pos))
+  }
+  if to.offset == 0 && cell_start(from) != cell_start(to) {
+    return Some(pm_caret(from.start(from.depth()), head=from.end(from.depth())))
+  }
+  None
+}
+
+// (from the end of one cell to the beginning of the next (`isCellBoundarySelection`))
+fn between_cells(from : PmPos, to : PmPos) -> Bool {
+  if from.pos < to.pos - 6 {
+    return false
+  }
+  let mut after = from.pos
+  let mut depth = from.depth()
+  while depth >= 0 && (if depth == from.depth() { from.pos } else { from.after(depth + 1) }) >= from.end(depth) {
+    depth -= 1
+    after += 1
+  }
+  let mut before = to.pos
+  let mut d = to.depth()
+  while d >= 0 && (if d == to.depth() { to.pos } else { to.before(d + 1) }) <= to.start(d) {
+    d -= 1
+    before -= 1
+  }
+  after == before && depth >= 0 && (from.nodes[depth].kind == PmKind::PmRow || from.nodes[depth].kind == PmKind::PmTable)
+}
+
+// (where the innermost cell around a place begins; -1 outside every table)
+fn cell_start(at : PmPos) -> Int {
+  let mut d = at.depth()
+  while d > 0 {
+    if at.nodes[d].kind == PmKind::PmHead || at.nodes[d].kind == PmKind::PmCell {
+      return at.before(d)
+    }
+    d -= 1
+  }
+  -1
+}
+
+// --- Cells selected -----------------------------------------------------------------------------------------------
+
+// (where a place just before a cell is in its table: where the table's rows start, the row and the column; None at any
+// other place)
+fn cell_at(at : PmPos) -> Option[(Int, Int, Int)] {
+  let d = at.depth()
+  if d < 1 || at.nodes[d].kind != PmKind::PmRow || at.index(d) >= at.nodes[d].kids.length() || at.text_offset() > 0 {
+    return None
+  }
+  Some((at.start(d - 1), at.index(d - 1), at.index(d)))
+}
+
+// (where a table's cell begins, its rows starting at `start`; where its row ends past the last)
+fn cell_place(table : PmNode, start : Int, row : Int, column : Int) -> Int {
+  let mut pos = start
+  for i in 0..<row {
+    pos += table.kids[i].node_size()
+  }
+  pos += 1
+  let cells = table.kids[row].kids
+  for i in 0..<(if column < cells.length() { column } else { cells.length() }) {
+    pos += cells[i].node_size()
+  }
+  pos
+}
+
+///|
+/// The cells selected from the one that starts at `anchor` to the one that starts at `head`, the rectangle between them;
+/// None where they are not two cells of one table (`CellSelection`).
+pub fn PmNode::cells_between(self : PmNode, anchor : Int, head : Int) -> Option[PmSel] {
+  let a_at = self.resolve(anchor)
+  let (start, ar, ac) = cell_at(a_at)?
+  let (other, hr, hc) = cell_at(self.resolve(head))?
+  if start != other {
+    return None
+  }
+  let table = a_at.nodes[a_at.depth() - 1]
+  let (top, bottom) = if ar < hr { (ar, hr) } else { (hr, ar) }
+  let (left, right) = if ac < hc { (ac, hc) } else { (hc, ac) }
+  let run = fn(pos : Int, n : PmNode) -> (Int, Int) { (pos + 1, pos + 1 + n.size) }
+  let runs = [run(head, table.kids[hr].kids[hc])]
+  let mut widest = 0
+  for r in 0..<table.kids.length() {
+    let cells = table.kids[r].kids
+    if cells.length() > widest {
+      widest = cells.length()
+    }
+    if r < top || r > bottom {
+      continue
+    }
+    for c in left..<(right + 1) {
+      if c < cells.length() && !(r == hr && c == hc) {
+        runs.push(run(cell_place(table, start, r, c), cells[c]))
+      }
+    }
+  }
+  Some(PmSel::{
+    kind: PmSelKind::PmCells,
+    anchor: runs[0].0,
+    head: runs[0].1,
+    cells: Some(PmCellsSel::{ anchor, head, runs, rows: left == 0 && right == widest - 1, columns: top == 0 && bottom == table.kids.length() - 1 }),
+  })
+}
+
+///|
+/// Where the cell around a place starts, the innermost; -1 outside every table.
+pub fn PmNode::cell_around(self : PmNode, pos : Int) -> Int {
+  cell_start(self.resolve(pos))
+}
+
+// (the cells selected after a change: the same ones; whole rows or columns stay whole)
+fn PmSel::cells_over(self : PmSel, doc : PmNode, maps : Array[Array[(Int, Int, Int)]], from : Int) -> PmSel {
+  let c = match self.cells { Some(c) => c; None => return doc.near(pm_moved(maps, self.head, from=from)) }
+  let anchor = pm_moved(maps, c.anchor, from=from)
+  let head = pm_moved(maps, c.head, from=from)
+  match (cell_at(doc.resolve(anchor)), cell_at(doc.resolve(head))) {
+    (Some((start, ar, ac)), Some((other, hr, hc))) if start == other => {
+      let at = doc.resolve(anchor)
+      let table = at.nodes[at.depth() - 1]
+      let last_row = table.kids.length() - 1
+      let last = table.kids[0].kids.length() - 1
+      let two = if c.rows {
+        if ac <= hc { (cell_place(table, start, ar, 0), cell_place(table, start, hr, last)) } else { (cell_place(table, start, ar, last), cell_place(table, start, hr, 0)) }
+      } else if c.columns {
+        if ar <= hr { (cell_place(table, start, 0, ac), cell_place(table, start, last_row, hc)) } else { (cell_place(table, start, last_row, ac), cell_place(table, start, 0, hc)) }
+      } else {
+        (anchor, head)
+      }
+      doc.cells_between(two.0, two.1).unwrap_or(doc.near(head))
+    }
+    _ => doc.sel_between(anchor, head)
+  }
+}
+
+// (what is in the cells selected, in the table's order: all but the first is)
+fn in_order(runs : Array[(Int, Int)]) -> Array[(Int, Int)] {
+  let out : Array[(Int, Int)] = []
+  let mut put = false
+  for i in 1..<runs.length() {
+    if !put && runs[0].0 < runs[i].0 {
+      out.push(runs[0])
+      put = true
+    }
+    out.push(runs[i])
+  }
+  if !put {
+    out.push(runs[0])
+  }
+  out
+}
+
+// (what goes in the place of cells: in the one the selection goes to, the others left empty)
+fn PmTr::replace_cells(self : PmTr, sel : PmSel, slice : PmSlice) -> Unit {
+  let start = self.steps.length()
+  for i, run in sel.runs() {
+    self.replace(self.moved_from(start, run.0), self.moved_from(start, run.1), if i == 0 { slice } else { pm_empty_slice })
+  }
+  match self.doc.sel_from(self.moved_from(start, sel.to()), -1) {
+    Some(s) => self.select(s)
+    None => ()
+  }
+}
+
+// (the cells selected emptied; the table taken away where they are all it has)
+fn PmEditor::clear_cells(self : PmEditor, now : Int) -> Unit {
+  let c = match self.sel.cells { Some(c) => c; None => return }
+  let at = self.doc.resolve(c.anchor)
+  let d = at.depth() - 1
+  let table = at.nodes[d]
+  let mut count = 0
+  for r in table.kids {
+    count += r.kids.length()
+  }
+  if c.runs.length() == count {
+    ignore(self.run(now, fn(a) {
+      a.tr.delete(at.before(d), at.after(d))
+      true
+    }))
+    return
+  }
+  let runs = in_order(c.runs)
+  ignore(self.run(now, fn(a) {
+    let empty = pm_filled(PmKind::PmCell).kids
+    for r in runs {
+      let was = self.doc.resolve(r.0).parent()
+      if !(was.kids.length() == 1 && was.kids[0].same(empty[0])) {
+        a.tr.replace(a.tr.moved_from(0, r.0), a.tr.moved_from(0, r.1), pm_slice(empty))
+      }
+    }
+    true
+  }))
+}
+
+///|
+/// What is selected as a piece of the document: of cells, their rows, or their table where they are all it has.
+pub fn PmEditor::copied_piece(self : PmEditor) -> PmSlice {
+  let c = match self.sel.cells { Some(c) => c; None => return self.doc.slice(self.sel.from(), self.sel.to(), whole=true) }
+  let at = self.doc.resolve(c.anchor)
+  let table = at.nodes[at.depth() - 1]
+  if c.rows && c.columns {
+    return pm_slice([table], open_start=1, open_end=1)
+  }
+  let (_, ar, ac) = match cell_at(at) { Some(x) => x; None => return pm_empty_slice }
+  let (_, hr, hc) = match cell_at(self.doc.resolve(c.head)) { Some(x) => x; None => return pm_empty_slice }
+  let (top, bottom) = if ar < hr { (ar, hr) } else { (hr, ar) }
+  let (left, right) = if ac < hc { (ac, hc) } else { (hc, ac) }
+  let rows : Array[PmNode] = []
+  for r in top..<(bottom + 1) {
+    let cells : Array[PmNode] = []
+    for k in left..<(right + 1) {
+      if k < table.kids[r].kids.length() {
+        cells.push(table.kids[r].kids[k])
+      }
+    }
+    rows.push(table.kids[r].with_kids(cells))
+  }
+  pm_slice(rows, open_start=1, open_end=1)
+}
+
+// (a piece put in a node of `kind` of its own, what it lacks filled in)
+fn fit_piece(kind : PmKind, slice : PmSlice) -> PmNode {
+  let node = pm_filled(kind)
+  let tr = pm_change(node, pm_caret(0), None)
+  tr.replace(0, node.size, slice)
+  tr.doc
+}
+
+// (the rows of cells a piece is, each as long as the longest; None where it is no cells)
+fn cells_of(slice : PmSlice) -> Option[Array[Array[PmNode]]] {
+  if slice.kids.length() == 0 {
+    return None
+  }
+  let mut kids = slice.kids
+  let mut open_start = slice.open_start
+  let mut open_end = slice.open_end
+  while kids.length() == 1 && ((open_start > 0 && open_end > 0) || kids[0].kind == PmKind::PmTable) {
+    open_start -= 1
+    open_end -= 1
+    kids = kids[0].kids
+  }
+  if kids.length() == 0 {
+    return None
+  }
+  let rows : Array[Array[PmNode]] = []
+  match kids[0].kind {
+    PmKind::PmRow => {
+      for i, r in kids {
+        let left = if i > 0 || open_start < 1 { 0 } else { open_start - 1 }
+        let right = if i < kids.length() - 1 || open_end < 1 { 0 } else { open_end - 1 }
+        rows.push(if left > 0 || right > 0 { fit_piece(PmKind::PmRow, pm_slice(r.kids, open_start=left, open_end=right)).kids } else { r.kids })
+      }
+    }
+    PmKind::PmHead | PmKind::PmCell => rows.push(if open_start != 0 || open_end != 0 { fit_piece(PmKind::PmRow, pm_slice(kids, open_start~, open_end~)).kids } else { kids })
+    _ => return None
+  }
+  let mut width = 0
+  for r in rows {
+    if r.length() > width {
+      width = r.length()
+    }
+  }
+  let out : Array[Array[PmNode]] = []
+  for r in rows {
+    let line = r.copy()
+    while line.length() < width {
+      line.push(pm_filled(PmKind::PmCell))
+    }
+    out.push(line)
+  }
+  Some(out)
+}
+
+// (cells pasted in a table go into its cells from the one the caret is in, the table growing as they need; anything pasted
+// over cells selected goes into each of them, cells over and over (`handlePaste` of prosemirror-tables))
+fn PmEditor::paste_cells(self : PmEditor, slice : PmSlice, now : Int) -> Bool {
+  let cells = cells_of(slice)
+  let (cell, put) = match (self.sel.cells, cells) {
+    (Some(c), _) => {
+      let rows = match cells { Some(rows) if rows[0].length() > 0 => rows; _ => [[fit_piece(PmKind::PmCell, slice)]] }
+      let (_, ar, ac) = match cell_at(self.doc.resolve(c.anchor)) { Some(x) => x; None => return false }
+      let (_, hr, hc) = match cell_at(self.doc.resolve(c.head)) { Some(x) => x; None => return false }
+      let put : Array[Array[PmNode]] = []
+      for r in 0..<((ar - hr).abs() + 1) {
+        let line : Array[PmNode] = []
+        for k in 0..<((ac - hc).abs() + 1) {
+          let from = rows[r % rows.length()]
+          line.push(from[k % from.length()])
+        }
+        put.push(line)
+      }
+      let at = self.doc.resolve(c.anchor)
+      let table = at.nodes[at.depth() - 1]
+      (cell_place(table, at.start(at.depth() - 1), if ar < hr { ar } else { hr }, if ac < hc { ac } else { hc }), put)
+    }
+    (None, Some(rows)) => {
+      let at = cell_start(self.doc.resolve(self.sel.head))
+      if at < 0 {
+        return false
+      }
+      (at, rows)
+    }
+    _ => return false
+  }
+  let at = self.doc.resolve(cell)
+  let (start, top, left) = match cell_at(at) { Some(x) => x; None => return false }
+  let table = at.nodes[at.depth() - 1]
+  let height = table.kids.length()
+  let width = table.kids[0].kids.length()
+  let right = left + put[0].length()
+  let bottom = top + put.length()
+  self.run(now, fn(a) {
+    let tr = a.tr
+    if right > width {
+      for i, r in table.kids {
+        let more : Array[PmNode] = []
+        let kind = match r.last() { Some(n) if n.kind == PmKind::PmHead => PmKind::PmHead; _ => PmKind::PmCell }
+        for _k in width..<right {
+          more.push(pm_filled(kind))
+        }
+        tr.insert(tr.moved_from(0, cell_place(table, start, i, width)), more)
+      }
+    }
+    if bottom > height {
+      let rows : Array[PmNode] = []
+      for _r in height..<bottom {
+        let line : Array[PmNode] = []
+        for k in 0..<(if right > width { right } else { width }) {
+          line.push(pm_filled(if k < width && table.kids[height - 1].kids[k].kind == PmKind::PmHead { PmKind::PmHead } else { PmKind::PmCell }))
+        }
+        rows.push(pm_node(PmKind::PmRow, line))
+      }
+      tr.insert(tr.moved_from(0, start + table.size), rows)
+    }
+    let grown = match tr.doc.resolve(start - 1).node_after() { Some(t) => t; None => return false }
+    let since = tr.steps.length()
+    for i, line in put {
+      tr.replace(tr.moved_from(since, cell_place(grown, start, top + i, left)), tr.moved_from(since, cell_place(grown, start, top + i, right)), pm_slice(line))
+    }
+    let made = match tr.doc.resolve(start - 1).node_after() { Some(t) => t; None => return false }
+    match tr.doc.cells_between(cell_place(made, start, top, left), cell_place(made, start, bottom - 1, right - 1)) {
+      Some(s) => tr.select(s)
+      None => ()
+    }
+    true
+  })
+}
+
+///|
+/// The cells selected: where their table starts, their first row and column, and their last.
+pub fn PmEditor::cells_area(self : PmEditor) -> Option[(Int, Int, Int, Int, Int)] {
+  let c = self.sel.cells?
+  let (start, ar, ac) = cell_at(self.doc.resolve(c.anchor))?
+  let (_, hr, hc) = cell_at(self.doc.resolve(c.head))?
+  Some((start - 1, if ar < hr { ar } else { hr }, if ac < hc { ac } else { hc }, if ar < hr { hr } else { ar }, if ac < hc { hc } else { ac }))
+}
+
+///|
+/// Selects every cell of the table that starts at `table` (`selectTable` of DocumentTableControls.tsx).
+pub fn PmEditor::select_table(self : PmEditor, table : Int, now : Int) -> Bool {
+  match self.doc.resolve(table).node_after() {
+    Some(n) if n.kind == PmKind::PmTable => {
+      let last = n.kids.length() - 1
+      match self.doc.cells_between(table + 2, cell_place(n, table + 1, last, n.kids[last].kids.length() - 1)) {
+        Some(s) => {
+          self.select(s, now)
+          true
+        }
+        None => false
+      }
+    }
+    _ => false
+  }
+}
+
+// (an arrow with Shift: the cells from the one the caret is at the end of to the one that way (`shiftArrow`); false where
+// there is none)
+fn PmEditor::cells_by_arrow(self : PmEditor, down : Bool, way : Int, now : Int) -> Bool {
+  let (anchor, head) = match self.sel.cells {
+    Some(c) => (c.anchor, c.head)
+    None => {
+      let at = self.doc.resolve(self.sel.head)
+      let d = at_cell_end(at, way)
+      if d < 0 {
+        return false
+      }
+      (at.before(d), at.before(d))
+    }
+  }
+  let at = self.doc.resolve(head)
+  let (start, row, column) = match cell_at(at) { Some(x) => x; None => return false }
+  let table = at.nodes[at.depth() - 1]
+  let (r, c) = if down { (row + way, column) } else { (row, column + way) }
+  if r < 0 || r >= table.kids.length() || c < 0 || c >= table.kids[r].kids.length() {
+    return false
+  }
+  match self.doc.cells_between(anchor, cell_place(table, start, r, c)) {
+    Some(s) => {
+      self.select(s, now)
+      true
+    }
+    None => false
+  }
+}
+
+// (how deep the cell a place is at the end of is, that way; -1 for none)
+fn at_cell_end(at : PmPos, way : Int) -> Int {
+  let mut d = at.depth() - 1
+  while d >= 0 {
+    let n = at.nodes[d]
+    if (if way < 0 { at.index(d) != 0 } else { at.index_after(d) != n.kids.length() }) {
+      return -1
+    }
+    if n.kind == PmKind::PmHead || n.kind == PmKind::PmCell {
+      return d
+    }
+    d -= 1
+  }
+  -1
+}

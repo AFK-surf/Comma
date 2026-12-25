@@ -299,6 +299,8 @@ test "passkey tunnels: the environment's HTTPS proxy as Chromium writes it, NO_P
   debug_assert(passkey_proxy_answer(env([("https_proxy", "https://secure.example"), ("NO_PROXY", ".ua5v.com")]), url) == "DIRECT", "NO_PROXY's host: directly")
   debug_assert(passkey_proxy_answer(env([("https_proxy", "http://plain.example:3128"), ("all_proxy", "https://secure.example")]), url) == "PROXY plain.example:3128", "https_proxy's HTTP proxy wins")
   debug_assert(passkey_proxy_answer(env([("https_proxy", "https://secure.example")]), "notaurl") == "", "no URL: no answer")
+  debug_assert(passkey_proxy_answer(env([("https_proxy", "socks5://socks.example")]), url) == "SOCKS5 socks.example:1080", "a SOCKS5 proxy")
+  debug_assert(comma_host::tunnel_proxy("SOCKS5 socks.example:1080") is None, "which the route goes past, directly")
   // (read back by the route as the proxy to open it through, an https: one passkey_proxy_of takes)
   let back = comma_host::tunnel_proxy("HTTPS [2001:db8::1]:443")
   debug_assert(back == Some("https://[2001:db8::1]"), "the route's proxy: " + back.unwrap_or("none"))

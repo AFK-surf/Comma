@@ -33,7 +33,7 @@ fn acd_participants(m : comma_app_state::AppModel, rows : Array[comma_app_state:
 }
 
 fn acd_row(conversation : String, name : String, role : String) -> comma_app_state::TaskParticipantRow {
-  comma_app_state::TaskParticipantRow::{ conversation, participant_id: conversation + ":" + role, name, actor_role: role, state: "active" }
+  comma_app_state::TaskParticipantRow::{ conversation, participant_id: conversation + ":" + role, name, actor_role: role, state: "active", vendor: "" }
 }
 
 // (the row of `title` in the card named `card`)
@@ -125,7 +125,7 @@ test "Activity card focus: waiting, the Tasks announced since the person's last 
     Some(x) => debug_assert(activity_card_words(m, x, 0L) == Some(msg("chat_activity_waiting_task", args=[("title", "Order the badges")])), "waiting on it by name")
     None => ()
   }
-  acd_participants(m, [comma_app_state::TaskParticipantRow::{ conversation: "t-3", participant_id: "w", name: "Kai", actor_role: "worker", state: "error" }])
+  acd_participants(m, [comma_app_state::TaskParticipantRow::{ conversation: "t-3", participant_id: "w", name: "Kai", actor_role: "worker", state: "error", vendor: "" }])
   match f {
     Some(x) => debug_assert(activity_card_words(m, x, 0L) == Some(msg("chat_activity_waiting_task_failed", args=[("title", "Order the badges")])), "its Worker stopped: said")
     None => ()

@@ -611,10 +611,10 @@ defmodule CommaWeb.ProactiveUntrustedContractTest do
       end
     }
 
-    %{screened: [{^junk_item, {:ok, {:handoff, handoff, _msg}}}]} =
+    %{screened: [{^junk_item, {:ok, {:settle, "signal", handoff}}}]} =
       Pipeline.run([junk_item], %{allow_investigate: true, statements: []}, ports)
 
-    assert handoff["decision"] == "signal"
+    assert handoff["junk"] == true
     assert Agent.get(calls, & &1) == 2
     Agent.stop(calls)
   end
@@ -682,7 +682,7 @@ defmodule CommaWeb.ProactiveUntrustedContractTest do
         end
       }
 
-      %{screened: [{^matter, {:ok, {:handoff, handoff, _msg}}}]} =
+      %{screened: [{^matter, {:ok, {:settle, "signal", handoff}}}]} =
         Pipeline.run([matter], %{allow_investigate: false, statements: []}, ports)
 
       refute Map.has_key?(handoff, "card"), label
@@ -690,7 +690,7 @@ defmodule CommaWeb.ProactiveUntrustedContractTest do
       built =
         ProactiveDirectHome.build(%{
           home: "cnv1_home",
-          item: Map.put(handoff, "card", %{"prompt" => "Hi", "choices" => [%{"label" => "Go"}]}),
+          item: Map.put(matter, "card", %{"prompt" => "Hi", "choices" => [%{"label" => "Go"}]}),
           message: "Junk folder note.",
           evidence: %{"execution" => grounded_exec},
           profile: %{locale: "en", timezone: "UTC"},

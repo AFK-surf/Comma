@@ -1,0 +1,383 @@
+///| Settings' account: the profile and what changes it (name, address, deletion), and what the plan and its credits are.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_i18n"
+import "hostapi"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn is_zh() -> Bool {
+  comma_app::locale() == comma_i18n::Locale::ZhCn
+}
+
+fn trimmed(field : ui::Field) -> String {
+  field.text().trim(" \t\r\n").to_string()
+}
+
+fn profile_page(v : view::View, phone : Phone) -> Unit {
+  pushed_page(v, phone, said("settings_profile"), fn(col : view::View) { profile_rows(col, phone) })
+}
+
+///| The person: their picture, name and address, each changed where it is pressed; Sign out and Delete account last.
+fn profile_rows(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  col.switch_by(fn() { m.more.guest_session.get() }, fn(g : view::View, guest : Bool) -> Unit {
+    if guest {
+      let _ = mobile_ui::PushRow(g, title=said("guest_banner_sign_up"), icon="user-plus", disabled=fn() { m.more.guest_sign_up_pending.get() }, on_push=fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::BeginGuestSignUp))) })
+      about(g, said("settings_guest_sign_up_description"))
+      let _ = mobile_ui::DestructiveRow(g, title=said("settings_guest_discard"), on_press=fn() {
+        phone.dialog.show(title=said("settings_guest_discard_confirm_title"), message=said("settings_guest_discard_confirm_description"), actions=fn() {
+          [mobile_ui::DialogAction::new(comma_app::msg("settings_guest_discard"), on_press=fn() { m.act(comma_app_state::AppAction::SignOut) }, destructive=true)]
+        })
+      })
+      return
+    }
+    let _ = mobile_ui::PageInset(g, above=mobile_tokens::Spacing::Lg.pt(), below=mobile_tokens::Spacing::Xl.pt(), centered=true, children=fn(p : view::View) -> Unit {
+      own_avatar(p, m, size=mobile_ui::AvatarSize::L)
+      gap(p, mobile_tokens::Spacing::Md)
+      let _ = mobile_ui::Button(p, label=said("settings_profile_choose_avatar"), kind=mobile_ui::ButtonKind::Text, size=mobile_ui::ButtonSize::M, loading=fn() { m.settings_busy("profile:avatar") }, on_press=fn() { pick_picture(m) })
+    })
+    trouble(g, fn() { if m.avatar_refused.get() { comma_app::msg("settings_profile_avatar_help") } else if m.settings_failed("profile:avatar") { comma_app::msg("settings_profile_save_failed") } else { "" } })
+    let _ = mobile_ui::PushRow(g, title=said("settings_profile_name"), icon="user", value=fn() { comma_app::profile_shown_name(m) }, on_push=fn() { phone.push("name:") })
+    let _ = mobile_ui::PushRow(g, title=said("settings_email"), icon="mail", value=fn() { m.account.get().email }, on_push=fn() {
+      set_do(m, comma_app_state::SettingsCmd::ResetFlow("email"))
+      phone.push("email:")
+    })
+    let _ = mobile_ui::GroupRule(g, above=mobile_tokens::Spacing::Xl.pt())
+    gap(g, mobile_tokens::Spacing::Md)
+    let _ = mobile_ui::DestructiveRow(g, title=said("nav_sign_out"), icon="log-out", on_press=fn() { ask_sign_out(phone) })
+    let _ = mobile_ui::DestructiveRow(g, title=said("settings_delete_account"), on_press=fn() { phone.push("delete:") })
+  })
+}
+
+///| Asks for a picture: the organization's icon where its page is on top, else the person's own.
+fn pick_picture(m : comma_app_state::AppModel) -> Unit {
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickAvatar)))
+}
+
+///| The picture picked is sent, the middle of it: for whom the page it was asked on is.
+fn follow_picked_picture(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  v.reacts(fn() { match m.settings_dialog.get() { comma_app_state::SettingsDialog::CropAvatar(name, bytes) => Some((name, bytes)); _ => None } }, fn(picked : Option[(String, Bytes)]) {
+    match picked {
+      None => ()
+      Some((name, bytes)) => {
+        m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NoDialog)))
+        match comma_app::avatar_centred(bytes) {
+          Some((out, kind)) =>
+            if m.settings.untracked() == Some(comma_app_state::SettingsTab::TeamGeneral) {
+              set_do(m, comma_app_state::SettingsCmd::SaveTeamIcon(Some((out, kind))))
+            } else {
+              set_do(m, comma_app_state::SettingsCmd::UploadAvatar(out, kind, comma_app::avatar_file_name(name, kind)))
+            }
+          None => say_refused(phone, comma_app::msg("settings_profile_avatar_help"))
+        }
+      }
+    }
+  })
+}
+
+///| The name people see, at most 64 characters.
+fn name_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let saved = fn() { comma_app::profile_shown_name(m) }
+  let field = ui::Field::new(text=signals::untracked(saved))
+  form_page(v, phone, said("settings_profile_name"), said("settings_profile_name_description"), fn(p : view::View) {
+    let _ = mobile_ui::TextField(p, field~, placeholder=said("settings_profile_name"), error=fn() { if comma_app::name_length(trimmed(field)) > 64 { Some(comma_app::msg("settings_profile_name_too_long")) } else { None } })
+    send_button(p, phone, said("settings_profile_save"), "profile:name", fn() { if m.settings_failed("profile:name") { comma_app::msg("settings_profile_save_failed") } else { "" } }, fn() { comma_app::name_savable(field.text(), saved()) }, fn() { set_do(m, comma_app_state::SettingsCmd::SaveName(trimmed(field))) })
+  })
+  focus_on(v, field)
+}
+
+///| The address changed: a code to the one held, the new address, a code to it.
+fn email_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let step = fn() { m.settings_feed.get().email_step }
+  let busy = fn() { m.settings_busy("email:code") || m.settings_busy("email:new") || m.settings_busy("email:confirm") }
+  let refused = fn() {
+    if busy() {
+      return ""
+    }
+    match m.settings_feed.get().failed {
+      Some((k, code)) => if k.starts_with("email:") { comma_app::email_change_words(code, m.settings_feed.get().email_pending_ms) } else { "" }
+      None => ""
+    }
+  }
+  let next = ui::Field::new()
+  v.reacts(step, fn(s : Int) { if s == 4 { let _ = phone.back() } }, at_start=false)
+  form_page(v, phone, said("settings_change_email"), fn() {
+    match step() {
+      1 => comma_app::msg("settings_change_email_current_code_description", args=[("email", m.account.get().email)])
+      2 => comma_app::msg("settings_change_email_new_email_description")
+      3 | 4 => comma_app::msg("settings_change_email_new_code_description", args=[("email", trimmed(next))])
+      _ => comma_app::msg("settings_change_email_intro_description", args=[("email", m.account.get().email)])
+    }
+  }, fn(p : view::View) {
+    p.switch_by(step, fn(s : view::View, now : Int) -> Unit {
+      let code = ui::Field::new()
+      if now == 2 {
+        named_field(s, field=next, placeholder=said("auth_email_address_placeholder"), label=said("settings_change_email_new_email_label"), keyboard=hostapi::ime_action_email)
+        focus_on(s, next)
+      } else if now == 1 || now == 3 {
+        let _ = mobile_ui::OTPField(s, field=code, length=6, label=said("settings_change_email_code_label"), error=fn() { refused() != "" })
+        focus_on(s, code)
+      }
+      trouble(s, refused)
+      gap(s, mobile_tokens::Spacing::Xl)
+      let ready = fn() {
+        match now {
+          1 | 3 => comma_app::six_digits(code.text())
+          2 => trimmed(next) != ""
+          _ => true
+        }
+      }
+      let _ = mobile_ui::Button(s, label=said(match now { 1 => "settings_change_email_continue"; 3 | 4 => "settings_change_email_confirm"; _ => "settings_change_email_send_code" }), fill=true, loading=busy, disabled=fn() { !ready() }, on_press=fn() {
+        set_do(m, match now {
+          1 => comma_app_state::SettingsCmd::EmailHeldCode(code.text())
+          2 => comma_app_state::SettingsCmd::SendNewEmailCode(trimmed(next))
+          3 => comma_app_state::SettingsCmd::ConfirmEmail(code.text())
+          _ => comma_app_state::SettingsCmd::RequestEmailCode
+        })
+      })
+    })
+  })
+}
+
+///| The account deleted: what stands in its way said first; else its address typed, then a code mailed to it.
+fn delete_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  set_do(m, comma_app_state::SettingsCmd::ResetFlow("deletion"))
+  let feed = fn() { m.settings_feed.get() }
+  let email = fn() { m.account.get().email }
+  let busy = fn() { m.settings_busy("deletion:code") || m.settings_busy("deletion:delete") }
+  let refused = fn() {
+    match feed().failed {
+      Some((k, code)) => if k.starts_with("deletion:") && code != "subscription_active" && code != "sole_owner_must_transfer" { comma_app::deletion_words(code) } else { "" }
+      None => ""
+    }
+  }
+  let typed = ui::Field::new()
+  let code = ui::Field::new()
+  form_page(v, phone, said("settings_delete_account"), fn() {
+    let f = feed()
+    let e = [("email", email())]
+    match f.deletion_block {
+      "subscription" => comma_app::msg("settings_delete_account_subscription_description")
+      "sole_owner" => if f.deletion_orgs.length() == 0 { comma_app::msg("settings_delete_account_sole_owner_description_unnamed") } else { comma_app::msg("settings_delete_account_sole_owner_description", args=[("orgs", comma_app::list_words(f.deletion_orgs, is_zh()))]) }
+      _ => if f.deletion_sent { comma_app::msg("settings_delete_account_code_description", args=e) } else { comma_app::msg("settings_delete_account_confirm_description", args=e) + "\n\n" + comma_app::msg("settings_delete_account_type_email_description", args=e) }
+    }
+  }, fn(p : view::View) {
+    p.switch_by(fn() { let f = feed(); (f.deletion_block, f.deletion_sent) }, fn(s : view::View, k : (String, Bool)) -> Unit {
+      if k.0 == "sole_owner" {
+        return
+      }
+      if k.0 == "subscription" {
+        let _ = mobile_ui::Button(s, label=said("settings_delete_account_manage_subscription"), fill=true, loading=fn() { m.settings_busy("billing:portal") }, on_press=fn() { set_do(m, comma_app_state::SettingsCmd::OpenBillingPortal) })
+        return
+      }
+      if k.1 {
+        let _ = mobile_ui::OTPField(s, field=code, length=6, label=said("settings_delete_account_code_label"), error=fn() { refused() != "" })
+        focus_on(s, code)
+      } else {
+        named_field(s, field=typed, placeholder=email, label=said("settings_delete_account_type_email_label"), keyboard=hostapi::ime_action_email)
+      }
+      trouble(s, refused)
+      gap(s, mobile_tokens::Spacing::Xl)
+      let ready = fn() { if k.1 { comma_app::six_digits(trimmed(code)) } else { comma_app_state::ascii_lower(trimmed(typed)) == comma_app_state::ascii_lower(email()) } }
+      let _ = mobile_ui::Button(s, label=said(if k.1 { "settings_delete_account_confirm" } else { "settings_delete_account_send_code" }), kind=mobile_ui::ButtonKind::DestructiveFilled, fill=true, loading=busy, disabled=fn() { !ready() }, on_press=fn() {
+        set_do(m, if k.1 { comma_app_state::SettingsCmd::DeleteAccount(trimmed(code)) } else { comma_app_state::SettingsCmd::RequestDeletionCode })
+      })
+    })
+  })
+}
+
+// --- Usage & billing -------------------------------------------------------------------------------------------------
+
+fn date_words(ms : Int64) -> String {
+  comma_app_state::medium_date(ms, is_zh())
+}
+
+fn usage_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  // (a checkout left for in the browser and come back from: the balance read again)
+  let away = signals::signal(false)
+  col.reacts(fn() { ui::this_window_focused() }, fn(front : Bool) {
+    if !front {
+      away.set(true)
+    } else if away.untracked() {
+      away.set(false)
+      m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Refocused))
+    }
+  })
+  let quote = col.memo(fn() { m.settings_feed.get().quote })
+  // (put away without a Confirm, the quote is dropped)
+  let confirmed = ui::ref_new(false)
+  col.reacts(fn() { phone.dialog.is_open() }, fn(open : Bool) {
+    if !open && !confirmed.v && signals::untracked(quote) is Some(_) {
+      set_do(m, comma_app_state::SettingsCmd::DropPreview)
+    }
+  }, at_start=false)
+  col.reacts(quote, fn(q : Option[comma_app_state::PlanQuote]) {
+    match q {
+      Some(q) => {
+        confirmed.v = false
+        phone.dialog.show(title=said("settings_billing_confirm_change"), message=fn() { comma_app::quote_words(q, is_zh()) }, actions=fn() {
+          [mobile_ui::DialogAction::new(comma_app::msg("settings_billing_confirm"), on_press=fn() {
+            confirmed.v = true
+            set_do(m, comma_app_state::SettingsCmd::ConfirmChange)
+          })]
+        })
+      }
+      None => ()
+    }
+  }, at_start=false)
+  col.switch_by(fn() { let f = m.settings_feed.get(); (f.billing, f.plans, f.billing_failed) }, fn(s : view::View, k : (Option[comma_app_state::BillingView], Array[comma_app_state::BillingPlanRow], String)) -> Unit {
+    match k.0 {
+      None => reading(s, if k.2 == "" { "" } else { comma_app::msg("settings_billing_unavailable") }, fn() { set_do(m, comma_app_state::SettingsCmd::OpenArea("usage")) })
+      Some(b) =>
+        match b.team {
+          Some(t) => team_billing(s, t)
+          None => own_billing(s, phone, b, k.1)
+        }
+    }
+  })
+}
+
+// What an organization pays for: its pool, and the part of it that is the member's.
+fn team_billing(s : view::View, t : comma_app_state::TeamBillingView) -> Unit {
+  let line = fn(title : String, value : String) { let _ = mobile_ui::ValueRow(s, title=said(title), value=fn() { value }) }
+  let _ = mobile_ui::GroupHeader(s, title=said("team_settings_my_usage"))
+  line("team_settings_my_used", comma_app::usd_words(t.member_used))
+  line("team_settings_my_cap", if t.member_cap > 0L { comma_app::usd_words(t.member_cap) } else { comma_app::msg("team_settings_my_usage_no_cap") })
+  if t.has_pool {
+    let _ = mobile_ui::GroupHeader(s, title=said("team_settings_pool"))
+    line("team_settings_pool_balance", comma_app::usd_words(t.pool_remaining))
+    if t.pool_prepaid > 0L {
+      line("team_settings_pool_prepaid", comma_app::usd_words(t.pool_prepaid))
+    }
+  }
+}
+
+fn own_billing(s : view::View, phone : Phone, b : comma_app_state::BillingView, plans : Array[comma_app_state::BillingPlanRow]) -> Unit {
+  let m = phone.model
+  let busy = fn(k : String) -> Bool { m.settings_busy(k) }
+  let _ = mobile_ui::GroupHeader(s, title=said("settings_credits_balance"))
+  let _ = mobile_ui::PageInset(s, above=mobile_tokens::Spacing::Xs.pt(), below=mobile_tokens::Spacing::Lg.pt(), children=fn(p : view::View) -> Unit {
+    let _ = mobile_ui::Title(p, text=fn() { comma_app::format_display_credits(b.credits) })
+    let _ = mobile_ui::Footnote(p, text=fn() {
+      match b.allowance {
+        Some((_, total)) => comma_app::msg("settings_billing_original_credits", args=[("credits", comma_app::format_display_credits(total))])
+        None => comma_app::msg("settings_billing_current_balance")
+      }
+    })
+    match b.allowance {
+      Some((percent, _)) => {
+        gap(p, mobile_tokens::Spacing::Lg)
+        let _ = mobile_ui::ProgressBar(p, value=fn() { percent.to_double() / 100.0 }, label=said("settings_credits_balance"))
+      }
+      None => ()
+    }
+  })
+  if b.sub_expires_ms > 0L {
+    about(s, fn() { comma_app::msg("settings_billing_subscription_expires", args=[("date", date_words(b.sub_expires_ms))]) })
+  }
+  if b.non_llm > 0L {
+    let _ = mobile_ui::ValueRow(s, title=said("phone_sandbox_and_storage_credits"), value=fn() { comma_app::format_display_credits(b.non_llm) })
+  }
+  let _ = mobile_ui::GroupHeader(s, title=said("settings_your_plan"))
+  let _ = mobile_ui::SettingRow(s, title=fn() { if b.plan == "" { comma_app::msg("settings_billing_no_subscription") } else { b.plan } }, subtitle=fn() {
+    if !b.subscribed {
+      return comma_app::msg("settings_billing_subscribe_hint")
+    }
+    match b.active {
+      Some(p) => comma_app::subscription_price(p)
+      None => comma_app::sub_status_words(b.status)
+    }
+  }, control=fn(e) {
+    if b.subscribed {
+      let _ = mobile_ui::Button(e, label=said("settings_manage"), kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, loading=fn() { busy("billing:portal") }, on_press=fn() { set_do(m, comma_app_state::SettingsCmd::OpenBillingPortal) })
+    }
+  })
+  match b.scheduled {
+    Some((name, at)) => {
+      let _ = mobile_ui::SettingRow(s, title=said("settings_billing_scheduled_downgrade"), subtitle=fn() { comma_app::msg("phone_plan_changes", args=[("plan", name), ("date", date_words(at))]) }, control=fn(e) {
+        match b.active {
+          Some(p) => { let _ = mobile_ui::Button(e, label=said("settings_billing_keep_plan"), kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, on_press=fn() { set_do(m, comma_app_state::SettingsCmd::PreviewChange(p.key)) }) }
+          None => ()
+        }
+      })
+    }
+    None => ()
+  }
+  trouble(s, fn() { match m.settings_feed.get().failed { Some((k, code)) => if k.starts_with("billing:") && k != "billing:redeem" { comma_app::billing_error_words(code) } else { "" }; None => "" } })
+  if b.subscribed {
+    if b.cancelled {
+      about(s, fn() { comma_app::msg("settings_billing_renewal_cancelled") + (if b.period_end_ms > 0L { comma_app::msg("phone_plan_ends", args=[("date", date_words(b.period_end_ms))]) } else { "" }) })
+    } else {
+      let _ = mobile_ui::DestructiveRow(s, title=said("settings_billing_cancel_renewal"), icon="close", disabled=fn() { busy("billing:cancel") }, on_press=fn() {
+        phone.dialog.show(title=said("phone_cancel_renewal"), message=fn() { comma_app::msg("phone_plan_stays_until", args=[("date", date_words(b.period_end_ms))]) }, actions=fn() {
+          [mobile_ui::DialogAction::new(comma_app::msg("settings_billing_cancel_renewal"), on_press=fn() { set_do(m, comma_app_state::SettingsCmd::CancelRenewal) }, destructive=true)]
+        })
+      })
+    }
+  }
+  plans_rows(s, m, b, plans)
+  redeem_rows(s, m)
+}
+
+fn plans_rows(s : view::View, m : comma_app_state::AppModel, b : comma_app_state::BillingView, plans : Array[comma_app_state::BillingPlanRow]) -> Unit {
+  let pending = fn(key : String) { m.settings_busy("billing:checkout:" + key) || m.settings_busy("billing:preview:" + key) || m.settings_busy("billing:change:" + key) }
+  let subs : Array[comma_app_state::BillingPlanRow] = []
+  let packs : Array[comma_app_state::BillingPlanRow] = []
+  let on_sale = !b.subscribed || comma_app::billing_plan_on_sale(b, plans)
+  for p in plans {
+    if p.mode == "payment" {
+      packs.push(p)
+    } else if p.mode == "subscription" && on_sale && (match b.active { Some(a) => a.period == p.period; None => true }) {
+      subs.push(p)
+    }
+  }
+  if subs.length() > 0 {
+    let _ = mobile_ui::GroupHeader(s, title=said("settings_billing_plans"))
+  }
+  for p in subs {
+    let current = b.subscribed && b.package_code == p.package_code && b.package_version == p.package_version
+    let _ = mobile_ui::SettingRow(s, title=fn() { p.name }, subtitle=fn() { let n = comma_app::format_display_credits(p.credits); comma_app::msg("phone_plan_price_credits", args=[("price", comma_app::subscription_price(p)), ("credits", n)]) }, control=fn(e) {
+      if current {
+        let _ = mobile_ui::Tag(e, label=said("settings_billing_current_plan"), tone=mobile_ui::TagTone::Positive)
+      } else {
+        let _ = mobile_ui::Button(e, label=fn() { comma_app::plan_action_words(p, b.active) }, said_by=fn() { comma_app::plan_action_words(p, b.active) + ": " + p.name }, kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, loading=fn() { pending(p.key) }, on_press=fn() { set_do(m, if b.subscribed { comma_app_state::SettingsCmd::PreviewChange(p.key) } else { comma_app_state::SettingsCmd::Checkout(p.key) }) })
+      }
+    })
+  }
+  if packs.length() > 0 {
+    let _ = mobile_ui::GroupHeader(s, title=said("settings_add_credits"))
+  }
+  for p in packs {
+    let _ = mobile_ui::SettingRow(s, title=fn() { p.name }, subtitle=fn() { comma_app::msg("phone_pack_until", args=[("date", comma_app_state::month_end_utc(m.clock.get()))]) }, control=fn(e) {
+      let price = fn() { comma_app::price_words(p.currency, p.amount_minor, is_zh()) }
+      let _ = mobile_ui::Button(e, label=price, said_by=fn() { p.name + ": " + price() }, kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, loading=fn() { pending(p.key) }, on_press=fn() { set_do(m, comma_app_state::SettingsCmd::Checkout(p.key)) })
+    })
+  }
+}
+
+fn redeem_rows(s : view::View, m : comma_app_state::AppModel) -> Unit {
+  let code = ui::Field::new()
+  let busy = fn() { m.settings_busy("billing:redeem") }
+  let refused = fn() { match m.settings_feed.get().failed { Some((k, c)) => if k == "billing:redeem" { comma_app::billing_error_words(c) } else { "" }; None => "" } }
+  s.reacts(fn() { m.settings_feed.get().redeemed }, fn(done : Bool) { if done { code.set("") } }, at_start=false)
+  let _ = mobile_ui::GroupHeader(s, title=said("settings_redeem_credits"))
+  let _ = mobile_ui::PageInset(s, above=mobile_tokens::Spacing::Xs.pt(), children=fn(p : view::View) -> Unit {
+    named_field(p, field=code, placeholder=said("settings_redeem_placeholder"), label=said("settings_redeem_code"), error=fn() { if refused() == "" { None } else { Some(refused()) } })
+    p.show(fn() { m.settings_feed.get().redeemed }, fn(d : view::View) -> Unit {
+      gap(d, mobile_tokens::Spacing::Lg)
+      let _ = mobile_ui::InlineNotice(d, text=said("settings_redeem_done"), tone=mobile_ui::NoticeTone::Success)
+    })
+    gap(p, mobile_tokens::Spacing::Lg)
+    let _ = mobile_ui::Button(p, label=said("settings_redeem_action"), kind=mobile_ui::ButtonKind::Secondary, fill=true, loading=busy, disabled=fn() { trimmed(code).length() < 3 }, on_press=fn() { set_do(m, comma_app_state::SettingsCmd::Redeem(trimmed(code))) })
+  })
+}

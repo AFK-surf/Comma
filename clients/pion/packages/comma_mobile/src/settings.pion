@@ -450,7 +450,8 @@ fn drive_page(parent : view::View, m : comma_app_state::AppModel) -> Unit {
       let _ = s.gap(view::Live::Is(settings_gap))
       let top : Array[comma_app_state::DriveFile] = []
       for f in files {
-        if f.path.length() == 0 {
+        // (System Files have their own section below)
+        if f.path.length() == 0 && f.space != comma_app_state::drive_system_space {
           top.push(f)
         }
       }

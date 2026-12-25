@@ -80,6 +80,53 @@ final class MarkdownTreeTests: XCTestCase {
     }
 }
 
+/// The room an agent's words take in a bubble.
+@MainActor final class ReplyTypographyTests: XCTestCase {
+    private func size(_ json: String, width: CGFloat = 340, type: DynamicTypeSize = .large) throws -> CGSize {
+        let tree = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? NSArray)
+        return UIHostingController(rootView: MarkdownBubbles(tree: tree, parts: [], tail: false).dynamicTypeSize(type))
+            .sizeThatFits(in: CGSize(width: width, height: 10_000))
+    }
+
+    /// The same two blocks take more room when the heading follows the text than when it opens it.
+    func testAHeadingStaysWithWhatItOpens() throws {
+        let words = #"["p",["Words"]]"#, title = #"["h",["Title"],{"level":4}]"#
+        let over = try size("[\(words),\(title)]").height, under = try size("[\(title),\(words)]").height
+        XCTAssertGreaterThan(over - under, 8)
+        for (open, close) in [(#"["list",[["li",["#, "]]]]"), (#"["quote",["#, "]]")] {
+            let over = try size("[\(open)\(words),\(title)\(close)]").height, under = try size("[\(open)\(title),\(words)\(close)]").height
+            XCTAssertGreaterThan(over - under, 8, open)
+        }
+    }
+
+    /// At every text size two paragraphs, and two items, stand further apart than two lines of one.
+    func testBlocksStandFurtherApartThanLines() throws {
+        for type in [DynamicTypeSize.large, .accessibility1, .accessibility5] {
+            let lines = try size(#"[["p",["One",["br"],"Two"]]]"#, type: type).height
+            XCTAssertGreaterThan(try size(#"[["p",["One"]],["p",["Two"]]]"#, type: type).height, lines + 2, "\(type)")
+            XCTAssertGreaterThan(try size(#"[["list",[["li",[["p",["One"]]]],["li",[["p",["Two"]]]]]]]"#, type: type).height, lines + 2, "\(type)")
+        }
+    }
+
+    /// Only the first level is larger than the text, and no heading is smaller.
+    func testAHeadingIsNeverSmallerThanTheText() throws {
+        let text = try size(#"[["p",[["b",["Title"]]]]]"#)
+        for level in 1...6 {
+            let heading = try size(#"[["h",["Title"],{"level":\#(level)}]]"#)
+            XCTAssertGreaterThanOrEqual(heading.width, text.width - 1, "Level \(level)")
+        }
+    }
+
+    /// On a wide screen a bubble's lines stop at a length that is easy to follow; short words keep their own width.
+    func testALongReplyStopsAtAReadableWidth() throws {
+        let long = String(repeating: "Search returns results while you type. ", count: 12)
+        let wide = try size(#"[["p",["\#(long)"]]]"#, width: 1000).width
+        XCTAssertLessThanOrEqual(wide, CommaTheme.messageMaxWidth)
+        XCTAssertGreaterThan(wide, CommaTheme.messageMaxWidth - 100)
+        XCTAssertLessThan(try size(#"[["p",["Hi"]]]"#, width: 1000).width, 120)
+    }
+}
+
 /// A wide table in an agent bubble, drawn on the simulator in dark mode on the chat background.
 @MainActor final class MarkdownTableBubbleTests: XCTestCase {
     /// | 部位 | 说明 | 注意事项 | with one row whose middle cell is longer than a column may grow.

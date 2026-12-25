@@ -13,6 +13,38 @@ import "comma_ui"
 import "pixels"
 import "view"
 
+fn wave45b_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // Wave 4.5B (wave45b.pion): a reply's before and after (960–962), Share as Image (963), a text file's annotations
+    // (964), Send to collaboration (965, 966), the `@` menu's Slack and Drive (967–969)
+    ("96-wave45b-compare-card", 1440.0, 900.0, 960),
+    ("96-wave45b-compare-swipe", 1440.0, 900.0, 961),
+    ("96-wave45b-compare-difference", 1440.0, 900.0, 962),
+    ("96-wave45b-share-image", 1440.0, 900.0, 963),
+    ("96-wave45b-annotations", 1440.0, 900.0, 964),
+    ("96-wave45b-forward", 1440.0, 900.0, 965),
+    ("96-wave45b-forward-new", 1440.0, 900.0, 966),
+    ("96-wave45b-mention-slack", 1440.0, 900.0, 967),
+    ("96-wave45b-mention-slack-level", 1440.0, 900.0, 968),
+    ("96-wave45b-mention-drive-retry", 1440.0, 900.0, 969),
+    // (D-03: Send to collaboration's PeoplePicker open (966's data), the `@` menu's Slack people with their faces (968's),
+    // Drive's files with this computer's node's, a page of them (990); P-51: Download all kept as one folder (991))
+    ("97-d03-forward-picker", 1440.0, 900.0, 966),
+    ("97-d03-mention-slack-dms", 1440.0, 900.0, 968),
+    ("97-d03-mention-drive-page", 1440.0, 900.0, 990),
+    ("97-p51-download-all-folder", 1440.0, 900.0, 991),
+  ]
+}
+
+// (a picture of these drawn on a page of its own: whether `which` was one)
+fn wave45b_own_page(root : view::View, which : Int, w : Double, h : Double) -> Bool {
+  if (which >= 960 && which <= 969) || which == 990 || which == 991 {
+    wave45b_shot_page(root, which, w, h)
+    return true
+  }
+  false
+}
+
 // (a screen's picture `w` × `h`: a page, its header bar, a card, and its button where `after` puts it)
 fn w45b_screen(w : Int, h : Int, after : Bool) -> Bytes {
   let px = FixedArray::make(w * h * 4, b'\xFF')

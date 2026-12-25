@@ -1,0 +1,104 @@
+// A document's outline in its panel's toolbar (document_outline.pion): there from two headings on, indented by level, a
+// way to each heading, as the document is read and as it is edited.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (the conversation `cd_model` is of, its newest version `md`)
+fn dot_page(md : String) -> (comma_app_state::AppModel, String, ui::Tester) {
+  let (m, _, id) = cd_model()
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(id, comma_app_state::MediaState::MediaHere(md.to_bytes(), "text/markdown")))))
+  let t = ui::Tester::tree(fn(root : view::View) { desktop_document_page(root, m, id, "t-doc") }, w=600.0, h=480.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  (m, id, t)
+}
+
+fn dot_button(t : ui::Tester) -> Bool {
+  t.query(view::Role::Button, label=msg("file_preview_document_outline")) is Some(_)
+}
+
+fn dot_editing(id : String) -> DocEditing {
+  match doc_editing("chat-doc:" + comma_app_state::doc_edit_key("t-doc", id, "plan.md")) { Some(e) => e; None => abort("the page's editing") }
+}
+
+// (where the words of row `label` start, and their ink)
+fn dot_words(t : ui::Tester, label : String) -> (Double, Int64) {
+  let row = t.get(view::Role::MenuItem, label~).rect
+  for d in t.drawn() {
+    if d.words == label && d.x >= row.0 && d.x < row.0 + row.2 && d.y >= row.1 - 1.0 && d.y < row.1 + row.3 { return (d.x - row.0, d.ink) }
+  }
+  abort("no words of \{label}")
+}
+
+test "P-635 a chat's document has its outline: rows indented by level from the shallowest, the top ones in the primary ink" {
+  let filler = StringBuilder::new()
+  for i in 0..<20 { filler.write_string("Line \{i}\n\n") }
+  let (_, id, t) = dot_page("## Plan\n\n" + filler.to_string() + "### Risks\n\n##### Deep\n\n## Owners\n\n" + filler.to_string())
+  let e = dot_editing(id)
+  t.click(view::Role::Button, label=msg("file_preview_document_outline"))
+  t.run_for(300.0)
+  let c = comma_ui::colors()
+  let (plan, ink) = dot_words(t, "Plan")
+  let (risks, under) = dot_words(t, "Risks")
+  let (deep, _) = dot_words(t, "Deep")
+  let (owners, _) = dot_words(t, "Owners")
+  debug_assert(plan == owners && risks - plan == comma_tokens::space_xl && deep - plan == comma_tokens::space_4xl, "\{plan} \{risks} \{deep} \{owners}")
+  debug_assert(ink == c.text_primary && under == c.text_secondary, "inks")
+  t.click(view::Role::MenuItem, label="Owners")
+  t.run_for(500.0)
+  let y = e.headings()[3]
+  let line = match e.view.spot(y.0 + 1) { Some((l, _)) => l; None => abort("no line") }
+  let top = match e.nodes.get(line.key) { Some(v) => v.rect().1; None => abort("not drawn") }
+  debug_assert(top > 40.0 && top < 160.0, "the page goes to the heading: \{top}")
+  t.dispose()
+}
+
+test "P-635 the outline comes and goes with the headings as the document is edited" {
+  let (_, id, t) = dot_page("# Plan\n\nOwners\n")
+  let e = dot_editing(id)
+  debug_assert(!dot_button(t), "one heading has none")
+  de_tap(e, t, 1, 0)
+  t.type_text("## ")
+  t.run_for(300.0)
+  debug_assert(dot_button(t), "a second heading written")
+  t.click(view::Role::Button, label=msg("file_preview_document_outline"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label="Owners") is Some(_), "in the list as written")
+  t.dispose()
+}
+
+test "P-635 a document that is read goes to a heading in a section folded away, nothing selected" {
+  let filler = StringBuilder::new()
+  for i in 0..<30 { filler.write_string("Line \{i}\n\n") }
+  let file = comma_app_state::ChatFile::{ message: "sample", index: 0, kind: "file", name: "example.md", mime: "text/markdown", size: 64L, local: false, path: "", hosted: false }
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let page = doc_page(view::Scroll::new())
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(bar : view::View) { document_outline_node(bar, layer, page) })
+    chat_document_view(root, layer, m, "att:sample:0", file, "# Plan\n\n## Risks\n\n" + filler.to_string() + "# Owners\n\n" + filler.to_string(), outline=page)
+  }, w=640.0, h=480.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  let e = match page.page.v { Some(e) => e; None => abort("no page") }
+  debug_assert(e.reading, "read")
+  e.toggle_section(0)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("file_preview_document_outline"))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label="Risks")
+  t.run_for(500.0)
+  debug_assert(signals::untracked(fn() { e.folds.get() }).length() == 0, "its section shown")
+  t.click(view::Role::Button, label=msg("file_preview_document_outline"))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label="Owners")
+  t.run_for(500.0)
+  let line = match e.view.spot(e.headings()[2].0 + 1) { Some((l, _)) => l; None => abort("no line") }
+  let top = match e.nodes.get(line.key) { Some(v) => v.rect().1; None => abort("not drawn") }
+  debug_assert(top > 20.0 && top < 160.0, "the page goes to it: \{top}")
+  t.dispose()
+}

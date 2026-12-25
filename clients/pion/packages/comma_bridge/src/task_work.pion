@@ -7,6 +7,7 @@
 import "comma_app"
 import "comma_app_state"
 import "comma_core"
+import "comma_i18n"
 import "comma_protocol"
 import "signals"
 
@@ -42,15 +43,35 @@ struct WorkLink {
   mut done : Int
   // The changes of a Task's people asked for: (the core's key, what it is, task, who, what to say of it).
   mut asked : Array[(String, String, String, String, String)]
-  // The Task beside the route's: kept open in the core, its thread, cards' marks and details as last fed.
-  mut side : String
-  mut side_chat : Array[comma_app_state::Message]
-  mut side_marks : Array[comma_app_state::CardMark]
-  mut side_at : (String, Int, Int, Int, Int, Int, Int, String)
-  mut side_watch : (String, String)
-  mut side_loading : Bool
-  mut side_detail : Option[comma_app_state::TaskDetail]
-  mut side_files : Array[comma_app_state::ChatFile]
+  // The Tasks beside the route's (`AppModel::side_tasks`), and what was last fed of them all.
+  mut sides : Array[SideChat]
+  mut side_loading : Array[String]
+  mut side_details : Array[comma_app_state::TaskDetail]
+}
+
+// A Task beside the route's: kept open in the core, its thread, cards' marks and details as last read.
+struct SideChat {
+  task : String
+  mut chat : Array[comma_app_state::Message]
+  mut marks : Array[comma_app_state::CardMark]
+  mut at : (Int, Int, Int, Int, Int, Int, String, Option[comma_i18n::Locale])
+  mut watch : (String, String)
+  mut loading : Bool
+  mut detail : Option[comma_app_state::TaskDetail]
+  mut files : Array[comma_app_state::ChatFile]
+}
+
+let side_chat_unread : (Int, Int, Int, Int, Int, Int, String, Option[comma_i18n::Locale]) = (-1, -1, -1, -1, -1, -1, "", None)
+
+fn SideChat::new(task : String) -> SideChat {
+  SideChat::{ task, chat: [], marks: [], at: side_chat_unread, watch: ("", ""), loading: false, detail: None, files: [] }
+}
+
+fn WorkLink::beside(self : WorkLink, task : String) -> Option[SideChat] {
+  for c in self.sides {
+    if c.task == task { return Some(c) }
+  }
+  None
 }
 
 fn WorkLink::new() -> WorkLink {
@@ -74,14 +95,9 @@ fn WorkLink::new() -> WorkLink {
     memberships_asked: false,
     done: 0,
     asked: [],
-    side: "",
-    side_chat: [],
-    side_marks: [],
-    side_at: ("", -1, -1, -1, -1, -1, -1, ""),
-    side_watch: ("", ""),
-    side_loading: false,
-    side_detail: None,
-    side_files: [],
+    sides: [],
+    side_loading: [],
+    side_details: [],
   }
 }
 
@@ -104,14 +120,9 @@ fn WorkLink::forget(self : WorkLink) -> Unit {
   self.roster_asked.clear()
   self.memberships_asked = false
   self.asked = []
-  self.side = ""
-  self.side_chat = []
-  self.side_marks = []
-  self.side_at = ("", -1, -1, -1, -1, -1, -1, "")
-  self.side_watch = ("", "")
-  self.side_loading = false
-  self.side_detail = None
-  self.side_files = []
+  self.sides = []
+  self.side_loading = []
+  self.side_details = []
 }
 
 fn Bridge::work_fed(self : Bridge, f : comma_app_state::WorkFeed) -> Unit {
@@ -578,7 +589,7 @@ fn Bridge::repo_choices(self : Bridge) -> comma_app_state::RepoChoices {
 
 // --- As it changes --------------------------------------------------------------------------------------------------
 
-// The Tasks whose details or work a surface shows: the route's, the one beside it, and those whose changes have a tab.
+// The Tasks whose details or work a surface shows: the route's, those beside it, and those whose changes have a tab.
 fn Bridge::work_shown(self : Bridge) -> Array[String] {
   let out : Array[String] = []
   let add = fn(id : String) {
@@ -591,7 +602,7 @@ fn Bridge::work_shown(self : Bridge) -> Array[String] {
     comma_app_state::Route::InboxOpen(id) => if comma_app_state::inbox_request_of(id) is None && comma_app_state::inbox_thread_of(id) is None { add(id) }
     _ => ()
   }
-  add(self.wire.work.side)
+  for c in self.wire.work.sides { add(c.task) }
   for t in self.model.sidebar.tabs.get() {
     match t {
       comma_app_state::SideTab::Changes(c) => add(c.task)
@@ -722,7 +733,7 @@ fn Bridge::task_work_from_core(self : Bridge) -> Unit {
   }
   for t in self.model.sidebar.tabs.get() {
     match t {
-      comma_app_state::SideTab::Link(l) => shown_push(l.href, "")
+      comma_app_state::SideTab::Link(l) => shown_push(l.href, l.source)
       _ => ()
     }
   }
@@ -835,11 +846,13 @@ fn Bridge::beside_media_source(self : Bridge, key : String) -> Option[comma_prot
     None => ()
   }
   let w = self.wire.work
-  for f in w.side_files {
-    if comma_app_state::chat_file_key(f) == key && f.index >= 0 && w.side != "" {
-      let g = self.group_of(w.side)
-      if g != "" {
-        return Some(comma_protocol::FileSource::Attachment(g, w.side, f.message, f.index))
+  for c in w.sides {
+    for f in c.files {
+      if comma_app_state::chat_file_key(f) == key && f.index >= 0 {
+        let g = self.group_of(c.task)
+        if g != "" {
+          return Some(comma_protocol::FileSource::Attachment(g, c.task, f.message, f.index))
+        }
       }
     }
   }
@@ -885,75 +898,107 @@ fn Bridge::beside_media_source(self : Bridge, key : String) -> Option[comma_prot
   None
 }
 
-// --- The Task beside the route's ------------------------------------------------------------------------------------
+// --- The Tasks beside the route's -----------------------------------------------------------------------------------
 
-// The Task the sidebar shows, kept open in the core while it does (the route's own, where it is the same, stays the
-// route's), its thread with its cards, and what became of them, given as the route's are.
+// The Tasks the sidebar and the Feed's columns show, each kept open in the core while any of them does (the route's own,
+// where it is one of them, stays the route's), its thread with its cards, and what became of them, given as the
+// route's are.
 fn Bridge::side_chat_from_core(self : Bridge) -> Unit {
   let core = self.ports.core
   let w = self.wire.work
-  let m = self.model
-  let asked = m.side_task()
-  let routed = match m.route.get() {
+  let routed = match self.model.route.get() {
     comma_app_state::Route::Tasks(_, _, Some(id)) | comma_app_state::Route::Chat(id) | comma_app_state::Route::InboxOpen(id) => id
     _ => ""
   }
-  let want = if asked == routed { "" } else { asked }
-  if want != w.side {
-    // (closed, unless the route took it over)
-    if w.side != "" && w.side != routed && w.side != self.open_conv {
-      (self.ports.dispatch)(comma_core::CoreCmd::CloseChat(w.side))
+  let wanted : Array[(String, String)] = []
+  for x in self.model.side_tasks() {
+    if x.0 != routed { wanted.push(x) }
+  }
+  self.close_sides(wanted, routed)
+  let sides : Array[SideChat] = []
+  for x in wanted {
+    sides.push(w.beside(x.0).unwrap_or(SideChat::new(x.0)))
+  }
+  w.sides = sides
+  for i, c in sides {
+    // (opened once the route's chat, where it was the route's a moment ago, is closed: it closes as its own)
+    if c.task != self.open_conv && !core.chat_open(c.task) {
+      // A sign-in task may not have appeared in the workspace list yet.
+      let group = wanted[i].1
+      (self.ports.dispatch)(if group != "" { comma_core::CoreCmd::OpenTaskIn(group, c.task) } else { comma_core::CoreCmd::OpenTask(c.task) })
     }
-    w.side = want
-    w.side_chat = []
-    w.side_marks = []
-    w.side_files = []
+    // (its Agent's requests followed, as the route's are)
+    let group = match core.chat_view(c.task) { Some(v) => v.group_id; None => "" }
+    self.side_watch(c, if group == "" { ("", "") } else { (group, c.task) }, routed)
+    self.side_from_core(c)
   }
-  // (opened once the route's chat, where it was the route's a moment ago, is closed: it closes as its own)
-  if want != "" && want != self.open_conv && !core.chat_open(want) {
-    // A sign-in task may not have appeared in the workspace list yet.
-    match m.sidebar_view().panel {
-      comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideMore(comma_app_state::SideTab::Task(t))) if t.group != "" =>
-        (self.ports.dispatch)(comma_core::CoreCmd::OpenTaskIn(t.group, want))
-      _ => (self.ports.dispatch)(comma_core::CoreCmd::OpenTask(want))
+  let details : Array[comma_app_state::TaskDetail] = []
+  let loading : Array[String] = []
+  for c in sides {
+    match c.detail {
+      Some(d) => details.push(d)
+      None => ()
     }
+    if c.loading { loading.push(c.task) }
   }
-  // (its Agent's requests followed, as the route's are)
-  let group = if want == "" { "" } else { match core.chat_view(want) { Some(v) => v.group_id; None => "" } }
-  let watch = if group == "" { ("", "") } else { (group, want) }
-  if watch != w.side_watch {
-    if w.side_watch.1 != "" && w.side_watch != self.watching && w.side_watch != self.home_watching && w.side_watch.1 != routed {
-      (self.ports.dispatch)(comma_core::CoreCmd::UnwatchRequests(w.side_watch.0, w.side_watch.1))
-    }
-    w.side_watch = watch
-    if watch.1 != "" {
-      (self.ports.dispatch)(comma_core::CoreCmd::WatchRequests(watch.0, watch.1))
-    }
+  if details != w.side_details {
+    w.side_details = details
+    self.work_fed(comma_app_state::WorkFeed::SideDetails(details))
   }
-  // (the route's cards forgotten as it went to another conversation: this one's are noted again)
-  let at = (want, core.draft_tick(want), self.ports.signals.cards_version.get(), core.version_task_edits(), core.version_chat_more(), core.version_tasks(), core.version_stations(), self.watching.1)
-  if at == w.side_at {
-    return
-  }
-  w.side_at = at
-  let detail = if want == "" { None } else { Some(self.detail_of_task(want)) }
-  if detail != w.side_detail {
-    w.side_detail = detail
-    self.work_fed(comma_app_state::WorkFeed::SideDetail(detail))
-  }
-  let loading = want != "" && (match core.chat_view(want) { Some(v) => !v.history_known && v.error.is_none(); None => true })
   if loading != w.side_loading {
     w.side_loading = loading
     self.work_fed(comma_app_state::WorkFeed::SideLoading(loading))
   }
-  if want == "" {
+}
+
+// (those no longer among `wanted` closed, unless the route took one over)
+fn Bridge::close_sides(self : Bridge, wanted : Array[(String, String)], routed : String) -> Unit {
+  for c in self.wire.work.sides {
+    let mut kept = false
+    for x in wanted {
+      if x.0 == c.task { kept = true }
+    }
+    if !kept {
+      if c.task != routed && c.task != self.open_conv {
+        (self.ports.dispatch)(comma_core::CoreCmd::CloseChat(c.task))
+      }
+      self.side_watch(c, ("", ""), routed)
+    }
+  }
+}
+
+fn Bridge::side_watch(self : Bridge, c : SideChat, next : (String, String), routed : String) -> Unit {
+  if next == c.watch {
     return
   }
+  if c.watch.1 != "" && c.watch != self.watching && c.watch != self.home_watching && c.watch.1 != routed {
+    (self.ports.dispatch)(comma_core::CoreCmd::UnwatchRequests(c.watch.0, c.watch.1))
+  }
+  c.watch = next
+  if next.1 != "" {
+    (self.ports.dispatch)(comma_core::CoreCmd::WatchRequests(next.0, next.1))
+  }
+}
+
+// (one of them, read again where something it is made of changed)
+fn Bridge::side_from_core(self : Bridge, c : SideChat) -> Unit {
+  let core = self.ports.core
+  let m = self.model
+  let want = c.task
+  // (the route's cards forgotten as it went to another conversation: this one's are noted again. A request's card says a
+  // plugin's install too, and is worded in the language: `request_card`)
+  let at = (core.draft_tick(want), self.ports.signals.cards_version.get() + core.version_plugins(), core.version_task_edits(), core.version_chat_more(), core.version_tasks(), core.version_stations(), self.watching.1, Some(comma_app::locale()))
+  if at == c.at {
+    return
+  }
+  c.at = at
+  c.detail = Some(self.detail_of_task(want))
+  c.loading = match core.chat_view(want) { Some(v) => !v.history_known && v.error.is_none(); None => true }
   match core.chat_view(want) {
     Some(v) => {
       let files = chat_files_of_view(v)
-      if files != w.side_files {
-        w.side_files = files
+      if files != c.files {
+        c.files = files
         // (a message's file is found by its message wherever its conversation shows)
         self.wire.files_for = ""
       }
@@ -961,8 +1006,8 @@ fn Bridge::side_chat_from_core(self : Bridge) -> Unit {
     None => ()
   }
   let th = self.chat_with_cards(want, self.card_refs)
-  if th != w.side_chat {
-    w.side_chat = th
+  if th != c.chat {
+    c.chat = th
     self.sent_rows_to_model(want, want)
     self.model_do(comma_app_state::AppAction::ChatLoaded(want, th))
   }
@@ -971,8 +1016,8 @@ fn Bridge::side_chat_from_core(self : Bridge) -> Unit {
     self.model_do(comma_app_state::AppAction::ThreadTitleLoaded(want, title))
   }
   let marks = self.marks_of(want, self.card_refs)
-  if marks != w.side_marks {
-    w.side_marks = marks
+  if marks != c.marks {
+    c.marks = marks
     self.model_do(comma_app_state::AppAction::CardsLoaded(marks))
   }
 }

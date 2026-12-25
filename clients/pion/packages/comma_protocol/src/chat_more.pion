@@ -1478,6 +1478,8 @@ pub struct TaskParticipantEntry {
   // What it does now, as the server words it for its name ("is thinking...", session_activity.ex:48): no enum.
   pub status : String
   pub waiting : Bool
+  // The maker of the model its Task runs on (the snapshot's `run`: task-workers.ts `boundWorker`), "" not told.
+  pub vendor : String
 }
 
 pub fn decode_task_participant_statuses(v : json::Json, path : String) -> Result[(String, Array[TaskParticipantEntry]), DecodeError] {
@@ -1490,6 +1492,10 @@ pub fn decode_task_participant_statuses(v : json::Json, path : String) -> Result
   }
   let out : Array[TaskParticipantEntry] = []
   let seen : Array[String] = []
+  let vendor = match v.get("run") {
+    Some(run) => match read_task_run(run) { Some(r) => r.vendor; None => "" }
+    None => ""
+  }
   for i, p in raw_ps {
     let pp = path + ".participants[" + i.to_string() + "]"
     let _ = obj_of(p, pp)?
@@ -1504,7 +1510,7 @@ pub fn decode_task_participant_statuses(v : json::Json, path : String) -> Result
     let state = req_enum(p, "state", pp, ["active", "error", "stopped"])?
     let waiting = state == "active" && p.get_bool("waiting").unwrap_or(false)
     let status = opt_str(p, "status", pp)?.unwrap_or("")
-    out.push(TaskParticipantEntry::{ conversation_id: conv, participant_id: pid, name, actor_role, state, status, waiting })
+    out.push(TaskParticipantEntry::{ conversation_id: conv, participant_id: pid, name, actor_role, state, status, waiting, vendor })
   }
   Ok((conv, out))
 }

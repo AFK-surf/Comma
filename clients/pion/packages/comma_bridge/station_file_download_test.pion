@@ -19,8 +19,9 @@ fn sf_station_requests(host : comma_core::FakeHost, from : Int) -> Array[String]
 
 fn sf_station_file(b : Bridge) -> String {
   let f = comma_app_state::ChatFile::{ message: "m1", index: 0, name: "clip.mp4", mime: "video/mp4", path: "", size: 451694249L, local: false, kind: "video", hosted: true }
-  b.wire.work.side = "station:device1:task1"
-  b.wire.work.side_files = [f]
+  let beside = SideChat::new("station:device1:task1")
+  beside.files = [f]
+  b.wire.work.sides = [beside]
   comma_app_state::chat_file_key(f)
 }
 
@@ -57,6 +58,7 @@ test "a station-hosted Task's file: Download on a streaming host asks no server,
   debug_assert(again is Some(_) && again != first, "said again at the second press")
   let asked = sf_station_requests(host, from)
   debug_assert(asked.length() == 0, "asked the server: " + asked.join(", "))
+  b.assert_current()
 }
 
 test "a station-hosted Task's file: Download on a host that reads files whole asks no server, says it failed" {
@@ -68,6 +70,7 @@ test "a station-hosted Task's file: Download on a host that reads files whole as
   debug_assert(sf_failed_said(b) is Some(_), "said failed")
   let asked = sf_station_requests(host, from)
   debug_assert(asked.length() == 0, "asked the server: " + asked.join(", "))
+  b.assert_current()
 }
 
 test "station composer: picking bytes calls the station, never the group upload endpoint" {
@@ -87,6 +90,7 @@ test "station composer: picking bytes calls the station, never the group upload 
   b.retry_attachment("file1")
   let retry = host.mesh_asks[host.mesh_asks.length() - 1]
   debug_assert(retry.0 != id && retry.1.path == req.path && retry.1.body == Some("png"), "retry keeps the original bytes")
+  b.assert_current()
 }
 
 fn station_edit_upload() -> (comma_core::FakeHost, Bridge, Int) {

@@ -56,6 +56,9 @@ param(
   # (twohopqc: once the final version runs, its Quick Chat opened on this runner without a graphics card,
   # quickchat-probe.ps1: e1 open 300 s then Esc, e2 open 10 s then Esc; every window must keep taking messages)
   [switch]$QuickChat,
+  # (restart-now: hop 2 by the running app's own "Restart now" button, restart-now.ps1: the button invoked through UI
+  # Automation, the app never ended or started by the drill)
+  [switch]$RestartNow,
   # (realhop: the released app as it is on a person's machine, nothing overridden or served here: no package read, no
   # outbound block, no hosts entry, no root, no loopback feed. Hop 1 is whatever its own address offers, waited for up
   # to -RealWaitSeconds; when that is a Pion build, T6 and hop 2 from the Pion build's own address follow, else the
@@ -114,8 +117,11 @@ if ($Real -and $Hop1Override) {
 if (-not $Real -and -not $BreakRoute -and -not $Fault -and -not $Hop1Override) {
   throw "loopback hop 1 requires -Hop1Override (the released Electron app's Velopack trusts only its bundled roots and rejects the loopback CA with UnknownIssuer)"
 }
-if (($QuickChat -or $HandApply -or $Hop2Fault) -and -not $Fix) {
-  throw "scenario requires -Fix (twohopqc, twohophand, twohoph1, twohoph2 cannot run route-only without a fix package)"
+if (($QuickChat -or $HandApply -or $Hop2Fault -or $RestartNow) -and -not $Fix) {
+  throw "scenario requires -Fix (twohopqc, twohophand, twohoph1, twohoph2, restart-now cannot run route-only without a fix package)"
+}
+if ($RestartNow -and ($HandApply -or $Hop2Fault -or $Lent -or $Real)) {
+  throw "-RestartNow applies hop 2 by the app's button: not with -HandApply, -Hop2Fault, -Lent or -Real"
 }
 if ($Real) {
   $e = @($RealExpect -split "," | ForEach-Object { $_.Trim() })
@@ -176,11 +182,12 @@ $Canary = "LEAK" + "CANARY"
 
 . (Join-Path $PSScriptRoot "firewall.ps1")
 . (Join-Path $PSScriptRoot "hop2-faults.ps1")
+. (Join-Path $PSScriptRoot "restart-now.ps1")
 . (Join-Path $PSScriptRoot "settings-check.ps1")
 $Results = [System.Collections.Generic.List[object]]::new()
 $WorkspaceId = "ws-drill"
 $Synch = $env:COMMA_SYNCH_BIN
-$Summary = [ordered]@{ scenario = $(if ($Real) { "realhop" } elseif ($RestMinutes -gt 0) { "twohoprest" } elseif ($Lent) { "twohoplent" } elseif ($HandApply) { "twohophand" } else { "twohop" }) }
+$Summary = [ordered]@{ scenario = $(if ($Real) { "realhop" } elseif ($RestMinutes -gt 0) { "twohoprest" } elseif ($Lent) { "twohoplent" } elseif ($HandApply) { "twohophand" } elseif ($RestartNow) { "restart-now" } else { "twohop" }) }
 # (twohoplent: the channel's API name, as the transition build has it built in; the made-up account's bearer as the
 # Electron seed wrote it, and the connector token the drill's API mints: each with the canary, so a leak of either is
 # found by the same scan, and never printed)
@@ -1341,6 +1348,7 @@ try {
     Verdict "T7" "it downloads the fix and its ledger says ready" ($got2 -and $lj -and "$($lj.state)" -ceq "ready") $(if ($lj) { $lj | ConvertTo-Json -Compress } else { "no ledger" })
     }
     if ($Hop2Fault) { Invoke-Hop2Fault $Hop2Fault } else {
+    if ($RestartNow) { Invoke-RestartNow } else {
     # (no button is clicked: the program is ended and started again, and its start hands the ready fix to Update.exe)
     foreach ($p in @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -ieq (Join-Path $InstallRoot "current\$ExeName") })) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Seconds 2
@@ -1348,6 +1356,7 @@ try {
     Log-Mark "T7"
     $Hop2At = Get-Date
     $null = Start-Process -FilePath (Join-Path $InstallRoot $ExeName) -PassThru
+    }
     $Hops.hop2.applied = Wait-Sq $FixPkg.version 240
     $Hops.hop2.after = Sq-Version
     Verdict "T7" "current\sq.version becomes $($FixPkg.version) within 240 s" $Hops.hop2.applied "now '$(Sq-Version)'"
@@ -1463,11 +1472,13 @@ try {
     elseif (-not $FixPkg) { if ($script:RouteOnlyReached) { "NOT the two hops: hop 2 shows its route only (no fix package)" } else { "NOT PASSED" } }
     elseif ($Hop2Fault) { if ($Hops.hop1.applied -and $Hops.hop2.applied -and $script:FinalOnline) { "HOP 2 UNDER $($Hop2Fault): PASSED" } else { "NOT PASSED" } }
     elseif ($HandApply) { if ($Hops.hop1.applied -and $Hops.hop2.applied -and $script:FinalOnline -and $script:BackApplied) { "HAND APPLY: PASSED (hop 1 applied, the fix applied by hand and running, the way back applied)" } else { "NOT PASSED" } }
+    elseif ($RestartNow) { if ($Hops.hop1.applied -and $Hops.hop2.applied -and $script:FinalOnline) { "RESTART NOW: PASSED (hop 2 applied by the app's own button, the final version running)" } else { "NOT PASSED" } }
     elseif ($Hops.hop1.applied -and $Hops.hop2.applied -and $script:FinalOnline) { "ALL THE WAY: PASSED (both hops applied, the final version running)" }
     else { "NOT PASSED" }
   # (said as it is: hop 1 over the released app's real address and real certificate is not what an override shows)
   $Summary["not_shown"] = @(
     $(if ($Hop1Override) { "hop 1 over the released app's own https address and the release host's real certificate (its address was overridden)" })
+    $(if ($RestartNow) { "the button in a build with an identity of its own, which installs through Invar's updater as it quits (UpdateAtQuit): the drill's packages update through Velopack" })
     "the released app's local service (station launcher, Node) running while it is replaced: offline with a made-up account it starts none, so that timing is shown only on a person's machine"
   ) | Where-Object { $_ }
   Write-Host ""

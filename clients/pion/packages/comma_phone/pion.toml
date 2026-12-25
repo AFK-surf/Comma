@@ -1,0 +1,18 @@
+# What the phone apps share without a look (comma_mobile, the iOS app's; comma_android, the Android app's): what their
+# pages list and say from comma_app_state's model, the phone's host info for the core, and the demo's data. No node, no
+# IO: each app draws its own pages.
+[package]
+name = "comma_phone"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+comma_app_state = { workspace = true }
+comma_app = { workspace = true }
+comma_protocol = { workspace = true }
+comma_core = { workspace = true }
+comma_bridge = { workspace = true }
+# (the package's version as the host reads it: live.pion `mobile_bundle_version`)
+hostapi = { workspace = true }
+signals = { workspace = true }
+ui = { workspace = true }

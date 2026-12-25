@@ -139,6 +139,7 @@ test "station turn failure bridge: maps ember warnings to Part::TurnFailed, keep
     },
     "historical claude_outdated card preserved after recovery",
   )
+  b.assert_current()
 }
 
 test "station turn failure bridge: cross-station runsOn reprojects immediately and UpdateRuntime targets the active station/device" {
@@ -210,9 +211,10 @@ test "station turn failure bridge: cross-station runsOn reprojects immediately a
     }
   }
   debug_assert(dev_upd_count == 1, "exactly one POST /updates after device lookup")
+  b.assert_current()
 }
 
-test "station turn failure bridge: Home sidebar SideDetail updates on single SSE chat event without clock advance and targets C" {
+test "station turn failure bridge: Home sidebar SideDetails updates on single SSE chat event without clock advance and targets C" {
   let conv = "station:mac-1:7"
   let (host, b, settle) = signed_in_fake()
   let stations_json = "{\"stations\":[{\"id\":\"mac-1\",\"name\":\"Studio A\",\"version\":\"1\",\"online\":true},{\"id\":\"mac-2\",\"name\":\"Studio B\",\"version\":\"1\",\"online\":true},{\"id\":\"mac-3\",\"name\":\"Studio C\",\"version\":\"1\",\"online\":true}]}"
@@ -228,13 +230,13 @@ test "station turn failure bridge: Home sidebar SideDetail updates on single SSE
     None => debug_assert(false, "expected summary read on mac-1")
   }
   settle()
-  match b.model.more.work.side_detail.get() {
+  match b.model.task_detail_of(conv) {
     Some(d) =>
       match d.run {
         Some(r) => debug_assert(r.device_id == "mac-2" && r.place_name == "Studio B", "sidebar starts on mac-2")
-        None => debug_assert(false, "expected SideDetail.run on mac-2")
+        None => debug_assert(false, "expected SideDetails.run on mac-2")
       }
-    None => debug_assert(false, "expected SideDetail")
+    None => debug_assert(false, "expected SideDetails")
   }
 
   let mut stream_id = -1
@@ -255,13 +257,13 @@ test "station turn failure bridge: Home sidebar SideDetail updates on single SSE
   // Inject a single SSE chat event moving runsOn B -> C without advancing the clock.
   host.mesh_chunk(stream_id, "event: chat\ndata: {\"id\":\"c7\",\"session\":\"c7\",\"thread\":7,\"title\":\"T\",\"agents\":[],\"last\":null,\"unread\":false,\"lastActiveAt\":0,\"runsOn\":{\"station\":\"mac-3\",\"session\":\"s3\",\"runtime\":\"claude\",\"model\":\"claude-sonnet-4\"}}\n\n")
   settle()
-  match b.model.more.work.side_detail.get() {
+  match b.model.task_detail_of(conv) {
     Some(d) =>
       match d.run {
-        Some(r) => debug_assert(r.device_id == "mac-3" && r.place_name == "Studio C", "SideDetail updates immediately on SSE chat event to mac-3")
-        None => debug_assert(false, "expected updated SideDetail.run")
+        Some(r) => debug_assert(r.device_id == "mac-3" && r.place_name == "Studio C", "SideDetails updates immediately on SSE chat event to mac-3")
+        None => debug_assert(false, "expected updated SideDetails.run")
       }
-    None => debug_assert(false, "expected SideDetail after SSE")
+    None => debug_assert(false, "expected SideDetails after SSE")
   }
 
   let asks_before = host.mesh_asks.length()
@@ -271,6 +273,7 @@ test "station turn failure bridge: Home sidebar SideDetail updates on single SSE
   let req = host.mesh_asks[asks_before].1
   debug_assert(req.station == "mac-3", "UpdateRuntime targets mac-3, never mac-2")
   debug_assert(req.method == "POST" && req.path.starts_with("/updates") && req.body == Some("{\"id\":\"claude\"}"), "POST /updates body matches claude")
+  b.assert_current()
 }
 
 test "station turn failure bridge: listed station task arrival alone reprojects TaskDetail.run via version_tasks" {
@@ -291,4 +294,5 @@ test "station turn failure bridge: listed station task arrival alone reprojects 
       }
     None => debug_assert(false, "expected TaskDetail after list")
   }
+  b.assert_current()
 }

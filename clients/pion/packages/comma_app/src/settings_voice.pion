@@ -1,0 +1,541 @@
+// Settings › Voice (packages/app voice/useVoiceSettingsCategory.tsx + VoiceSettings.tsx): calls with the assistant (its
+// voice, a sample of it where the host plays one, a voice made from a description, whether calls speak as it), the
+// caller numbers verified for the workspace's lines (each by an SMS code, a PIN on it if wanted), the voice agents' API
+// keys, and whether calls are available now. The line and the keys are read and fail apart. While any change here is
+// under way every control waits. A dialog's failed write is said in it, a row's in its section.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (`s` with only the characters `keep` takes)
+fn voice_kept(s : String, keep : (Int) -> Bool) -> String {
+  let mut out = ""
+  for i in 0..<s.length() {
+    if keep(s.code_unit_at(i)) {
+      out = out + s.slice(i, i + 1).to_string()
+    }
+  }
+  out
+}
+
+fn voice_digit(c : Int) -> Bool {
+  c >= 0x30 && c <= 0x39
+}
+
+// (JavaScript's `\s`)
+fn voice_space(c : Int) -> Bool {
+  c == 0x20 || (c >= 0x09 && c <= 0x0D) || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+pub fn voice_is_digits(s : String, min_len : Int, max_len : Int) -> Bool {
+  s.length() >= min_len && s.length() <= max_len && voice_kept(s, voice_digit) == s
+}
+
+pub fn voice_is_e164(s : String) -> Bool {
+  s.starts_with("+") && !s.starts_with("+0") && voice_is_digits(s.slice(1, s.length()).to_string(), 7, 15)
+}
+
+// (`numberErrorMessage`)
+pub fn voice_number_error_msg(code : String) -> String {
+  match code {
+    "voice_number_in_use" => msg("settings_voice_number_in_use")
+    "rate_limited" => msg("settings_voice_rate_limited")
+    "invalid_code" => msg("settings_voice_code_invalid")
+    "voice_not_configured" => msg("settings_voice_not_ready_not_configured")
+    _ => msg("settings_voice_verify_failed")
+  }
+}
+
+// (`customVoiceError`)
+pub fn voice_custom_error_msg(code : String) -> String {
+  if code == "rate_limited" { msg("settings_voice_custom_rate_limited") } else { msg("settings_voice_custom_failed") }
+}
+
+// (VoiceSettings.tsx `voiceKeyExample`: the key goes to a file only its owner reads; the server and the Group come from
+// the readiness URL, `…/v1/agent-groups/<group>/voice`)
+pub fn voice_key_example(secret : String, readiness_url : String) -> String {
+  let mut server = "<salix-base-url>"
+  let mut group = "<group-id>"
+  let tail = "/voice"
+  if readiness_url.ends_with(tail) {
+    let path = readiness_url.slice(0, readiness_url.length() - tail.length()).to_string()
+    let mut cut = path.length()
+    while cut > 0 && path.code_unit_at(cut - 1) != 0x2F {
+      cut -= 1
+    }
+    let before = path.slice(0, cut).to_string()
+    let marker = "/v1/agent-groups/"
+    if cut < path.length() && before.ends_with(marker) {
+      server = before.slice(0, before.length() - marker.length()).to_string()
+      group = comma_app_state::percent_decode(path.slice(cut, path.length()).to_string(), false)
+    }
+  }
+  [
+    "export COMMA_VOICE_SERVER='" + server + "'",
+    "export COMMA_VOICE_GROUP='" + group + "'",
+    "(umask 077; printf '%s' '" + secret + "' > ~/.comma-voice-key)",
+    "comma-voice check --key-file ~/.comma-voice-key && comma-voice call --key-file ~/.comma-voice-key",
+  ].join("\n")
+}
+
+// (whether a change of this page is under way; a sample being read is not one)
+fn voice_writing(busy : Array[String]) -> Bool {
+  for b in busy {
+    if (b.starts_with("voice:") || b.starts_with("voicekey:")) && b != "voice:preview" {
+      return true
+    }
+  }
+  false
+}
+
+fn voice_ready_words(v : Option[comma_app_state::VoiceView]) -> String {
+  msg(match v {
+    None => "settings_voice_loading"
+    Some(x) if !x.line_read => "settings_voice_loading"
+    Some(x) if x.ready => "settings_voice_ready"
+    Some(x) =>
+      match x.readiness_reason {
+        "disabled" => "settings_voice_not_ready_disabled"
+        "not_configured" | "twilio_not_configured" | "no_platform_lines" => "settings_voice_not_ready_not_configured"
+        _ => "settings_voice_not_ready_other"
+      }
+  })
+}
+
+// (what the page's rows are made from; what changes with a change under way or failed is read by them as it comes)
+#derive(Eq)
+struct VoicePage {
+  voice : Option[comma_app_state::VoiceView]
+  brand : String
+  plays : Bool
+  lang : comma_i18n::Locale
+}
+
+#derive(Eq)
+struct VoiceNow {
+  reading_sample : Bool
+  failed : (String, String)
+  playing : Bool
+  unplayed : Bool
+}
+
+// (a row's `···` menu, made in Settings' layer the first time it opens)
+fn voice_row_menu(x : view::View, f : Frame, row_title : String, label : String, off : () -> Bool, rows : () -> Array[comma_ui::MenuRow]) -> Unit {
+  let open = signals::signal(false)
+  let trigger = comma_ui::icon_button_node(x, ic("MoreHorizontalIcon"), fn() { label }, fn() { comma_ui::cause(fn() { open.set(!open.untracked()) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Medium, disabled=off)
+  let made = [false]
+  trigger.reacts(fn() { open.get() }, fn(on : Bool) {
+    if on && !made[0] {
+      made[0] = true
+      comma_ui::menu_node(f.layer, trigger, open, rows, label=row_title + " " + label, along=view::Along::End, ground_first=true)
+    }
+  })
+}
+
+fn voice_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let page = signals::computed(fn(_was : Option[VoicePage]) {
+    VoicePage::{
+      // (what its dialogs alone show does not make the page again)
+      voice: match m.settings_feed.get().voice {
+        Some(v) => Some(comma_app_state::VoiceView::{ ..v, verify_sent_e164: "", preview_ready: false })
+        None => None
+      },
+      // (the Router by the name the person gave it (`useRouterDisplayName`))
+      brand: comma_app_state::onboarding_assistant_name(m.assistant_name.get()),
+      plays: m.can(comma_app_state::voice_preview_audio),
+      lang: locale(),
+    }
+  })
+  // (read by every control here, told only as a change sets out and is done: a broadcast)
+  let writing = signals::broadcast_computed(fn(_was : Option[Bool]) { voice_writing(m.settings_feed.get().busy) })
+  let now = signals::computed(fn(_was : Option[VoiceNow]) {
+    let s = m.settings_feed.get()
+    let sample = m.more.voice_sample.get()
+    VoiceNow::{
+      reading_sample: s.busy.contains("voice:preview"),
+      failed: s.failed.unwrap_or(("", "")),
+      playing: sample == comma_app_state::VoiceSample::SamplePlaying,
+      unplayed: sample == comma_app_state::VoiceSample::SampleFailed,
+    }
+  })
+  let off = fn() { writing.get() }
+  let save_failed = fn(starts : String) -> String {
+    if !off() && now.get().failed.0.starts_with(starts) { msg("settings_voice_save_failed") } else { "" }
+  }
+  let retry = fn(x : view::View) {
+    row_button(x, fn() { msg("common_retry") }, fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("voice")) })
+  }
+  let _ = c.box(fn(col : view::View) -> Unit {
+    col.switch_by(fn() { page.get() }, fn(s : view::View, p : VoicePage) -> Unit {
+      let _ = s.gap(view::Live::Is(comma_tokens::space_3xl))
+      let v = p.voice.unwrap_or(comma_app_state::VoiceView::{ ..comma_app_state::voice_view_empty, line_read: false, keys_read: false })
+      if v.line_read {
+        voice_calls_section(s, f, p, v, fn() { now.get() }, off, save_failed)
+      }
+      section(s, msg("settings_voice_numbers"), fn(card : view::View) { voice_number_rows(card, f, v, off, save_failed, retry) })
+      section(s, msg("settings_voice_keys"), fn(card : view::View) { voice_key_rows(card, f, v, off, save_failed, retry) })
+      section(s, msg("settings_voice_readiness"), fn(card : view::View) {
+        row(card, msg("settings_voice_readiness_title"), voice_ready_words(p.voice), fn(x : view::View) {
+          if v.line_read {
+            let _ = status_badge_node(x, fn() { if v.ready { msg("settings_voice_status_ready") } else { msg("settings_voice_status_not_ready") } }, tone=if v.ready { comma_ui::Tone::Success } else { comma_ui::Tone::Gray })
+          }
+        }, last=true)
+      })
+    })
+  })
+}
+
+fn voice_calls_section(s : view::View, f : Frame, p : VoicePage, v : comma_app_state::VoiceView, now : () -> VoiceNow, off : () -> Bool, save_failed : (String) -> String) -> Unit {
+  let m = f.model
+  let has_custom = v.custom_voice_name != "" || v.custom_voice_desc != ""
+  section(s, msg("settings_voice_calls", args=[("name", p.brand)]), fn(card : view::View) {
+    let chosen = if v.voice_kind == "custom" { "custom" } else if v.voice_kind == "preset" && v.voice_name != "" { "preset:" + v.voice_name } else { "default" }
+    let voices = fn() -> Array[comma_ui::SelectItem] {
+      let out = [comma_ui::select_item("default", msg("settings_voice_voice_default"), subtitle=msg("settings_voice_voice_default_subtitle"))]
+      if has_custom {
+        out.push(comma_ui::select_item("custom", if v.custom_voice_name != "" { v.custom_voice_name } else { msg("settings_voice_voice_custom") }, subtitle=v.custom_voice_desc, group=msg("settings_voice_voice_custom")))
+      }
+      for name in v.voices {
+        out.push(comma_ui::select_item("preset:" + name, voice_preset_label(name), subtitle=voice_preset_subtitle(name), group=msg("settings_voice_voice_presets")))
+      }
+      out
+    }
+    row_by(card, msg("settings_voice_voice"), fn() { msg("settings_voice_voice_description") }, fn(x : view::View) {
+      let _ = settings_select(x, f.layer, msg("settings_voice_voice"), voices, fn() { chosen }, fn(id : String) {
+        let want = if id == "custom" { ("custom", "") } else if id.starts_with("preset:") { ("preset", id.slice(7, id.length()).to_string()) } else { ("", "") }
+        act_do(m, comma_app_state::SettingsCmd::VoiceSetPreferences(Some(want), None))
+      }, width=comma_ui::tw(64.0), disabled=off)
+    }, fixed=true, error_by=fn() { save_failed("voice:prefs") })
+    if p.plays {
+      row_by(card, msg("settings_voice_preview"), fn() { msg("settings_voice_preview_description") }, fn(x : view::View) {
+        // (Play reads the voice's sample and plays it here, Stop while it plays, Loading while it is read
+        // (useVoicePreview.ts `phase`))
+        row_button(x, fn() {
+          let n = now()
+          msg(if n.reading_sample { "settings_voice_preview_loading" } else if n.playing { "settings_voice_preview_stop" } else { "settings_voice_preview_play" })
+        }, fn() {
+          if signals::untracked(fn() { now().playing }) {
+            act_do(m, comma_app_state::SettingsCmd::VoiceSampleStop)
+          } else {
+            act_do(m, comma_app_state::SettingsCmd::VoicePreview(v.voice_kind, v.voice_name, locale_id(locale())))
+          }
+        }, busy=fn() { now().reading_sample })
+      }, error_by=fn() {
+        let n = now()
+        if n.reading_sample {
+          ""
+        } else if n.failed == ("voice:preview", "billing") {
+          msg("settings_voice_preview_insufficient_credits")
+        } else if n.unplayed || n.failed.0 == "voice:preview" {
+          msg("settings_voice_preview_failed")
+        } else {
+          ""
+        }
+      })
+    }
+    row(card, msg("settings_voice_custom"), if v.custom_voice_desc != "" { v.custom_voice_desc } else { msg("settings_voice_custom_none") }, fn(x : view::View) {
+      row_button(x, fn() { if has_custom { msg("settings_voice_custom_replace") } else { msg("settings_voice_custom_create") } }, fn() {
+        open_dialog(m, comma_app_state::SettingsDialog::VoiceCustom)
+      }, busy=off)
+    })
+    row(card, msg("settings_voice_router_calls", args=[("name", p.brand)]), msg("settings_voice_router_calls_description", args=[("name", p.brand)]), fn(x : view::View) {
+      let _ = comma_ui::toggle_node(x, fn() { v.router_calls }, fn(on : Bool) {
+        act_do(m, comma_app_state::SettingsCmd::VoiceSetPreferences(None, Some(on)))
+      }, fn() { msg("settings_voice_router_calls", args=[("name", p.brand)]) }, size=comma_ui::ControlSize::ControlMd, slim=true, under=fn() { comma_ui::colors().main_panel_item_bg }, disabled=off)
+    }, last=true)
+  })
+}
+
+// (what a number's row says under it: when it was verified, and its PIN)
+fn voice_number_words(n : comma_app_state::VoiceNumberRow) -> String {
+  msg("settings_voice_number_verified", args=[("date", key_date(n.verified_ms))]) + " · " + (if n.locked_until_ms > 0L {
+    msg("settings_voice_pin_locked", args=[("time", comma_app_state::clock_time(n.locked_until_ms, locale() == comma_i18n::Locale::ZhCn))])
+  } else {
+    msg(if n.pin_set { "settings_voice_pin_set" } else { "settings_voice_pin_not_set" })
+  })
+}
+
+// (what New voice key's row says: what the keys are for, and that there is none yet once they are read)
+fn voice_keys_words(v : comma_app_state::VoiceView) -> String {
+  msg("settings_voice_keys_description") + (if v.keys_read && v.keys.length() == 0 { " " + msg("settings_voice_keys_none") } else { "" })
+}
+
+fn voice_key_words(k : comma_app_state::VoiceKeyRow) -> String {
+  msg("settings_voice_key_details", args=[("prefix", k.prefix), ("created", key_date(k.created_ms)), ("used", key_date(k.used_ms))])
+}
+
+// (the numbers: their read failed, still read, or the workspace's lines (each with its Add number) then the numbers;
+// a PIN that could not be taken away is said on the first row)
+fn voice_number_rows(card : view::View, f : Frame, v : comma_app_state::VoiceView, off : () -> Bool, save_failed : (String) -> String, retry : (view::View) -> Unit) -> Unit {
+  let m = f.model
+  if v.line_failed {
+    row(card, msg("settings_voice_numbers"), "", retry, last=true, error_text=msg("settings_voice_error"))
+    return
+  }
+  if !v.line_read {
+    row(card, msg("settings_voice_numbers"), msg("settings_voice_loading"), fn(_x : view::View) { () }, last=true)
+    return
+  }
+  let unsaved = fn(first : Bool) -> String { if first { save_failed("voice:clear_pin:") } else { "" } }
+  if v.lines.length() == 0 {
+    row_by(card, msg("settings_voice_no_line"), fn() { msg("settings_voice_no_line_description") }, fn(_x : view::View) { () }, last=v.numbers.length() == 0, error_by=fn() { unsaved(true) })
+  }
+  for i, line in v.lines {
+    row_by(card, msg("settings_voice_line", args=[("line", line)]), fn() { msg("settings_voice_line_description") }, fn(x : view::View) {
+      row_button(x, fn() { msg("settings_voice_add_number") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::VoiceAddNumber(line)) }, busy=off)
+    }, last=i == v.lines.length() - 1 && v.numbers.length() == 0, error_by=fn() { unsaved(i == 0) })
+  }
+  for i, n in v.numbers {
+    let locked = n.locked_until_ms > 0L
+    row(card, n.e164, voice_number_words(n), fn(x : view::View) {
+      let _ = status_badge_node(x, fn() { msg(if locked { "settings_voice_status_locked" } else { "settings_voice_status_verified" }) }, tone=if locked { comma_ui::Tone::Warning } else { comma_ui::Tone::Success })
+      voice_row_menu(x, f, n.e164, msg("settings_voice_number_actions"), off, fn() {
+        let rows = [comma_ui::menu_item(msg(if n.pin_set { "settings_voice_change_pin" } else { "settings_voice_set_pin" }), fn() { open_dialog(m, comma_app_state::SettingsDialog::VoiceSetPin(n.e164)) })]
+        if n.pin_set {
+          rows.push(comma_ui::menu_item(msg("settings_voice_clear_pin"), fn() { act_do(m, comma_app_state::SettingsCmd::VoiceSetPin(n.e164, "")) }))
+        }
+        rows.push(comma_ui::menu_item(msg("settings_voice_remove_number"), fn() { open_dialog(m, comma_app_state::SettingsDialog::VoiceRemoveNumber(n.e164)) }, danger=true))
+        rows
+      })
+    }, last=i == v.numbers.length() - 1)
+  }
+}
+
+// (the keys: the one just made until Done, New voice key (or its Retry), then each key)
+fn voice_key_rows(card : view::View, f : Frame, v : comma_app_state::VoiceView, off : () -> Bool, save_failed : (String) -> String, retry : (view::View) -> Unit) -> Unit {
+  let m = f.model
+  if v.created_key_secret != "" {
+    stack_row(card, msg("settings_voice_key_created_title"), fn(x : view::View) {
+      let _ = x.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        created_secret_panel(w, m, msg("settings_voice_key_created_title"), v.created_key_name, msg("settings_voice_key_created_description"), v.created_key_secret, voice_key_example(v.created_key_secret, v.created_key_readiness_url), fn() {
+          act_do(m, comma_app_state::SettingsCmd::ClearVoiceCreatedKey)
+        }, copy_example=msg("settings_voice_copy_command"))
+      })
+    })
+  }
+  let about = voice_keys_words(v)
+  row_by(card, msg("settings_voice_keys_connect"), fn() { about }, fn(x : view::View) {
+    if v.keys_failed {
+      retry(x)
+    } else {
+      row_button(x, fn() { msg("settings_voice_new_key") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::VoiceNewKey) }, busy=fn() { !v.keys_read || off() })
+    }
+  }, last=v.keys.length() == 0, error_by=fn() { if v.keys_failed { msg("settings_voice_error") } else { save_failed("voicekey:status:") } })
+  for i, k in v.keys {
+    row(card, k.name, voice_key_words(k), fn(x : view::View) {
+      let _ = status_badge_node(x, fn() { msg(if k.active { "settings_inbound_api_status_active" } else { "settings_inbound_api_status_disabled" }) }, tone=if k.active { comma_ui::Tone::Success } else { comma_ui::Tone::Gray })
+      voice_row_menu(x, f, k.name, msg("settings_inbound_api_actions"), off, fn() {
+        [
+          comma_ui::menu_item(msg("settings_inbound_api_rename"), fn() { open_dialog(m, comma_app_state::SettingsDialog::VoiceRenameKey(k.id, k.name)) }),
+          comma_ui::menu_item(msg(if k.active { "settings_inbound_api_disable" } else { "settings_inbound_api_enable" }), fn() { act_do(m, comma_app_state::SettingsCmd::VoiceSetKeyActive(k.id, !k.active)) }),
+          comma_ui::menu_item(msg("settings_inbound_api_delete"), fn() { open_dialog(m, comma_app_state::SettingsDialog::VoiceDeleteKey(k.id, k.name)) }, danger=true),
+        ]
+      })
+    }, last=i == v.keys.length() - 1)
+  }
+}
+
+// --- Its dialogs (VoiceSettings.tsx `VoiceDialog`) ------------------------------------------------------------------------
+
+let voice_field_width : Double = comma_tokens::dialog_width_default - 2.0 * comma_tokens::space_xl
+
+fn voice_trimmed(field : ui::Field) -> String {
+  field.text().trim(" \t\r\n").to_string()
+}
+
+// (a field that keeps only what `clean` leaves of what is typed)
+fn voice_cleaned(field : ui::Field, clean : (String) -> String) -> (String) -> Unit {
+  fn(s : String) {
+    let kept = clean(s)
+    if kept != s {
+      field.set(kept)
+    }
+  }
+}
+
+fn voice_dialogs(f : Frame) -> Unit {
+  let m = f.model
+  // (the feed read once for them all: whether a change is under way (every action of theirs reads it: a broadcast), the
+  // last failed)
+  let writing = signals::broadcast_computed(fn(_was : Option[Bool]) { voice_writing(m.settings_feed.get().busy) })
+  let failed_now = signals::computed(fn(_was : Option[(String, String)]) { m.settings_feed.get().failed.unwrap_or(("", "")) })
+  let pending = fn() { writing.get() }
+  // (why a write sent from this opening failed, by its key: "" while it is under way, or for one of before)
+  let failed_of = fn(tried : signals::Signal[Bool], keys : Array[String]) -> Option[String] {
+    let last = failed_now.get()
+    if tried.get() && !pending() && keys.contains(last.0) { Some(last.1) } else { None }
+  }
+  let asked = fn() { signals::untracked(fn() { m.settings_dialog.get() }) }
+
+  // (one field and its save: a voice made from its description, a number's PIN, a key made or renamed. `of`: what the
+  // dialog is about, and what its field starts with)
+  let one_field = fn(of : (comma_app_state::SettingsDialog) -> Option[(String, String)], title : String, about : (String) -> String, label : String, placeholder : String, most : Int, clean : (String) -> String, valid : (String) -> Bool, invalid : String, secret : Bool, confirm : String, key : (String) -> String, words : (String) -> String, send : (String, String) -> comma_app_state::SettingsCmd) -> Unit {
+    let what = signals::signal("")
+    let field = ui::Field::new()
+    let tried = signals::signal(false)
+    settings_dialog(
+      f,
+      fn(d : comma_app_state::SettingsDialog) { of(d) is Some(_) },
+      fn() { msg(title) },
+      fn() { about(what.get()) },
+      fn(b : view::View) {
+        let _ = comma_ui::input_field_node(b, field, label=msg(label), placeholder=if placeholder == "" { "" } else { msg(placeholder) }, width=voice_field_width, autofocus=true, max_length=most, secret~, edited=voice_cleaned(field, clean), hint_by=fn() {
+          let t = voice_trimmed(field)
+          if invalid != "" && t != "" && !valid(t) { msg(invalid) } else { "" }
+        }, error_by=fn() { match failed_of(tried, [key(what.get())]) { Some(code) => words(code); None => "" } })
+      },
+      fn() { msg(confirm) },
+      fn() {
+        tried.set(true)
+        act_do(m, send(signals::untracked(fn() { what.get() }), signals::untracked(fn() { voice_trimmed(field) })))
+      },
+      on_open=fn() {
+        let about_now = of(asked()).unwrap_or(("", ""))
+        what.set(about_now.0)
+        field.set(about_now.1)
+        tried.set(false)
+      },
+      busy=pending,
+      disabled=fn() { let t = voice_trimmed(field); t == "" || !valid(t) },
+      held=false,
+    )
+  }
+  let any = fn(_s : String) { true }
+  let as_typed = fn(s : String) { s }
+  let unsaved = fn(_code : String) { msg("settings_voice_save_failed") }
+  one_field(
+    fn(d : comma_app_state::SettingsDialog) { if d == comma_app_state::SettingsDialog::VoiceCustom { Some(("", "")) } else { None } },
+    "settings_voice_custom_title", fn(_e : String) { msg("settings_voice_custom_dialog_description") },
+    "settings_voice_custom_label", "settings_voice_custom_placeholder", 1000, as_typed, any, "", false, "settings_voice_custom_create",
+    fn(_e : String) { "voice:custom" }, voice_custom_error_msg,
+    fn(_e : String, t : String) { comma_app_state::SettingsCmd::VoiceCreateCustom(t, "") },
+  )
+  one_field(
+    fn(d : comma_app_state::SettingsDialog) { match d { comma_app_state::SettingsDialog::VoiceSetPin(e) => Some((e, "")); _ => None } },
+    "settings_voice_pin_title", fn(e : String) { msg("settings_voice_pin_description", args=[("e164", e)]) },
+    "settings_voice_pin_label", "", 8, fn(s : String) { voice_kept(s, voice_digit) }, fn(t : String) { voice_is_digits(t, 4, 8) }, "settings_voice_pin_invalid", true, "settings_voice_save_pin",
+    fn(e : String) { "voice:pin:" + e }, voice_number_error_msg,
+    fn(e : String, t : String) { comma_app_state::SettingsCmd::VoiceSetPin(e, t) },
+  )
+  one_field(
+    fn(d : comma_app_state::SettingsDialog) { if d == comma_app_state::SettingsDialog::VoiceNewKey { Some(("", "")) } else { None } },
+    "settings_voice_new_key", fn(_e : String) { msg("settings_voice_new_key_description") },
+    "settings_inbound_api_name_label", "settings_voice_key_name_placeholder", 80, as_typed, any, "", false, "settings_inbound_api_create",
+    fn(_e : String) { "voicekey:new" }, unsaved,
+    fn(_e : String, t : String) { comma_app_state::SettingsCmd::VoiceCreateKey(t) },
+  )
+  one_field(
+    fn(d : comma_app_state::SettingsDialog) { match d { comma_app_state::SettingsDialog::VoiceRenameKey(id, name) => Some((id, name)); _ => None } },
+    "settings_inbound_api_rename", fn(_e : String) { "" },
+    "settings_inbound_api_name_label", "settings_voice_key_name_placeholder", 80, as_typed, any, "", false, "settings_inbound_api_rename",
+    fn(id : String) { "voicekey:name:" + id }, unsaved,
+    fn(id : String, t : String) { comma_app_state::SettingsCmd::VoiceRenameKey(id, t) },
+  )
+
+  // (Add number: the number, then the code sent to it. The code's step is kept as the dialog leaves, though the number
+  // sent to is let go at once)
+  let line = signals::signal("")
+  let sent = signals::signal("")
+  let number = ui::Field::new()
+  let code = ui::Field::new()
+  let tried = signals::signal(false)
+  let sent_now = signals::computed(fn(_was : Option[String]) { match m.settings_feed.get().voice { Some(v) => v.verify_sent_e164; None => "" } })
+  let adding = fn(d : comma_app_state::SettingsDialog) { match d { comma_app_state::SettingsDialog::VoiceAddNumber(_) => true; _ => false } }
+  f.layer.node().reacts(fn() { sent_now.get() }, fn(e164 : String) {
+    if e164 != "" && e164 != sent.untracked() && adding(asked()) {
+      code.set("")
+      sent.set(e164)
+    }
+  })
+  let start = fn(e164 : String) {
+    tried.set(true)
+    act_do(m, comma_app_state::SettingsCmd::VoiceVerifyStart(e164, line.untracked()))
+  }
+  let why = fn() -> String { match failed_of(tried, ["voice:verify_start", "voice:verify_check"]) { Some(c) => voice_number_error_msg(c); None => "" } }
+  settings_dialog(
+    f,
+    adding,
+    fn() { msg(if sent.get() == "" { "settings_voice_add_number_title" } else { "settings_voice_code_title" }) },
+    fn() { if sent.get() == "" { msg("settings_voice_add_number_description") } else { msg("settings_voice_code_description", args=[("e164", sent.get())]) } },
+    fn(b : view::View) {
+      b.switch_by(fn() { sent.get() != "" }, fn(s : view::View, coded : Bool) -> Unit {
+        if coded {
+          let _ = comma_ui::input_field_node(s, code, label=msg("settings_voice_code_label"), width=voice_field_width, autofocus=true, max_length=10, edited=voice_cleaned(code, fn(t : String) { voice_kept(t, fn(c : Int) { !voice_space(c) }) }), error_by=why)
+        } else {
+          let _ = comma_ui::input_field_node(s, number, label=msg("settings_voice_number_label"), placeholder="+15551234567", width=voice_field_width, autofocus=true, max_length=16, edited=voice_cleaned(number, fn(t : String) { voice_kept(t, fn(c : Int) { !voice_space(c) && c != 0x28 && c != 0x29 && c != 0x2D }) }), hint_by=fn() {
+            let t = voice_trimmed(number)
+            if t != "" && !voice_is_e164(t) { msg("settings_voice_number_invalid") } else { "" }
+          }, error_by=why)
+        }
+      })
+    },
+    fn() { msg(if sent.get() == "" { "settings_voice_send_code" } else { "settings_voice_verify" }) },
+    fn() {
+      let to = sent.untracked()
+      if to == "" {
+        start(signals::untracked(fn() { voice_trimmed(number) }))
+      } else {
+        tried.set(true)
+        act_do(m, comma_app_state::SettingsCmd::VoiceVerifyCheck(to, signals::untracked(fn() { voice_trimmed(code) }), line.untracked()))
+      }
+    },
+    on_open=fn() {
+      match asked() {
+        comma_app_state::SettingsDialog::VoiceAddNumber(l) => line.set(l)
+        _ => ()
+      }
+      number.set("")
+      code.set("")
+      sent.set("")
+      tried.set(false)
+      act_do(m, comma_app_state::SettingsCmd::ClearVoiceVerify)
+    },
+    busy=pending,
+    disabled=fn() { if sent.get() == "" { !voice_is_e164(voice_trimmed(number)) } else { !voice_is_digits(voice_trimmed(code), 4, 10) } },
+    held=false,
+    middle=(fn() { msg("settings_voice_resend") }, fn() { start(sent.untracked()) }, fn() { sent.get() != "" }),
+    cancel=fn() { act_do(m, comma_app_state::SettingsCmd::ClearVoiceVerify) },
+  )
+
+  // (a number or a key taken away, asked again: why it failed in place of what it says)
+  let confirm_away = fn(of : (comma_app_state::SettingsDialog) -> Option[(String, String)], title : String, about : (String) -> String, confirm : String, key : (String) -> String, words : (String) -> String, send : (String) -> comma_app_state::SettingsCmd) -> Unit {
+    let what = signals::signal(("", ""))
+    let tried = signals::signal(false)
+    settings_dialog(
+      f,
+      fn(d : comma_app_state::SettingsDialog) { of(d) is Some(_) },
+      fn() { msg(title) },
+      fn() { match failed_of(tried, [key(what.get().0)]) { Some(c) => words(c); None => about(what.get().1) } },
+      fn(_b : view::View) { () },
+      fn() { msg(confirm) },
+      fn() {
+        tried.set(true)
+        act_do(m, send(what.untracked().0))
+      },
+      on_open=fn() {
+        what.set(of(asked()).unwrap_or(("", "")))
+        tried.set(false)
+      },
+      destructive=true,
+      busy=pending,
+      held=false,
+    )
+  }
+  confirm_away(
+    fn(d : comma_app_state::SettingsDialog) { match d { comma_app_state::SettingsDialog::VoiceRemoveNumber(e) => Some((e, e)); _ => None } },
+    "settings_voice_remove_number_title", fn(e : String) { msg("settings_voice_remove_number_description", args=[("e164", e)]) }, "settings_voice_remove_number",
+    fn(e : String) { "voice:" + e }, voice_number_error_msg, fn(e : String) { comma_app_state::SettingsCmd::RemoveVoiceNumber(e) },
+  )
+  confirm_away(
+    fn(d : comma_app_state::SettingsDialog) { match d { comma_app_state::SettingsDialog::VoiceDeleteKey(id, name) => Some((id, name)); _ => None } },
+    "settings_voice_key_delete_title", fn(name : String) { msg("settings_voice_key_delete_description", args=[("name", name)]) }, "settings_inbound_api_delete",
+    fn(id : String) { "voicekey:" + id }, unsaved, fn(id : String) { comma_app_state::SettingsCmd::DeleteVoiceKey(id) },
+  )
+}

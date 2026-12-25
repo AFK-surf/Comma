@@ -1,0 +1,78 @@
+// A flash: a wash over the part a person was just brought to (a card on Home, a message in a chat, a row in Drive), in and
+// out by its opacity alone, once for each time they were brought there.
+
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// How opaque a flash is `t` (0 to 1) of the way through with one pulse: up to whole at `peak`, then away, each part on
+/// `ease` (a CSS keyframe's timing runs between one keyframe and the next).
+pub fn flash_once(peak : Double, ease : comma_tokens::Bezier) -> (Double) -> Double {
+  let along = curve(ease)
+  fn(t : Double) {
+    if t <= 0.0 || t >= 1.0 {
+      0.0
+    } else if t < peak {
+      along(t / peak)
+    } else {
+      1.0 - along((t - peak) / (1.0 - peak))
+    }
+  }
+}
+
+// (chat-messages.css `--comma-reveal-highlight-duration`: the same with motion reduced, being opacity alone)
+let reveal_flash_ms : Double = 1100.0
+
+///|
+/// How opaque the flash of what a jump landed on is `t` (0 to 1) of the way through (`@keyframes
+/// comma-chat-reveal-highlight`): two pulses, each there at once and going evenly, the second the softer.
+pub fn flash_reveal(t : Double) -> Double {
+  let comes = curve(comma_tokens::ease_smooth_out)
+  if t <= 0.0 || t >= 1.0 {
+    0.0
+  } else if t < 0.13 {
+    0.6 * comes(t / 0.13)
+  } else if t < 0.49 {
+    0.6 * (0.49 - t) / 0.36
+  } else if t < 0.62 {
+    0.45 * comes((t - 0.49) / 0.13)
+  } else {
+    0.45 * (1.0 - t) / 0.38
+  }
+}
+
+///|
+/// The flash of what a jump landed on (`[data-reveal-highlight]::after`: a message, a row in Drive): utility-brand-50
+/// over the whole of `parent`, in two pulses. How far it stands out past what it marks is `parent`'s to say, `radius` its
+/// corners. `asked` and `answered` as flash_node's.
+pub fn reveal_flash_node(parent : view::View, asked : () -> Int, answered : signals::Ref[Int], radius~ : () -> Double) -> view::View {
+  flash_node(parent, asked, answered, flash_reveal, ms=reveal_flash_ms, reduced_ms=reveal_flash_ms, ground=fn() { colors().utility_brand_50 }, radius~)
+}
+
+///|
+/// The wash of `parent`, over the whole of it and never taking the pointer, seen as `pulse` says over `ms` (`reduced_ms`
+/// with motion reduced: shorter, never gone). `asked` counts the times `parent` was brought to the reader, 0 while it was
+/// not; `answered`, the count last flashed for, is the caller's and outlives the part, so one made again (scrolled back
+/// to, paged back to) is not flashed for the same time twice. What it looks like is the caller's: `ground`, `edge` (a
+/// width and a colour) and `radius`. Made last it lies over what `parent` holds, made first under it.
+pub fn flash_node(parent : view::View, asked : () -> Int, answered : signals::Ref[Int], pulse : (Double) -> Double, ms~ : Double, reduced_ms~ : Double, ground~ : () -> Int64, radius~ : () -> Double, edge? : () -> (Double, Int64)) -> view::View {
+  parent.box(fn(w : view::View) -> Unit {
+    // (each time's own clock, the count telling what is drawn that another began)
+    let clock : signals::Ref[Option[Fade]] = signals::ref_new(None)
+    let turns = signals::signal(0)
+    w.reacts(asked, fn(n : Int) -> Unit {
+      if n == 0 || n == answered.v {
+        return
+      }
+      answered.v = n
+      let c = Fade::new(0.0)
+      signals::untracked(fn() { c.go(w, 1.0, if ui::reduced_motion() { reduced_ms } else { ms }, comma_tokens::Bezier::{ x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }) })
+      clock.v = Some(c)
+      turns.set(n)
+    })
+    let _ = w.over(view::Live::Is(true)).points(view::Live::Is(false)).alpha(view::Live::By(fn() { let _ = turns.get(); match clock.v { Some(c) => pulse(c.shown(w)); None => 0.0 } }))
+    face(w, radius, ground, edge?=edge)
+  })
+}

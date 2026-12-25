@@ -40,6 +40,7 @@ fn nt_home(history : Array[String]) -> FakeHost {
 
 fn nt_snapshot(h : FakeHost, rows : Array[String], more~ : String = "") -> Unit {
   debug_assert(h.stream_push(NT_HOME_EVENTS, "data: {\"type\":\"snapshot\"" + more + ",\"messages\":[" + rows.join(",") + "]}\n\n"), "snapshot pushed")
+  reuse_checked(h.core)
 }
 
 // (Task t9 of Mo's that Lin joined, open, its history read as a member)
@@ -72,6 +73,7 @@ fn nt_detail(rows : Array[String], after~ : String = "") -> String {
 fn nt_task_changed(h : FakeHost, rows : Array[String], after~ : String = "1") -> Unit {
   nt_task_said(h)
   debug_assert(h.respond("GET", NT_TASK_DETAIL + "?after_seq=" + after, 200, nt_detail(rows, after~)), "its detail read after what is held")
+  reuse_checked(h.core)
 }
 
 // (each read's notices, as `message_id: words`)

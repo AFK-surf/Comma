@@ -59,7 +59,7 @@ test "person tasks: Tasks together they share, Tasks together others host, reque
     SentRequestRow::{ avatar: "", id: "s2", to_id: "p1", to: "P", email: "", title: "Withdrawn", content: "", status: "withdrawn", sender_status: "cancelled", decline_reason: "", task_status: "", reply: "", updated_ms: now },
     SentRequestRow::{ avatar: "", id: "s_arch", to_id: "p1", to: "P", email: "", title: "Archived sent", content: "", status: "accepted", sender_status: "archived", decline_reason: "", task_status: "archived", reply: "", updated_ms: now - 4000L },
   ]
-  let rows = person_task_rows("p1", tasks, metas, collabs, incoming, sent)
+  let rows = person_task_rows("p1", tasks, metas, collabs, incoming, sent, [("t1", archive_not_finished), ("t3", archive_not_finished)])
   debug_assert(rows.length() == 10, "ten rows (archived filtered): \{rows.length()}")
   let by_key = fn(k : String) -> PersonTaskRow {
     for r in rows {

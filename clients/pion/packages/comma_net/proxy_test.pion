@@ -14,11 +14,11 @@ fn origin(scheme : String, host : String, port : Int) -> Origin {
 }
 
 test "proxy: a proxy URL gives its host, port and Basic credentials; other schemes are not spoken" {
-  debug_assert(parse_proxy_url("http://user:p%40ss@proxy.example:3128") == Some(ProxyServer::{ host: "proxy.example", port: 3128, authorization: Some("Basic dXNlcjpwQHNz") }), "user and password, percent-decoded")
-  debug_assert(parse_proxy_url("proxy.example:8080") == Some(ProxyServer::{ host: "proxy.example", port: 8080, authorization: None }), "no scheme: HTTP")
-  debug_assert(parse_proxy_url("http://proxy.example") == Some(ProxyServer::{ host: "proxy.example", port: 80, authorization: None }), "no port: 80")
-  debug_assert(parse_proxy_url("http://[::1]:3128/") == Some(ProxyServer::{ host: "::1", port: 3128, authorization: None }), "an IPv6 proxy")
-  debug_assert(parse_proxy_url("socks5://proxy.example:1080") == None, "SOCKS is not spoken")
+  debug_assert(parse_proxy_url("http://user:p%40ss@proxy.example:3128") == Some(ProxyServer::{ host: "proxy.example", port: 3128, authorization: Some("Basic dXNlcjpwQHNz"), kind: ProxyKind::Http }), "user and password, percent-decoded")
+  debug_assert(parse_proxy_url("proxy.example:8080") == Some(ProxyServer::{ host: "proxy.example", port: 8080, authorization: None, kind: ProxyKind::Http }), "no scheme: HTTP")
+  debug_assert(parse_proxy_url("http://proxy.example") == Some(ProxyServer::{ host: "proxy.example", port: 80, authorization: None, kind: ProxyKind::Http }), "no port: 80")
+  debug_assert(parse_proxy_url("http://[::1]:3128/") == Some(ProxyServer::{ host: "::1", port: 3128, authorization: None, kind: ProxyKind::Http }), "an IPv6 proxy")
+  debug_assert(parse_proxy_url("socks4://proxy.example:1080") == None, "SOCKS4 is not spoken")
   debug_assert(parse_proxy_url("https://proxy.example:443") == None, "nor TLS to the proxy")
   debug_assert(parse_proxy_url("  ") == None, "empty")
 }
@@ -27,20 +27,177 @@ test "proxy: the environment's lower-case name wins, ALL_PROXY fills in, none le
   debug_assert(proxy_settings_from_env(env_of([("PATH", "/bin")])) is None, "no proxy variable")
   match proxy_settings_from_env(env_of([("HTTPS_PROXY", "http://upper:1"), ("https_proxy", "http://lower:2"), ("ALL_PROXY", "http://all:3"), ("NO_PROXY", "internal.example, .corp ;10.0.0.0/8")])) {
     Some(s) => {
-      debug_assert(s.https == Some(ProxyServer::{ host: "lower", port: 2, authorization: None }), "https_proxy wins over HTTPS_PROXY")
-      debug_assert(s.http == Some(ProxyServer::{ host: "all", port: 3, authorization: None }), "ALL_PROXY when HTTP_PROXY is unset")
+      debug_assert(s.https == Some(ProxyServer::{ host: "lower", port: 2, authorization: None, kind: ProxyKind::Http }), "https_proxy wins over HTTPS_PROXY")
+      debug_assert(s.http == Some(ProxyServer::{ host: "all", port: 3, authorization: None, kind: ProxyKind::Http }), "ALL_PROXY when HTTP_PROXY is unset")
       debug_assert(s.bypass == ["internal.example", ".corp", "10.0.0.0/8"], "NO_PROXY's entries")
-      debug_assert(s.for_origin(origin("https", "salix.comma.surf", 443)) == Some(ProxyServer::{ host: "lower", port: 2, authorization: None }), "the API through the HTTPS proxy")
+      debug_assert(s.for_origin(origin("https", "salix.comma.surf", 443)) == Some(ProxyServer::{ host: "lower", port: 2, authorization: None, kind: ProxyKind::Http }), "the API through the HTTPS proxy")
       debug_assert(s.for_origin(origin("https", "api.internal.example", 443)) is None, "NO_PROXY's domain goes direct")
       debug_assert(s.for_origin(origin("https", "10.2.3.4", 443)) is None, "NO_PROXY's block goes direct")
       debug_assert(s.for_origin(origin("http", "127.0.0.1", 4200)) is None, "loopback always goes direct")
     }
     None => debug_assert(false, "settings")
   }
-  match proxy_settings_from_env(env_of([("all_proxy", "socks5://s:1080")])) {
-    Some(s) => debug_assert(s.https is None && s.http is None, "a SOCKS proxy leaves requests direct")
+  match proxy_settings_from_env(env_of([("all_proxy", "socks5h://lin:pw@s:1081"), ("http_proxy", "http://web:8080")])) {
+    Some(s) => {
+      debug_assert(s.https == Some(socks5("s", 1081, "lin", "pw")), "ALL_PROXY's SOCKS5 proxy carries HTTPS")
+      debug_assert(s.http == Some(http_proxy("web", 8080)), "HTTP by its own proxy")
+    }
     None => debug_assert(false, "named")
   }
+}
+
+fn socks5(host : String, port : Int, user : String, pass : String) -> ProxyServer {
+  ProxyServer::{ host, port, authorization: None, kind: ProxyKind::Socks5(user, pass) }
+}
+
+fn http_proxy(host : String, port : Int) -> ProxyServer {
+  ProxyServer::{ host, port, authorization: None, kind: ProxyKind::Http }
+}
+
+test "proxy: a SOCKS5 proxy's URL gives its host, port, user and password" {
+  debug_assert(parse_proxy_url("socks5://proxy.example:1081") == Some(socks5("proxy.example", 1081, "", "")), "socks5")
+  debug_assert(parse_proxy_url("SOCKS5H://proxy.example") == Some(socks5("proxy.example", 1080, "", "")), "socks5h, the port 1080")
+  debug_assert(parse_proxy_url("socks://lin:p%40ss%3A@proxy.example:80") == Some(socks5("proxy.example", 80, "lin", "p@ss:")), "socks, the credentials percent-decoded, the port 80 kept")
+  debug_assert(parse_proxy_url("socks5://[2001:db8::1]:1080") == Some(socks5("2001:db8::1", 1080, "", "")), "an IPv6 proxy")
+  debug_assert(parse_proxy_url("socks5://") == None, "no host")
+}
+
+test "proxy: the systems' SOCKS proxy carries what has no proxy of its own" {
+  let s = Some(socks5("socks.example", 1080, "", ""))
+  let web = Some(http_proxy("web.example", 8080))
+  let mac = parse_scutil_proxy("<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 8080\n  HTTPProxy : web.example\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : socks.example\n}\n")
+  debug_assert(mac.https == s && mac.http == web && mac.auto is None, "macOS")
+  debug_assert(parse_scutil_proxy("<dictionary> {\n  SOCKSEnable : 0\n  SOCKSProxy : socks.example\n}\n").https is None, "macOS, turned off")
+  let win = parse_windows_proxy("http=web.example:8080;socks=socks.example:1080", "")
+  debug_assert(win.https == s && win.http == web, "Windows")
+  let gnome = parse_gsettings_proxy("org.gnome.system.proxy mode 'manual'\norg.gnome.system.proxy.http host 'web.example'\norg.gnome.system.proxy.http port 8080\norg.gnome.system.proxy.https host ''\norg.gnome.system.proxy.https port 0\norg.gnome.system.proxy.socks host 'socks.example'\norg.gnome.system.proxy.socks port 1080\n")
+  debug_assert(gnome.https == s && gnome.http == web, "GNOME")
+  let kde = parse_kioslaverc("[Proxy Settings]\nProxyType=1\nhttpProxy=http://web.example 8080\nsocksProxy=socks://socks.example 1080\n")
+  debug_assert(kde.https == s && kde.http == web, "KDE")
+}
+
+test "proxy: macOS's and Windows' settings name their proxy script" {
+  let mac = parse_scutil_proxy("<dictionary> {\n  ProxyAutoConfigEnable : 1\n  ProxyAutoConfigURLString : http://pac.example/proxy.pac\n  ProxyAutoDiscoveryEnable : 1\n}\n")
+  debug_assert(mac.auto == Some(AutoProxy::{ detect: true, url: "http://pac.example/proxy.pac" }), "macOS")
+  debug_assert(parse_scutil_proxy("<dictionary> {\n  ProxyAutoConfigEnable : 0\n  ProxyAutoConfigURLString : http://pac.example/proxy.pac\n}\n").auto is None, "macOS, turned off")
+  let win = parse_windows_proxy("one.example:8080", "", script="http://pac.example/proxy.pac")
+  debug_assert(win.auto == Some(AutoProxy::{ detect: false, url: "http://pac.example/proxy.pac" }) && win.https == Some(http_proxy("one.example", 8080)), "Windows, beside its fixed proxy")
+  debug_assert(parse_windows_proxy("", "", detect=true).auto == Some(AutoProxy::{ detect: true, url: "" }), "Windows, to be found")
+}
+
+test "proxy: a script's answer is read in its order, what is not spoken left out" {
+  let got = parse_proxy_choices("PROXY a.example:8080; SOCKS5 b.example:1080 ;SOCKS c.example;HTTPS d.example;SOCKS4 e.example:1;QUIC f.example:1; DIRECT;")
+  let want : Array[ProxyChoice] = [
+    ProxyChoice::Via(http_proxy("a.example", 8080)),
+    ProxyChoice::Via(socks5("b.example", 1080, "", "")),
+    ProxyChoice::Via(socks5("c.example", 1080, "", "")),
+    ProxyChoice::Secure(http_proxy("d.example", 443)),
+    ProxyChoice::Direct,
+  ]
+  debug_assert(got == want, "the choices")
+  debug_assert(parse_proxy_choices("").length() == 0, "none")
+}
+
+fn scripted(bypass : ImmArray[String]) -> ProxySettings {
+  let fixed = Some(http_proxy("fixed.example", 3128))
+  ProxySettings::{ https: fixed, http: fixed, secure: None, bypass, auto: Some(AutoProxy::{ detect: false, url: "http://pac.example/proxy.pac" }) }
+}
+
+test "proxy route: the script's answer comes before the fixed proxy, which counts when the script cannot be had; an excepted or loopback host never asks it" {
+  let s = scripted(["skip.example"])
+  let asked : Array[String] = []
+  let answer = fn(a : AutoProxy) -> Option[ImmArray[ProxyChoice]] {
+    asked.push(a.url)
+    Some(parse_proxy_choices("SOCKS5 a.example:1080;DIRECT").to_imm())
+  }
+  let api = origin("https", "api.example", 443)
+  debug_assert(s.route(api, answer) == [ProxyChoice::Via(socks5("a.example", 1080, "", "")), ProxyChoice::Direct], "the script's answer")
+  debug_assert(asked.length() == 1, "asked once")
+  debug_assert(s.route(origin("https", "skip.example", 443), answer) == [ProxyChoice::Direct], "an excepted host")
+  debug_assert(s.route(origin("http", "127.0.0.1", 4200), answer) == [ProxyChoice::Direct], "a loopback host")
+  debug_assert(asked.length() == 1, "neither asked the script")
+  debug_assert(s.route(api, fn(_a : AutoProxy) { None }) == [ProxyChoice::Via(http_proxy("fixed.example", 3128))], "no answer: the fixed proxy")
+  // (what takes one proxy: the first choice)
+  let one = s.settled(api, answer)
+  debug_assert(one.for_origin(api) == Some(socks5("a.example", 1080, "", "")) && one.auto is None, "settled on the first choice")
+  debug_assert(s.settled(api, fn(_a : AutoProxy) { Some([ProxyChoice::Direct]) }).for_origin(api) is None, "settled direct")
+}
+
+test "proxy script: found on the network first, then at its address, within the time given" {
+  let clock = [0L]
+  let asked : Array[(String, Int)] = []
+  let lookup = fn(found : Bool) -> (String, String, Int) -> Option[String] {
+    fn(script : String, _target : String, ms : Int) -> Option[String] {
+      asked.push((script, ms))
+      if script == "" && !found {
+        clock[0] = clock[0] + ms.to_int64()
+        return None
+      }
+      Some(if script == "" { "PROXY wpad.example:1" } else { "PROXY url.example:1" })
+    }
+  }
+  let both = AutoProxy::{ detect: true, url: "http://pac.example/p" }
+  let now = fn() -> Int64 { clock[0] }
+  debug_assert(both.choices("https://api.example/", 1000, now, lookup(true)) == Some([ProxyChoice::Via(http_proxy("wpad.example", 1))]), "the network's")
+  debug_assert(asked == [("", 500)], "the address not asked, half the time kept for it")
+  asked.clear()
+  debug_assert(both.choices("https://api.example/", 1000, now, lookup(false)) == Some([ProxyChoice::Via(http_proxy("url.example", 1))]), "its address when none is found")
+  debug_assert(asked == [("", 500), ("http://pac.example/p", 500)], "with what is left")
+  let detect = AutoProxy::{ detect: true, url: "" }
+  debug_assert(detect.choices("https://api.example/", 1000, now, lookup(false)) is None, "none found")
+}
+
+// (asks `script` for `host` at `clock`, each run taking a second: what it chose, and how often `runs` counts a run)
+fn asked_for(script : AutoProxy, host : String, clock : Array[Int64], runs : Array[String], budget_ms : Int, says : (String, String) -> PacRun) -> Option[ImmArray[ProxyChoice]] {
+  pac_choices_by(script, origin("https", host, 443), budget_ms, fn() -> Int64 { clock[0] }, fn(target : String, at : String, _ms : Int) -> PacRun {
+    runs.push(target)
+    clock[0] = clock[0] + 1000L
+    says(target, at)
+  })
+}
+
+test "proxy script: one that is not to be had is looked for once a minute, not once for each host" {
+  let script = AutoProxy::{ detect: false, url: "http://missing.example/p" }
+  let clock = [1000L]
+  let runs : Array[String] = []
+  let none = fn(_target : String, _at : String) -> PacRun { PacRun::Missing }
+  debug_assert(asked_for(script, "one.example", clock, runs, 5000, none) is None && runs.length() == 1, "looked for")
+  debug_assert(asked_for(script, "two.example", clock, runs, 5000, none) is None && runs.length() == 1 && clock[0] == 2000L, "the second host does not wait")
+  clock[0] = 61999L
+  debug_assert(asked_for(script, "three.example", clock, runs, 5000, none) is None && runs.length() == 1, "nor a third, late in the minute")
+  clock[0] = 62000L
+  let found = asked_for(script, "three.example", clock, runs, 5000, fn(_target : String, _at : String) -> PacRun { PacRun::Answer("PROXY a.example:1") })
+  debug_assert(found == Some([ProxyChoice::Via(http_proxy("a.example", 1))]) && runs.length() == 2, "looked for again a minute later")
+}
+
+test "proxy script: one that fails for a host still answers for the others" {
+  let script = AutoProxy::{ detect: false, url: "http://failing.example/p" }
+  let clock = [1000L]
+  let runs : Array[String] = []
+  let says = fn(target : String, _at : String) -> PacRun {
+    if target.contains("bad.example") { PacRun::Failed } else { PacRun::Answer("PROXY a.example:1") }
+  }
+  debug_assert(asked_for(script, "bad.example", clock, runs, 5000, says) is None, "failed")
+  debug_assert(asked_for(script, "good.example", clock, runs, 5000, says) == Some([ProxyChoice::Via(http_proxy("a.example", 1))]), "another host's proxy")
+  debug_assert(asked_for(script, "bad.example", clock, runs, 5000, says) is None && runs.length() == 2, "its failure kept for it")
+  debug_assert(asked_for(script, "late.bad.example", clock, runs, 200, says) is None && runs.length() == 3, "cut short by its caller")
+  debug_assert(asked_for(script, "late.bad.example", clock, runs, 5000, says) is None && runs.length() == 4, "asked again")
+}
+
+test "proxy script: with none on the network, its address is asked, and what fails there is kept for the host" {
+  let script = AutoProxy::{ detect: true, url: "http://address.example/p" }
+  let clock = [1000000L]
+  let runs : Array[String] = []
+  let says = fn(_target : String, at : String) -> PacRun { if at == "" { PacRun::Missing } else { PacRun::Failed } }
+  debug_assert(asked_for(script, "one.example", clock, runs, 5000, says) is None && runs.length() == 2, "both asked")
+  debug_assert(asked_for(script, "one.example", clock, runs, 5000, says) is None && runs.length() == 2, "neither again")
+  debug_assert(asked_for(script, "two.example", clock, runs, 5000, says) is None && runs.length() == 3, "the address alone for another host")
+}
+
+test "proxy script: the proxies that did not answer lately go last" {
+  let a = ProxyChoice::Via(http_proxy("a.example", 1))
+  let b = ProxyChoice::Via(http_proxy("b.example", 1))
+  debug_assert(proxies_down_last([a, b, ProxyChoice::Direct], fn(p : ProxyServer) { p.host == "a.example" }) == [b, ProxyChoice::Direct, a], "a after the others")
 }
 
 test "proxy: NO_PROXY takes domains, subdomains, wildcards, addresses, CIDR blocks and ports" {
@@ -63,30 +220,30 @@ test "proxy: NO_PROXY takes domains, subdomains, wildcards, addresses, CIDR bloc
 
 test "proxy: the system's settings read as macOS, Windows, GNOME and KDE write them" {
   let mac = parse_scutil_proxy("<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n    1 : 169.254/16\n  }\n  ExcludeSimpleHostnames : 1\n  HTTPEnable : 1\n  HTTPPort : 8080\n  HTTPProxy : proxy.corp.example\n  HTTPSEnable : 1\n  HTTPSPort : 8443\n  HTTPSProxy : secure.corp.example\n}\n")
-  debug_assert(mac.https == Some(ProxyServer::{ host: "secure.corp.example", port: 8443, authorization: None }), "macOS HTTPS proxy")
-  debug_assert(mac.http == Some(ProxyServer::{ host: "proxy.corp.example", port: 8080, authorization: None }), "macOS HTTP proxy")
+  debug_assert(mac.https == Some(ProxyServer::{ host: "secure.corp.example", port: 8443, authorization: None, kind: ProxyKind::Http }), "macOS HTTPS proxy")
+  debug_assert(mac.http == Some(ProxyServer::{ host: "proxy.corp.example", port: 8080, authorization: None, kind: ProxyKind::Http }), "macOS HTTP proxy")
   debug_assert(mac.bypass == ["*.local", "169.254/16", "<local>"], "macOS exceptions")
   let mac_off = parse_scutil_proxy("<dictionary> {\n  HTTPSEnable : 0\n  HTTPSProxy : secure.corp.example\n}\n")
   debug_assert(mac_off.https is None, "a disabled proxy is none")
   let win = parse_windows_proxy("http=web.corp:80;https=tls.corp:3128", "<local>;*.corp")
-  debug_assert(win.https == Some(ProxyServer::{ host: "tls.corp", port: 3128, authorization: None }) && win.http == Some(ProxyServer::{ host: "web.corp", port: 80, authorization: None }), "Windows per scheme")
+  debug_assert(win.https == Some(ProxyServer::{ host: "tls.corp", port: 3128, authorization: None, kind: ProxyKind::Http }) && win.http == Some(ProxyServer::{ host: "web.corp", port: 80, authorization: None, kind: ProxyKind::Http }), "Windows per scheme")
   debug_assert(win.bypass == ["<local>", "*.corp"], "Windows bypass list")
   let win_one = parse_windows_proxy("one.corp:8080", "")
-  debug_assert(win_one.https == win_one.http && win_one.https == Some(ProxyServer::{ host: "one.corp", port: 8080, authorization: None }), "Windows one proxy for all")
+  debug_assert(win_one.https == win_one.http && win_one.https == Some(ProxyServer::{ host: "one.corp", port: 8080, authorization: None, kind: ProxyKind::Http }), "Windows one proxy for all")
   let gnome = parse_gsettings_proxy("org.gnome.system.proxy autoconfig-url ''\norg.gnome.system.proxy ignore-hosts ['localhost', '127.0.0.0/8', 'internal.example']\norg.gnome.system.proxy mode 'manual'\norg.gnome.system.proxy.http authentication-password 's3cret'\norg.gnome.system.proxy.http authentication-user 'alice'\norg.gnome.system.proxy.http host 'gw.example'\norg.gnome.system.proxy.http port 3128\norg.gnome.system.proxy.http use-authentication true\norg.gnome.system.proxy.https host 'gw.example'\norg.gnome.system.proxy.https port 3128\n")
-  debug_assert(gnome.https == Some(ProxyServer::{ host: "gw.example", port: 3128, authorization: Some("Basic YWxpY2U6czNjcmV0") }), "GNOME HTTPS proxy with its HTTP credentials")
+  debug_assert(gnome.https == Some(ProxyServer::{ host: "gw.example", port: 3128, authorization: Some("Basic YWxpY2U6czNjcmV0"), kind: ProxyKind::Http }), "GNOME HTTPS proxy with its HTTP credentials")
   debug_assert(gnome.bypass == ["localhost", "127.0.0.0/8", "internal.example"], "GNOME ignore-hosts")
   debug_assert(parse_gsettings_proxy("org.gnome.system.proxy mode 'none'\norg.gnome.system.proxy.https host 'gw.example'\norg.gnome.system.proxy.https port 3128\n").https is None, "GNOME mode none")
   let kde = parse_kioslaverc("[General]\nx=1\n\n[Proxy Settings]\nNoProxyFor=.corp,10.0.0.0/8\nProxyType=1\nhttpProxy=http://kde.example 8080\nhttpsProxy=http://kim:pw@kde.example:8443\n")
-  debug_assert(kde.https == Some(ProxyServer::{ host: "kde.example", port: 8443, authorization: Some("Basic a2ltOnB3") }), "KDE HTTPS proxy")
-  debug_assert(kde.http == Some(ProxyServer::{ host: "kde.example", port: 8080, authorization: None }), "KDE's space-separated port")
+  debug_assert(kde.https == Some(ProxyServer::{ host: "kde.example", port: 8443, authorization: Some("Basic a2ltOnB3"), kind: ProxyKind::Http }), "KDE HTTPS proxy")
+  debug_assert(kde.http == Some(ProxyServer::{ host: "kde.example", port: 8080, authorization: None, kind: ProxyKind::Http }), "KDE's space-separated port")
   debug_assert(kde.bypass == [".corp", "10.0.0.0/8"], "KDE NoProxyFor")
 }
 
 test "proxy: CONNECT names the host and port and carries the proxy's credentials; HTTP goes in absolute form" {
-  let p = ProxyServer::{ host: "gw.example", port: 3128, authorization: Some("Basic YWxpY2U6czNjcmV0") }
+  let p = ProxyServer::{ host: "gw.example", port: 3128, authorization: Some("Basic YWxpY2U6czNjcmV0"), kind: ProxyKind::Http }
   debug_assert(connect_request(p, origin("https", "salix.comma.surf", 443)) == "CONNECT salix.comma.surf:443 HTTP/1.1\r\nhost: salix.comma.surf:443\r\nproxy-authorization: Basic YWxpY2U6czNjcmV0\r\n\r\n", "CONNECT with credentials")
-  debug_assert(connect_request(ProxyServer::{ host: "gw.example", port: 3128, authorization: None }, origin("https", "2001:db8::1", 8443)) == "CONNECT [2001:db8::1]:8443 HTTP/1.1\r\nhost: [2001:db8::1]:8443\r\n\r\n", "an IPv6 target in brackets")
+  debug_assert(connect_request(ProxyServer::{ host: "gw.example", port: 3128, authorization: None, kind: ProxyKind::Http }, origin("https", "2001:db8::1", 8443)) == "CONNECT [2001:db8::1]:8443 HTTP/1.1\r\nhost: [2001:db8::1]:8443\r\n\r\n", "an IPv6 target in brackets")
   let o = origin("http", "127.0.0.1", 4200)
   debug_assert(absolute_request("GET /v1/x?y=1 HTTP/1.1\r\nhost: 127.0.0.1:4200\r\n\r\n", o, p) == "GET http://127.0.0.1:4200/v1/x?y=1 HTTP/1.1\r\nproxy-authorization: Basic YWxpY2U6czNjcmV0\r\nhost: 127.0.0.1:4200\r\n\r\n", "absolute form")
 }

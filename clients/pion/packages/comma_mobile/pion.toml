@@ -1,4 +1,4 @@
-# Comma on the phone (iOS and Android, one code): the shell and pages of the native iOS app (clients/apps/apple/iOS)
+# Comma on iOS: the shell and pages of the native iOS app (clients/apps/apple/iOS)
 # drawn with Invar over comma_app_state's model, kept in step with the headless core (comma_core) by the bridge the
 # desktop and browser apps share (comma_bridge). No IO and no native host: `pionc test packages/comma_mobile` runs it
 # on Linux without a GPU. The app entry with Invar's native host is the
@@ -17,6 +17,7 @@ comma_app_state = { workspace = true }
 comma_app = { workspace = true }
 comma_protocol = { workspace = true }
 comma_core = { workspace = true }
+comma_phone = { workspace = true }
 comma_bridge = { workspace = true }
 # (the package's version as the host reads it: live.pion `mobile_bundle_version`)
 hostapi = { workspace = true }

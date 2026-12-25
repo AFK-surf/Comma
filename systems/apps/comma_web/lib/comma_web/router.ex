@@ -3500,6 +3500,11 @@ defmodule CommaWeb.Router do
     CommaWeb.WindowTasks.start(conn, workspace_id)
   end
 
+  post "/v1/comma/workspaces/:workspace_id/whiteboards/:board_id/edit-tasks",
+    workspace_policy: :operation do
+    CommaWeb.Whiteboards.start_edit_task(conn, workspace_id, board_id)
+  end
+
   get "/v1/comma/workspaces/:workspace_id/coding/sessions/:task_id",
     workspace_policy: :operation do
     CommaWeb.Coding.Endpoints.show(conn, workspace_id, task_id)
@@ -6080,6 +6085,22 @@ defmodule CommaWeb.Router do
   forward("/v1/comma/workspaces/:workspace_id/plugins/app-store-connect",
     to: CommaWeb.AppStoreConnectRouter
   )
+
+  get "/v1/comma/groups/:group_id/whiteboards" do
+    CommaWeb.Whiteboards.list(conn, group_id)
+  end
+
+  get "/v1/comma/groups/:group_id/whiteboards/:board_id" do
+    CommaWeb.Whiteboards.show(conn, group_id, board_id)
+  end
+
+  put "/v1/comma/groups/:group_id/whiteboards/:board_id" do
+    CommaWeb.Whiteboards.put(conn, group_id, board_id)
+  end
+
+  delete "/v1/comma/groups/:group_id/whiteboards/:board_id" do
+    CommaWeb.Whiteboards.delete(conn, group_id, board_id)
+  end
 
   post "/v1/comma/groups/:group_id/files" do
     with_user(conn, fn user, session ->

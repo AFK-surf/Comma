@@ -1,0 +1,31 @@
+// Leaving another person's Task (PersonTasks.tsx `leaveCollaboration`): refused, it says so and its tab in the sidebar
+// stays; left, it says so and the tab goes.
+
+import "comma_app"
+import "comma_app_state"
+import "signals"
+
+let LC_COLLABS : String = "{\"data\":[{\"id\":\"c1\",\"status\":\"active\",\"title\":\"Offsite\",\"task\":{\"id\":\"t_c\",\"group_id\":\"g_h\",\"workspace_id\":\"ws_h\"},\"host\":{\"id\":\"u_h\",\"name\":\"Hal\",\"email\":null},\"members\":[{\"person\":{\"id\":\"u_a\",\"name\":\"Ann\",\"email\":null},\"status\":\"active\"},{\"person\":{\"id\":\"u_1\",\"name\":\"Ana\",\"email\":null},\"status\":\"active\"}],\"member_count\":2,\"invited_at\":1719990000}]}"
+
+test "bridge leave collaboration: refused, said and its tab kept; left, said and its tab closed" {
+  let r = pg_people()
+  let m = r.b.model
+  debug_assert(r.host.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, LC_COLLABS), "collaborations")
+  page_rest_of(r.host)
+  (r.settle)()
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t_c")))
+  (r.settle)()
+  debug_assert(cct_has_tab(m, "task:t_c"), "its tab")
+  let said = fn() { signals::untracked(fn() { match m.ui.notice.get() { Some(n) => n.title; None => "" } }) }
+  let leave = fn(status : Int, body : String) {
+    r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AnswerCollaboration("c1", "leave"))))
+    (r.settle)()
+    debug_assert(said() != comma_app::msg("people_member_left_toast") && cct_has_tab(m, "task:t_c"), "nothing before the answer")
+    debug_assert(r.host.respond("POST", "/v1/comma/collaborations/c1/leave", status, body), "asked")
+    (r.settle)()
+  }
+  leave(500, "{\"error\":\"internal\"}")
+  debug_assert(said() == comma_app::msg("task_requests_failed") && cct_has_tab(m, "task:t_c"), "refused: \{said()}")
+  leave(200, "{\"id\":\"c1\",\"status\":\"left\"}")
+  debug_assert(said() == comma_app::msg("people_member_left_toast") && !cct_has_tab(m, "task:t_c"), "left: \{said()}")
+}

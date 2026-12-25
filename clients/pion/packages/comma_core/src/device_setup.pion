@@ -716,6 +716,7 @@ fn Core::on_device_setup_http(self : Core, gen : Int, req : DsReq, r : HttpResul
         match comma_protocol::decode_connector_token(v, "$") {
           Ok(t) =>
             match (t.device_id, t.connect_url) {
+              // nosem: javascript.lang.security.detect-insecure-websocket -- checks the server-built connect URL, whose scheme follows the server origin (https gives wss://)
               (Some(d), Some(u)) if d != "" && (u.starts_with("ws://") || u.starts_with("wss://")) && u.length() > 6 => {
                 let suffix = " (" + d + ")"
                 let keep = if 80 - suffix.length() > 0 { 80 - suffix.length() } else { 0 }

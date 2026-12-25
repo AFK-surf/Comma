@@ -23,7 +23,7 @@ pub fn KeychainSecretStore::new(service : String) -> KeychainSecretStore {
 }
 
 impl SecretStore for KeychainSecretStore {
-  fn get(self : KeychainSecretStore, key : String) -> Result[Option[String], String] {
+  fn get(self : KeychainSecretStore, key : String) -> Result[Option[String], SecretFault] {
     let lb = len_buf()
     let r = comma_keychain_get(self.service.as_cstr(), key.as_cstr(), lb)
     let _ = self.service.length() + key.length()

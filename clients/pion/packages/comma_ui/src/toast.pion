@@ -1,5 +1,6 @@
 // Comma's toasts (components/toast: Toast.tsx, ToastIcons.tsx, ToastActions.tsx, styles.ts; tokens/layout/toast.ts):
-// cards at the window's bottom-right (`toast-viewport-inset`), stacked `toast-stack-gap` apart, the newest last; each
+// cards at the window's bottom-right (`toast-viewport-inset`), one behind another as sonner stacks them (Toaster.tsx:
+// `visibleToasts` 3, `expand` false: `ToastStack`), the newest in front; under the pointer `toast-stack-gap` apart; each
 // `w-toast-single rounded-2xl border-0-5 border-primary bg-popup-primary px-xl py-lg shadow-lg`, its intent's filled
 // glyph (`size-2xl`) before its title (`text-sm font-medium text-toast-text-primary`), its description under it
 // (`text-sm text-toast-text-secondary`, `gap-xxs`), its close button (`size-3xl rounded-sm text-toast-icon-primary
@@ -9,7 +10,6 @@
 import "comma_icons"
 import "comma_tokens"
 import "headless"
-import "motion"
 import "signals"
 import "view"
 
@@ -63,6 +63,8 @@ pub struct Toaster {
   // Each toast's buttons (ToastActions.tsx: their words and what they do), and the toast showing under a key (a toast
   // shown under it again takes its place).
   acts : Map[Int, Array[TransferAction]]
+  // What leads a toast in place of its intent's glyph, made by its owner (toastApi.tsx `leading`).
+  leads : Map[Int, (view::View) -> Unit]
   keys : Map[String, Int]
   // A file transfer's buttons, close and hold, its owner's (`Toaster::transfer`).
   transfers : Map[Int, (Array[TransferAction], () -> Unit, (Bool) -> Unit)]
@@ -71,7 +73,7 @@ pub struct Toaster {
 ///|
 /// A toaster, none showing.
 pub fn Toaster::new() -> Toaster {
-  Toaster::{ shown: signals::signal([]), next: signals::ref_new(0), stays: Map::new(), acts: Map::new(), keys: Map::new(), transfers: Map::new() }
+  Toaster::{ shown: signals::signal([]), next: signals::ref_new(0), stays: Map::new(), acts: Map::new(), leads: Map::new(), keys: Map::new(), transfers: Map::new() }
 }
 
 ///|
@@ -85,7 +87,7 @@ pub let toast_stays_on : Double = 1.0e12
 ///|
 /// A toast saying `title` (and `description`) with `intent`, gone `stays` ms after it shows (by default 5000 ms, or
 /// indefinite when it carries `actions` or `progress`); its buttons `actions` (each pressed, the toast goes and it
-/// runs), those at the indexes in `tertiary` drawn tertiary (ToastAction `hierarchy: "tertiary-gray"`); `avatar` draws a 20px person avatar in place of the intent glyph; `file_name` and `progress` (`0.0..1.0`)
+/// runs), those at the indexes in `tertiary` drawn tertiary (ToastAction `hierarchy: "tertiary-gray"`); `avatar` draws a 20px person avatar in place of the intent glyph, and `leading` makes what stands there itself; `file_name` and `progress` (`0.0..1.0`)
 /// render the file-transfer preview row and progress bar; shown under `key` ("" none), it takes the place of the one
 /// showing under it, and with no words only takes that one away (`toast.dismiss(id)`).
 pub fn Toaster::show(
@@ -98,6 +100,7 @@ pub fn Toaster::show(
   tertiary~ : Array[Int] = [],
   key~ : String = "",
   avatar~ : String = "",
+  leading? : (view::View) -> Unit,
   file_name~ : String = "",
   progress? : Double,
 ) -> Unit {
@@ -126,6 +129,10 @@ pub fn Toaster::show(
       buttons.push(TransferAction::{ label: a.0, tertiary: tertiary.contains(i), press: a.1 })
     }
     self.acts.set(id, buttons)
+  }
+  match leading {
+    Some(l) => self.leads.set(id, l)
+    None => ()
   }
   if key != "" {
     self.keys.set(key, id)
@@ -198,6 +205,7 @@ pub fn Toaster::dismiss_key(self : Toaster, key : String) -> Unit {
 pub fn Toaster::dismiss(self : Toaster, id : Int) -> Unit {
   let _ = self.stays.remove(id)
   let _ = self.acts.remove(id)
+  let _ = self.leads.remove(id)
   let _ = self.transfers.remove(id)
   let gone : Array[String] = []
   for k in self.keys.keys() {
@@ -223,10 +231,256 @@ pub fn Toaster::dismiss_all(self : Toaster) -> Unit {
   for t in signals::untracked(fn() { self.shown.get() }) {
     let _ = self.stays.remove(t.id)
     let _ = self.acts.remove(t.id)
+    let _ = self.leads.remove(t.id)
     let _ = self.transfers.remove(t.id)
   }
   self.keys.clear()
   self.shown.set([])
+}
+
+// (Toaster.tsx `visibleToasts`: more than these wait unseen behind)
+let toast_stack_most : Int = 3
+
+// (sonner's `[data-front='false']`: each card behind this much smaller than the one before it)
+let toast_stack_shrink : Double = 0.05
+
+// (sonner's stack: its toasts the newest first, one going out kept in its place until it is gone; how tall each is by
+// itself; and how many the pointer is over)
+struct ToastStack {
+  order : signals::Signal[Array[Int]]
+  live : signals::Signal[Array[Int]]
+  heights : signals::Signal[Array[(Int, Double)]]
+  pointed : signals::Signal[Int]
+}
+
+fn ToastStack::new() -> ToastStack {
+  ToastStack::{ order: signals::signal([]), live: signals::signal([]), heights: signals::signal([]), pointed: signals::signal(0) }
+}
+
+// (what shows now is `now`, the newest last)
+fn ToastStack::came(self : ToastStack, now : Array[ToastSaid]) -> Unit {
+  let live : Array[Int] = []
+  for i in 0..<now.length() {
+    live.push(now[now.length() - 1 - i].id)
+  }
+  let was = signals::untracked(fn() { self.order.get() })
+  let order : Array[Int] = []
+  for id in live {
+    if !was.contains(id) {
+      order.push(id)
+    }
+  }
+  order.extend(was)
+  self.live.set(live)
+  if order.length() != was.length() {
+    self.order.set(order)
+  }
+}
+
+fn ToastStack::gone(self : ToastStack, id : Int) -> Unit {
+  let order : Array[Int] = []
+  for x in signals::untracked(fn() { self.order.get() }) {
+    if x != id {
+      order.push(x)
+    }
+  }
+  self.order.set(order)
+  self.heights.set(self.heights_but(id))
+}
+
+fn ToastStack::heights_but(self : ToastStack, id : Int) -> Array[(Int, Double)] {
+  let out : Array[(Int, Double)] = []
+  for x in signals::untracked(fn() { self.heights.get() }) {
+    if x.0 != id {
+      out.push(x)
+    }
+  }
+  out
+}
+
+fn ToastStack::measured(self : ToastStack, id : Int, h : Double) -> Unit {
+  if signals::untracked(fn() { self.height(id) }) != Some(h) {
+    let out = self.heights_but(id)
+    out.push((id, h))
+    self.heights.set(out)
+  }
+}
+
+fn ToastStack::height(self : ToastStack, id : Int) -> Option[Double] {
+  for x in self.heights.get() {
+    if x.0 == id {
+      return Some(x.1)
+    }
+  }
+  None
+}
+
+// (sonner's `--front-toast-height`: the newest one's not going out)
+fn ToastStack::front_height(self : ToastStack) -> Double {
+  let live = self.live.get()
+  if live.length() > 0 { self.height(live[0]).unwrap_or(0.0) } else { 0.0 }
+}
+
+fn ToastStack::expanded(self : ToastStack) -> Bool {
+  self.pointed.get() > 0
+}
+
+// (how many are before toast `id`, one still going out among them: sonner's `index`)
+fn ToastStack::index(self : ToastStack, id : Int) -> Int {
+  for i, x in self.order.get() {
+    if x == id {
+      return i
+    }
+  }
+  0
+}
+
+// (how far up toast `id` stands in the open stack: the ones before it not going out, and the gaps between)
+fn ToastStack::up(self : ToastStack, id : Int) -> Double {
+  let mut up = 0.0
+  for x in self.live.get() {
+    if x == id {
+      return up
+    }
+    up = up + self.height(x).unwrap_or(0.0) + comma_tokens::toast_stack_gap
+  }
+  up
+}
+
+// (where a toast goes to: up from the stack's foot, down by a share of its own height, its size, how much of it and of
+// what it says shows)
+#derive(Eq)
+struct ToastAim {
+  up : Double
+  down : Double
+  size : Double
+  seen : Double
+  words : Double
+}
+
+// (toast `s` in the stack (sonner's styles.css, its times styles.css `.comma-sonner-toast`): in front its card alone;
+// behind it, a blank card as tall as the front one, each `toast-stack-gap` up and a twentieth smaller; the pointer over
+// any, all of them open at their own heights. It comes in from under the foot and goes out the same way)
+fn stacked_toast(card : view::View, s : headless::ToastItem[ToastSaid], toaster : Toaster, stack : ToastStack) -> Unit {
+  let id = signals::untracked(fn() { s.toast() }).id
+  let _ = s.row().over_at(view::Live::Is((None, None, Some(0.0), Some(0.0))))
+  let index = signals::computed(fn(_) { stack.index(id) })
+  let front = fn() { index.get() == 0 }
+  let open = signals::computed(fn(_) { stack.expanded() })
+  let own = fn() { stack.height(id).unwrap_or(0.0) }
+  let seen = fn() { index.get() < toast_stack_most }
+  // (held open by the pointer over any)
+  let over = signals::ref_new(false)
+  let points = fn(on : Bool) {
+    if on != over.v {
+      over.v = on
+      stack.pointed.set(signals::untracked(fn() { stack.pointed.get() }) + (if on { 1 } else { -1 }))
+    }
+  }
+  card.reacts(fn() { card.pointed_in() }, points)
+  let _ = card.owns(fn() {
+    points(false)
+    stack.gone(id)
+  })
+  let up_last = signals::ref_new(0.0)
+  let aim = fn() -> ToastAim {
+    let i = index.get()
+    let behind = i > 0 && !open.get()
+    if s.live() {
+      let up = if open.get() { stack.up(id) } else { 0.0 }
+      up_last.v = up
+      ToastAim::{
+        up: if behind { comma_tokens::toast_stack_gap * i.to_double() } else { up },
+        down: 0.0,
+        size: if behind { 1.0 - toast_stack_shrink * i.to_double() } else { 1.0 },
+        seen: if seen() { 1.0 } else { 0.0 },
+        words: if behind { 0.0 } else { 1.0 },
+      }
+    } else {
+      ToastAim::{
+        up: if open.get() && i > 0 { up_last.v } else { 0.0 },
+        down: if behind { 0.4 } else { 1.0 },
+        size: 1.0,
+        seen: 0.0,
+        words: if behind { 0.0 } else { 1.0 },
+      }
+    }
+  }
+  let up = Eased::new(0.0)
+  let down = Eased::new(1.0)
+  let size = Eased::new(1.0)
+  let shown = Eased::new(0.0)
+  let words = Eased::new(1.0)
+  let last = signals::ref_new(ToastAim::{ up: 0.0, down: 1.0, size: 1.0, seen: 0.0, words: 1.0 })
+  card.reacts(aim, fn(to : ToastAim) {
+    let was = last.v
+    last.v = to
+    let ms = if signals::untracked(fn() { s.live() }) { comma_tokens::ms_toast_enter } else { comma_tokens::ms_toast_exit }
+    let go = fn(e : Eased, a : Double, b : Double, ms : Double) {
+      if a != b {
+        e.go(card, b, ms, comma_tokens::ease_smooth_out)
+      }
+    }
+    go(up, was.up, to.up, ms)
+    go(down, was.down, to.down, ms)
+    go(size, was.size, to.size, ms)
+    go(shown, was.seen, to.seen, ms)
+    go(words, was.words, to.words, comma_tokens::ms_spatial_move)
+  })
+  s.moves(fn(now : Double) -> Double {
+    let mut end = -1.0
+    for e in [up, down, size, shown, words] {
+      if e.end() > now && e.end() > end {
+        end = e.end()
+      }
+    }
+    end
+  })
+  // (the front one as tall as it is; behind it as tall as the front one, or as itself once open, eased between the two)
+  let tall = signals::ref_new(Eased::new(0.0))
+  let behind_tall = signals::signal(false)
+  card.reacts(fn() { if front() { None } else { Some(if open.get() || stack.front_height() == 0.0 { own() } else { stack.front_height() }) } }, fn(to : Option[Double]) {
+    match to {
+      Some(h) =>
+        if signals::untracked(fn() { behind_tall.get() }) {
+          tall.v.go(card, h, comma_tokens::ms_toast_enter, comma_tokens::ease_smooth_out)
+        } else {
+          tall.v = Eased::new(h)
+        }
+      None => ()
+    }
+    behind_tall.set(to is Some(_))
+  })
+  let height = fn() -> Option[Double] { if behind_tall.get() { Some(tall.v.shown(card)) } else { None } }
+  let blank = fn() { !front() && (!open.get() || words.shown(card) < 1.0) }
+  let _ = card
+  .height(view::Live::By(height))
+  .lies_along(view::Live::Is(view::Lies::Middle))
+  .offset(view::Live::By(fn() { (0.0, down.shown(card) * height().unwrap_or(own()) - up.shown(card)) }))
+  .scale(view::Live::By(fn() { size.shown(card) }))
+  .alpha(view::Live::By(fn() { shown.shown(card) }))
+  .clips(view::Live::By(fn() { !front() && !open.get() }))
+  // (under its words until they are whole, so the page never shows through a card opening)
+  face(
+    card,
+    fn() { comma_tokens::radius_2xl },
+    fn() { if blank() { colors().bg_popup_primary } else { 0L } },
+    edge=fn() { if blank() { (comma_tokens::border_width_0_5, colors().border_primary) } else { (0.0, 0L) } },
+    shadow=fn() { if blank() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) } else { [] } },
+  )
+  let _ = s.row().presses(view::Live::By(seen))
+  let _ = card.box(fn(inner : view::View) -> Unit {
+    let _ = inner.shrink(view::Live::Is(0.0)).alpha(view::Live::By(fn() { words.shown(card) }))
+    let _ = inner.on_layout(fn(_x, _y, _w, _h) { stack.measured(id, inner.laid_size().1) })
+    toast_card(inner, s, toaster)
+  })
+  // (sonner's `[data-expanded='true']::after`: the gap over a card is the stack's too, so crossing it shuts nothing)
+  card.show(fn() { open.get() }, at_once=true, fn(gap : view::View) -> Unit {
+    let _ = gap
+    .over_at(view::Live::Is((Some(0.0), Some(-comma_tokens::toast_stack_gap - 1.0), Some(0.0), None)))
+    .height(view::Live::Is(Some(comma_tokens::toast_stack_gap + 1.0)))
+    .points(view::Live::Is(true))
+  })
 }
 
 ///|
@@ -243,37 +497,22 @@ pub fn toaster_node(layer : Layer, toaster : Toaster, lives_with~ : Option[view:
     .lies_along(view::Live::Is(view::Lies::End))
     .lines_up(view::Live::Is(Some(view::Along::End)))
     .padding(view::Live::By(fn() { (inset, inset, inset + right_offset(), inset) }))
-    // (sonner's stack: as a toast comes or goes the others glide to their new places over `toast-enter` on
-    // `smooth-out` (styles.css `.comma-sonner-toast` `transform` transition), never a jump of a whole card;
-    // `moves_for` is mounted only while at least one toast is shown (and after `headless::toaster`) so its
-    // reaction runs after `each` lays out the new list and `tree.moves_causes` stays 0 when no toasts are up)
-    let glide_ref : signals::Ref[Option[motion::Moves]] = signals::ref_new(None)
-    let live_cards : signals::Ref[Array[(Int, view::View)]] = signals::ref_new([])
+    let stack = ToastStack::new()
+    // (before the toasts are made and let go: each finds its place as it comes)
+    col.reacts(fn() { toaster.shown.get() }, fn(now : Array[ToastSaid]) { stack.came(now) })
     let _ = headless::toaster(
       col,
       fn() { toaster.shown.get() },
       fn(t : ToastSaid) -> String { "\{t.id}" },
       fn(t : ToastSaid) -> (String, String) { (t.title, t.description) },
       fn(t : ToastSaid) -> Double { toaster.stays.get(t.id).unwrap_or(toast_stays) },
-      fn(region : view::View) { let _ = region.lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(comma_tokens::toast_stack_gap)) },
-      fn(card : view::View, s : headless::ToastItem[ToastSaid]) {
-        let id = signals::untracked(fn() { s.toast() }).id
-        live_cards.v.push((id, card))
-        let _ = card.owns(fn() {
-          let next : Array[(Int, view::View)] = []
-          for entry in live_cards.v {
-            if entry.0 != id {
-              next.push(entry)
-            }
-          }
-          live_cards.v = next
-        })
-        match glide_ref.v {
-          Some(g) => g.moves_with(card)
-          None => ()
-        }
-        toast_card(card, s, toaster)
+      fn(region : view::View) {
+        // (as big as the card in front: the others stand up from its foot, out of the flow)
+        let _ = region
+        .width(view::Live::Is(Some(comma_tokens::toast_width_single)))
+        .height(view::Live::By(fn() { Some(stack.front_height()) }))
       },
+      fn(card : view::View, s : headless::ToastItem[ToastSaid]) { stacked_toast(card, s, toaster, stack) },
       fn(_id : String) { () },
       fn(id : String) {
         for t in signals::untracked(fn() { toaster.shown.get() }) {
@@ -286,21 +525,6 @@ pub fn toaster_node(layer : Layer, toaster : Toaster, lives_with~ : Option[view:
       label="Notifications",
       leave=comma_tokens::ms_toast_exit,
     )
-    col.show(fn() { toaster.shown.get().length() > 0 }, at_once=true, fn(holder : view::View) -> Unit {
-      let ids = fn() -> Array[Int] {
-        let out : Array[Int] = []
-        for t in toaster.shown.get() {
-          out.push(t.id)
-        }
-        out
-      }
-      let glide = motion::moves_for(holder, ids, spec=motion::tween_to(duration=comma_tokens::ms_toast_enter, ease=curve(comma_tokens::ease_smooth_out)))
-      for entry in live_cards.v {
-        glide.moves_with(entry.1)
-      }
-      glide_ref.v = Some(glide)
-      let _ = holder.owns(fn() { glide_ref.v = None })
-    })
   }).lives_with(owner)
 }
 
@@ -348,7 +572,7 @@ fn toast_card(card : view::View, s : headless::ToastItem[ToastSaid], toaster : T
     None => ()
   }
   let acts = toaster.acts.get(id).unwrap_or([])
-  toast_look(card, fn() { s.toast() }, fn() { s.close() }, fn(x : view::View) { s.holds_focus(x) }, actions=acts)
+  toast_look(card, fn() { s.toast() }, fn() { s.close() }, fn(x : view::View) { s.holds_focus(x) }, actions=acts, leading?=toaster.leads.get(id))
 }
 
 ///|
@@ -358,7 +582,7 @@ fn toast_card(card : view::View, s : headless::ToastItem[ToastSaid], toaster : T
 /// as far in as the title, and the buttons a row below (ToastActions.tsx `toastActionsRow`: `toastContentRow`,
 /// `gap-md`), each `toastSecondaryAction` or `toastTertiaryAction` and pressed closing it first. Supports optional
 /// leading 20px `avatar`, `file_name` chip, and `progress` bar (`0.0..1.0`) matching `FileTransferToast.tsx`.
-pub fn toast_look(card : view::View, said : () -> ToastSaid, close : () -> Unit, holds : (view::View) -> Unit, actions~ : Array[TransferAction] = []) -> Unit {
+pub fn toast_look(card : view::View, said : () -> ToastSaid, close : () -> Unit, holds : (view::View) -> Unit, actions~ : Array[TransferAction] = [], leading? : (view::View) -> Unit) -> Unit {
   let clamp01 = fn(v : Double) -> Double {
     if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
   }
@@ -371,6 +595,13 @@ pub fn toast_look(card : view::View, said : () -> ToastSaid, close : () -> Unit,
   let lead_node = fn(r : view::View) {
     let _ = r.box(fn(lead : view::View) -> Unit {
       let _ = lead.shrink(view::Live::Is(0.0))
+      match leading {
+        Some(l) => {
+          l(lead)
+          return
+        }
+        None => ()
+      }
       lead.switch_by(fn() { said().avatar != "" }, fn(slot : view::View, has_avatar : Bool) -> Unit {
         if has_avatar {
           let _ = avatar_node(slot, fn() { said().avatar }, size=AvatarSize::AvatarCompact)

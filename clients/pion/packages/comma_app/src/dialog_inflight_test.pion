@@ -1,0 +1,218 @@
+// A member's write left while it is under way (TeamMemberDialogs.tsx `useWrite`, TeamLeaveDialog.tsx): its dialog's
+// state goes with it, so one opened again is a new one, whatever is still asked; a write taken says so and closes the
+// page's dialog, one refused after its dialog was left says nothing in another.
+
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn dif_team(m : comma_app_state::AppModel, busy : Array[String], failed~ : Array[(String, String)] = [], notes~ : Array[(String, String)] = []) -> Unit {
+  let now = m.more.team.untracked()
+  more_fed(m, comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{ ..now, busy, write_failed: failed, write_notes: notes }))
+}
+
+fn dif_members() -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::TeamMembers, feed=comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })
+  tmg_team(m)
+  t.run_for(300.0)
+  (m, t, fx)
+}
+
+fn dif_invite(t : ui::Tester, email : String) -> Unit {
+  t.click(view::Role::Button, label=msg("team_settings_invite"))
+  t.run_for(400.0)
+  t.act(view::Role::TextField, view::Action::SetText(email), label=msg("team_settings_invite_email"))
+  t.run_for(100.0)
+}
+
+fn dif_cancel(t : ui::Tester) -> Unit {
+  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  t.run_for(400.0)
+}
+
+fn dif_said(m : comma_app_state::AppModel, words : String) -> Bool {
+  match m.ui.notice.untracked() { Some(n) => n.title == words; None => false }
+}
+
+test "in flight: an invitation cancelled and opened again can be sent to someone else at once; the first refused says nothing in it, the second why" {
+  let (m, t, fx) = dif_members()
+  let title = msg("team_settings_invite_title")
+  let send = msg("team_settings_invite_send")
+  dif_invite(t, "noa@example.com")
+  t.click(view::Role::Button, label=send)
+  t.run_for(200.0)
+  debug_assert(t.get(view::Role::Button, label=send).disabled, "asked: Send waits")
+  dif_cancel(t)
+  debug_assert(!dpt_open(t, title), "Cancel closes it")
+  dif_invite(t, "kim@example.com")
+  debug_assert(!t.get(view::Role::Button, label=send).disabled, "a new one: Send does not wait for the first")
+  t.click(view::Role::Button, label=send)
+  t.run_for(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::Invite("noa@example.com", "member")) && asked_more(fx, comma_app_state::MoreCmd::Invite("kim@example.com", "member")), "both sent")
+  dif_team(m, ["team:invite:kim@example.com"], failed=[("invite:noa@example.com", "already_member")])
+  t.run_for(300.0)
+  debug_assert(dpt_open(t, title) && !shows(t, msg("team_settings_member_error_already_member")) && t.get(view::Role::Button, label=send).disabled, "the first's refusal is not this one's: \{joined(drawn_words(t))}")
+  dif_team(m, [], failed=[("invite:noa@example.com", "already_member"), ("invite:kim@example.com", "invalid_email")])
+  t.run_for(300.0)
+  debug_assert(dpt_open(t, title) && shows(t, msg("team_settings_email_invalid")) && !t.get(view::Role::Button, label=send).disabled, "its own: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "in flight: an invitation cancelled and then taken is still said, and closes the dialog opened since; the same address asked again goes once the first is answered" {
+  let (m, t, fx) = dif_members()
+  let title = msg("team_settings_invite_title")
+  let send = msg("team_settings_invite_send")
+  dif_invite(t, "noa@example.com")
+  t.click(view::Role::Button, label=send)
+  t.run_for(200.0)
+  dif_cancel(t)
+  dif_invite(t, "noa@example.com")
+  t.click(view::Role::Button, label=send)
+  t.run_for(200.0)
+  let sent = fn() { let mut n = 0; for e in fx { if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::Invite("noa@example.com", "member")) { n += 1 } }; n }
+  debug_assert(sent() == 1 && t.get(view::Role::Button, label=send).disabled, "waits its turn")
+  dif_team(m, [])
+  t.run_for(500.0)
+  debug_assert(dif_said(m, msg("team_settings_invited", args=[("email", "noa@example.com")])) && !dpt_open(t, title), "the first said, the dialog closed")
+  debug_assert(sent() == 2, "the second sent: \{sent()}")
+  t.dispose()
+}
+
+test "in flight: a member's limit and removal cancelled while saved: another member's dialog does not wait, and hears no refusal of the first" {
+  let (m, t, fx) = dif_members()
+  let menu = fn(who : String, item : String) {
+    t.click(view::Role::Button, label=msg("team_settings_member_actions", args=[("name", who)]))
+    t.run_for(300.0)
+    t.click(view::Role::MenuItem, label=msg(item))
+    t.run_for(400.0)
+  }
+  let save = msg("settings_profile_save")
+  menu("Kai", "team_settings_member_edit_cap")
+  t.act(view::Role::TextField, view::Action::SetText("12"), label=msg("team_settings_cap_amount"))
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=save)
+  t.run_for(200.0)
+  dif_cancel(t)
+  menu("Lin", "team_settings_member_edit_cap")
+  t.act(view::Role::TextField, view::Action::SetText("15"), label=msg("team_settings_cap_amount"))
+  t.run_for(100.0)
+  debug_assert(!t.get(view::Role::Button, label=save).disabled, "Lin's: Save does not wait")
+  dif_team(m, [], failed=[("cap:u2", "binding_provisioning")])
+  t.run_for(300.0)
+  debug_assert(dpt_open(t, msg("team_settings_cap_title")) && !shows(t, member_write_words("binding_provisioning")), "Kai's refusal is not Lin's")
+  t.click(view::Role::Button, label=save)
+  t.run_for(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::SetMemberCap("u1", 15000000L)), "Lin's sent")
+  dif_cancel(t)
+  // (removing left while asked: what else can be asked of the same member does not wait for it)
+  menu("Kai", "team_settings_member_remove")
+  t.click(view::Role::Button, label=msg("team_settings_remove_confirm"))
+  t.run_for(200.0)
+  debug_assert(t.get(view::Role::Button, label=msg("team_settings_remove_confirm")).disabled, "asked: Remove waits")
+  dif_cancel(t)
+  menu("Kai", "team_settings_member_pause")
+  debug_assert(!t.get(view::Role::Button, label=msg("team_settings_pause_confirm")).disabled, "Pause does not wait")
+  t.click(view::Role::Button, label=msg("team_settings_pause_confirm"))
+  t.run_for(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::RemoveTeamMember("u2")) && asked_more(fx, comma_app_state::MoreCmd::PauseMember("u2")), "both sent")
+  t.dispose()
+}
+
+test "in flight: another workspace shown: a member's dialog and Leave are gone, an invitation's form is blank, and nothing is said of the one before" {
+  let (m, t, _fx) = dif_members()
+  dif_invite(t, "noa@example.com")
+  t.click(view::Role::Button, label=msg("team_settings_invite_send"))
+  t.run_for(200.0)
+  let before = m.ui.notice.untracked()
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  tmg_team(m)
+  t.run_for(500.0)
+  debug_assert(m.ui.notice.untracked() == before, "no answer of the one before is said")
+  if dpt_open(t, msg("team_settings_invite_title")) {
+    debug_assert(t.get(view::Role::TextField, label=msg("team_settings_invite_email")).value == "", "blank")
+    dif_cancel(t)
+  }
+  t.click(view::Role::Button, label=msg("team_settings_member_actions", args=[("name", "Kai")]))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("team_settings_member_remove"))
+  t.run_for(400.0)
+  debug_assert(dpt_open(t, msg("team_settings_remove_title")), "Remove open")
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  tmg_team(m)
+  t.run_for(500.0)
+  debug_assert(!dpt_open(t, msg("team_settings_remove_title")), "a member of the one before: gone")
+  t.dispose()
+  let (m2, t2, _f2) = opened(comma_app_state::SettingsTab::TeamGeneral, feed=comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })
+  let team = fn() { more_fed(m2, comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{ ..comma_app_state::team_none, workspace: "ws-team", name: "Acme Studio", slug: "acme", role: "member", member_count: 2, seat_limit: 10 })) }
+  team()
+  t2.run_for(300.0)
+  t2.click(view::Role::Button, label=msg("team_settings_leave_button"))
+  t2.run_for(300.0)
+  debug_assert(dpt_open(t2, msg("team_settings_leave_title")), "Leave open")
+  m2.act(comma_app_state::AppAction::WorkspaceSwitched)
+  team()
+  t2.run_for(500.0)
+  debug_assert(!dpt_open(t2, msg("team_settings_leave_title")), "Leave gone")
+  t2.dispose()
+}
+
+test "in flight: Leave cancelled while asked and opened again: its button does not wait" {
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::TeamGeneral, feed=comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })
+  more_fed(m, comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{ ..comma_app_state::team_none, workspace: "ws-team", name: "Acme Studio", slug: "acme", role: "member", member_count: 2, seat_limit: 10 }))
+  t.run_for(300.0)
+  let leave = msg("team_settings_leave_button")
+  let last = fn() { let all = t.all(view::Role::Button, label=leave); all[all.length() - 1] }
+  t.click(view::Role::Button, label=leave)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=leave)
+  t.run_for(200.0)
+  debug_assert(last().disabled, "asked: waits")
+  dif_cancel(t)
+  t.click(view::Role::Button, label=leave)
+  t.run_for(400.0)
+  debug_assert(dpt_open(t, msg("team_settings_leave_title")) && !last().disabled, "opened again: a new one")
+  t.dispose()
+}
+
+test "MCP server's form: its transport is a field as wide as the others, its name over it" {
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::TeamMcp, feed=comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })
+  tmg_team(m)
+  more_fed(m, comma_app_state::MoreFeed::Channels(comma_app_state::ChannelsFeed::{ ..comma_app_state::channels_none, definitions: [comma_app_state::McpDefinition::{ id: "org_1", name: "Wiki", url: "https://mcp.example.com/sse", transport: "sse", bound: false, groups: 2 }] }))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("team_settings_mcp_definition_actions", args=[("name", "Wiki")]))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("team_settings_mcp_edit"))
+  t.run_for(400.0)
+  let name = t.get(view::Role::TextField, label=msg("team_settings_name")).rect
+  let transport = t.get(view::Role::Button, label=msg("team_settings_mcp_transport") + ": SSE").rect
+  debug_assert((transport.0 + transport.2 / 2.0 - name.0 - name.2 / 2.0).abs() <= 0.5 && transport.2 >= name.2 && transport.3 >= 36.0, "as wide as the fields: \{transport.2} \{name.2}")
+  let mut over = false
+  for d in t.drawn() {
+    if d.words == msg("team_settings_mcp_transport") && (d.x - transport.0).abs() <= 0.5 && d.y > name.1 + name.3 && d.y < transport.1 { over = true }
+  }
+  debug_assert(over, "its name over it: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+// React: useModelsCategory.tsx:360 ("Another workspace: its own page"); TaskRunDialog.tsx goes with its Task's page
+test "in flight: another workspace shown: a rename and a Task's Run on another model are gone" {
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Models)
+  autofocus_dialog(m, t, comma_app_state::SettingsDialog::RenameAgent)
+  debug_assert(dpt_open(t, msg("settings_providers_rename_agent")), "Rename open")
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  t.run_for(700.0)
+  debug_assert(!dpt_open(t, msg("settings_providers_rename_agent")), "Rename gone")
+  t.dispose()
+  let (m2, _f2, t2) = tfd_task_page(1920.0)
+  let run = comma_app_state::TaskRunView::{ place: "station", device_id: "dev_1", place_name: "Mac Studio", sandbox_state: "", repo: "", model_kind: "runtime", model_name: "", model_provider: "claude", vendor: "anthropic" }
+  tfd_fed(m2, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), run: Some(run) })
+  t2.run_for(300.0)
+  t2.click(view::Role::Button, label=msg("task_panel_run_model_runtime_default", args=[("runtime", "claude")]) + " · " + msg("task_run_switch"))
+  t2.run_for(400.0)
+  debug_assert(dpt_open(t2, msg("task_run_title")), "Run on another model open")
+  m2.act(comma_app_state::AppAction::WorkspaceSwitched)
+  t2.run_for(700.0)
+  debug_assert(!dpt_open(t2, msg("task_run_title")), "gone with its Task")
+  t2.dispose()
+}

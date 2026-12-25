@@ -407,12 +407,11 @@ fn desktop_onboarding_stage(overlay : view::View, m : comma_app_state::AppModel,
     m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
   }
   desktop_onboarding_view(overlay, m, desktop_close, start_recs_once, layer, window, dock)
-  // R4 P1: mount the shared plugin install / two-phase Feishu QR scan dialogs inside desktop onboarding
-  // (`OnboardingExperience.tsx:59-98`), avoiding duplicate mount if opened over the Plugins page.
-  let mount_dialogs = signals::computed(fn(_) { window || m.route.get() != comma_app_state::Route::Place(comma_app_state::Nav::Plugins) })
-  overlay.show(fn() { mount_dialogs.get() }, fn(dlg_host : view::View) -> Unit {
-    plugin_install_dialogs(dlg_host, m, layer)
-  })
+  // (its own sheet shows an install's dialogs in it (`OnboardingExperience.tsx:59-98`); over the product they are the
+  // window's: `window_install_dialogs`)
+  if window {
+    plugin_install_dialogs(overlay, m, layer)
+  }
 }
 
 // --- The scenes (WebIntroMotion) ----------------------------------------------------------------------------------------

@@ -83,7 +83,8 @@ fn plugin_brand_candidate(raw : String) -> String {
   }
 }
 
-fn draw_plugin_glyph(a : view::View, icon : String, glyph : Double, fallback : String) -> Unit {
+/// A plugin's own mark, `glyph` across: its brand's logo, else its named icon, else its name's first letter.
+pub fn draw_plugin_glyph(a : view::View, icon : String, glyph : Double, fallback : String) -> Unit {
   // (the Mac apps' own: this Mac's icon, or nothing while it is read: plugins_mac.pion)
   if mac_glyph(a, icon, glyph) {
     return
@@ -1487,7 +1488,8 @@ fn credential_valid(v : String) -> Bool {
 ///|
 /// The dialogs an install shows while it waits on the person, wherever it was started (pluginInstall.tsx
 /// `PluginNotices`, PluginCredentialsDialog.tsx, PluginScanDialog.tsx): the credential it asks for (a secret typed, a
-/// connect line to copy, a code pasted back after a Google sign-in) or its scan's code. Made once, in `host`.
+/// connect line to copy, a code pasted back after a Google sign-in) or its scan's code. Made once in a window
+/// (AppLayout.tsx's `PluginInstallProvider`), in `host`: `window_install_dialogs`, and the onboarding's own sheet.
 pub fn plugin_install_dialogs(host : view::View, m : comma_app_state::AppModel, layer : comma_ui::Layer) -> Unit {
   let muted_acct : signals::Signal[Option[(String, String, Int)]] = signals::signal(None)
   let raw_feed = fn() { m.more.plugin_install.get() }
@@ -1520,6 +1522,23 @@ pub fn plugin_install_dialogs(host : view::View, m : comma_app_state::AppModel, 
   scan_dialog(host, m, feed, layer, "member")
 }
 
+///|
+/// `plugin_install_dialogs` over whatever page the main window shows (a chat's card, Home, Plugins, the onboarding over
+/// the product); none while the desktop onboarding has a sheet of its own, which shows them there.
+pub fn window_install_dialogs(f : Frame) -> Unit {
+  let m = f.model
+  let sheet = signals::computed(fn(_) {
+    match m.more.onboarding.get() {
+      Some(o) => o.desktop && onboarding_windowed.get()
+      None => false
+    }
+  })
+  f.layer.node().show(fn() { !sheet.get() }, at_once=true, fn(host : view::View) -> Unit {
+    let _ = host.over(view::Live::Is(true)).points(view::Live::Is(false))
+    plugin_install_dialogs(host, m, f.layer)
+  })
+}
+
 // (the install's dialog of `kind` open while the install waits on it; closed by the person (its Cancel, Escape, the
 // backdrop) it is let go with `close`, kept while what it sent is answered)
 // (`mine`: the install's, while it waits on this kind (a scan: at this step), its own cell: the dialog's many reads are of
@@ -1544,6 +1563,11 @@ fn install_dialog_open(host : view::View, feed : () -> Option[comma_app_state::P
 fn install_pending(mine : () -> Option[comma_app_state::PluginInstallFeed]) -> () -> Bool {
   let cell = signals::computed_by(fn(_last : Option[Bool]) { shown_install(mine).pending }, same=fn(a, b) { a == b }, loc="plugins.pion:install_pending")
   fn() { cell.get() }
+}
+
+// (a dialog closed by Escape or its scrim only while this is not under way: `isDismissable={!pending}`)
+fn not_waiting(pending : () -> Bool) -> () -> Bool {
+  fn() { !pending() }
 }
 
 // (a control disabled while the credential is sent, or for `also`)
@@ -2068,8 +2092,6 @@ pub fn plugins_page(parent : view::View, f : Frame) -> Unit {
   }
   // (the plugins asked of the server, by id: a change of one tells its own row)
   let pending : signals::Keyed[String] = signals::keyed()
-  // (what an install waits on from the person, over whichever of the page's views shows)
-  plugin_install_dialogs(parent, m, f.layer)
   mac_icons_registered(parent, m)
   parent.reacts(fn() { m.plugins_feed.get() }, fn(feed : comma_app_state::PluginsFeed) -> Unit {
     let ids : Array[String] = []
@@ -2103,74 +2125,111 @@ fn more_do(m : comma_app_state::AppModel, c : comma_app_state::MoreCmd) -> Unit 
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c)))
 }
 
-// (Add MCP server (McpServerFormDialog): Server URL (`https://example.com/mcp`) and Name, Cancel and Connect. Connect
-// asks the server and the dialog stays while it is asked (Connecting…, its fields and Cancel disabled, not dismissed);
-// added, it closes; refused, it stays with what was typed and says why under the fields (`text-sm text-error-primary`,
-// role=alert) by the server's code (McpServers.tsx:171). Opened again it says nothing of an add before.)
-fn mcp_add_dialog(host : view::View, m : comma_app_state::AppModel, layer : Option[comma_ui::Layer], open : signals::Signal[Bool]) -> Unit {
+// (`open`'s dialog is about the workspace shown: another one shown, it is gone, and `then` lets go of what it asked)
+fn gone_with_workspace(host : view::View, m : comma_app_state::AppModel, open : signals::Signal[Bool], then : () -> Unit) -> Unit {
+  host.reacts(fn() { m.more.workspace_generation.get() }, fn(_n : Int) -> Unit {
+    then()
+    open.set(false)
+  }, at_start=false)
+}
+
+// (a dialog's own MCP change, asked of the server: whether it is under way, why it was refused ("" while it was not),
+// and to ask it, given the ticket it is followed by: whatever else is under way, this dialog waits for its own. Taken,
+// the dialog closes; opened again, it says nothing of a change before; another workspace shown, it is gone
+// (TeamSettingsMcpTab.tsx's effect on `workspace`; McpServers unmounts while the other one's servers load).)
+fn mcp_change_of(host : view::View, m : comma_app_state::AppModel, open : signals::Signal[Bool]) -> (() -> Bool, () -> String, ((Int) -> comma_app_state::MoreCmd) -> Unit) {
+  let asked = signals::signal(0)
+  let now = fn() { if asked.get() == 0 { comma_app_state::McpAdding::McpAddIdle } else { m.mcp_change_now(asked.get()) } }
+  host.reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
+    if on {
+      asked.set(0)
+    }
+  }, at_start=false)
+  host.reacts(fn() { now() == comma_app_state::McpAdding::McpAddDone }, fn(done : Bool) -> Unit {
+    if done {
+      asked.set(0)
+      comma_ui::cause(fn() { open.set(false) })
+    }
+  }, at_start=false)
+  gone_with_workspace(host, m, open, fn() { asked.set(0) })
+  let pending = fn() { now() == comma_app_state::McpAdding::McpAddPending }
+  let refused = fn() { match now() { comma_app_state::McpAdding::McpAddFailed(code) => code; _ => "" } }
+  (pending, refused, fn(c : (Int) -> comma_app_state::MoreCmd) {
+    if !signals::untracked(pending) {
+      let ticket = m.mcp_ticket()
+      asked.set(ticket)
+      more_do(m, c(ticket))
+    }
+  })
+}
+
+// (An MCP server's form (McpServers.tsx `McpServerFormDialog`): Server URL (`https://example.com/mcp`) and Name; one
+// being edited (`initial`) starts from what it is, needs its name and has its transport to choose. The dialog stays while
+// its change is asked (`pending_label`, its fields and Cancel disabled, not dismissed); taken, it closes; refused, it
+// stays with what was typed and says why under the fields (`text-sm text-error-primary`, role=alert).)
+fn mcp_form_dialog(
+  host : view::View,
+  m : comma_app_state::AppModel,
+  layer : comma_ui::Layer,
+  open : signals::Signal[Bool],
+  title : () -> String,
+  description : () -> String,
+  submit_label : () -> String,
+  pending_label : () -> String,
+  // (what its fields, trimmed, ask: the URL, the name and the transport; under which ticket)
+  change : (String, String, String, Int) -> comma_app_state::MoreCmd,
+  // (a refusal's words, by the server's code)
+  failure : (String) -> String,
+  name_label~ : () -> String = fn() { msg("plugins_mcp_name") },
+  initial? : () -> Option[comma_app_state::McpDefinition],
+) -> Unit {
   let url = ui::Field::new()
   let name = ui::Field::new()
-  // (Connect waits for a URL: `isDisabled: url.trim() === ""`)
-  let url_typed : signals::Signal[String] = signals::signal("")
-  // (this dialog's own add asked: only its end is said here)
-  let asked = signals::signal(false)
-  let pending = fn() { asked.get() && m.more.mcp_adding.get() == comma_app_state::McpAdding::McpAddPending }
-  let refused = fn() {
-    match m.more.mcp_adding.get() {
-      comma_app_state::McpAdding::McpAddFailed(code) => if asked.get() { code } else { "" }
-      _ => ""
+  let transport = signals::signal("")
+  let (pending, refused, ask) = mcp_change_of(host, m, open)
+  let editing = initial is Some(_)
+  host.reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
+    if on {
+      let d = match initial { Some(of) => signals::untracked(of); None => None }
+      url.set(match d { Some(x) => x.url; None => "" })
+      name.set(match d { Some(x) => x.name; None => "" })
+      transport.set(match d { Some(x) => if x.transport == "sse" { "sse" } else { "streamable-http" }; None => "" })
     }
-  }
-  match layer {
-    Some(l) => {
-      host.reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
-        if on {
-          asked.set(false)
-        }
-      }, at_start=false)
-      host.reacts(fn() { asked.get() && m.more.mcp_adding.get() == comma_app_state::McpAdding::McpAddDone }, fn(done : Bool) -> Unit {
-        if done {
-          url.set("")
-          name.set("")
-          url_typed.set("")
-          asked.set(false)
-          comma_ui::cause(fn() { open.set(false) })
-        }
-      }, at_start=false)
-      // (dismissed while asked: shown again, the add is still followed)
-      host.reacts(fn() { pending() && !open.get() }, fn(back : Bool) -> Unit { if back { open.set(true) } }, at_start=false)
-      comma_ui::dialog_node(l, open, fn() { msg("plugins_mcp_add") }, description=fn() { msg("plugins_mcp_add_description") }, body=fn(b : view::View) {
-        // (McpServers.tsx: `flex w-full flex-col gap-md`, two InputFields `w-full`, each its label over it (form/label.tsx
-        // `text-sm font-medium text-secondary`, `gap-1.5`))
-        let fields = b.box(fn(c : view::View) -> Unit { let _ = c.gap(view::Live::Is(comma_tokens::space_md)) })
-        let labeled = fn(field : ui::Field, label : String, placeholder : String, edited : (String) -> Unit) {
-          let _ = fields.box(fn(c : view::View) -> Unit {
-            let _ = c.gap(view::Live::Is(comma_ui::tw(1.5)))
-            let _ = c.box(fn(l : view::View) -> Unit {
-              let _ = l.words(view::Live::Is(label), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
-            })
-            let _ = comma_ui::input_node(c, field, placeholder=placeholder, label=label, edited=edited, disabled=pending)
-          })
-        }
-        labeled(url, msg("plugins_mcp_url"), "https://example.com/mcp", fn(t : String) { url_typed.set(t) })
-        labeled(name, msg("plugins_mcp_name"), "", fn(_t : String) { () })
-        b.show(fn() { refused() != "" }, fn(e : view::View) -> Unit {
-          let words = mcp_add_failure_words(signals::untracked(refused))
-          let _ = e.says(view::Live::Is(Some(view::said(view::Role::Alert, label=words))))
-          let _ = words_node(e, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+  })
+  let blank = fn(f : ui::Field) { f.text().trim(" ").to_string() == "" }
+  comma_ui::dialog_node(layer, open, title, description=description, owner=host, dismiss_while=not_waiting(pending), body=fn(b : view::View) {
+    // (`flex w-full flex-col gap-md`, two InputFields `w-full`, each its label over it (form/label.tsx `text-sm
+    // font-medium text-secondary`, `gap-1.5`))
+    let fields = b.box(fn(c : view::View) -> Unit { let _ = c.gap(view::Live::Is(comma_tokens::space_md)) })
+    let labeled = fn(field : ui::Field, label : String, placeholder : String) {
+      let _ = fields.box(fn(c : view::View) -> Unit {
+        let _ = c.gap(view::Live::Is(comma_ui::tw(1.5)))
+        let _ = c.box(fn(l : view::View) -> Unit {
+          let _ = l.words(view::Live::Is(label), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
         })
-      }, actions=fn(a : view::View) {
-        let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_personal_source_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) }, disabled=pending)
-        // (the dialog's primary action, its Enter keycap and Enter in the dialog; disabled while no URL is typed)
-        let _ = comma_ui::dialog_action_node(a, fn() { if pending() { msg("plugins_mcp_connecting") } else { msg("plugins_mcp_connect") } }, fn() {
-          if signals::untracked(pending) {
-            return
-          }
-          asked.set(true)
-          more_do(m, comma_app_state::MoreCmd::AddMcp(url.text().trim(" ").to_string(), name.text().trim(" ").to_string()))
-        }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { pending() || url_typed.get().trim(" ").to_string() == "" })
+        let _ = comma_ui::input_node(c, field, placeholder=placeholder, label=label, disabled=pending)
       })
     }
+    labeled(url, msg("plugins_mcp_url"), "https://example.com/mcp")
+    labeled(name, name_label(), "")
+    if editing {
+      // (`<Dropdown label className="w-full" disabled={pending}>`: its name over it, a field's height)
+      let _ = comma_ui::select_node(fields, layer, fn() { [comma_ui::select_item("streamable-http", "Streamable HTTP"), comma_ui::select_item("sse", "SSE")] }, fn() { transport.get() }, fn(id : String) { transport.set(id) }, label=fn() { msg("team_settings_mcp_transport") }, label_shown=true, disabled=pending)
+    }
+    member_error_line(fields, fn() { let code = refused(); if code == "" { "" } else { failure(code) } })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_personal_source_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) }, disabled=pending)
+    let _ = comma_ui::dialog_action_node(a, fn() { if pending() { pending_label() } else { submit_label() } }, fn() {
+      ask(fn(ticket : Int) { change(url.text().trim(" ").to_string(), name.text().trim(" ").to_string(), signals::untracked(fn() { transport.get() }), ticket) })
+    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { pending() || blank(url) || (editing && blank(name)) })
+  })
+}
+
+// (Add MCP server, over the Plugins page)
+fn mcp_add_dialog(host : view::View, m : comma_app_state::AppModel, layer : Option[comma_ui::Layer], open : signals::Signal[Bool]) -> Unit {
+  match layer {
+    Some(l) =>
+      mcp_form_dialog(host, m, l, open, fn() { msg("plugins_mcp_add") }, fn() { msg("plugins_mcp_add_description") }, fn() { msg("plugins_mcp_connect") }, fn() { msg("plugins_mcp_connecting") }, fn(url, name, _transport, ticket) { comma_app_state::MoreCmd::AddMcp(url, name, ticket) }, mcp_add_failure_words)
     None => ()
   }
 }

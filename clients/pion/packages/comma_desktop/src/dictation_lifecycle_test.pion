@@ -233,7 +233,7 @@ test "dictation life: given up once confirmed, whatever its capture still says i
     let path = r.audio.active_path
     debug_assert(fs_write_bytes(w, path, "RIFF".to_bytes()) is Ok(_), "a file there")
     r.audio.heard(match i {
-      0 => AudioEv::Saved(path, 100L, [].to_imm())
+      0 => AudioEv::Saved(path, 100L, ImmArray::new())
       1 => AudioEv::Saved(path, 100L, bytes.to_imm())
       2 => AudioEv::SavedInterrupted(path, 100L, bytes.to_imm(), "the microphone stopped")
       3 => AudioEv::NoAudio
@@ -336,7 +336,7 @@ test "dictation life: given up while its words are waited on, its recording goes
   dl_dictate(r, comma_app_state::DictationEvent::Cancel)
   dl_let_go(r, b, "under a meeting")
   debug_assert(r.audio.ctl.load() == 0 && r.audio.phase.get() == RecPhase::RecRecording && ls_fs_exists(meeting), "the meeting goes on")
-  r.audio.heard(AudioEv::Saved(meeting, 100L, [].to_imm()))
+  r.audio.heard(AudioEv::Saved(meeting, 100L, ImmArray::new()))
   r.shell.effect(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::CancelVoice))
   debug_assert(ls_fs_exists(meeting) && r.audio.last_path == meeting, "the meeting's recording kept")
   comma_wav_discard(0, meeting.as_cstr())

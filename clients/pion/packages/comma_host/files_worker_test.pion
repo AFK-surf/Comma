@@ -473,3 +473,46 @@ test "P-491 late rejection stays with its accepted sibling across navigation and
     t.dispose()
   }
 }
+
+test "P-513: files of a Task together's message sent while they were still being prepared go into the Task's folder" {
+  let app = comma_bridge::DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () }, more_tasks=["{\"group_id\":\"g_demo\",\"id\":\"t-together\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Launch together\",\"updated_at\":1719999990,\"together\":[\"usr_kai\"]}"])
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  app.host.cmd(comma_core::CoreCmd::OpenChat("g_demo", "t-together"))
+  app.host.files.set("/fixture/a.zip", 9L)
+  let t = blank()
+  let raw = wide_png()
+  let held : Array[(FilesCmd, (FilesEv) -> Unit)] = []
+  let h = install_files(b, ui::Worker::inline(fn(c : FilesCmd, emit : (FilesEv) -> Unit) { held.push((c, emit)) }))
+  take_dropped_paths(
+    b,
+    "t-together",
+    [
+      ui::DroppedPath::{ path: "/fixture/wide.png", dir: false, size: raw.length().to_double() },
+      ui::DroppedPath::{ path: "/fixture/a.zip", dir: false, size: 9.0 },
+    ],
+    fn(_any : Bool, _r : Array[Refusal]) { () },
+  )
+  debug_assert(h.batches.length() == 1 && h.batches[0].files.length() == 2 && held.length() == 1, "both wait for the picture")
+  let keys : Array[(String, String)] = []
+  for f in h.batches[0].files {
+    keys.push((f.name, preparing_key(f.id)))
+  }
+  app.host.cmd(comma_core::CoreCmd::SendAfterUploads("t-together", "look", keys.to_imm()))
+  let (c, emit) = held[0]
+  files_step_with(fn(_path : String, _expected : Int64) -> Result[Bytes, String] { Ok(raw) }, c, emit)
+  frames(t, 6)
+  let paths : Array[String] = []
+  for s in app.host.sent {
+    if s.req.method == "POST" && (s.req.path.contains("/files") || s.req.path.contains("/uploads")) {
+      paths.push(s.req.path)
+    }
+  }
+  debug_assert(paths.length() == 2 && paths[0].starts_with("/v1/comma/collaborations/g_demo/t-together/files?name=wide") && paths[1] == "/v1/comma/collaborations/g_demo/t-together/files?name=a.zip", "both into the Task's folder: " + paths.join(" "))
+  h.close()
+  t.dispose()
+}

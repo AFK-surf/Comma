@@ -310,7 +310,6 @@ defmodule BridgeForTeams.Schedules do
     result =
       with {:ok, current} <- find_owned_schedule(project, schedule_id),
            :ok <- pausable(current),
-           :ok <- resumable_for_operator(project, paused?),
            {:ok, updated} <- Client.impl().update_schedule(schedule_id, %{"status" => status}) do
         {:ok,
          Map.merge(updated, Map.take(current, ["bft_agent_id", "agent_name", "target_type"]))}
@@ -329,12 +328,6 @@ defmodule BridgeForTeams.Schedules do
 
   defp pausable(%{"paused_by" => "archive"}), do: {:error, :agent_archived}
   defp pausable(_schedule), do: :ok
-
-  defp resumable_for_operator(%Project{operator_paused_at: paused_at}, false)
-       when not is_nil(paused_at),
-       do: {:error, :operator_paused}
-
-  defp resumable_for_operator(_project, _paused?), do: :ok
 
   @doc """
   Where a listed schedule came from:

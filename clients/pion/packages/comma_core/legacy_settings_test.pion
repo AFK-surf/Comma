@@ -254,3 +254,53 @@ test "Quick Control upgrades older revisions and marks explicit choices even wit
   debug_assert(ls_pref(explicit, ls_revision) == Some("3"), "explicit choice marks revision")
   debug_assert(ls_pref(ls_restart(explicit), ls_engine) == Some("live_control"), "choice kept")
 }
+
+// (an import an earlier build did ("true"): it did not take Settings › Proactive suggestions, so those keys alone are
+// still to take, once)
+test "legacy settings at start: done by an earlier build, only the keys it left out are taken, where not held, once" {
+  let entry = ls_staged(true, "[[\"theme\",\"dark\"],[\"proactivitySensorEnabled\",\"true\"],[\"proactivityFileCloudRankEnabled\",\"false\"],[\"proactivityBlockedApps\",\"[\\\"com.example.bank\\\"]\"]]", "\"zh\"")
+  let h = FakeHost::new(test_host_info())
+  h.store.set(LEGACY_SETTINGS_DONE_KEY, "true")
+  h.store.set(PREFS_KEY, "[[\"fontSize\",\"large\"],[\"proactivityFileCloudRankEnabled\",\"true\"]]")
+  h.store.set(LEGACY_SETTINGS_ENTRY, entry)
+  h.start()
+  debug_assert(ls_pref(h, "proactivitySensorEnabled") == Some("true") && ls_pref(h, "proactivityBlockedApps") == Some("[\"com.example.bank\"]"), "the keys left out taken")
+  debug_assert(ls_pref(h, "proactivityFileCloudRankEnabled") == Some("true"), "this app's own choice stays")
+  debug_assert(ls_pref(h, "theme") is None && h.core.settings().locale != LocalePref::Zh, "nothing else taken again")
+  let kept = h.store.get(PREFS_KEY).unwrap_or("")
+  debug_assert(kept.contains("com.example.bank") && kept.contains("\"fontSize\",\"large\""), "kept on the device with what was there")
+  debug_assert(h.store.get(LEGACY_SETTINGS_DONE_KEY) == Some(LEGACY_SETTINGS_DONE_ALL), "recorded")
+  // (the person empties the list; the file is handed again at the next start)
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetPref("proactivitySensorEnabled", "false")))
+  let n = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    n.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  n.store.set(PREFS_KEY, "[[\"fontSize\",\"large\"]]")
+  n.start()
+  debug_assert(ls_pref(n, "proactivitySensorEnabled") is None && ls_pref(n, "proactivityBlockedApps") is None, "recorded: nothing taken again")
+  // (a first import takes them with the rest, and is whole at once)
+  let f = FakeHost::new(test_host_info())
+  f.store.set(LEGACY_SETTINGS_ENTRY, entry)
+  f.start()
+  debug_assert(ls_pref(f, "theme") == Some("dark") && ls_pref(f, "proactivitySensorEnabled") == Some("true") && f.store.get(LEGACY_SETTINGS_DONE_KEY) == Some(LEGACY_SETTINGS_DONE_ALL), "all in one")
+}
+
+test "legacy settings at start: done by an earlier build, but what is kept or handed not known: tried again" {
+  let entry = ls_staged(true, "[[\"proactivitySensorEnabled\",\"true\"]]", "null")
+  let unread = FakeHost::new(test_host_info())
+  unread.store.set(LEGACY_SETTINGS_DONE_KEY, "true")
+  unread.store.set(PREFS_KEY, "{not prefs")
+  unread.store.set(LEGACY_SETTINGS_ENTRY, entry)
+  unread.start()
+  debug_assert(unread.store.get(PREFS_KEY) == Some("{not prefs") && unread.store.get(LEGACY_SETTINGS_DONE_KEY) == Some("true"), "preferences not readable: as they were")
+  let bad = FakeHost::new(test_host_info())
+  bad.store.set(LEGACY_SETTINGS_DONE_KEY, "true")
+  bad.store.set(LEGACY_SETTINGS_ENTRY, ls_staged(true, "[[\"proactivityBlockedApps\",\"[1]\"]]", "null"))
+  bad.start()
+  debug_assert(ls_pref(bad, "proactivityBlockedApps") is None && bad.store.get(LEGACY_SETTINGS_DONE_KEY) == Some("true"), "a list of anything but words: nothing")
+  let none = FakeHost::new(test_host_info())
+  none.store.set(LEGACY_SETTINGS_DONE_KEY, "true")
+  none.start()
+  debug_assert(none.store.get(LEGACY_SETTINGS_DONE_KEY) == Some("true"), "no file handed: still to take")
+}

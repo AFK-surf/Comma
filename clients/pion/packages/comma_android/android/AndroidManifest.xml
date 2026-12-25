@@ -1,0 +1,36 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="@PACKAGE@" android:versionCode="1" android:versionName="0.1.0">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>
+    <application android:label="@LABEL@" android:icon="@drawable/comma_icon"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar"
+        android:allowBackup="false" android:extractNativeLibs="false"
+        android:usesCleartextTraffic="false">
+        <meta-data android:name="dev.invar.env" android:value="COMMA_MOBILE_ENV=@CHANNEL@" />
+        <meta-data android:name="dev.invar.edge" android:value="true" />
+        <meta-data android:name="dev.invar.ground" android:value="#FFFFFF,#0F0F0F" />
+        <activity android:name="dev.invar.MainActivity" android:exported="true"
+            android:launchMode="singleTask" android:windowSoftInputMode="adjustNothing"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection|colorMode|touchscreen|mcc|mnc">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <provider android:name="dev.invar.Shares$Files" android:authorities="@PACKAGE@.shared"
+            android:exported="false" android:grantUriPermissions="true" />
+        <service android:name="dev.invar.LoginService" android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keep the loopback listener active during browser sign-in." />
+        </service>
+    </application>
+</manifest>

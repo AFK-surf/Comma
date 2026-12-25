@@ -131,11 +131,11 @@ test "browser import P1-194: Settings Browser shows Import section when host sup
   t.click(view::Role::Checkbox, label="Arc — Personal")
   t.run_for(150.0)
 
-  // Trigger import -> pending disables Import button while keeping Cancel available.
+  // Trigger import -> pending disables Import and Cancel (BrowserImportDialog.tsx:181).
   t.click(view::Role::Button, label=msg("browser_import_confirm"))
   t.run_for(150.0)
   debug_assert(imp.import_calls.length() == 1 && imp.import_calls[0].0.length() == 2 && imp.import_calls[0].1 is None, "dispatched 2 selected profiles with no sidebar tab")
-  debug_assert(t.get(view::Role::Button, label=msg("browser_import_confirm")).disabled && !t.get(view::Role::Button, label=msg("settings_profile_cancel")).disabled, "pending disables confirm and allows cancel")
+  debug_assert(t.get(view::Role::Button, label=msg("browser_import_confirm")).disabled && t.get(view::Role::Button, label=msg("settings_profile_cancel")).disabled, "pending disables confirm and cancel")
 
   // First simulate Keychain denied -> stays in selection view with honest error message.
   match imp.import_cb {
@@ -308,7 +308,7 @@ test "browser import P1-194: workspace switch, sign-out, Escape cancel in-flight
   t.run_shown(100.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("browser_import_sign_ins")) is None, "late callback ignored")
 
-  // 2. Real in-flight Escape cancellation with delayed completion!
+  // 2. Escape leaves a real in-flight import and its dialog as they are (BrowserImportDialog.tsx:164).
   t.click(view::Role::Button, label=msg("settings_browser_import_button"))
   t.run_shown(300.0)
   t.click(view::Role::Button, label=msg("browser_import_confirm"))
@@ -318,13 +318,16 @@ test "browser import P1-194: workspace switch, sign-out, Escape cancel in-flight
   let c_esc = imp.cancels
   t.key(ui::key_escape)
   t.run_shown(300.0)
-  debug_assert(imp.cancels > c_esc && t.query(view::Role::Dialog, label=msg("browser_import_sign_ins")) is None, "Escape cancels in-flight import and closes dialog")
+  debug_assert(imp.cancels == c_esc && t.query(view::Role::Dialog, label=msg("browser_import_sign_ins")) is Some(_), "Escape neither cancels the import nor closes the dialog")
   match esc_late_cb {
     Some(cb) => cb(BrowserImportResult::{ ..browser_import_status_result("imported"), imported: 3, imported_sites: 1 })
     None => debug_assert(false, "esc_late_cb expected")
   }
   t.run_shown(100.0)
-  debug_assert(t.query(view::Role::Dialog, label=msg("browser_import_sign_ins")) is None, "delayed completion after Escape ignored")
+  debug_assert(shows(t, msg("browser_import_done")), "its outcome shown")
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("browser_import_sign_ins")) is None, "done: Escape closes it")
 
   // 3. Real in-flight sign-out cancellation with delayed completion!
   t.click(view::Role::Button, label=msg("settings_browser_import_button"))

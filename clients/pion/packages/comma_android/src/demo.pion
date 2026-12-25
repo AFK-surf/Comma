@@ -1,0 +1,96 @@
+///| The demo's pages by name, for pictures and drives of the app (`COMMA_MOBILE_PAGE`): signed in and opened there.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_phone"
+import "signals"
+
+///| The names `open_demo_page` knows.
+pub fn demo_pages() -> Array[String] {
+  ["login", "home", "tasks", "search", "chat", "task", "inbox", "inbox-filter", "people", "more", "apps", "app", "drive", "plugins", "newtask", "settings", "team-settings", "profile", "workspaces", "sessions", "archived", "appearance", "general", "privacy", "permissions", "notifications", "usage", "briefing", "channels", "labels", "meeting", "models", "shared", "devices", "email", "delete", "channel-wechat", "prompt", "label", "voice", "voicekey", "task-requests", "request", "sendrequest", "inbound-api", "tailscale", "tailnet", "debug", "condensed-workspace", "team-general", "teamname", "team-members", "teaminvite", "teamcap", "team-permissions", "team-security", "team-plugins", "teamplugin", "team-mcp", "teammcp", "team-usage"]
+}
+
+///| Opens the demo on `page`: signed in for every page but `login` (and `""`).
+pub fn open_demo_page(b : comma_bridge::Bridge, phone : Phone, page : String) -> Unit {
+  if page == "" || page == "login" {
+    return
+  }
+  comma_phone::demo_sign_in(b)
+  // (opened once the sign-in has landed on Home: gone to before, the landing takes the person back)
+  phone.after_landing.v = Some(fn() { open_page_now(phone, page) })
+}
+
+fn open_page_now(phone : Phone, page : String) -> Unit {
+  let m = phone.model
+  match page {
+    "home" => ()
+    "tasks" => phone.bucket.set(comma_app_state::TaskState::NeedsReview)
+    "chat" => phone.open_router()
+    "task" => phone.open_task("t-smoke")
+    "inbox" => phone.select(tab_inbox)
+    "inbox-filter" => {
+      phone.select(tab_inbox)
+      phone.filters.open()
+    }
+    "people" => phone.select(tab_people)
+    "more" => phone.select(tab_more)
+    "app" => {
+      phone.select(tab_more)
+      phone.push("apps:")
+      m.act(comma_app_state::AppAction::RunApp(Some("a-standup")))
+    }
+    "newtask" => phone.open_new_task()
+    "settings" | "drive" | "plugins" | "apps" | "profile" | "workspaces" | "sessions" | "search" => {
+      phone.select(if page == "search" { tab_home } else { tab_more })
+      phone.push(page + ":")
+    }
+    "email" | "delete" | "prompt" | "label" => {
+      phone.select(tab_more)
+      phone.push("settings:")
+      phone.push(page + ":")
+    }
+    "channel-wechat" => {
+      phone.select(tab_more)
+      phone.push("category:channels")
+      phone.push("channel:wechat")
+    }
+    // (these pages' data comes of a server the demo has not: made up)
+    "voicekey" => open_sample(phone, "voice", "voicekey:", false)
+    "request" => open_sample(phone, "task-requests", "request:rq-demo-1", false)
+    "sendrequest" => {
+      open_sample(phone, "task-requests", "", false)
+      phone.open_new_task()
+      m.act(comma_app_state::AppAction::NewTaskKind("request"))
+      m.act(comma_app_state::AppAction::NewTaskRecipient("t-1", "Kai"))
+    }
+    "tailnet" => open_sample(phone, "tailscale", "tailnet:", false)
+    "teamname" => open_sample(phone, "team-general", "teamname:", true)
+    "teaminvite" => open_sample(phone, "team-members", "teaminvite:", true)
+    "teamcap" => open_sample(phone, "team-members", "teamcap:mia", true)
+    "teamplugin" => open_sample(phone, "team-plugins", "teamplugin:linear", true)
+    "teammcp" => open_sample(phone, "team-mcp", "teammcp:d-1", true)
+    "team-settings" => {
+      phone.select(tab_more)
+      comma_phone::show_settings_sample(m, team=true)
+      phone.push("settings:")
+    }
+    "voice" | "task-requests" | "inbound-api" | "tailscale" | "debug" | "condensed-workspace" => open_sample(phone, page, "", false)
+    "team-general" | "team-members" | "team-permissions" | "team-security" | "team-plugins" | "team-mcp" | "team-usage" => open_sample(phone, page, "", true)
+    other => {
+      phone.select(tab_more)
+      phone.push("settings:")
+      phone.push("category:" + other)
+    }
+  }
+}
+
+// The category `tab` of Settings, and `over` pushed on it where it is not `""`.
+fn open_sample(phone : Phone, tab : String, over : String, team : Bool) -> Unit {
+  phone.select(tab_more)
+  comma_phone::show_settings_sample(phone.model, team~)
+  phone.push("settings:")
+  phone.push("category:" + tab)
+  if over != "" {
+    phone.push(over)
+  }
+}

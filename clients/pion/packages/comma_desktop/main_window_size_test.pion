@@ -11,7 +11,7 @@ test "main window size: the file's text read, each side rounded and kept within 
   debug_assert(parse_main_window_size("{\"width\":1440,\"height\":900,\"maximized\":false}") == Some(mws(1440, 900, false)), "maximized false")
   debug_assert(parse_main_window_size("{\"width\":1440,\"height\":900,\"maximized\":\"true\"}") == Some(mws(1440, 900, false)), "maximized only as true")
   debug_assert(parse_main_window_size("{\"width\":1440.4,\"height\":899.6}") == Some(mws(1440, 900, false)), "rounded")
-  debug_assert(parse_main_window_size("{\"width\":100,\"height\":50}") == Some(mws(720, 520, false)), "below the least: the least")
+  debug_assert(parse_main_window_size("{\"width\":100,\"height\":50}") == Some(mws(500, 640, false)), "below the least: the least")
   debug_assert(parse_main_window_size("{\"width\":99999,\"height\":1e9}") == Some(mws(16384, 16384, false)), "past the largest: the largest")
   debug_assert(parse_main_window_size("{\"height\":900,\"width\":1300,\"other\":1}") == Some(mws(1300, 900, false)), "any order, other keys")
 }
@@ -30,7 +30,7 @@ test "main window size: text that says no size reads as none" {
 test "main window size: written as the Electron app writes it, and read back the same" {
   debug_assert(serialize_main_window_size(mws(1440, 900, false)) == "{\"width\":1440,\"height\":900}", "plain")
   debug_assert(serialize_main_window_size(mws(1440, 900, true)) == "{\"width\":1440,\"height\":900,\"maximized\":true}", "maximized")
-  for s in [mws(720, 520, false), mws(1280, 820, true), mws(3000, 2000, false)] {
+  for s in [mws(500, 640, false), mws(1280, 820, true), mws(3000, 2000, false)] {
     debug_assert(parse_main_window_size(serialize_main_window_size(s)) == Some(s), "back the same")
   }
 }
@@ -89,7 +89,7 @@ test "main window size: resizes wait 250 ms from the last, then the last is writ
   let t3 = MainWindowSizeTracker::new(None, 1280, 820)
   let _ = t3.observe(1280.0, 820.0, false, false, false, 0L)
   let _ = t3.observe(300.0, 200.0, false, false, false, 10L)
-  debug_assert(t3.poll(260L) == Some("{\"width\":720,\"height\":520}"), "the least")
+  debug_assert(t3.poll(260L) == Some("{\"width\":500,\"height\":640}"), "the least")
 }
 
 test "main window size: a maximize is written at once with the normal size before it; its undoing at once without" {
@@ -164,4 +164,21 @@ test "main window size: written whole into the data directory, read back; none w
   debug_assert(!fs_exists(w, under_file + "/" + MAIN_WINDOW_SIZE_FILE + ".tmp") && load_main_window_size(w, under_file) == None, "nothing there")
   debug_assert(fs_read(w, path) is Ok(_), "the file in its place kept")
   let _ = fs_remove(w, path)
+}
+
+test "main window size: first opened at 1440 by 1024 and no smaller than 500 by 640, as the Electron app; one kept opens as it was kept" {
+  debug_assert(main_window_first_size(None) == (1440, 1024), "nothing kept: the default")
+  debug_assert((MAIN_WINDOW_MIN_W, MAIN_WINDOW_MIN_H) == (500, 640), "the least")
+  // (kept by a build whose default was 1280 by 820 and least 720 by 520)
+  for kept in [(1280, 820), (720, 700), (900, 640)] {
+    let raw = serialize_main_window_size(mws(kept.0, kept.1, false))
+    debug_assert(main_window_first_size(parse_main_window_size(raw)) == kept, "as kept: " + raw)
+    // (seen at it again, nothing is written over it)
+    let t = MainWindowSizeTracker::new(parse_main_window_size(raw), MAIN_WINDOW_DEFAULT_W, MAIN_WINDOW_DEFAULT_H)
+    debug_assert(t.observe(kept.0.to_double(), kept.1.to_double(), false, false, false, 0L) == None && !t.has_pending() && t.flush() == None, "nothing written: " + raw)
+  }
+  // (narrower than the old least: kept as made)
+  debug_assert(main_window_first_size(parse_main_window_size("{\"width\":520,\"height\":900}")) == (520, 900), "narrow")
+  // (lower than the new least, the old one's: raised to it, as clampMainWindowSize does)
+  debug_assert(main_window_first_size(parse_main_window_size("{\"width\":720,\"height\":520}")) == (720, 640), "raised to the least")
 }

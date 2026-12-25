@@ -34,6 +34,14 @@ Do not delete that volume or replace its subscription encryption key.
 No developer user, bearer, mock model, or staging credential is installed.
 The local Mailpit inbox is for loopback use only. Anyone who can read it can use its login codes.
 
+### Object storage owner
+
+MinIO runs as user 10001. Earlier releases ran it as root.
+At each start, the `minio` container finds the files in `/data` that user 10001 does not own and changes their owner. It does not follow symbolic links.
+The first start after the upgrade takes longer when the volume holds many files.
+You can return to an earlier release without an owner change. The next upgrade corrects the files that the earlier release wrote.
+If the volume is on storage that refuses owner changes, MinIO does not start. Read the cause in `docker compose logs minio`.
+
 ### Verify an isolated installation
 
 The optional test override supplies a deterministic local model and an explicit test owner.

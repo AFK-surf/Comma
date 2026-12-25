@@ -672,7 +672,7 @@ fn session_gate_stage(shell : view::View, m : comma_app_state::AppModel) -> Unit
       comma_app_state::SessionGate::GateChecking => msg("auth_checking_session")
       comma_app_state::SessionGate::GateOffline => msg("auth_connection_unavailable")
       comma_app_state::SessionGate::GateProblem(_) => msg("auth_session_unconfirmed_title")
-      comma_app_state::SessionGate::GateOpen | comma_app_state::SessionGate::GateBooting => ""
+      comma_app_state::SessionGate::GateOpen | comma_app_state::SessionGate::GateBooting | comma_app_state::SessionGate::GateConnecting => ""
     }
   }
   // (AuthGate.tsx sessionProblemMessage; the server not reached: auth_connection_help)
@@ -696,6 +696,13 @@ fn session_gate_stage(shell : view::View, m : comma_app_state::AppModel) -> Unit
   let _ = shell.box(fn(c : view::View) -> Unit {
     let _ = c.width(view::Live::Is(Some(320.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(20.0)).says(view::Live::Is(Some(view::said(view::Role::Region, label=msg("auth_session_status")))))
     let line = comma_tokens::TypeRole::{ size: 28.0, line: 28.0 * 1.15, tracking: 0.0 }
+    // (ConnectionRecovery: LoadingIndicator, its LoadingCircle `size-4` turning, its words said and not drawn, in the
+    // title's line)
+    c.show(fn() { gate() == comma_app_state::SessionGate::GateConnecting }, fn(o : view::View) -> Unit {
+      let _ = o.height(view::Live::Is(Some(line.line))).lies_along(view::Live::Is(view::Lies::Middle)).says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=msg("auth_connecting"))) }))
+      let spin = comma_ui::icon_node(o, comma_icons::outlined_loading_circle, comma_ui::tw(4.0), fn() { comma_ui::colors().text_primary })
+      ui::cycle_spin(spin, 1000.0)
+    })
     c.switch_by(heading, fn(t : view::View, h : Bool) -> Unit {
       let _ = words_node(t, title, line, fn() { comma_ui::colors().text_primary }, weight=if h { comma_tokens::weight_semibold } else { comma_tokens::weight_regular }, wrap=true)
     })
@@ -1092,6 +1099,7 @@ fn local_compute_login_modal(layer : comma_ui::Layer, m : comma_app_state::AppMo
       // Main content: full ComputeSettingsView (`compute_settings_panel`).
       let _ = card_at.box(fn(content : view::View) -> Unit {
         let _ = content.fill()
+        settings_tabs_here.provide_by(content, tabs)
         let content_scroll = view::Scroll::new()
         let _ = settings_scroll_area_node(content, scroll=content_scroll, fn(s : view::View) {
           let _ = s.lines_up(view::Live::Is(Some(view::Along::Middle)))

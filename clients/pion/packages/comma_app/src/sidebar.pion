@@ -143,7 +143,9 @@ pub fn session_participants_node(parent : view::View, m : comma_app_state::AppMo
               let _ = disc.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).clips(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
               comma_ui::face(disc, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().main_panel_item_bg }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
               // (`width: 68%; height: 68%` of the avatar's content box)
-              let _ = comma_logo_animation_node(disc, (side - comma_tokens::border_width_0_5 * 2.0) * 0.68, fn() { comma_ui::colors().text_primary }, paused=fn() { state != "active" }, aperture=fn() { comma_ui::colors().main_panel_item_bg })
+              disc.switch_by(fn() { comma_ui::line_width(disc, comma_tokens::border_width_0_5) }, fn(mark : view::View, line : Double) -> Unit {
+                let _ = comma_logo_animation_node(mark, (side - line * 2.0) * 0.68, fn() { comma_ui::colors().text_primary }, paused=fn() { state != "active" }, aperture=fn() { comma_ui::colors().main_panel_item_bg })
+              })
             })
           } else {
             // (WorkerModelMark `.comma-session-avatar`: the 20px disc, its maker's mark within at 85%)
@@ -1508,14 +1510,7 @@ fn chat_media_menu(anchor : view::View, layer : comma_ui::Layer, m : comma_app_s
   comma_ui::context_menu_node(layer, anchor, cm, fn() {
     comma_ui::media_menu_entries(fn(act : String) {
       match act {
-        "copy" =>
-          ui::clipboard_set_image_then(bytes, fn(ok : Bool) {
-            if ok {
-              m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("drive_preview_copied_title"), msg("drive_preview_copied_description", args=[("name", name)]), comma_app_state::NoticeTone::NoticeDone)))
-            } else {
-              m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("drive_preview_copy_failed_title"), "", comma_app_state::NoticeTone::NoticeFailed)))
-            }
-          })
+        "copy" => copy_picture(m, name, bytes)
         "save" => m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(id, name))))
         _ => ()
       }
@@ -1533,16 +1528,21 @@ fn is_chat_archive(name : String) -> Bool {
   comma_app_state::preview_as(name) == comma_app_state::PreviewAs::AsArchive
 }
 
+// (an attachment drawn from its bytes as a tree or a table (FilePreviewPanel's `archive`, `json`, `csv`))
+fn is_chat_data_preview(cf : comma_app_state::ChatFile) -> Bool {
+  is_chat_archive(cf.name) || json_kind(cf.name) > 0 || lower_ascii(extension(cf.name)) == "csv" || lower_ascii(extension(cf.name)) == "tsv"
+}
+
 // (a chat attachment as the structured previews take a file: its key and name)
 fn chat_preview_file(id : String, cf : comma_app_state::ChatFile) -> comma_app_state::DriveFile {
   comma_app_state::DriveFile::{ id: "chat:" + id, space: "", path: [], name: cf.name, folder: false, size: cf.size, modified_ms: 0L, versions: 1, kind: comma_app_state::kind_of_name(cf.name), body: "", mime: cf.mime }
 }
 
 ///|
-/// The width a chat picture is drawn at in a panel `room` wide (its `p-lg` inset on each side), never past its own
+/// The width a chat picture is drawn at in a panel `room` wide (its `p-xl` inset on each side), never past its own
 /// width: across the panel as the panel is widened (FilePreviewContent's ImagePreview `w-full h-auto max-w-full`).
 pub fn sidebar_picture_width(room : Double, natural : Double) -> Double {
-  let most = room - 2.0 * comma_tokens::space_lg
+  let most = room - 2.0 * comma_tokens::space_xl
   let w = if natural > 0.0 && natural < most { natural } else { most }
   if w > 0.0 { w } else { 0.0 }
 }
@@ -1640,6 +1640,14 @@ fn preview_content(parent : view::View, m : comma_app_state::AppModel, id : Stri
       }
       _ => ()
     }
+    // (a structured preview opened again starts as a first one does: before its toolbar, whose actions are of the same state)
+    match (found, chat_file) {
+      (Some(fl), _) => data_preview_reset(fl.id)
+      (None, Some(cf)) => data_preview_reset(chat_preview_file(id, cf).id)
+      _ => ()
+    }
+    // (a document's page, for its outline in the toolbar)
+    let page = doc_page(view::Scroll::new())
     let _ = body.box(fn(bar : view::View) -> Unit {
       let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_height(view::Live::Is(Some(comma_ui::tw(11.0)))).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xs, comma_ui::tw(2.5), comma_tokens::space_xs))).shrink(view::Live::Is(0.0))
       let name = signals::untracked(fn() { preview_name(m, id) })
@@ -1647,53 +1655,63 @@ fn preview_content(parent : view::View, m : comma_app_state::AppModel, id : Stri
         let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
         let _ = words_node(w, fn() { name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
       })
-      // FilePreviewPanel: only message attachments in a Task. Sent workspace paths have negative
-      // indices, and the separate document window (select) has no shareable conversation.
-      match chat_file {
-        Some(cf) if found is None && select is None && !cf.local && cf.message != "" && cf.index >= 0 && comma_app_state::doc_named(name) => {
-          let share_task = fn() {
-            match m.route.get() {
-              comma_app_state::Route::Tasks(_, _, Some(id)) => id
-              // Inbox also shows tasks past the end of the loaded task list (conversation_pane).
-              comma_app_state::Route::InboxOpen(id) if comma_app_state::inbox_thread_of(id) is None &&
-                comma_app_state::inbox_request_of(id) is None && comma_app_state::inbox_collab_of(id) is None &&
-                comma_app_state::inbox_joined_of(id) is None => id
-              _ => ""
+      // (its actions `gap-xs`: the shown kind's own first (`viewerActions`), Download last)
+      let _ = bar.box(fn(acts : view::View) -> Unit {
+        let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+        match (found, chat_file) {
+          (Some(fl), _) => data_preview_tools(acts, fl)
+          (None, Some(cf)) if !cf.local && is_chat_data_preview(cf) => data_preview_tools(acts, chat_preview_file(id, cf))
+          _ => ()
+        }
+        document_outline_node(acts, layer, page)
+        // FilePreviewPanel: only message attachments in a Task. Sent workspace paths have negative
+        // indices, and the separate document window (select) has no shareable conversation.
+        match chat_file {
+          Some(cf) if found is None && select is None && !cf.local && cf.message != "" && cf.index >= 0 && comma_app_state::doc_named(name) => {
+            let share_task = fn() {
+              match m.route.get() {
+                comma_app_state::Route::Tasks(_, _, Some(id)) => id
+                // Inbox also shows tasks past the end of the loaded task list (conversation_pane).
+                comma_app_state::Route::InboxOpen(id) if comma_app_state::inbox_thread_of(id) is None &&
+                  comma_app_state::inbox_request_of(id) is None && comma_app_state::inbox_collab_of(id) is None &&
+                  comma_app_state::inbox_joined_of(id) is None => id
+                _ => ""
+              }
             }
-          }
-          bar.show(fn() { share_task() != "" }, fn(slot : view::View) -> Unit {
-            let _ = comma_ui::shell_icon_button_node(slot, ic("ChainLinkIcon"), fn() { msg("task_share_button") }, fn() {
-              let task = signals::untracked(share_task)
-              if task != "" { open_share(m, task, name, file=name, version=Some((cf.message, cf.index))) }
-            })
-          })
-        }
-        _ => ()
-      }
-      match host {
-        Some(h) if comma_app_state::doc_named(name) && (found is Some(_) || (chat_file is Some(cf) && !cf.local)) => {
-          let _ = comma_ui::shell_icon_button_node(bar, ic("PictureInPictureIcon"), fn() { msg("file_preview_document_open_window") }, fn() { (h.show)(id) })
-        }
-        _ => ()
-      }
-      let label = fn() { msg("drive_preview_download", args=[("fileName", name)]) }
-      match found {
-        Some(fl) => {
-          let _ = comma_ui::shell_icon_button_node(bar, ic("DownloadIcon"), label, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile(fl.id))) })
-        }
-        None =>
-          match chat_file {
-            Some(cf) if !cf.local => {
-              let cname = chat_file_label(cf)
-              let _ = comma_ui::shell_icon_button_node(bar, ic("DownloadIcon"), label, fn() {
-                m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(id, cname))))
+            acts.show(fn() { share_task() != "" }, fn(slot : view::View) -> Unit {
+              let _ = comma_ui::shell_icon_button_node(slot, ic("ChainLinkIcon"), fn() { msg("task_share_button") }, fn() {
+                let task = signals::untracked(share_task)
+                if task != "" { open_share(m, task, name, file=name, version=Some((cf.message, cf.index))) }
               })
-            }
-            _ => {
-              let _ = comma_ui::shell_icon_button_node(bar, ic("DownloadIcon"), label, fn() { () }, disabled=fn() { true })
-            }
+            })
           }
-      }
+          _ => ()
+        }
+        match host {
+          Some(h) if comma_app_state::doc_named(name) && (found is Some(_) || (chat_file is Some(cf) && !cf.local)) => {
+            let _ = comma_ui::shell_icon_button_node(acts, ic("PictureInPictureIcon"), fn() { msg("file_preview_document_open_window") }, fn() { (h.show)(id) })
+          }
+          _ => ()
+        }
+        let label = fn() { msg("drive_preview_download", args=[("fileName", name)]) }
+        match found {
+          Some(fl) => {
+            let _ = comma_ui::shell_icon_button_node(acts, ic("DownloadIcon"), label, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile(fl.id))) })
+          }
+          None =>
+            match chat_file {
+              Some(cf) if !cf.local => {
+                let cname = chat_file_label(cf)
+                let _ = comma_ui::shell_icon_button_node(acts, ic("DownloadIcon"), label, fn() {
+                  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(id, cname))))
+                })
+              }
+              _ => {
+                let _ = comma_ui::shell_icon_button_node(acts, ic("DownloadIcon"), label, fn() { () }, disabled=fn() { true })
+              }
+            }
+        }
+      })
       let _ = bar.box(fn(rule : view::View) -> Unit {
         let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
       })
@@ -1703,10 +1721,11 @@ fn preview_content(parent : view::View, m : comma_app_state::AppModel, id : Stri
         if preview_of(fl) == comma_app_state::PreviewAs::AsHtml {
           file_preview_body(body, fl, model=m, layer=layer, fill=true)
         } else {
-          let _ = comma_ui::scroll_area_node(body, fn(s : view::View) {
-            let _ = s.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_md))
-            file_preview_body(s, fl, model=m, layer=layer)
-          }, label=fl.name, by_hand=true)
+          let area = comma_ui::scroll_area_node(body, fn(s : view::View) {
+            let _ = s.padding(view::Live::Is(preview_inset(fl))).gap(view::Live::Is(comma_tokens::space_md))
+            file_preview_body(s, fl, model=m, layer=layer, reads=fn(e : DocEditing) { page.shows(s, e) })
+          }, label=fl.name, by_hand=true, scroll=page.scroll)
+          page.area.push(area)
         }
       }
       None =>
@@ -1737,7 +1756,9 @@ fn preview_content(parent : view::View, m : comma_app_state::AppModel, id : Stri
                       let open = signals::signal(false)
                       let index = signals::signal(0)
                       let _ = comma_ui::scroll_area_node(slot, fn(s : view::View) {
-                        let _ = s.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                        let _ = s.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+                        // (in the middle of the panel's room, `min-h-full items-center justify-center`)
+                        let _ = s.min_height(view::Live::By(fn() { Some(drive_document_height(m)) }))
                         let pic = plain_button(s, fn() { msg("ui_file_preview", args=[("fileName", chat_file_label(cf))]) }, fn() { comma_ui::cause(fn() { open.set(true) }) }, fn(img : view::View) {
                           let _ = img.width(view::Live::By(fn() { Some(sidebar_picture_width(m.clamped_sidebar_width(), nw)) })).aspect(view::Live::Is(ratio)).radius(view::Live::Is(comma_tokens::radius_lg)).clips(view::Live::Is(true)).image(view::Live::Is(Some((key, "", 0)))).image_contains(view::Live::Is(true)).image_fades(view::Live::Is(false))
                         }, hover_ground=false)
@@ -1750,23 +1771,17 @@ fn preview_content(parent : view::View, m : comma_app_state::AppModel, id : Stri
                         public_share_pdf(slot, bytes, chat_file_label(cf))
                       } else {
                         let _ = comma_ui::scroll_area_node(slot, fn(s : view::View) {
-                          let _ = s.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
+                          let _ = s.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
                           office_file_node(s, cf.name, bytes)
                         }, label=chat_file_label(cf), by_hand=true)
                       }
                     } else if is_html_preview(cf.name, effective_mime) {
                       html_preview_panel(slot, id, cf.name, bytes, fill=true)
-                    } else if is_chat_archive(cf.name) || json_kind(cf.name) > 0 || lower_ascii(extension(cf.name)) == "csv" || lower_ascii(extension(cf.name)) == "tsv" {
-                      // (an archive's tree, a table, a JSON tree, as the Drive preview draws them; its toolbar's actions
-                      // over it)
+                    } else if is_chat_data_preview(cf) {
+                      // (an archive's tree, a table, a JSON tree, as the Drive preview draws them, from the panel's edges)
                       let pf = chat_preview_file(id, cf)
-                      data_preview_reset(pf.id)
-                      let _ = slot.box(fn(tools : view::View) -> Unit {
-                        let _ = tools.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, 0.0))).gap(view::Live::Is(comma_tokens::space_xs))
-                        data_preview_tools(tools, pf)
-                      })
                       let _ = comma_ui::scroll_area_node(slot, fn(s : view::View) {
-                        let _ = s.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_md))
+                        let _ = s.padding(view::Live::Is(preview_inset(pf))).gap(view::Live::Is(comma_tokens::space_md))
                         if is_chat_archive(cf.name) {
                           archive_preview_node(s, m, pf, bytes)
                         } else if json_kind(cf.name) > 0 {
@@ -1776,23 +1791,28 @@ fn preview_content(parent : view::View, m : comma_app_state::AppModel, id : Stri
                         }
                       }, label=chat_file_label(cf), by_hand=true)
                     } else if is_chat_text_preview(cf.name, effective_mime) {
-                      let text_body = bytes.to_string()
                       let ext = lower_ascii(extension(cf.name))
                       // (a Markdown file: its versions and the page the person edits (chat_document.pion))
                       if ext == "md" || ext == "markdown" {
-                        chat_document_view(slot, layer, m, id, cf, text_body, thread~, select~)
+                        chat_document_view(slot, layer, m, id, cf, comma_app_state::file_text(bytes), thread~, select~, outline=page)
                         return
                       }
+                      // (its first 256 KB, as Drive shows it)
+                      let cut = bytes.length() > text_preview_max
+                      let text_body = comma_app_state::file_text(if cut { utf8_head(bytes, text_preview_max) } else { bytes })
                       let _ = comma_ui::scroll_area_node(slot, fn(s : view::View) {
-                        let _ = s.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_md))
+                        let _ = s.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).gap(view::Live::Is(comma_tokens::space_md))
                         let _ = ui::words_picked(s)
                         let host = annotation_thread(m)
                         if host != "" {
                           // (a text file of a conversation: its annotations, sent to that conversation (FilePreviewPanel's
                           // `annotationContext`: a Markdown file is a page with its own way to ask for a change))
-                          artifact_annotations_node(s, layer, host + "|" + id, cf.name, text_body, fn(words : String) { send_annotations(m, host, words) })
+                          artifact_annotations_node(s, layer, host + "|" + id, cf.name, text_body, fn(words : String) { send_annotations(m, host, words) }, cut~)
                         } else {
-                          let _ = code_block_node(s, ext, text_body, corner=comma_tokens::radius_xl, collapsible=false)
+                          file_text_node(s, cf.name, text_body)
+                          if cut {
+                            text_cut_note(s)
+                          }
                         }
                       }, label=chat_file_label(cf), by_hand=true)
                     } else {

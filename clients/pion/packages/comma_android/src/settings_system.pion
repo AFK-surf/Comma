@@ -1,0 +1,374 @@
+///| Settings' connections: the channels Comma is reached on and the computers it works on.
+
+import "comma_app"
+import "comma_app_state"
+import "hostapi"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn more_do(m : comma_app_state::AppModel, c : comma_app_state::MoreCmd) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c)))
+}
+
+
+fn copy_words(phone : Phone, words : String) -> Unit {
+  ui::clipboard_set(words)
+  phone.toast.show(mobile_ui::ToastKind::Success, said("common_copied"))
+}
+
+// --- Channels --------------------------------------------------------------------------------------------------------
+
+// A channel's logo and name.
+fn channel_name(id : String) -> (String, String) {
+  match id {
+    "telegram" => ("TelegramProviderLogo", "settings_telegram")
+    "wechat" => ("WeChatProviderLogo", "settings_wechat")
+    "signal" => ("SignalProviderLogo", "settings_signal")
+    "imessage" => ("IMessageProviderLogo", "settings_imessage")
+    "line" => ("LineProviderLogo", "settings_line")
+    _ => ("LinearProviderLogo", "settings_linear")
+  }
+}
+
+///| Where Comma can be written to: each with how it stands, opened to connect it or change it.
+fn channels_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let listed = fn() {
+    let out : Array[String] = []
+    if !m.settings_feed.get().team {
+      for id in ["telegram", "wechat", "signal"] { out.push(id) }
+      for id in ["imessage", "line"] { if m.channel(id).is_some() { out.push(id) } }
+    }
+    out.push("linear")
+    out
+  }
+  col.each(listed, fn(id : String) -> String { id }, fn(row : view::View, x : signals::Signal[String]) -> Unit {
+    let id = signals::untracked(fn() { x.get() })
+    let (logo, name) = channel_name(id)
+    let _ = mobile_ui::ListRow(row, title=said(name), subtitle=fn() { comma_app::channel_status(comma_app::channel_row_of(m, id), false).0 }, leading=fn(l) { ServiceMark(l, name=logo, side=mobile_tokens::g_24) }, on_press=fn() { phone.push("channel:" + id) })
+  }, at_once=true)
+}
+
+///| One channel: how it stands, what it is linked to, and what there is to do about it.
+fn channel_page(v : view::View, phone : Phone, id : String) -> Unit {
+  let m = phone.model
+  let row = fn() { comma_app::channel_row_of(m, id) }
+  let busy = fn() { m.more.busy.get().contains("channel:" + id) || m.more.channels.get().busy.contains(id) }
+  let expired = fn() { let r = row(); r.attempt && r.expires_ms > 0L && m.clock.get() >= r.expires_ms }
+  let (logo, name) = channel_name(id)
+  let connect = match id {
+    "telegram" => comma_app_state::MoreCmd::ConnectTelegram
+    "wechat" => comma_app_state::MoreCmd::StartWeChat
+    "signal" => comma_app_state::MoreCmd::NewSignalCode
+    "imessage" => comma_app_state::MoreCmd::StartIMessage("")
+    "line" => comma_app_state::MoreCmd::StartLine
+    _ => comma_app_state::MoreCmd::ConnectLinear
+  }
+  let cancel = match id {
+    "telegram" => comma_app_state::MoreCmd::CancelTelegram
+    "wechat" => comma_app_state::MoreCmd::CancelWeChat
+    "imessage" => comma_app_state::MoreCmd::CancelIMessage
+    "line" => comma_app_state::MoreCmd::CancelLine
+    _ => comma_app_state::MoreCmd::CancelLinear
+  }
+  pushed_page(v, phone, said(name), fn(col : view::View) {
+    let _ = mobile_ui::PageInset(col, above=mobile_tokens::Spacing::Lg.pt(), below=mobile_tokens::Spacing::Xl.pt(), centered=true, children=fn(p : view::View) -> Unit {
+      ServiceMark(p, name=logo, side=mobile_tokens::sp_40)
+      gap(p, mobile_tokens::Spacing::Lg)
+      let _ = mobile_ui::Body(p, text=fn() { comma_app::channel_status(row(), expired()).0 }, weight=mobile_tokens::w_semibold, centered=true)
+      p.show(fn() { comma_app::channel_subtitle(row(), expired(), false) != "" }, fn(w : view::View) -> Unit {
+        gap(w, mobile_tokens::Spacing::Xs)
+        let _ = mobile_ui::Footnote(w, text=fn() { comma_app::channel_subtitle(row(), expired(), false) }, centered=true)
+      }, at_once=true)
+    })
+    col.show(fn() { row().who != "" && row().linked }, fn(g : view::View) -> Unit { let _ = mobile_ui::ValueRow(g, title=said("settings_telegram_account"), value=fn() { row().who }) }, at_once=true)
+    if id == "telegram" {
+      col.show(fn() { row().detail != "" && row().linked }, fn(g : view::View) -> Unit { let _ = mobile_ui::LinkRow(g, title=fn() { "@" + row().detail }, on_open=fn() { open_link(phone, signals::untracked(row).url) }) }, at_once=true)
+    }
+    if id == "linear" {
+      col.show(fn() { row().org != "" }, fn(g : view::View) -> Unit { let _ = mobile_ui::ValueRow(g, title=said("settings_linear_organization"), value=fn() { row().org }) }, at_once=true)
+      col.show(fn() { row().linked && row().org != "" && row().issue != "revoked" }, fn(g : view::View) -> Unit {
+        choice_row(g, phone, said("settings_linear_completion"), fn() { [("unchanged", comma_app::msg("settings_linear_completion_unchanged")), ("in_review", comma_app::msg("settings_linear_completion_in_review")), ("done", comma_app::msg("settings_linear_completion_done"))] }, fn() { let d = row().detail; if d == "" { "unchanged" } else { d } }, fn(x) { more_do(m, comma_app_state::MoreCmd::SetLinearPolicy(x)) }, disabled=busy)
+      }, at_once=true)
+    }
+    let _ = mobile_ui::PageInset(col, children=fn(p : view::View) -> Unit {
+      match id {
+        "wechat" => wechat_steps(p, phone, row, busy)
+        "signal" => signal_steps(p, phone, row, busy)
+        "imessage" => imessage_steps(p, phone, row, busy, expired)
+        "line" => line_steps(p, phone, row, expired)
+        _ => ()
+      }
+      gap(p, mobile_tokens::Spacing::Xl)
+      p.switch_by(fn() { comma_app::channel_control(row(), expired()) }, fn(b : view::View, k : comma_app::ChannelControl) -> Unit {
+        match k {
+          comma_app::ChannelControl::Connect => {
+            if id != "imessage" {
+              let _ = mobile_ui::Button(b, label=said("settings_telegram_connect"), fill=true, loading=busy, disabled=fn() { !row().usable || row().state == comma_app_state::ChannelState::ChannelLoading }, on_press=fn() { more_do(m, connect) })
+            }
+          }
+          comma_app::ChannelControl::Cancel => { let _ = mobile_ui::Button(b, label=said("settings_telegram_cancel_connect"), kind=mobile_ui::ButtonKind::Secondary, fill=true, loading=busy, on_press=fn() { more_do(m, cancel) }) }
+          comma_app::ChannelControl::Refresh => { let _ = mobile_ui::Button(b, label=said("settings_imessage_refresh"), kind=mobile_ui::ButtonKind::Secondary, fill=true, loading=busy, on_press=fn() { more_do(m, comma_app_state::MoreCmd::RefreshChannel(id)) }) }
+          comma_app::ChannelControl::NewCode => { let _ = mobile_ui::Button(b, label=said(if id == "signal" { "settings_signal_new_code" } else { "settings_imessage_new_code" }), kind=mobile_ui::ButtonKind::Secondary, fill=true, loading=busy, disabled=fn() { !row().usable }, on_press=fn() { more_do(m, connect) }) }
+          comma_app::ChannelControl::Manage => manage_buttons(b, phone, id, row, busy, connect)
+        }
+      })
+    })
+  })
+}
+
+// A linked channel: linked again, or let go once it is confirmed.
+fn manage_buttons(b : view::View, phone : Phone, id : String, row : () -> comma_app_state::ChannelRow, busy : () -> Bool, connect : comma_app_state::MoreCmd) -> Unit {
+  let m = phone.model
+  let name = fn() { comma_app::msg(channel_name(id).1) }
+  if id != "imessage" {
+    let _ = mobile_ui::Button(b, label=said("settings_telegram_reconnect"), kind=mobile_ui::ButtonKind::Secondary, fill=true, loading=busy, on_press=fn() {
+      if id == "telegram" || id == "linear" {
+        phone.dialog.show(title=said("settings_" + id + "_replace_title"), message=said("settings_" + id + "_replace_description"), actions=fn() { [mobile_ui::DialogAction::new(comma_app::msg("settings_telegram_reconnect"), on_press=fn() { more_do(m, connect) })] })
+      } else {
+        more_do(m, connect)
+      }
+    })
+    gap(b, mobile_tokens::Spacing::Md)
+  }
+  let away = match id {
+    "telegram" => comma_app_state::MoreCmd::DisconnectTelegram
+    "wechat" => comma_app_state::MoreCmd::DisconnectWeChat
+    "imessage" => comma_app_state::MoreCmd::DisconnectIMessage
+    "line" => comma_app_state::MoreCmd::DisconnectLine
+    _ => comma_app_state::MoreCmd::DisconnectLinear(false)
+  }
+  let _ = mobile_ui::Button(b, label=said("settings_telegram_disconnect"), kind=mobile_ui::ButtonKind::Destructive, fill=true, disabled=busy, on_press=fn() {
+    phone.dialog.show(title=fn() { comma_app::msg("phone_channel_disconnect_title", args=[("name", name())]) }, message=said("phone_channel_disconnect_body"), actions=fn() { [mobile_ui::DialogAction::new(comma_app::msg("settings_telegram_disconnect"), on_press=fn() { more_do(m, away) }, destructive=true)] })
+  })
+  if id == "linear" && signals::untracked(fn() { row().installer && (!m.settings_feed.get().team || ["owner", "admin"].contains(m.more.team.get().role)) }) {
+    gap(b, mobile_tokens::Spacing::Md)
+    let _ = mobile_ui::Button(b, label=said("settings_linear_uninstall"), kind=mobile_ui::ButtonKind::Destructive, fill=true, disabled=busy, on_press=fn() {
+      phone.dialog.show(title=fn() { comma_app::msg("settings_linear_uninstall_title", args=[("organization", row().org)]) }, message=said("settings_linear_uninstall_description"), actions=fn() { [mobile_ui::DialogAction::new(comma_app::msg("settings_linear_uninstall"), on_press=fn() { more_do(m, comma_app_state::MoreCmd::DisconnectLinear(true)) }, destructive=true)] })
+    })
+  }
+}
+
+fn wechat_steps(p : view::View, phone : Phone, row : () -> comma_app_state::ChannelRow, busy : () -> Bool) -> Unit {
+  let m = phone.model
+  p.show(fn() { row().detail != "" && row().url != "" }, fn(g : view::View) -> Unit {
+    let _ = mobile_ui::PageInset(g, side=mobile_ui::InsetSide::Flush, centered=true, children=fn(q : view::View) -> Unit { let _ = mobile_ui::QrCode(q, matrix=fn() { comma_app::qr_modules(row().url) }, label=said("settings_wechat_qr_label")) })
+    gap(g, mobile_tokens::Spacing::Lg)
+    let _ = mobile_ui::Footnote(g, text=said("settings_wechat_scan"), centered=true)
+  }, at_once=true)
+  p.show(fn() { row().detail == "need_verifycode" }, fn(g : view::View) -> Unit {
+    let field = ui::Field::new()
+    gap(g, mobile_tokens::Spacing::Xl)
+    named_field(g, field~, label=said("settings_wechat_verify_code"), placeholder=fn() { "" }, keyboard=hostapi::ime_action_number)
+    gap(g, mobile_tokens::Spacing::Lg)
+    let _ = mobile_ui::Button(g, label=said("settings_wechat_verify"), fill=true, loading=busy, disabled=fn() { comma_app::pairing_digits(field.text()) == "" }, on_press=fn() { more_do(m, comma_app_state::MoreCmd::VerifyWeChat(comma_app::pairing_digits(field.text()))) })
+  }, at_once=true)
+  p.show(fn() { ["expired", "verify_code_blocked", "binded_redirect"].contains(row().detail) }, fn(g : view::View) -> Unit {
+    gap(g, mobile_tokens::Spacing::Lg)
+    let _ = mobile_ui::Button(g, label=said("settings_wechat_new_code"), fill=true, loading=busy, on_press=fn() { more_do(m, comma_app_state::MoreCmd::StartWeChat) })
+  }, at_once=true)
+  let _ = mobile_ui::Footnote(p, text=said("settings_wechat_scope"), centered=true)
+}
+
+fn signal_steps(p : view::View, phone : Phone, row : () -> comma_app_state::ChannelRow, busy : () -> Bool) -> Unit {
+  let m = phone.model
+  p.show(fn() { row().code != "" }, fn(g : view::View) -> Unit {
+    let _ = mobile_ui::Footnote(g, text=fn() { comma_app::msg("settings_signal_code_description", args=[("number", row().sender)]) })
+    gap(g, mobile_tokens::Spacing::Lg)
+    let _ = mobile_ui::CodeBox(g, text=fn() { row().code }, on_copy=fn() { copy_words(phone, signals::untracked(row).code) })
+    gap(g, mobile_tokens::Spacing::Lg)
+    let _ = mobile_ui::Button(g, label=said("settings_inbound_api_done"), fill=true, on_press=fn() { more_do(m, comma_app_state::MoreCmd::ForgetSignalCode) })
+  }, at_once=true)
+  p.each(fn() { row().claims }, fn(c : (String, Int64)) -> String { c.0 }, fn(g : view::View, c : signals::Signal[(String, Int64)]) -> Unit {
+    let claim = signals::untracked(fn() { c.get().0 })
+    gap(g, mobile_tokens::Spacing::Lg)
+    let _ = mobile_ui::Footnote(g, text=fn() { comma_app::msg("settings_signal_pending_code_description", args=[("time", comma_app_state::clock_time(c.get().1, is_zh()))]) })
+    let _ = mobile_ui::Button(g, label=said("settings_signal_cancel_code"), kind=mobile_ui::ButtonKind::Text, size=mobile_ui::ButtonSize::M, disabled=busy, on_press=fn() { more_do(m, comma_app_state::MoreCmd::CancelSignalCode(claim)) })
+  }, at_once=true)
+  p.each(fn() { row().chats }, fn(c : comma_app_state::SignalChat) -> String { c.id }, fn(g : view::View, c : signals::Signal[comma_app_state::SignalChat]) -> Unit {
+    let id = signals::untracked(fn() { c.get().id })
+    let name = fn() { comma_app::signal_name(c.get()) }
+    gap(g, mobile_tokens::Spacing::Lg)
+    let _ = mobile_ui::Body(g, text=name, weight=mobile_tokens::w_medium)
+    let _ = mobile_ui::Button(g, label=said("settings_signal_disconnect"), said_by=fn() { comma_app::msg("settings_signal_disconnect") + ": " + name() }, kind=mobile_ui::ButtonKind::Destructive, size=mobile_ui::ButtonSize::M, disabled=busy, on_press=fn() {
+      phone.dialog.show(title=said("settings_signal_disconnect_title"), message=fn() { comma_app::msg("settings_signal_disconnect_description", args=[("name", name())]) }, actions=fn() { [mobile_ui::DialogAction::new(comma_app::msg("settings_signal_disconnect"), on_press=fn() { more_do(m, comma_app_state::MoreCmd::DisconnectSignal(id)) }, destructive=true)] })
+    })
+  }, at_once=true)
+}
+
+// The code to send from another app: how, the code itself, and the app opened with it written.
+fn code_steps(g : view::View, phone : Phone, how : () -> String, to : () -> String, words : () -> String, open_words : () -> String, open : () -> Unit) -> Unit {
+  let _ = mobile_ui::Body(g, text=how)
+  g.show(fn() { to() != "" }, fn(t : view::View) -> Unit {
+    gap(t, mobile_tokens::Spacing::Lg)
+    let _ = mobile_ui::CodeBox(t, text=to, on_copy=fn() { copy_words(phone, signals::untracked(to)) })
+  }, at_once=true)
+  gap(g, mobile_tokens::Spacing::Lg)
+  let _ = mobile_ui::CodeBox(g, text=words, on_copy=fn() { copy_words(phone, signals::untracked(words)) })
+  gap(g, mobile_tokens::Spacing::Lg)
+  let _ = mobile_ui::Button(g, label=open_words, fill=true, on_press=open)
+}
+
+fn line_steps(p : view::View, phone : Phone, row : () -> comma_app_state::ChannelRow, expired : () -> Bool) -> Unit {
+  p.show(fn() { row().attempt && !expired() }, fn(g : view::View) -> Unit {
+    code_steps(g, phone, fn() { comma_app::msg("settings_line_code_steps", args=[("code", row().code)]) }, fn() { row().detail }, fn() { "link " + row().code }, said("settings_line_open"), fn() { open_link(phone, signals::untracked(row).url) })
+  }, at_once=true)
+}
+
+fn imessage_steps(p : view::View, phone : Phone, row : () -> comma_app_state::ChannelRow, busy : () -> Bool, expired : () -> Bool) -> Unit {
+  let m = phone.model
+  p.show(fn() { row().attempt && !expired() }, fn(g : view::View) -> Unit {
+    code_steps(g, phone, fn() { let from = row().sender; if from == "" { comma_app::msg("settings_imessage_code_steps_any") } else { comma_app::msg("settings_imessage_code_steps", args=[("phone", from)]) } }, fn() { row().detail }, fn() { row().code }, said("settings_imessage_open_messages"), fn() { let r = signals::untracked(row); open_link(phone, comma_app::messages_link(r.detail, r.code)) })
+  }, at_once=true)
+  p.show(fn() { let r = row(); !r.linked && (!r.attempt || expired()) }, fn(g : view::View) -> Unit {
+    let field = ui::Field::new(text=signals::untracked(row).who)
+    let tried = signals::signal("")
+    let typed = fn() { comma_app::imessage_handle(field.text()) }
+    named_field(g, field~, label=said("settings_imessage_handle_label"), placeholder=said("settings_imessage_handle_hint"), keyboard=hostapi::ime_action_email, error=fn() {
+      if tried.get() == "" || tried.get() != typed() {
+        None
+      } else if !comma_app::imessage_handle_ok(typed()) {
+        Some(comma_app::msg("settings_imessage_handle_invalid"))
+      } else {
+        let refused = comma_app::imessage_refusal(row().refused)
+        if refused == "" { None } else { Some(refused) }
+      }
+    })
+    gap(g, mobile_tokens::Spacing::Lg)
+    let _ = mobile_ui::Button(g, label=said("settings_imessage_get_code"), fill=true, loading=busy, disabled=fn() { typed() == "" }, on_press=fn() {
+      let h = signals::untracked(typed)
+      tried.set(h)
+      if comma_app::imessage_handle_ok(h) {
+        more_do(m, comma_app_state::MoreCmd::StartIMessage(h))
+      }
+    })
+  }, at_once=true)
+}
+
+// --- Computers -------------------------------------------------------------------------------------------------------
+
+///| The computers Comma can work on, each opened to see it, rename it or take it away.
+fn devices_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let feed = fn() { m.devices.get() }
+  col.show(fn() { feed().failed && feed().rows.length() == 0 }, fn(e : view::View) -> Unit { reading(e, comma_app::msg("settings_devices_unavailable"), fn() { set_do(m, comma_app_state::SettingsCmd::RefreshDevices) }) }, at_once=true)
+  let rows = fn() {
+    let f = feed()
+    let out : Array[comma_app_state::DeviceRow] = []
+    match f.cloud {
+      Some(c) => out.push(c)
+      None => ()
+    }
+    for d in f.rows {
+      if !f.is_cloud(d.id) {
+        out.push(d)
+      }
+    }
+    out
+  }
+  col.show(fn() { !feed().loaded && !feed().failed }, fn(e : view::View) -> Unit { nothing_yet(e, said("common_loading")) }, at_once=true)
+  col.each(rows, fn(d : comma_app_state::DeviceRow) -> String { d.id }, fn(row : view::View, d : signals::Signal[comma_app_state::DeviceRow]) -> Unit {
+    let id = signals::untracked(fn() { d.get().id })
+    let _ = mobile_ui::PushRow(row, title=fn() { d.get().name }, icon="devices", value=fn() { comma_app::device_status(feed(), d.get()) }, on_push=fn() { phone.push("device:" + id) })
+  }, at_once=true)
+  col.show(fn() { feed().loaded && !feed().failed && rows().length() == 0 }, fn(e : view::View) -> Unit {
+    empty_page(e, "devices", said("phone_no_computers_yet"), message=said("phone_devices_none_body"))
+  }, at_once=true)
+  more_button(col, fn() { feed().has_more }, fn() { set_do(m, comma_app_state::SettingsCmd::MoreDevices) })
+}
+
+fn device_page(v : view::View, phone : Phone, id : String) -> Unit {
+  let m = phone.model
+  let feed = fn() { m.devices.get() }
+  let found = fn() {
+    let f = feed()
+    match f.cloud {
+      Some(c) => if c.id == id { return Some(c) }
+      None => ()
+    }
+    for d in f.rows {
+      if d.id == id {
+        return Some(d)
+      }
+    }
+    None
+  }
+  pushed_page(v, phone, fn() { match found() { Some(d) => d.name; None => comma_app::settings_tab_label(comma_app_state::SettingsTab::Devices) } }, fn(col : view::View) {
+    trouble(col, fn() { comma_app::devices_error(feed()) })
+    col.switch_by(found, fn(s : view::View, k : Option[comma_app_state::DeviceRow]) -> Unit {
+      let d = match k {
+        Some(d) => d
+        None => {
+          empty_page(s, "devices", said("phone_this_computer_was_removed"))
+          return
+        }
+      }
+      let _ = mobile_ui::ValueRow(s, title=said("tasks_filter_status"), value=fn() { comma_app::device_status(feed(), d) })
+      let cloud = signals::untracked(fn() { feed().is_cloud(id) })
+      if d.access != "" && !cloud {
+        choice_row(s, phone, said("settings_devices_access"), fn() { [("off", comma_app::msg("settings_devices_access_off")), ("read", comma_app::msg("settings_devices_access_read")), ("full", comma_app::msg("settings_devices_access_full"))] }, fn() { d.access }, fn(x) { set_do(m, comma_app_state::SettingsCmd::SetDeviceAccess(id, x)) }, disabled=fn() { !d.connected || feed().access_busy.contains(id) || feed().manage_busy != "" })
+        about(s, said("settings_devices_access_" + d.access + "_description"))
+      }
+      let agents = signals::untracked(fn() { comma_app::device_agents(feed(), d) })
+      if agents.length() > 0 {
+        let _ = mobile_ui::GroupHeader(s, title=said("settings_devices_agents_label"))
+      }
+      for a in agents {
+        let _ = mobile_ui::ValueRow(s, title=fn() { a.1 }, value=fn() { a.2 })
+      }
+      if d.connected && d.kind != "stillfail" {
+        gap(s, mobile_tokens::Spacing::Md)
+        let _ = mobile_ui::PageInset(s, children=fn(p : view::View) -> Unit {
+          let _ = mobile_ui::Button(p, label=said("settings_devices_check_again"), kind=mobile_ui::ButtonKind::Secondary, fill=true, loading=fn() { feed().check_of(id) == "checking" }, on_press=fn() { set_do(m, comma_app_state::SettingsCmd::CheckDevice(id)) })
+        })
+      }
+      let facts = comma_app::device_fact_rows(d)
+      if facts.length() > 0 {
+        let _ = mobile_ui::GroupHeader(s, title=said("settings_about"))
+      }
+      for f in facts {
+        let _ = mobile_ui::ValueRow(s, title=fn() { f.0 }, value=fn() { f.1 })
+      }
+      if cloud {
+        return
+      }
+      let _ = mobile_ui::GroupHeader(s, title=said("settings_devices_manage"))
+      if d.kind != "stillfail" {
+        let _ = mobile_ui::PushRow(s, title=said("settings_devices_rename"), icon="edit", on_push=fn() { phone.push("devicename:" + id) })
+      }
+      let still = d.kind == "stillfail"
+      let words = if still { "plugins_station_disconnect" } else { "settings_devices_remove" }
+      let _ = mobile_ui::DestructiveRow(s, title=said(words), disabled=fn() { feed().manage_busy != "" }, on_press=fn() {
+        phone.dialog.show(title=fn() { if still { comma_app::msg("plugins_station_disconnect_title", args=[("name", d.name)]) } else { comma_app::msg("settings_devices_remove") } }, message=fn() { if still { comma_app::msg("plugins_station_disconnect_description") } else { comma_app::msg("settings_devices_remove_description", args=[("name", d.name)]) } }, actions=fn() { [mobile_ui::DialogAction::new(comma_app::msg(words), on_press=fn() { set_do(m, comma_app_state::SettingsCmd::RemoveDevice(id)) }, destructive=true)] })
+      })
+      trouble(s, fn() { let e = feed().manage_error; if e == "" { "" } else { comma_app::msg(if e == "device_stop_unconfirmed" { "settings_devices_remove_stop_unconfirmed" } else { "settings_devices_manage_failed" }) } })
+    })
+  })
+}
+
+fn device_name_page(v : view::View, phone : Phone, id : String) -> Unit {
+  let m = phone.model
+  let feed = fn() { m.devices.get() }
+  let was = signals::untracked(fn() {
+    let mut n = ""
+    for d in feed().rows {
+      if d.id == id {
+        n = d.name
+      }
+    }
+    n
+  })
+  let field = ui::Field::new(text=was)
+  set_do(m, comma_app_state::SettingsCmd::ClearDeviceError)
+  let done = signals::untracked(fn() { feed().manage_done })
+  v.reacts(fn() { feed().manage_done }, fn(n : Int) { if n != done { let _ = phone.back() } }, at_start=false)
+  form_page(v, phone, said("settings_devices_rename"), said("settings_devices_rename_description"), fn(p : view::View) {
+    named_field(p, field~, label=said("settings_devices_name"), placeholder=fn() { was }, error=fn() { if feed().manage_error == "" { None } else { Some(comma_app::msg("settings_devices_manage_failed")) } })
+    gap(p, mobile_tokens::Spacing::Xl)
+    let _ = mobile_ui::Button(p, label=said("settings_profile_save"), fill=true, loading=fn() { feed().manage_busy != "" }, disabled=fn() { trimmed(field) == "" || trimmed(field) == was }, on_press=fn() { set_do(m, comma_app_state::SettingsCmd::RenameDevice(id, trimmed(field))) })
+  })
+  focus_on(v, field)
+}

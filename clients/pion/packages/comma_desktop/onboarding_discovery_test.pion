@@ -144,11 +144,19 @@ test "discovery: opt-in documents: recent, document types, sensitive names left 
   }
 }
 
-test "discovery: put once per workspace every 30 minutes, on its own scan; another workspace at once" {
-  let now = signals_ref_new_int(0L)
-  let ws = ["ws_1"]
+struct OdRig {
+  d : OnboardingDiscovery
+  ws : Array[String]
+  now : Array[Int64]
+  scans : Array[String]
+  reports : Array[String]
+}
+
+fn od_rig() -> OdRig {
+  let ws = [""]
+  let now = [0L]
   let scans : Array[String] = []
-  let reports : Array[(String, String)] = []
+  let reports : Array[String] = []
   let d = OnboardingDiscovery::new(
     fn() { ws[0] },
     fn() { now[0] },
@@ -156,37 +164,68 @@ test "discovery: put once per workspace every 30 minutes, on its own scan; anoth
       scans.push(w)
       true
     },
-    fn(w : String, c : comma_protocol::ComputerContext) { reports.push((w, c.device_name.unwrap_or(""))) },
+    fn(w : String, c : comma_protocol::ComputerContext) { reports.push(w + " " + c.device_name.unwrap_or("")) },
   )
-  let ctx = comma_protocol::ComputerContext::{ device_name: Some("Lin-Mac"), platform: Some("macos"), installed_apps: [].to_imm(), active_repos: [].to_imm(), recent_docs: [].to_imm() }
-  d.tick()
-  d.tick()
-  debug_assert(scans == ["ws_1"], "one scan in flight per workspace")
-  d.scanned("ws_1", ctx)
-  debug_assert(reports == [("ws_1", "Lin-Mac")], "put for its workspace")
-  now[0] = 29L * 60L * 1000L
-  d.tick()
-  debug_assert(scans.length() == 1, "not again within 30 minutes")
-  // (another workspace opened: scanned at once; its answer put for it even after a switch back)
-  ws[0] = "ws_2"
-  d.tick()
-  debug_assert(scans == ["ws_1", "ws_2"], "the new workspace scanned")
-  ws[0] = "ws_1"
-  d.scanned("ws_2", ctx)
-  debug_assert(reports.length() == 2 && reports[1].0 == "ws_2", "put for the workspace it was scanned for")
-  now[0] = 31L * 60L * 1000L
-  d.tick()
-  debug_assert(scans.length() == 3 && scans[2] == "ws_1", "again after 30 minutes")
-  // (no workspace, or stopped: nothing)
-  ws[0] = ""
-  d.tick()
-  d.stop()
-  ws[0] = "ws_3"
-  d.tick()
-  d.scanned("ws_1", ctx)
-  debug_assert(scans.length() == 3 && reports.length() == 2, "stopped: nothing scanned or put")
+  OdRig::{ d, ws, now, scans, reports }
 }
 
-fn signals_ref_new_int(v : Int64) -> Array[Int64] {
-  [v]
+fn OdRig::at(self : OdRig, ws : String, minute : Int64) -> Unit {
+  self.ws[0] = ws
+  self.now[0] = minute * 60L * 1000L
+  self.d.tick()
+}
+
+fn od_context() -> comma_protocol::ComputerContext {
+  comma_protocol::ComputerContext::{ device_name: Some("Lin-Mac"), platform: Some("macos"), installed_apps: ImmArray::new(), active_repos: ImmArray::new(), recent_docs: ImmArray::new() }
+}
+
+test "discovery: a workspace become ready is scanned and put once, however long it stays" {
+  let r = od_rig()
+  r.at("", 0L)
+  debug_assert(r.scans.length() == 0, "nothing before it is ready")
+  r.at("ws_1", 0L)
+  r.at("ws_1", 0L)
+  debug_assert(r.scans == ["ws_1"], "one scan")
+  r.d.scanned("ws_1", od_context())
+  debug_assert(r.reports == ["ws_1 Lin-Mac"], "put for its workspace")
+  r.at("ws_1", 31L)
+  r.at("ws_1", 600L)
+  debug_assert(r.scans.length() == 1 && r.reports.length() == 1, "nothing repeats on a clock")
+}
+
+test "discovery: a workspace ready again is put again only after 30 minutes; one still being scanned is not scanned twice" {
+  let r = od_rig()
+  r.at("ws_1", 0L)
+  r.at("", 0L)
+  r.at("ws_1", 0L)
+  debug_assert(r.scans == ["ws_1"], "its scan is still under way")
+  r.d.scanned("ws_1", od_context())
+  r.at("", 29L)
+  r.at("ws_1", 29L)
+  debug_assert(r.scans.length() == 1, "not again within 30 minutes")
+  r.at("ws_2", 29L)
+  debug_assert(r.scans == ["ws_1", "ws_2"], "another account's at once")
+  r.d.scanned("ws_2", od_context())
+  r.at("ws_1", 30L)
+  debug_assert(r.scans == ["ws_1", "ws_2", "ws_1"], "again after 30 minutes")
+}
+
+test "discovery: a scan come back to another account, to no one or once stopped is put for no one" {
+  let r = od_rig()
+  r.at("ws_1", 0L)
+  r.at("ws_2", 0L)
+  r.d.scanned("ws_1", od_context())
+  debug_assert(r.reports.length() == 0, "not under another account's session")
+  r.d.scanned("ws_2", od_context())
+  debug_assert(r.reports == ["ws_2 Lin-Mac"], "the one signed in, its own")
+  r.at("ws_1", 1L)
+  debug_assert(r.scans == ["ws_1", "ws_2", "ws_1"], "what was not put is scanned for again")
+  r.at("", 1L)
+  r.d.scanned("ws_1", od_context())
+  debug_assert(r.reports.length() == 1, "signed out: no one's")
+  r.at("ws_1", 2L)
+  r.d.stop()
+  r.d.scanned("ws_1", od_context())
+  r.at("ws_3", 2L)
+  debug_assert(r.scans.length() == 4 && r.reports.length() == 1, "stopped: nothing scanned or put")
 }

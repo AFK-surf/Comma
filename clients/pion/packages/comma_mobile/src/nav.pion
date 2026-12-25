@@ -240,19 +240,6 @@ pub fn MobileNav::choose_bucket(self : MobileNav, s : comma_app_state::TaskState
 }
 
 ///|
-/// The statuses Home's switcher holds, in order (HomeTaskQuery.homeStatuses = TaskListFilter.statusBuckets: In
-/// progress, Needs review, Done, Cancelled and the Loops).
-pub fn home_statuses() -> Array[comma_app_state::TaskState] {
-  [
-    comma_app_state::TaskState::InProgress,
-    comma_app_state::TaskState::NeedsReview,
-    comma_app_state::TaskState::Done,
-    comma_app_state::TaskState::Cancelled,
-    comma_app_state::TaskState::Loops,
-  ]
-}
-
-///|
 /// The model's route for where `self` is, so what the model and the core do follows the phone (the Task a reply goes
 /// to, the area the core opens): an open Task's sheet is that Task's chat (its Inbox row when opened from the Inbox),
 /// the router chat and Home are Home, Inbox, People, Apps, Drive and Plugins their places. Settings has none: the

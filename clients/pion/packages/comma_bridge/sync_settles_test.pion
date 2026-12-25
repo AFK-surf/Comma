@@ -40,4 +40,5 @@ test "a sync with nothing new dispatches nothing to the model, Home's Router cha
   b.sync()
   debug_assert(b.model.rev.untracked() == rev, "the model's rev moved by \{b.model.rev.untracked() - rev} in a sync with nothing new")
   debug_assert(b.sync_rounds == 1, "a sync with nothing new took \{b.sync_rounds} rounds")
+  b.assert_current()
 }

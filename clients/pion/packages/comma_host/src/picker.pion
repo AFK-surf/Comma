@@ -342,14 +342,20 @@ pub fn follow_picks(bridge : comma_bridge::Bridge, waits : Array[PickWait]) -> U
               take_picked_folders(bridge, w.thread, files)
             _ => {
               let got : Array[(String, Bytes)] = []
+              let mut held = false
               for f in files {
                 if f.held > 0 {
+                  held = true
                   hostapi::picked_release(f.held)
                 } else if !f.name.ends_with("/") {
                   got.push((f.name, f.bytes))
                 }
               }
               bridge.picked_for(w.thread, w.purpose, got)
+              // (a file the host held, too large to be read whole: not uploaded, said)
+              if held && (w.purpose is comma_app_state::PickFor::PickUpload || w.purpose is comma_app_state::PickFor::PickUploadFolder) {
+                bridge.drive_upload_failed()
+              }
             }
           }
       }
@@ -396,31 +402,27 @@ fn take_picked_folders(bridge : comma_bridge::Bridge, thread : String, files : A
     }
   }
   if files_hosts.length() == 0 {
-    notify_folder_unread(bridge)
+    bridge.drive_upload_failed()
     return
   }
   for f in picked_folders(files) {
     let name = if f.name != "" { f.name } else { "folder" }
     let ok = files_hosts[0].read_folder(f.src, name, fn(got : Array[(String, Bytes)], skipped : Int) {
       if skipped < 0 {
-        notify_folder_unread(bridge)
+        bridge.drive_upload_failed()
         return
       }
       if got.length() > 0 {
         bridge.picked_for(thread, comma_app_state::PickFor::PickUploadFolder, got)
       }
       if skipped > 0 {
-        bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("chat_upload_failed_count", args=[("count", skipped.to_string())]), "", comma_app_state::NoticeTone::NoticeFailed)))
+        bridge.drive_upload_failed()
       }
     })
     if !ok {
-      notify_folder_unread(bridge)
+      bridge.drive_upload_failed()
     }
   }
-}
-
-fn notify_folder_unread(bridge : comma_bridge::Bridge) -> Unit {
-  bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("chat_upload_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
 }
 
 fn start_pick_wait(bridge : comma_bridge::Bridge, waits : Array[PickWait], p : comma_app_state::PickFor, explicit_thread : String) -> Unit {

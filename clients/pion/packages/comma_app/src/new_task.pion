@@ -753,6 +753,28 @@ fn disabled_model_chip(slot : view::View, loading~ : () -> Bool = fn() { false }
   }, disabled=fn() { true })
 }
 
+// (`shortSubmenuChoiceLabel`: a model's name without its family's words, "5.5" of Opus 5.5 in Opus; the whole name where
+// nothing else is left of it)
+fn short_choice_words(family : String, label : String) -> String {
+  let parts = fn(s : String) -> Array[String] {
+    let out : Array[String] = []
+    for run in s.split(" ") {
+      for word in run.split("-") {
+        if word != "" { out.push(word) }
+      }
+    }
+    out
+  }
+  let of_family = parts(ascii_lower(family))
+  let mut rest = ""
+  for word in parts(label) {
+    if !of_family.contains(ascii_lower(word)) {
+      rest = if rest == "" { word } else { rest + " " + word }
+    }
+  }
+  if rest == "" { label } else { rest }
+}
+
 // (cloud model menu rows with `groupModelFamilyItems` + `wrapWithEffortSubmenu` (NewStationTaskDialog.tsx:435-494,
 // 1606-1631): built-in and single-model families stay flat; multi-model families of the same vendor+family collapse
 // into a submenu with any pinned workspace default first and the rest newest-first; models declaring `efforts` open
@@ -763,6 +785,8 @@ fn cloud_model_menu_rows(models : Array[comma_app_state::NewTaskModel], now_id :
   let group_vendors : Array[String] = []
   let group_pinned : Array[Array[comma_ui::MenuRow]] = []
   let group_rest : Array[Array[comma_ui::MenuRow]] = []
+  // (`selectedSummary` of a family's row: the model chosen in it, less the family's words, ` · ` the effort chosen)
+  let group_chosen : Array[String] = []
   // slots: (is_group, flat_idx_or_group_idx)
   let flat_items : Array[comma_ui::MenuRow] = []
   let slots : Array[(Bool, Int)] = []
@@ -776,23 +800,26 @@ fn cloud_model_menu_rows(models : Array[comma_app_state::NewTaskModel], now_id :
     let note = if x.default { msg("station_task_workspace_default") } else { "" }
     let item = if id != "" && x.efforts.length() > 0 {
       let effort_rows : Array[comma_ui::MenuRow] = [
-        comma_ui::menu_item(def_effort_label, fn() { pick(id, "") }, checked=id == now_id && now_effort == ""),
+        comma_ui::menu_item(def_effort_label, fn() { pick(id, "") }, mark=comma_ui::MenuMark::MarkCheck, checked=id == now_id && now_effort == ""),
       ]
       for level0 in x.efforts {
         let level = level0
-        effort_rows.push(comma_ui::menu_item(level, fn() { pick(id, level) }, checked=id == now_id && now_effort == level))
+        effort_rows.push(comma_ui::menu_item(level, fn() { pick(id, level) }, mark=comma_ui::MenuMark::MarkCheck, checked=id == now_id && now_effort == level))
       }
       comma_ui::menu_submenu(
         label,
         effort_rows,
+        mark=comma_ui::MenuMark::MarkCheck,
         leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, vend, side=comma_tokens::space_xl) },
         note=note,
+        // (`selectedSummary`: the effort chosen)
+        shortcut=if id != now_id { "" } else if now_effort == "" { def_effort_label } else if x.efforts.contains(now_effort) { now_effort } else { "" },
       )
     } else {
       comma_ui::menu_item(
         label,
         fn() { pick(id, "") },
-        checked=id == now_id,
+        mark=comma_ui::MenuMark::MarkCheck, checked=id == now_id,
         leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, vend, side=comma_tokens::space_xl) },
         note=note,
       )
@@ -812,7 +839,12 @@ fn cloud_model_menu_rows(models : Array[comma_app_state::NewTaskModel], now_id :
         group_vendors.push(vend)
         group_pinned.push([])
         group_rest.push([])
+        group_chosen.push("")
         slots.push((true, gidx))
+      }
+      if id == now_id && (now_effort == "" || x.efforts.length() == 0 || x.efforts.contains(now_effort)) {
+        let short = short_choice_words(x.family, label)
+        group_chosen[gidx] = if now_effort != "" && x.efforts.length() > 0 { short + " · " + now_effort } else { short }
       }
       if x.default {
         group_pinned[gidx].push(item)
@@ -849,7 +881,9 @@ fn cloud_model_menu_rows(models : Array[comma_app_state::NewTaskModel], now_id :
         rows.push(comma_ui::menu_submenu(
           group_labels[idx],
           children,
+          mark=comma_ui::MenuMark::MarkCheck,
           leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, gv, side=comma_tokens::space_xl) },
+          shortcut=group_chosen[idx],
         ))
       }
     }
@@ -1053,7 +1087,7 @@ fn model_chip(parent : view::View, f : Frame, field~ : Field = Field::Chip) -> U
               let key = r.key
               let rt = r.runtime
               let note = if accounts.length() > 1 { r.account_name } else { "" }
-              rows.push(comma_ui::menu_item(run_words(r), fn() { choose_run(key) }, checked=key == now, leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, comma_icons::runtime_vendor(rt), side=comma_tokens::space_xl) }, shortcut=note))
+              rows.push(comma_ui::menu_item(run_words(r), fn() { choose_run(key) }, mark=comma_ui::MenuMark::MarkCheck, checked=key == now, leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, comma_icons::runtime_vendor(rt), side=comma_tokens::space_xl) }, shortcut=note))
             }
             return rows
           }
@@ -1064,7 +1098,7 @@ fn model_chip(parent : view::View, f : Frame, field~ : Field = Field::Chip) -> U
               rows.push(comma_ui::menu_item(
                 msg("station_task_monoid_default_model"),
                 fn() { m.act(comma_app_state::AppAction::NewTaskStillfailModel("", "")) },
-                checked=now_p == "",
+                mark=comma_ui::MenuMark::MarkCheck, checked=now_p == "",
                 leading=fn(v : view::View) { let _ = comma_ui::brand_logo_node(v, "StillfailProviderLogo", comma_tokens::space_xl) },
               ))
               return rows
@@ -1080,7 +1114,7 @@ fn model_chip(parent : view::View, f : Frame, field~ : Field = Field::Chip) -> U
                 rows.push(comma_ui::menu_item(
                   rt_label,
                   fn() { m.act(comma_app_state::AppAction::NewTaskStillfailModel(provider, "")) },
-                  checked=provider == now_p && now_m == "",
+                  mark=comma_ui::MenuMark::MarkCheck, checked=provider == now_p && now_m == "",
                   leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, rt_vend, side=comma_tokens::space_xl) },
                   note=msg("station_task_default_model"),
                   section=runtime_group,
@@ -1115,7 +1149,7 @@ fn model_chip(parent : view::View, f : Frame, field~ : Field = Field::Chip) -> U
                         children.push(comma_ui::menu_item(
                           catalog_model_display_name(m, mid),
                           fn() { m.act(comma_app_state::AppAction::NewTaskStillfailModel(provider, mid)) },
-                          checked=provider == now_p && mid == now_m,
+                          mark=comma_ui::MenuMark::MarkCheck, checked=provider == now_p && mid == now_m,
                           leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, bvend, side=comma_tokens::space_xl) },
                           section=grp,
                         ))
@@ -1128,7 +1162,7 @@ fn model_chip(parent : view::View, f : Frame, field~ : Field = Field::Chip) -> U
                     children.push(comma_ui::menu_item(
                       catalog_model_display_name(m, mid),
                       fn() { m.act(comma_app_state::AppAction::NewTaskStillfailModel(provider, mid)) },
-                      checked=provider == now_p && mid == now_m,
+                      mark=comma_ui::MenuMark::MarkCheck, checked=provider == now_p && mid == now_m,
                       leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, bvend, side=comma_tokens::space_xl) },
                     ))
                   }
@@ -1136,7 +1170,10 @@ fn model_chip(parent : view::View, f : Frame, field~ : Field = Field::Chip) -> U
                 rows.push(comma_ui::menu_submenu(
                   rt_label,
                   children,
+                  mark=comma_ui::MenuMark::MarkCheck,
                   leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, rt_vend, side=comma_tokens::space_xl) },
+                  // (`keepSelectedLabel`: the model chosen in it, its whole name)
+                  shortcut=if provider == now_p && models.contains(now_m) { catalog_model_display_name(m, now_m) } else { "" },
                   section=runtime_group,
                 ))
               }
@@ -1156,7 +1193,7 @@ fn model_chip(parent : view::View, f : Frame, field~ : Field = Field::Chip) -> U
               let key = r.key
               let rv = comma_icons::runtime_vendor(r.runtime)
               let vend = if rv != "" { rv } else { "openai" }
-              rows.push(comma_ui::menu_item(computer_run_words(r), fn() { m.act(comma_app_state::AppAction::NewTaskComputerRun(key)) }, checked=key == now, leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, vend, side=comma_tokens::space_xl) }, note=if profiles.length() > 1 { r.profile_name } else { "" }))
+              rows.push(comma_ui::menu_item(computer_run_words(r), fn() { m.act(comma_app_state::AppAction::NewTaskComputerRun(key)) }, mark=comma_ui::MenuMark::MarkCheck, checked=key == now, leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, vend, side=comma_tokens::space_xl) }, note=if profiles.length() > 1 { r.profile_name } else { "" }))
             }
             return rows
           }
@@ -1194,7 +1231,7 @@ fn kind_chip(parent : view::View, f : Frame, starting : () -> Bool, field~ : Fie
   chip_menu(f.layer, chip, open, fn() {
     let (asking, together, person) = match m.new_task.get() { Some(d) => (d.asking, d.collaborators.length() > 0, d.recipient_name); None => (false, false, "") }
     let rows = [
-      comma_ui::menu_item(msg("station_task_new"), fn() { m.act(comma_app_state::AppAction::NewTaskKind("task")) }, checked=!asking && !together),
+      comma_ui::menu_item(msg("station_task_new"), fn() { m.act(comma_app_state::AppAction::NewTaskKind("task")) }, mark=comma_ui::MenuMark::MarkCheck, checked=!asking && !together),
       comma_ui::menu_item(msg("station_task_new_request"), fn() {
         m.act(comma_app_state::AppAction::NewTaskKind("request"))
         // Keep the chosen recipient while it is still offered, then try the first available grant.
@@ -1222,12 +1259,12 @@ fn kind_chip(parent : view::View, f : Frame, starting : () -> Bool, field~ : Fie
             return
           }
         }
-      }, checked=asking),
+      }, mark=comma_ui::MenuMark::MarkCheck, checked=asking),
     ]
     if m.people_enabled() {
       rows.push(comma_ui::menu_item(msg("people_task_together"), fn() {
         switch_to_together(m, preferred=person)
-      }, checked=together))
+      }, mark=comma_ui::MenuMark::MarkCheck, checked=together))
     }
     rows
   }, label=msg("station_task_kind"), width=comma_ui::tw(56.0), ground_first=true)
@@ -1317,7 +1354,7 @@ fn recipient_chip(parent : view::View, f : Frame, starting : () -> Bool, field~ 
       }
       let sent = msg("task_requests_sent_today", args=[("count", "\{t.sent_today}"), ("limit", "\{t.daily_limit}")])
       let note = if twin && t.workspace != "" { t.workspace + " · " + sent } else { sent }
-      rows.push(comma_ui::menu_item(name, fn() { pick(grant, name) }, checked=grant == now, disabled=t.full, shortcut=note, leading=fn(l : view::View) {
+      rows.push(comma_ui::menu_item(name, fn() { pick(grant, name) }, mark=comma_ui::MenuMark::MarkCheck, checked=grant == now, disabled=t.full, shortcut=note, leading=fn(l : view::View) {
         if key != "" {
           let pic = face_picture(l, m, fn() { key })
           let _ = comma_ui::avatar_node(l, fn() { name }, size=comma_ui::AvatarSize::Avatar2xs, src=pic)
@@ -1332,7 +1369,7 @@ fn recipient_chip(parent : view::View, f : Frame, starting : () -> Bool, field~ 
           let grant = p.receives
           let name = person_words(p)
           let person = p
-          rows.push(comma_ui::menu_item(name, fn() { pick(grant, name) }, checked=grant == now, disabled=p.blocked, leading=fn(l : view::View) {
+          rows.push(comma_ui::menu_item(name, fn() { pick(grant, name) }, mark=comma_ui::MenuMark::MarkCheck, checked=grant == now, disabled=p.blocked, leading=fn(l : view::View) {
             people_face(l, m, person, comma_ui::AvatarSize::Avatar2xs)
           }))
         }
@@ -1347,7 +1384,7 @@ fn recipient_chip(parent : view::View, f : Frame, starting : () -> Bool, field~ 
       for swarm in org.swarms {
         let key = comma_app_state::swarm_key(org.id, swarm.0)
         let name = swarm.1
-        rows.push(comma_ui::menu_item(name, fn() { pick(key, name) }, checked=key == now, leading=fn(l : view::View) {
+        rows.push(comma_ui::menu_item(name, fn() { pick(key, name) }, mark=comma_ui::MenuMark::MarkCheck, checked=key == now, leading=fn(l : view::View) {
           let _ = comma_ui::avatar_node(l, fn() { name }, size=comma_ui::AvatarSize::Avatar2xs)
         }))
       }
@@ -1432,7 +1469,7 @@ fn chip_menu(layer : comma_ui::Layer, chip : view::View, open : signals::Signal[
 
 // (PropertyChip's trigger: pill `rounded-full border-0.5 border-primary bg-fg-button px-md`, or borderless ghost
 // `px-sm` with optional trailing chevron `ChevronDownSmallIcon`; raised kept for Inbox request chips)
-fn property_chip(parent : view::View, words : () -> String, label : String, press : () -> Unit, raised~ : Bool = false, ghost~ : Bool = false, chevron~ : Bool = false, truncate~ : Bool = false, disabled~ : () -> Bool = fn() { false }, note~ : () -> String = fn() { "" }, lead~ : (view::View) -> Unit = fn(_l : view::View) { () }, field~ : Field = Field::Chip) -> view::View {
+fn property_chip(parent : view::View, words : () -> String, label : String, press : () -> Unit, raised~ : Bool = false, ghost~ : Bool = false, chevron~ : Bool = false, truncate~ : Bool = false, disabled~ : () -> Bool = fn() { false }, note~ : () -> String = fn() { "" }, lead~ : (view::View) -> Unit = fn(_l : view::View) { () }, glyph~ : (view::View, () -> Int64) -> Unit = fn(_l : view::View, _ink : () -> Int64) { () }, field~ : Field = Field::Chip) -> view::View {
   let _ = label
   let a11y_words = fn() {
     let n = note()
@@ -1447,10 +1484,13 @@ fn property_chip(parent : view::View, words : () -> String, label : String, pres
     let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_xs))).padding(view::Live::Is((pad, 0.0, pad, 0.0))).shrink(view::Live::Is(if truncate { 1.0 } else { 0.0 }))
     // (`truncate`: the chip gives way to its row, `max-w-full min-w-0 shrink`, its words cut short with "…")
     if truncate {
-      let _ = b.min_width(view::Live::Is(Some(0.0))).max_width(view::Live::Is(Some(comma_ui::tw(36.0))))
+      let _ = b.min_width(view::Live::Is(Some(0.0)))
+      if !ghost {
+        let _ = b.max_width(view::Live::Is(Some(comma_ui::tw(36.0))))
+      }
     }
     if ghost {
-      let _ = b.radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) }))
+      let _ = b.radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) }))
     } else {
       comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary_hover, hand.shown(b), c.fg_button) }, edge=fn() { (if raised { comma_tokens::border_width_default } else { comma_tokens::border_width_0_5 }, comma_ui::colors().border_primary) })
     }
@@ -1466,9 +1506,13 @@ fn property_chip(parent : view::View, words : () -> String, label : String, pres
         c.button_secondary_fg
       }
     }
+    // (`glyph`: a mark in the words' own color, as Button's icons are)
+    glyph(b, ink)
     let _ = if truncate {
       b.box(fn(w : view::View) -> Unit {
-        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::By(words), look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1)).ink(view::Live::By(ink))
+        // (Button's label: `min-w-0 px-0.5`)
+        let label_pad = if ghost { comma_ui::tw(0.5) } else { 0.0 }
+        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((label_pad, 0.0, label_pad, 0.0))).words(view::Live::By(words), look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1)).ink(view::Live::By(ink))
       })
     } else {
       words_node(b, words, comma_tokens::type_mini, ink, weight=comma_tokens::weight_medium, max_lines=1)
@@ -1903,7 +1947,7 @@ fn place_menu(layer : comma_ui::Layer, anchor : view::View, open : signals::Sign
     let from = comma_tokens::motion_scale_menu_enter
     let _ = p.on_press(fn() { () }).scale(view::Live::By(fn() { from + (1.0 - from) * e.shown(p) })).offset(view::Live::By(fn() { (0.0, -comma_tokens::motion_distance_menu_enter * (1.0 - e.shown(p))) })).alpha(view::Live::By(fn() { comma_ui::ground_share(e.shown(p)) }))
     let words = fn() { comma_ui::words_share(e.shown(p)) }
-    let _ = headless::menu(p, in_node=true, label=fn() { label }, on_close=close, fn(_n : view::View, menu : headless::Menu) -> Unit {
+    comma_ui::menu_with_keys(p, fn() { label }, close, fn(menu : headless::Menu) -> Unit {
       // (its rows follow the places while it is open (a computer gone offline or back): a row stays, focus and all,
       // while it reads the same; a section's heading is a row of its own, there while the section has a place)
       p.each(fn() { place_lines(items()) }, fn(l : PlaceLine) -> String { l.key }, fn(r : view::View, line : signals::Signal[PlaceLine]) -> Unit {
@@ -1940,9 +1984,9 @@ fn place_menu(layer : comma_ui::Layer, anchor : view::View, open : signals::Sign
             }
           }
           let row = if item.icon == "StillfailProviderLogo" {
-            comma_ui::menu_item(item.label, fn() { () }, checked=item.checked, leading=fn(v : view::View) { let _ = comma_ui::brand_logo_node(v, "StillfailProviderLogo", comma_tokens::space_xl) }, shortcut=item.note)
+            comma_ui::menu_item(item.label, fn() { () }, mark=comma_ui::MenuMark::MarkCheck, checked=item.checked, leading=fn(v : view::View) { let _ = comma_ui::brand_logo_node(v, "StillfailProviderLogo", comma_tokens::space_xl) }, shortcut=item.note)
           } else {
-            comma_ui::menu_item(item.label, fn() { () }, checked=item.checked, icon=ic(item.icon), shortcut=item.note)
+            comma_ui::menu_item(item.label, fn() { () }, mark=comma_ui::MenuMark::MarkCheck, checked=item.checked, icon=ic(item.icon), shortcut=item.note)
           }
           let look = fn(rv : view::View, it : headless::MenuItem) -> Unit { comma_ui::menu_row_look(rv, it, row) }
           let _ = if item.checked {
@@ -1953,7 +1997,6 @@ fn place_menu(layer : comma_ui::Layer, anchor : view::View, open : signals::Sign
         })
       }, contents=true)
     })
-    let _ = p.focus_opens_first(takes=fn(_s : view::Said) -> Bool { false })
   })
 }
 
@@ -2285,7 +2328,7 @@ fn repo_list(v : view::View, m : comma_app_state::AppModel, current : () -> NewT
           let words = r.owner + "/" + r.name
           let on = match chosen { Some((o, n, _)) => o == r.owner && n == r.name; None => false }
           let _ = lv.box(fn(g : view::View) -> Unit {
-            let row = comma_ui::menu_item(words, fn() { () }, checked=on, icon=ic("GithubBrandIcon"))
+            let row = comma_ui::menu_item(words, fn() { () }, mark=comma_ui::MenuMark::MarkCheck, checked=on, icon=ic("GithubBrandIcon"))
             let look = fn(rv : view::View, it : headless::MenuItem) -> Unit { comma_ui::menu_row_look(rv, it, row) }
             let act = fn(_x : view::View) { pick(r) }
             let _ = if on { menu.check_item(g, fn() { words }, fn() { true }, act, look) } else { menu.item(g, fn() { words }, act, look) }
@@ -2423,7 +2466,7 @@ fn branch_chip(parent : view::View, f : Frame, starting : () -> Bool, field~ : F
       Some((o, n, _)) => {
         for b0 in branch_names(m) {
           let b = b0
-          rows.push(comma_ui::menu_item(msg("coding_from_branch", args=[("branch", b)]), fn() { m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo(o, n, b))) }, checked=b == now, icon=ic("BranchIcon")))
+          rows.push(comma_ui::menu_item(msg("coding_from_branch", args=[("branch", b)]), fn() { m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo(o, n, b))) }, mark=comma_ui::MenuMark::MarkCheck, checked=b == now, icon=ic("BranchIcon")))
         }
       }
       None => ()

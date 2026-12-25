@@ -132,7 +132,7 @@ fn extract_authority(rest : String) -> String {
 
 ///|
 /// Validates that a `MeshCarry` WebSocket URL points only to a trusted `wss://` Salix/Comma API origin
-/// (or loopback `ws://` during local loopback development). Rejects userinfo (`@`), whitespace, and untrusted hosts.
+/// (or an unencrypted one to loopback during local development). Rejects userinfo (`@`), whitespace, and untrusted hosts.
 pub fn is_trusted_mesh_relay_url(url : String, api_origin~ : String = "", page_origin~ : String = "") -> Bool {
   let trimmed = url.trim(" ").to_string()
   if trimmed == "" || has_ws_disallowed_chars(trimmed) {
@@ -141,6 +141,7 @@ pub fn is_trusted_mesh_relay_url(url : String, api_origin~ : String = "", page_o
   let lower = comma_protocol::ascii_lower(trimmed)
   let (is_wss, rest) = if lower.starts_with("wss://") {
     (true, lower.slice(6, lower.length()))
+  // nosem: javascript.lang.security.detect-insecure-websocket -- the check that refuses ws:// to any host but loopback
   } else if lower.starts_with("ws://") {
     (false, lower.slice(5, lower.length()))
   } else {

@@ -1,0 +1,46 @@
+{
+  "exceptions": [
+    {
+      "id": "EEF-CVE-2026-49758",
+      "package": "boruta",
+      "expired_at": "2027-03-25",
+      "statement": "No fixed upstream release; the OAuth token revocation endpoint (Boruta.Oauth.revoke) is not exposed."
+    },
+    {
+      "id": "EEF-CVE-2026-131906",
+      "package": "mdex",
+      "expired_at": "2027-03-25",
+      "statement": "MDEx.to_slack/2 is not called; mdex_native is pinned at 0.2.3 in systems/apps/salix_im/mix.exs."
+    },
+    {
+      "id": "EEF-CVE-2026-134916",
+      "package": "mdex",
+      "expired_at": "2027-03-25",
+      "statement": "MDEx Quill Delta conversion is not called; mdex_native is pinned at 0.2.3 in systems/apps/salix_im/mix.exs."
+    },
+    {
+      "id": "EEF-CVE-2026-136129",
+      "package": "mdex",
+      "expired_at": "2027-03-25",
+      "statement": "MDEx Quill Delta conversion is not called; mdex_native is pinned at 0.2.3 in systems/apps/salix_im/mix.exs."
+    },
+    {
+      "id": "EEF-CVE-2026-136130",
+      "package": "mdex",
+      "expired_at": "2027-03-25",
+      "statement": "MDEx.to_slack/2 is not called; mdex_native is pinned at 0.2.3 in systems/apps/salix_im/mix.exs."
+    },
+    {
+      "id": "EEF-CVE-2026-136268",
+      "package": "mdex",
+      "expired_at": "2027-03-25",
+      "statement": "MDEx.to_slack/2 is not called; mdex_native is pinned at 0.2.3 in systems/apps/salix_im/mix.exs."
+    },
+    {
+      "id": "EEF-CVE-2026-155471",
+      "package": "plug",
+      "expired_at": "2027-03-25",
+      "statement": "Low severity; services run isolated per container without untrusted local users. Deferred until plug 1.21+ multipart config adoption."
+    }
+  ]
+}

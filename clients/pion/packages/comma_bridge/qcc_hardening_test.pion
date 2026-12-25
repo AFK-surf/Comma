@@ -146,6 +146,7 @@ test "quick cua: non-macOS StartCua keeps device_id in call.mode while omitting 
   host.voice_close(cid, 1006, "")
   host.advance(500L)
   debug_assert(host.voice_opens.length() == 2 && host.voice_opens[1].3.contains("session.resume") && !host.voice_opens[1].3.contains("local_device_id"), "Windows QCC session.resume omits local_device_id")
+  b.assert_current()
 }
 
 test "voice call: late SetLocalDevice after SignOut is ignored" {

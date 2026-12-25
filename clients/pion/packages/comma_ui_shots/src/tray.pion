@@ -1,0 +1,145 @@
+// The system tray's menu.
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "view"
+
+fn tray_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // Custom-drawn pure Invar system tray menu (Wave E-25D, 1:1 StatusMenuController; 202-203)
+    ("40-tray-menu", 320.0, 900.0, 202),
+    ("40-tray-menu-recording", 320.0, 580.0, 203),
+    // (P-59: the tray's Point to Ask with its keys, its card as wide as a usage row's title and figure need; Apps with
+    // none yet; Drive's list where Versions is its only column)
+    ("59-tray-menu-point-ask-wide", 400.0, 1000.0, 5959),
+    ("59-apps-empty", 1440.0, 900.0, 5960),
+    ("59-drive-narrow-columns", 960.0, 800.0, 94),
+    ("59-drive-narrow-columns-1100", 1100.0, 800.0, 94),
+  ]
+}
+
+// (a picture of these drawn on a page of its own: whether `which` was one)
+fn tray_own_page(root : view::View, which : Int, w : Double, h : Double) -> Bool {
+  if which == 202 || which == 203 || which == 5959 {
+    tray_menu_shot_page(root, which, w, h)
+    return true
+  }
+  false
+}
+
+// (what the app holds in picture `which`, over the fixture: app_page.pion)
+fn tray_state(m : comma_app_state::AppModel, which : Int) -> Unit {
+  match which {
+    // (P-59: no apps yet, the empty state's words balanced)
+    5960 => { let _ = m.dispatch(comma_app_state::AppAction::AppsLoaded([])) }
+    _ => ()
+  }
+}
+
+// 40-tray-menu*: custom-drawn 260pt system tray popover (light & dark 2x verification) over a clean desktop backdrop.
+fn tray_menu_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let now = comma_app_state::fixture_now_ms
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w~, h~, platform=comma_app_state::Platform::MacOS, version="0.1.116")
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["reset", "meeting"]))))
+  let _ = m.dispatch(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ name: "Lin", email: "lin@example.com", workspace: "Lin's Workspace" }))
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(now))
+  if which == 202 || which == 5959 {
+    // (5959, P-59: Point to Ask with its keys, and a Claude model's weekly row whose title and figure 260 would cut)
+    let claude_windows = [
+      comma_app_state::QuotaRow::{ period: "5h", model: "", percent: 65, reset_at: "2024-07-03T12:01:00Z" },
+      comma_app_state::QuotaRow::{ period: "week", model: "", percent: 6, reset_at: "2024-07-07T09:46:00Z" },
+    ]
+    if which == 5959 {
+      claude_windows.push(comma_app_state::QuotaRow::{ period: "week", model: "claude-opus-4", percent: 100, reset_at: "2024-07-22T10:46:00Z" })
+    }
+    let _ = m.dispatch(comma_app_state::AppAction::TasksLoaded([
+      comma_app_state::TaskItem::{ id: "t-1", title: "Ship desktop tray popover parity", state: comma_app_state::TaskState::InProgress, assignee: "p-lin", priority: 3, updated_ms: now - 60_000L, report: "" },
+      comma_app_state::TaskItem::{ id: "t-2", title: "Prepare Q4 staging release notes", state: comma_app_state::TaskState::InProgress, assignee: "p-kai", priority: 2, updated_ms: now - 180_000L, report: "" },
+    ]))
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+      ..comma_app_state::settings_feed_empty,
+      billing: Some(comma_app_state::BillingView::{
+        ..comma_app_state::billing_view_none,
+        plan: "Comma Pro",
+        status: "active",
+        subscribed: true,
+        credits: 7_000_000L,
+        plan_usage_used_percent: 42,
+        plan_usage_other_credits: 1_200_000L,
+        plan_usage_ends_ms: now + 4L * 86_400_000L,
+        plan_usage_ends_kind: "resets",
+        read_ms: now - 8L * 60_000L,
+        org: "Lin's Workspace",
+      }),
+      models: Some(comma_app_state::ModelsView::{
+        ..comma_app_state::models_view_empty,
+        listed: true,
+        profiles: [
+          comma_app_state::ProfileRow::{
+            ..comma_app_state::profile_row_empty,
+            id: "p-claude",
+            name: "Personal",
+            source: "claude",
+            provider: "Claude",
+            subscription: true,
+            plan: "max",
+            observed_at: "2024-07-03T09:38:00Z",
+            windows: claude_windows,
+          },
+          comma_app_state::ProfileRow::{
+            ..comma_app_state::profile_row_empty,
+            id: "p-codex",
+            name: "Work",
+            source: "codex",
+            provider: "Codex",
+            subscription: true,
+            plan: "plus",
+            observed_at: "2024-07-03T09:40:00Z",
+            windows: [
+              comma_app_state::QuotaRow::{ period: "5h", model: "", percent: 82, reset_at: "2024-07-03T13:16:00Z" },
+            ],
+          },
+        ],
+      }),
+    })))
+  } else {
+    let _ = m.dispatch(comma_app_state::AppAction::TasksLoaded([]))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(now - 90_000L))))
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+      ..comma_app_state::settings_feed_empty,
+      billing: Some(comma_app_state::BillingView::{
+        ..comma_app_state::billing_view_none,
+        plan: "Comma Pro",
+        status: "active",
+        subscribed: true,
+        credits: 4_800_000L,
+        plan_usage_used_percent: 76,
+        plan_usage_ends_ms: now + 2L * 86_400_000L,
+        plan_usage_ends_kind: "resets",
+        read_ms: now - 30_000L,
+        org: "Lin's Workspace",
+      }),
+    })))
+  }
+  let extras = comma_app::TrayMenuExtras::{
+    product_name: "Comma",
+    open_keys: "Alt+,",
+    point_to_ask_enabled: which == 5959,
+    point_to_ask_hint: if which == 5959 { comma_app::tray_shortcut_display(comma_app_state::point_to_ask_default, comma_app_state::Platform::MacOS) } else { "" },
+    quick_chat_enabled: true,
+    quick_chat_hint: comma_app::tray_shortcut_display("tap:meta", comma_app_state::Platform::MacOS),
+    quick_cua: None,
+    usage_refreshing: which == 203,
+    usage_refresh_failed: false,
+    now_ms: now,
+  }
+  let _ = root
+  .fill()
+  .ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .padding(view::Live::Is((0.0, comma_tokens::space_2xl, 0.0, comma_tokens::space_2xl)))
+  comma_app::tray_menu_tree(root, m, fn() { extras }, fn(_a : comma_app::TrayMenuAction) { () })
+}

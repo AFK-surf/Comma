@@ -152,7 +152,7 @@ test "P-387 approved proposal status, pending Retry, conflict alert without Retr
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed_fail)))
   t.run_for(150.0)
   debug_assert(shows(t, msg("settings_labels_save_failed")), "proposal failure message shown")
-  debug_assert(t.query(view::Role::Alert, label=msg("settings_labels_save_failed")) is Some(_), "save failure announced as Alert")
+  debug_assert(t.query(view::Role::Status, label=msg("settings_labels_save_failed")) is Some(_) && t.query(view::Role::Button, label=msg("common_retry")) is Some(_), "said in the table, with Retry")
   // Centered load failure with Retry dispatches OpenArea("labels")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels_failed: true })))
   t.run_for(150.0)

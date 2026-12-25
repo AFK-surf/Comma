@@ -2,6 +2,7 @@
 // phone's pages reaches the core and the server through the bridge's reactions on the root, including what changes
 // the model with no effect (a row marked read, where the phone is), and what the core holds comes back to the pages.
 
+import "comma_phone"
 import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
@@ -14,7 +15,7 @@ import "ui"
 import "view"
 
 fn live_phone(dark : Bool, observe~ : (comma_core::CoreCmd) -> Unit = fn(_cmd : comma_core::CoreCmd) { () }) -> (comma_bridge::DemoApp, comma_bridge::Bridge, MobileNav, ui::Tester) {
-  let app = comma_bridge::DemoApp::new(phone_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings, more_tasks=demo_more_tasks(), router_history=demo_router_history())
+  let app = comma_bridge::DemoApp::new(comma_phone::phone_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings, more_tasks=comma_phone::demo_more_tasks(), router_history=comma_phone::demo_router_history())
   let ports = app.ports(fn(_url : String) { () }, comma_app_state::Platform::MacOS, false)
   let b = comma_bridge::Bridge::new(comma_bridge::BridgePorts::{ ..ports, dispatch: fn(cmd : comma_core::CoreCmd) {
     observe(cmd)
@@ -24,7 +25,7 @@ fn live_phone(dark : Bool, observe~ : (comma_core::CoreCmd) -> Unit = fn(_cmd : 
   app.start()
   let nav = MobileNav::new()
   set_dark(Some(dark))
-  let t = ui::Tester::tree(fn(root : view::View) { mobile_app(root, b, nav, platforms=fixture_platforms()) }, w=402.0, h=874.0, dark~, theme=comma_ui::ui_theme, platform=1)
+  let t = ui::Tester::tree(fn(root : view::View) { mobile_app(root, b, nav, platforms=comma_phone::fixture_platforms()) }, w=402.0, h=874.0, dark~, theme=comma_ui::ui_theme, platform=1)
   ui::set_system_bars(62.0, 34.0, 0.0, 0.0)
   t.run_shown(600.0)
   (app, b, nav, t)
@@ -53,7 +54,7 @@ fn drawn_words(t : ui::Tester) -> Array[String] {
 test "live: signed in from the phone's sign-in page, Home lists the core's Tasks by status" {
   let (app, b, nav, t) = live_phone(false)
   debug_assert(b.model.route.get() == comma_app_state::Route::Login, "signed out at the start")
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   t.run_shown(600.0)
   debug_assert(b.model.route.get() == comma_app_state::Route::Home, "signed in")
   debug_assert(b.model.tasks.get().length() == 17, "the core's seventeen Tasks: \{b.model.tasks.get().length()}")
@@ -68,7 +69,7 @@ test "live: signed in from the phone's sign-in page, Home lists the core's Tasks
 
 test "live: a Task's sheet opens its conversation in the core, and a reply from the sheet goes to that Task" {
   let (app, b, nav, t) = live_phone(false)
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   nav.choose_bucket(comma_app_state::TaskState::NeedsReview)
   t.run_shown(400.0)
   t.tap_text("冒烟任务")
@@ -105,7 +106,7 @@ test "live: a Task's sheet opens its conversation in the core, and a reply from 
 
 test "live: the Inbox is the core's; a row read on the phone is read in the core with no effect of its own" {
   let (app, b, nav, t) = live_phone(true)
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   t.run_shown(400.0)
   let core = app.host.core
   t.click(view::Role::Tab, label="Inbox")
@@ -145,7 +146,7 @@ test "Inbox: unfiltered Mark all as read dispatches one bulk core command" {
       _ => ()
     }
   })
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   t.run_shown(400.0)
   t.click(view::Role::Tab, label="Inbox")
   t.run_shown(600.0)
@@ -161,7 +162,7 @@ test "Inbox: unfiltered Mark all as read dispatches one bulk core command" {
 
 test "live: Settings' Sign out signs the core out; the phone opens on Home again after the next sign-in" {
   let (app, b, nav, t) = live_phone(false)
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   t.run_shown(400.0)
   nav.select(Tab::Settings)
   t.run_shown(600.0)
@@ -172,7 +173,7 @@ test "live: Settings' Sign out signs the core out; the phone opens on Home again
   debug_assert(posted(app, "POST", "/v1/comma/auth/logout") == 1, "the logout sent: \{posted(app, "POST", "/v1/comma/auth/logout")}")
   debug_assert(b.model.route.get() == comma_app_state::Route::Login, "at the sign-in page")
   debug_assert(nav.tab.get() == Tab::Home, "back to Home for the next sign-in")
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   t.run_shown(600.0)
   debug_assert(b.model.route.get() == comma_app_state::Route::Home && drawn_words(t).contains("整理 Q4 季度报告"), "signed in again at Home")
   t.dispose()
@@ -180,7 +181,7 @@ test "live: Settings' Sign out signs the core out; the phone opens on Home again
 
 test "glass: what floats over the phone's pages is one layer of Liquid Glass, never glass in glass" {
   let (_app, b, nav, t) = live_phone(false)
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   t.run_shown(600.0)
   // (Home: the tab bar, the router's circle, the task header's capsule and the status switcher)
   debug_assert(lg::count_liquid_glass(t) >= 4, "Home's floating glass: \{lg::count_liquid_glass(t)}")
@@ -279,14 +280,14 @@ test "glass: what floats over the phone's pages is one layer of Liquid Glass, ne
   t.dispose()
   // (dark mode: lg::is_dark syncs automatically with comma_ui::dark_override and keeps zero nested glass)
   let (_app_d, b_d, _nav_d, t_d) = live_phone(true)
-  demo_sign_in(b_d)
+  comma_phone::demo_sign_in(b_d)
   t_d.run_shown(600.0)
   debug_assert(lg::is_dark(), "lg::is_dark synced to dark")
   lg::assert_no_nested_glass(t_d, label="home dark")
   t_d.dispose()
   // (Theme::System: comma_ui::set_dark(None) propagates None to lg so lg::is_dark follows ui::tree_theme().dark)
   comma_ui::set_dark(None)
-  let (_app_s1, b_s1) = mobile_demo()
+  let (_app_s1, b_s1) = comma_phone::mobile_demo()
   let nav_s1 = MobileNav::new()
   let t_s1 = ui::Tester::tree(fn(root : view::View) { mobile_app(root, b_s1, nav_s1) }, w=402.0, h=874.0, dark=true, theme=comma_ui::ui_theme, platform=1)
   ui::set_system_bars(62.0, 34.0, 0.0, 0.0)
@@ -299,7 +300,7 @@ test "glass: what floats over the phone's pages is one layer of Liquid Glass, ne
   t_s1.run_shown(100.0)
   debug_assert(ui::tree_theme().dark && lg::is_dark(), "clearing override returns lg to system dark tree_theme")
   t_s1.dispose()
-  let (_app_s2, b_s2) = mobile_demo()
+  let (_app_s2, b_s2) = comma_phone::mobile_demo()
   let nav_s2 = MobileNav::new()
   let t_s2 = ui::Tester::tree(fn(root : view::View) { mobile_app(root, b_s2, nav_s2) }, w=402.0, h=874.0, dark=false, theme=comma_ui::ui_theme, platform=1)
   ui::set_system_bars(62.0, 34.0, 0.0, 0.0)
@@ -311,7 +312,7 @@ test "glass: what floats over the phone's pages is one layer of Liquid Glass, ne
 
 test "live: sign-out reset clears InboxFilters sheets and search query" {
   let (_app, b, nav, t) = live_phone(false)
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   t.run_shown(600.0)
   nav.select(Tab::Inbox)
   t.run_shown(600.0)
@@ -324,7 +325,7 @@ test "live: sign-out reset clears InboxFilters sheets and search query" {
   b.act(comma_app_state::AppAction::SignOut)
   t.run_shown(600.0)
   debug_assert(!nav.filters.open.get() && !nav.filters.status_open.get() && nav.filters.query.get() == "", "reset cleared filters")
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   t.run_shown(600.0)
   nav.select(Tab::Inbox)
   t.run_shown(600.0)
@@ -349,8 +350,8 @@ test "Markdown bubbles: a run of prose shares one bubble; a code block and a tab
 }
 
 test "live: opened straight on a Task's sheet (the app's start page), its conversation loads from the core" {
-  let (app, b) = mobile_demo()
-  demo_sign_in(b)
+  let (app, b) = comma_phone::mobile_demo()
+  comma_phone::demo_sign_in(b)
   let nav = MobileNav::new()
   nav.open_task("t-smoke")
   set_dark(Some(false))
@@ -364,7 +365,7 @@ test "live: opened straight on a Task's sheet (the app's start page), its conver
 
 test "live W9: the composer's + and microphone answer: what this host lacks said in a notice" {
   let (_app, b, nav, t) = live_phone(false)
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   nav.open_router()
   t.run_shown(600.0)
   t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
@@ -379,7 +380,7 @@ test "live W9: the composer's + and microphone answer: what this host lacks said
 
 test "live W9: the Task menu archives a Task through the core; Copy link and Mark as unread act" {
   let (app, b, nav, t) = live_phone(false)
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   nav.choose_bucket(comma_app_state::TaskState::NeedsReview)
   t.run_shown(400.0)
   t.tap_text("冒烟任务")
@@ -403,7 +404,7 @@ test "live W9: the Task menu archives a Task through the core; Copy link and Mar
 
 test "live W9: Apps lists the Workspace's apps; a row runs one in its sheet; the menu closes it" {
   let (app, b, nav, t) = live_phone(false)
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   nav.select(Tab::Apps)
   t.run_shown(800.0)
   debug_assert(drawn_words(t).contains("Standup Board"), "the apps: " + drawn_words(t).join(" | "))
@@ -428,7 +429,7 @@ test "live W9: Apps lists the Workspace's apps; a row runs one in its sheet; the
 test "live W9: the default Home view this device keeps is where the phone lands after sign-in" {
   let (_app, b, nav, t) = live_phone(false)
   b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("defaultHomeView", "drive"))))
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   t.run_shown(800.0)
   debug_assert(nav.tab.get() == Tab::Drive, "the Drive tab")
   debug_assert(b.model.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive), "the model there too")
@@ -450,7 +451,7 @@ test "live W9: Sign in with Apple says it is not here and hands the keyboard to 
 
 test "Inbox: reopening Status after changing tabs restores every option" {
   let (_app, b, nav, t) = live_phone(false)
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   t.run_shown(600.0)
   nav.select(Tab::Inbox)
   nav.open_filters()
@@ -483,7 +484,7 @@ test "Inbox: reopening Status after changing tabs restores every option" {
 
 test "Router: closing the sheet restores Home and reopening preserves the unsent draft" {
   let (app, b, _nav, t) = live_phone(false)
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   t.run_shown(600.0)
   t.click(view::Role::Button, label="Comma")
   t.run_shown(600.0)
@@ -506,7 +507,7 @@ test "Router: closing the sheet restores Home and reopening preserves the unsent
 
 test "Home: returning across Inbox and Settings preserves the status without reloading tasks" {
   let (app, b, _nav, t) = live_phone(false)
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   t.run_shown(600.0)
   t.click(view::Role::Tab, label="Needs review")
   t.run_shown(600.0)
@@ -532,7 +533,7 @@ test "Home: returning across Inbox and Settings preserves the status without rel
 
 test "Task: each sheet restores only its own unsent draft" {
   let (app, b, nav, t) = live_phone(false)
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   nav.choose_bucket(comma_app_state::TaskState::NeedsReview)
   t.run_shown(600.0)
   t.tap_text("冒烟任务")
@@ -559,7 +560,7 @@ test "Task: each sheet restores only its own unsent draft" {
 
 test "Home: Archived tasks reads the archive and keeps the selected status" {
   let (app, b, nav, t) = live_phone(false)
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   t.run_shown(600.0)
   t.click(view::Role::Tab, label="Needs review")
   t.run_shown(600.0)
@@ -612,7 +613,7 @@ test "Mobile stream: split UTF-8 and CRLF preserve one event and drop an incompl
 
 test "live: Settings Signed-in devices loads sessions from core and revokes a device via HTTP" {
   let (app, b, nav, t) = live_phone(false)
-  demo_sign_in(b)
+  comma_phone::demo_sign_in(b)
   t.run_shown(600.0)
   nav.select(Tab::Settings)
   t.run_shown(600.0)
@@ -628,32 +629,13 @@ test "live: Settings Signed-in devices loads sessions from core and revokes a de
   t.dispose()
 }
 
-test "version: the package's as the host reads it, 1.0 (1), the version alone without a build number, none without a package" {
-  debug_assert(bundle_version_of("1.0", 1) == "1.0 (1)" && bundle_version_of("2.4.0", 42) == "2.4.0 (42)", "the version and its build")
-  debug_assert(bundle_version_of("1.0", 0) == "1.0" && bundle_version_of("", 7) == "", "no number, no version")
-  // (no package here: the host says no version, so none is made up)
-  debug_assert(mobile_bundle_version() == "", "unpackaged: \{mobile_bundle_version()}")
-  let (_app, b) = mobile_demo()
-  debug_assert(b.model.version == mobile_bundle_version(), "the demo's is the host's: \{b.model.version}")
-}
-
-test "x-comma-client: the phone says its package's version, and none where it has none (never a made-up one)" {
-  let header = fn(info : comma_core::HostInfo) { comma_protocol::header_value(comma_protocol::client_headers(Some(info.client)), "x-comma-client").unwrap_or("") }
-  let ch = comma_protocol::CommaChannel::Staging
-  debug_assert(header(phone_info(ch, 7L, version="2.4.0")) == "ios/ios/2.4.0", "iOS with its version: " + header(phone_info(ch, 7L, version="2.4.0")))
-  debug_assert(header(phone_info(ch, 7L, android=true, version="2.4.0")) == "android/android/2.4.0", "Android with its version")
-  debug_assert(header(phone_info(ch, 7L, version="")) == "ios/ios" && header(phone_info(ch, 7L, android=true, version="")) == "android/android", "no version, none said")
-  // (no package here: the host reads no version, so the default says none)
-  debug_assert(header(phone_info(ch, 7L)) == "ios/ios", "unpackaged: " + header(phone_info(ch, 7L)))
-}
-
 test "the phone's lines stay set as iOS sets them: nothing the app draws turns the browser's on" {
   let was = comma_ui::lines_as_web_on()
   let web = ui::web_lines_on()
   let dark = comma_ui::dark_override()
   comma_ui::set_lines_as_web(false)
-  let (_app, b) = mobile_demo()
-  demo_sign_in(b)
+  let (_app, b) = comma_phone::mobile_demo()
+  comma_phone::demo_sign_in(b)
   let nav = MobileNav::new()
   set_dark(Some(false))
   let t = ui::Tester::tree(fn(root : view::View) { mobile_app(root, b, nav) }, w=402.0, h=874.0, dark=false, theme=comma_ui::ui_theme, platform=1)

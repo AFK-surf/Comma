@@ -5,8 +5,10 @@
 // (its replies, the reply being written, its cards, its sends), the chat's threads in order for M and K, and what the
 // model asks of them carried out over `RouterThreadsCmd`.
 
+import "comma_app"
 import "comma_app_state"
 import "comma_core"
+import "comma_i18n"
 import "comma_protocol"
 import "signals"
 
@@ -25,8 +27,8 @@ struct RtLink {
   mut list_on : Bool
   // How many times the bars and the pane were made; Home's cached cards are read again after each.
   mut projections : Int
-  // The core's thread and chat versions last read, and what was told from them.
-  mut ver_seen : (Int, Int, Int)
+  // The versions and the language last read (`rt_from_core`'s gate), and what was told from them.
+  mut ver_seen : Option[(Int, Int, Int, comma_i18n::Locale)]
   mut bars_seen : Array[comma_app_state::ThreadBar]
   mut streaming_seen : String
   mut order_seen : Array[comma_app_state::ThreadBar]
@@ -62,7 +64,7 @@ fn RtLink::new() -> RtLink {
     open_root: "",
     list_on: false,
     projections: 0,
-    ver_seen: (-1, -1, -1),
+    ver_seen: None,
     bars_seen: [],
     streaming_seen: "",
     order_seen: [],
@@ -91,7 +93,7 @@ fn RtLink::reset(self : RtLink) -> Unit {
   self.scope_conv = ""
   self.open_root = ""
   self.list_on = false
-  self.ver_seen = (-1, -1, -1)
+  self.ver_seen = None
   self.bars_seen = []
   self.streaming_seen = ""
   self.order_seen = []
@@ -160,7 +162,7 @@ fn Bridge::rt_follow_inbox(self : Bridge, on : Bool, unread_only : Bool, platfor
   }
   l.inbox_on = on
   l.inbox_filter = want
-  l.ver_seen = (-1, -1, -1)
+  l.ver_seen = None
   // (another list: told the model afresh, even where it reads as the last one did)
   l.inbox_seen = (comma_app_state::inbox_threads_none, comma_app_state::inbox_threads_none, false)
   match want {
@@ -268,7 +270,7 @@ fn Bridge::rt_from_core(self : Bridge) -> Unit {
     l.ws = ws
     l.group = group
     l.conv = conv
-    l.ver_seen = (-1, -1, -1)
+    l.ver_seen = None
     l.ahead_said = []
     l.ws_told = ws
     self.model_do(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Target(key, ws)))
@@ -308,13 +310,16 @@ fn Bridge::rt_from_core(self : Bridge) -> Unit {
   self.rt_follow_list(enabled)
   self.rt_follow_inbox(inbox_on, unread_only, platform)
   self.rt_failures()
-  // (the pane is made again as the thread, the chat or the chat's cards move)
+  // (the pane and the dock's cards are made again as the threads, the chat, the chat's cards, what the cards say
+  // (`request_card`) or the language move. Home is read first and leaves the folded threads' requests here: every version
+  // its key takes in that changes a card is here too, or the dock keeps the old one. The Agent's browser changes none:
+  // Home alone asks for it)
   let _ = self.ports.signals.cards_version.get()
-  let ver = (core.version_router_threads() * 2 + (if folded { 1 } else { 0 }), core.home_chat_version(), core.version_cards())
-  if ver == l.ver_seen {
+  let ver = (core.version_router_threads() * 2 + (if folded { 1 } else { 0 }), core.home_chat_version(), core.version_cards() + core.version_plugins(), comma_app::locale())
+  if l.ver_seen == Some(ver) {
     return
   }
-  l.ver_seen = ver
+  l.ver_seen = Some(ver)
   l.projections += 1
   // (the roots' bars and the reply being written, only while replies fold behind their roots)
   let bars : Array[comma_app_state::ThreadBar] = []
@@ -521,7 +526,7 @@ fn Bridge::rt_follow_thread(self : Bridge, root : String) -> Unit {
   }
   l.open_root = root
   l.pane_seen = None
-  l.ver_seen = (-1, -1, -1)
+  l.ver_seen = None
   if root != "" {
     (self.ports.dispatch)(comma_core::CoreCmd::RouterThreads(comma_core::RouterThreadsCmd::OpenThread(l.target(root))))
   }
@@ -534,7 +539,7 @@ fn Bridge::rt_follow_list(self : Bridge, on : Bool) -> Unit {
     return
   }
   l.list_on = on
-  l.ver_seen = (-1, -1, -1)
+  l.ver_seen = None
   (self.ports.dispatch)(comma_core::CoreCmd::RouterThreads(if on { comma_core::RouterThreadsCmd::OpenList(l.filter()) } else { comma_core::RouterThreadsCmd::CloseList(l.filter()) }))
 }
 

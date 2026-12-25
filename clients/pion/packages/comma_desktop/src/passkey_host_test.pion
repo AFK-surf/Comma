@@ -121,13 +121,13 @@ test "passkey tunnels: a request cancelled and another started at once in the ta
 }
 
 test "passkey tunnels: the system's proxy comes as PROXY host:port or DIRECT; a tunnel goes through an HTTP or HTTPS proxy, another directly" {
-  let p = fn(host : String) { Some(comma_net::ProxyServer::{ host, port: 8080, authorization: None }) }
+  let p = fn(host : String) { Some(comma_net::ProxyServer::{ host, port: 8080, authorization: None, kind: comma_net::ProxyKind::Http }) }
   debug_assert(passkey_proxy_word(p("10.0.0.1")) == "PROXY 10.0.0.1:8080", "IPv4")
   debug_assert(passkey_proxy_word(p("::1")) == "PROXY [::1]:8080" && passkey_proxy_word(p("[::1]")) == "PROXY [::1]:8080", "IPv6 in brackets, once")
   debug_assert(passkey_proxy_word(None) == "DIRECT", "none")
   debug_assert(comma_host::tunnel_proxy(passkey_proxy_word(p("::1"))) == Some("http://[::1]:8080"), "read back by the route")
   // (the system's settings, through the word, to the route's proxy; a host it bypasses: directly)
-  let settings = comma_net::ProxySettings::{ https: p("proxy.example"), http: None, secure: None, bypass: ["cable.ua5v.com"] }
+  let settings = comma_net::ProxySettings::{ https: p("proxy.example"), http: None, secure: None, bypass: ["cable.ua5v.com"], auto: None }
   let route = fn(url : String) -> Option[String] {
     match comma_net::parse_origin(url) {
       Ok(o) => comma_host::tunnel_proxy(passkey_proxy_word(settings.for_origin(o)))

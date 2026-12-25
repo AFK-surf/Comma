@@ -1,0 +1,142 @@
+// A confirmed deletion of Drive files (DriveRoute.tsx `confirmDelete`, packages/core/src/drive/index.ts `#delete`): its
+// files one after the other in the order listed, each where Drive showed it: one of this device's node by the node, one
+// of the hosted Drive by the core at the version shown. It stops at the first that is refused, and tells once how it
+// went. Both sources give a file of the space `comma-drive` the same id, so which one a file is of is fixed as the
+// confirmation opens and checked again here: where the workspace or the source has changed since, nothing is deleted.
+
+import "comma_app"
+import "comma_core"
+import "signals"
+
+///|
+struct DriveDeleting {
+  serial : Int
+  asked : comma_app::DriveDeletion
+  // (how many of its files are deleted, and how many the request under way holds)
+  mut at : Int
+  mut under_way : Int
+  // (the core's write waited on; "" the node's answer)
+  mut key : String
+  done : (String) -> Unit
+}
+
+///|
+/// How the host has this device's node delete files (their ids), in order, stopping at the first it refuses: handled or
+/// not; the answer comes through `deliver_local_drive_delete` with the same request id.
+pub fn Bridge::on_local_drive_delete(self : Bridge, f : (Int, Array[String]) -> Bool) -> Unit {
+  self.surf.local_drive_delete = Some(f)
+}
+
+///|
+/// The node's answer to a deletion the bridge asked of it: "" all deleted, else why not. One for a deletion no longer
+/// waited on (signed out since) says nothing.
+pub fn Bridge::deliver_local_drive_delete(self : Bridge, req : Int, why : String) -> Unit {
+  for d in self.surf.drive_deletes.copy() {
+    if d.serial == req && d.key == "" {
+      self.drive_delete_answered(d, why)
+    }
+  }
+}
+
+fn Bridge::drive_delete(self : Bridge, asked : comma_app::DriveDeletion, done : (String) -> Unit) -> Unit {
+  self.surf.drive_delete_serial = self.surf.drive_delete_serial + 1
+  let d = DriveDeleting::{ serial: self.surf.drive_delete_serial, asked, at: 0, under_way: 0, key: "", done }
+  self.surf.drive_deletes.push(d)
+  self.drive_delete_next(d)
+}
+
+// (its workspace still the one worked in, and every file left still shown as the source it was confirmed as)
+fn Bridge::drive_delete_stands(self : Bridge, d : DriveDeleting) -> Bool {
+  signals::untracked(fn() {
+    if self.model.ui.workspace_id.get() != d.asked.workspace {
+      return false
+    }
+    for i in d.at..<d.asked.files.length() {
+      let f = d.asked.files[i]
+      if self.model.drive_node_space(f.space) != f.node {
+        return false
+      }
+    }
+    true
+  })
+}
+
+fn Bridge::drive_delete_next(self : Bridge, d : DriveDeleting) -> Unit {
+  let files = d.asked.files
+  if d.at >= files.length() {
+    self.drive_delete_told(d, "")
+    return
+  }
+  if !self.drive_delete_stands(d) {
+    self.drive_delete_told(d, "unavailable")
+    return
+  }
+  let first = files[d.at]
+  if !first.node {
+    d.under_way = 1
+    d.key = "del:\{d.serial}:" + first.id
+    (self.ports.dispatch)(comma_core::CoreCmd::DeleteDriveFile(d.key, first.id, if first.etag == "" { None } else { Some(first.etag) }))
+    return
+  }
+  // (the node's files that follow each other go in one request: it lists its spaces again once, after them)
+  let ids : Array[String] = []
+  for i in d.at..<files.length() {
+    if !files[i].node {
+      break
+    }
+    ids.push(files[i].id)
+  }
+  d.key = ""
+  d.under_way = ids.length()
+  let taken = match self.surf.local_drive_delete {
+    Some(f) => f(d.serial, ids)
+    None => false
+  }
+  if !taken {
+    self.drive_delete_told(d, "unavailable")
+  }
+}
+
+fn Bridge::drive_delete_answered(self : Bridge, d : DriveDeleting, why : String) -> Unit {
+  if why != "" {
+    self.drive_delete_told(d, why)
+    return
+  }
+  d.at = d.at + d.under_way
+  d.under_way = 0
+  self.drive_delete_next(d)
+}
+
+// (let go of, then told: once)
+fn Bridge::drive_delete_told(self : Bridge, d : DriveDeleting, why : String) -> Unit {
+  let keep : Array[DriveDeleting] = []
+  for x in self.surf.drive_deletes {
+    if x.serial != d.serial {
+      keep.push(x)
+    }
+  }
+  if keep.length() == self.surf.drive_deletes.length() {
+    return
+  }
+  self.surf.drive_deletes.clear()
+  for x in keep {
+    self.surf.drive_deletes.push(x)
+  }
+  (d.done)(why)
+}
+
+// (the core's writes the deletions wait on, looked at as its Drive changes; one it no longer has, its workspace left, is
+// not known to have been deleted)
+fn Bridge::drive_deletes_from_core(self : Bridge) -> Unit {
+  for d in self.surf.drive_deletes.copy() {
+    if d.key == "" {
+      continue
+    }
+    match self.ports.core.drive_write(d.key) {
+      Some(comma_core::DriveWriteState::Written(_)) => self.drive_delete_answered(d, "")
+      Some(comma_core::DriveWriteState::WriteFailed(why)) => self.drive_delete_answered(d, why)
+      Some(comma_core::DriveWriteState::Writing) => ()
+      None => if !self.drive_delete_stands(d) { self.drive_delete_answered(d, "unavailable") }
+    }
+  }
+}

@@ -57,10 +57,10 @@ pub struct ProactivityLocalCli {
 pub let proactivity_local_cli_empty : ProactivityLocalCli = ProactivityLocalCli::{
   loaded: false,
   failed: false,
-  tools: [].to_imm(),
+  tools: ImmArray::new(),
   choice: None,
   forget_failed: false,
-  wanted: [].to_imm(),
+  wanted: ImmArray::new(),
   failed_runtime: "",
   device_name: "",
 }
@@ -137,12 +137,12 @@ pub let proactivity_runtime_none : ProactivityRuntime = ProactivityRuntime::{
   paused_by_user: false,
   shown_today: 0,
   daily_show_limit: 0,
-  paste_apps: [].to_imm(),
-  app_names: [].to_imm(),
+  paste_apps: ImmArray::new(),
+  app_names: ImmArray::new(),
   pausing: false,
   picking: false,
   local_cli: None,
-  drafts: [].to_imm(),
+  drafts: ImmArray::new(),
   diagnostics: proactivity_diagnostics_none,
 }
 

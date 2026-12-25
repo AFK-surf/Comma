@@ -491,6 +491,9 @@ pub struct TaskConversation {
   // Station-hosted Task metadata (`station-tasks.ts:270-276`): present only for rows from `/station-tasks`
   // whose conversation lives on a user computer Station rather than in Salix.
   pub station_host : Option[StationTaskHost]
+  // Whether it may be archived and, where not, why (`archive_availability`: `not_finished`, …), as the server said it;
+  // none not said. Read it with `task_archive_availability`.
+  pub archive_availability : Option[(Bool, String)]
   // When its latest run started (`run_started_at`, Unix ms or s as the server said it): what the chat Task panel's
   // dismissal acknowledges; none not known.
   pub run_started_at : Option[Double]
@@ -691,6 +694,10 @@ pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, De
     pull_request,
     runs_on,
     station_host: None,
+    archive_availability: match v.get("archive_availability") {
+      Some(a) => match a.get_bool("allowed") { Some(ok) => Some((ok, a.get_str("reason").unwrap_or(""))); None => None }
+      None => None
+    },
     run_started_at: nullish_num(v, "run_started_at", path)?,
   })
 }
@@ -855,6 +862,17 @@ pub fn station_task_archive_availability(status : String) -> (Bool, String) {
   }
 }
 
+///|
+/// Whether `t` may be archived and, where not, why ("" not said): the server's word for a Task of its own, none said a
+/// no (useTaskArchive.ts, inbox `archiveAvailability?.allowed`); one a station hosts by the status it shows now.
+pub fn task_archive_availability(t : TaskConversation) -> (Bool, String) {
+  if t.station_host is Some(_) {
+    station_task_archive_availability(t.status)
+  } else {
+    t.archive_availability.unwrap_or((false, ""))
+  }
+}
+
 // Converts a Station-hosted Task row into a `TaskConversation` (`station-tasks.ts:248-277`).
 pub fn station_task_to_conversation(group_id : String, row : StationTaskRow) -> TaskConversation {
   let updated = match row.last_activity_at {
@@ -915,6 +933,7 @@ pub fn station_task_to_conversation(group_id : String, row : StationTaskRow) -> 
       model: row.model,
       rev: row.rev,
     }),
+    archive_availability: None,
     run_started_at: None,
   }
 }
@@ -941,6 +960,8 @@ pub struct ParticipantStatus {
   // delegated Task), the canonical tool its running call is ("" none) and when that wait or call began (epoch ms, 0
   // none), and the other conversations whose input it answers.
   pub loop_wake : Bool
+  // While active: the messaging channel whose conversation it answers now (wechat | telegram | signal; "" none).
+  pub working_provider : String
   pub waiting : Bool
   pub wait_tool : String
   pub wait_started_at : Int64
@@ -1313,6 +1334,10 @@ fn decode_participant_status(d : json::Json) -> Option[ParticipantStatus] {
     issue_reset_at_ms,
     issue_scope,
     loop_wake: active && d.get_bool("loop_wake").unwrap_or(false),
+    working_provider: match d.get_str("working_provider") {
+      Some(p) if active && (p == "wechat" || p == "telegram" || p == "signal") => p
+      _ => ""
+    },
     waiting,
     wait_tool,
     wait_started_at,

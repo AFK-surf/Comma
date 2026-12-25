@@ -923,7 +923,7 @@ fn lower_ext(name : String) -> String {
       break
     }
   }
-  let bare = name.slice(0, end).trim(" \t\n\u{b}\u{c}\r\u{a0}\u{feff}").to_string()
+  let bare = trim_es_whitespace(name.slice(0, end).to_string())
   let mut base = 0
   let mut dot = -1
   for i in 0..<bare.length() {

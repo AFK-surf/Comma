@@ -1,0 +1,9 @@
+# Test-only: run MinIO as root, as the releases before the storage user did.
+services:
+  minio:
+    cap_drop: !reset []
+    cap_add: !reset []
+    entrypoint: !override
+      - /bin/sh
+      - -c
+      - export MINIO_ROOT_USER=comma MINIO_ROOT_PASSWORD=$$(cat /config/storage-password); exec minio server /data

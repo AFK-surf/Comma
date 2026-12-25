@@ -428,37 +428,38 @@ test "alignment gate 5: Home briefing, HomeReel expanded cards, Tasks detail top
   t5a.click(view::Role::Button, label=greeting_subtitle(m5a))
   t5a.run_for(600.0)
   t5a.assert_audit_with(ag_policy(), label="5a-home-reel-card1-1440")
-  // Card 1 (Brief): title first line and source link share exact vertical midpoint via `lines_up_first_line`.
+  // Card 1 (Brief): the glyph, the source and its channel share one middle, the title under them from the glyph's edge.
+  let head_glyph = fn(source : (Double, Double, Double, Double)) -> (Double, Double, Double, Double) {
+    for d in t5a.drawn() {
+      if d.w == 32.0 && d.h == 32.0 && d.x < source.0 && source.0 - d.x < 60.0 && (d.y + 16.0 - source.1 - source.3 / 2.0).abs() < 8.0 && d.ground == comma_ui::colors().bg_quaternary {
+        return (d.x, d.y, d.w, d.h)
+      }
+    }
+    debug_assert(false, "the head's glyph beside its source")
+    source
+  }
   let kai_title = ag_word(t5a, "Answer Kai about the launch")
-  let kai_src = ag_word(t5a, "#launch")
-  ag_assert_mid_y_aligned("home-reel-brief-head", [("title", kai_title), ("#launch", kai_src)])
-  // Step to Card 2 (Gmail): audit + verify badge, title, and source share first-line vertical midpoint.
+  let kai_src = ag_word(t5a, "Slack")
+  ag_assert_mid_y_aligned("home-reel-brief-head", [("glyph", head_glyph(kai_src)), ("Slack", kai_src), ("#launch", ag_word(t5a, "#launch"))])
+  ag_assert_left_aligned("home-reel-brief-head-left", [("glyph", head_glyph(kai_src)), ("title", kai_title)])
+  // Step to Card 2 (Gmail): audit + the same head.
   ui::set_reduced_motion(Some(true))
   t5a.key(ui::key_code_right)
   t5a.run_for(200.0)
   t5a.assert_audit_with(ag_policy(), label="5a-home-reel-card2-1440")
   let dana_title = ag_word(t5a, "Reply to Dana about the contract")
   let dana_src = ag_word(t5a, "Gmail")
-  ag_assert_mid_y_aligned("home-reel-mail-head", [("title", dana_title), ("Gmail", dana_src)])
-  let mut dana_badge : Option[(Double, Double, Double, Double)] = None
-  for d in t5a.drawn() {
-    if (d.w - 24.0).abs() < 0.5 && (d.h - 24.0).abs() < 0.5 && d.x < dana_title.0 && (d.y - dana_title.1).abs() < 8.0 && d.edge.0 > 0.0 {
-      dana_badge = Some((d.x, d.y, d.w, d.h))
-      break
-    }
-  }
-  match dana_badge {
-    Some(b) => ag_assert_mid_y_aligned("home-reel-mail-badge-title", [("badge", b), ("title", dana_title)])
-    None => debug_assert(false, "24x24 Gmail icon badge not found beside `Reply to Dana about the contract`")
-  }
-  // Step to Card 3 (Linear): audit + verify title and source share first-line vertical midpoint.
+  ag_assert_mid_y_aligned("home-reel-mail-head", [("glyph", head_glyph(dana_src)), ("Gmail", dana_src)])
+  ag_assert_left_aligned("home-reel-mail-head-left", [("glyph", head_glyph(dana_src)), ("title", dana_title)])
+  // Step to Card 3 (Linear): audit + the same head.
   t5a.key(ui::key_code_right)
   t5a.run_for(200.0)
   ui::set_reduced_motion(None)
   t5a.assert_audit_with(ag_policy(), label="5a-home-reel-card3-1440")
   let linear_title = ag_word(t5a, "Review the outage report")
   let linear_src = ag_word(t5a, "Linear")
-  ag_assert_mid_y_aligned("home-reel-linear-head", [("title", linear_title), ("Linear", linear_src)])
+  ag_assert_mid_y_aligned("home-reel-linear-head", [("glyph", head_glyph(linear_src)), ("Linear", linear_src)])
+  ag_assert_left_aligned("home-reel-linear-head-left", [("glyph", head_glyph(linear_src)), ("title", linear_title)])
   t5a.dispose()
 
   // 5a-empty. All-clear state when calendar is connected and every daily group is empty.
@@ -488,7 +489,8 @@ test "alignment gate 5: Home briefing, HomeReel expanded cards, Tasks detail top
   t5b.dispose()
 
   // 5c. Tasks detail top bar
-  let m5c = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")))
+  let m5c = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  m5c.act(comma_app_state::AppAction::OpenListedTask("t-smoke", ["t-smoke", "t-q4"]))
   let t5c = page(m5c)
   t5c.run_for(600.0)
   t5c.assert_audit_with(ag_policy(), label="5c-tasks-detail")

@@ -144,6 +144,7 @@ test "people together: People checked and an address go as people and emails; th
     comma_app_state::Route::Tasks(_, _, Some(t)) => debug_assert(t == "t_new", "the Task opens")
     _ => debug_assert(false, "the Task opens")
   }
+  r.b.assert_current()
 }
 
 test "people request: a person's first workspace that takes no request gives way to one that does" {
@@ -157,6 +158,7 @@ test "people request: a person's first workspace that takes no request gives way
   debug_assert(ps.length() == 1 && ps[0].receives == "g_open", "the open one")
   let ts = signals::untracked(fn() { m.settings_feed.get().targets })
   debug_assert(ts.length() == 2 && ts[0].full && !ts[1].full && ts[1].sent_today == 3 && ts[1].daily_limit == 20, "both listed, the first full")
+  r.b.assert_current()
 }
 
 test "people read failed: the grants refused leave no list of targets alone; Retry reads grants and targets again" {
@@ -178,6 +180,7 @@ test "people read failed: the grants refused leave no list of targets alone; Ret
   page_rest_of(r.host)
   (r.settle)()
   debug_assert(signals::untracked(fn() { m.settings_feed.get().people_failed }) == "", "read, the failure gone")
+  r.b.assert_current()
 }
 
 test "people tasks: the requests either side sent and the Tasks together others host are read with People" {
@@ -190,7 +193,7 @@ test "people tasks: the requests either side sent and the Tasks together others 
   (r.settle)()
   let m = r.b.model
   let sf = signals::untracked(fn() { m.settings_feed.get() })
-  let rows = comma_app_state::person_task_rows("u_a", [], [], sf.collabs.unwrap_or([]), sf.incoming_requests.unwrap_or([]), sf.sent_requests.unwrap_or([]))
+  let rows = comma_app_state::person_task_rows("u_a", [], [], sf.collabs.unwrap_or([]), sf.incoming_requests.unwrap_or([]), sf.sent_requests.unwrap_or([]), [])
   debug_assert(rows.length() == 2 && rows[0].key == "member:c1" && rows[0].together && rows[1].key == "from:rq1" && rows[1].waiting, "Ann's Task together and her request: \{rows.length()}")
   // Opening a member collaboration by its Task id resolves its host Group from collaborations and reads its messages.
   let collab_json = "{\"data\":[{\"id\":\"c1\",\"status\":\"active\",\"title\":\"Offsite\",\"task\":{\"id\":\"t_c\",\"group_id\":\"g_h\",\"workspace_id\":\"ws_h\"},\"host\":{\"id\":\"u_h\",\"name\":\"Hal\",\"email\":null},\"members\":[{\"person\":{\"id\":\"u_a\",\"name\":\"Ann\",\"email\":null},\"status\":\"active\"},{\"person\":{\"id\":\"u_1\",\"name\":\"Ana\",\"email\":null},\"status\":\"active\"}],\"member_count\":2,\"invited_at\":1719990000}]}"
@@ -205,6 +208,7 @@ test "people tasks: the requests either side sent and the Tasks together others 
     }
   }
   debug_assert(opened_member_route, "opening member collaboration resolves group from collabs and reads its member chat route")
+  r.b.assert_current()
 }
 
 // (a view of another workspace (the forward dialog) holds that workspace's Requests page beside the sidebar's current
@@ -274,6 +278,7 @@ test "requests pages: a view of another workspace watches its page; each page sh
   host.advance(61000L)
   settle()
   debug_assert(signals::untracked(fn() { m.requests_page("ws_2") }) is None, "let go")
+  b.assert_current()
 }
 
 // (Settings › Requests is one more view of the sidebar's page; its error row's Retry reads at once and counts no view)
@@ -293,6 +298,7 @@ test "requests pages: Settings › Requests counts one view while shown; its Ret
   r.b.act(comma_app_state::AppAction::CloseSettings)
   (r.settle)()
   debug_assert(r.host.core.requests_views("") == 1, "Settings left: the sidebar's view only")
+  r.b.assert_current()
 }
 
 test "P-214: bridge projects chat account linkPreview and acceptLink through SettingsFeed" {
@@ -321,6 +327,7 @@ test "P-214: bridge projects chat account linkPreview and acceptLink through Set
     }
   }
   debug_assert(matched, "acceptLink result bridged to SettingsFeed")
+  r.b.assert_current()
 }
 
 fn pg_shows(t : ui::Tester, words : String, min_alpha~ : Double = 0.5) -> Bool {
@@ -400,4 +407,5 @@ test "people add: Core -> Bridge -> UI invalid invite link, exit fade latch, cle
   t.run_for(250.0)
   debug_assert(!pg_shows(t, comma_app::msg("task_requests_invite_unread"), min_alpha=0.01), "reopen shows no stale error")
   t.dispose()
+  r.b.assert_current()
 }

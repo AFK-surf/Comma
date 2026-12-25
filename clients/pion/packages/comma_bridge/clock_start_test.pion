@@ -12,6 +12,7 @@ test "bridge clock: a bridge made on a running core holds the core's time at onc
   debug_assert(now > 0L && now != comma_app_state::fixture_now_ms, "the fake host's clock: \{now}")
   let b = Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false))
   debug_assert(b.model.clock.get() == now, "the core's time from the start: \{b.model.clock.get()} vs \{now}")
+  b.assert_current()
 }
 
 test "bridge clock: made before the core's first step it holds 0, never the fixtures' day, and takes the core's time at the first sync" {
@@ -21,6 +22,7 @@ test "bridge clock: made before the core's first step it holds 0, never the fixt
   app.on_step(fn() { b.sync() })
   app.start()
   debug_assert(b.model.clock.get() == app.host.now(), "the core's first time: \{b.model.clock.get()} vs \{app.host.now()}")
+  b.assert_current()
 }
 
 test "bridge clock: the core's first time is taken however soon it is (under the minute step after 0)" {
@@ -39,4 +41,5 @@ test "bridge clock: the core's first time is taken however soon it is (under the
   let _ = s.apply(core)
   b.sync()
   debug_assert(b.model.clock.get() == 30000L, "the core's first time, 30 s: \{b.model.clock.get()}")
+  b.assert_current()
 }

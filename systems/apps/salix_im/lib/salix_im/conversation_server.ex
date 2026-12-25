@@ -632,6 +632,10 @@ defmodule SalixIM.ConversationServer do
   def mail_interaction(group_id, conversation_id, owner_id, agent_id, command),
     do: call(group_id, conversation_id, {:mail_interaction, owner_id, agent_id, command})
 
+  def reconcile_pending_present({group, home, owner, agent}, entry, mode) do
+    mail_interaction(group, home, owner, agent, %{internal_pending_present: {entry, mode}})
+  end
+
   @doc """
   Atomically marks a matching active automatic Home matter handled when its owner
   dismisses its card.

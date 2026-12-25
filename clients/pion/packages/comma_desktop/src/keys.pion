@@ -7,7 +7,8 @@
 //   notification open; not Settings, Drive, Plugins or a dialog over them) reads the clipboard for a picture or files
 //   to attach (comma_host's ClipboardHost); the field still pastes the words itself.
 //
-// Then the bridge's own shortcuts, as comma_bridge `install_keys` hands them to the model.
+// Then the bridge's own shortcuts, as comma_bridge `install_keys` hands them to the model; last the window's zoom and
+// full screen (window_view.pion), so a shortcut the person gave the same keys comes first.
 
 import "comma_app"
 import "comma_app_state"
@@ -100,5 +101,7 @@ pub fn desktop_key_down(
 pub fn install_desktop_keys(root : view::View, bridge : comma_bridge::Bridge, primary : Int, quick? : QuickChat, clip? : comma_host::ClipboardHost) -> Unit {
   comma_bridge::install_keys(root, bridge, before=fn(code : Int, mods : Int) -> Bool {
     desktop_key_down(bridge, code, mods, primary, root~, quick?=quick, clip?=clip)
+  }, after=fn(code : Int, mods : Int) -> Bool {
+    window_view_key_down(bridge, code, mods, mac=primary == ui::mod_cmd)
   })
 }

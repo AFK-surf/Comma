@@ -340,7 +340,7 @@ fn selected_profile_refs(profiles : Option[Array[BrowserImportProfile]], selecte
 /// The "Import sign-ins" modal dialog (1:1 with BrowserImportDialog.tsx), rendered in `layer` while `open` is true.
 /// Lists detected browser profiles, lets the user toggle ready profiles, runs real cookie import through
 /// `browser_import_port()`, and renders per-profile outcomes or honest failure/keychain/permission guidance.
-/// Cancels and closes cleanly on Escape/Cancel, workspace switch, or sign-out.
+/// Nothing the person does closes it while an import runs; a workspace switch or sign-out cancels it and closes it.
 pub fn browser_import_dialog_node(
   layer : comma_ui::Layer,
   m : comma_app_state::AppModel,
@@ -499,6 +499,7 @@ pub fn browser_import_dialog_node(
     layer,
     open,
     fn() { msg("browser_import_sign_ins") },
+    dismiss_while=fn() { !pending.get() },
     description=fn() {
       let cur = message.get()
       // (the keychain prompt is macOS's alone: elsewhere the browsers' keys are the user's own (DPAPI, the
@@ -642,6 +643,7 @@ pub fn browser_import_dialog_node(
             fn() { msg("settings_profile_cancel") },
             close_dialog,
             hierarchy=comma_ui::Hierarchy::SecondaryGray,
+            disabled=fn() { pending.get() },
           )
           let _ = comma_ui::dialog_action_node(
             slot,

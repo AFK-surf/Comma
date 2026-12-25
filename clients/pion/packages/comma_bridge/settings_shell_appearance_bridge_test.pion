@@ -31,15 +31,16 @@ test "P1-061: Escape through the window's keys closes Settings' dialog, then its
   debug_assert(signals::untracked(fn() { m.settings.get() }) == Some(comma_app_state::SettingsTab::General), "Settings kept")
   t.click(view::Role::Button, label=comma_app::msg("settings_default_home_view") + ": " + comma_app::msg("settings_default_home_view_home"))
   t.run_shown(400.0)
-  debug_assert(t.query(view::Role::Menu, label=comma_app::msg("settings_default_home_view")) is Some(_), "the menu open")
+  debug_assert(t.query(view::Role::Listbox, label=comma_app::msg("settings_default_home_view")) is Some(_), "the menu open")
   t.key(ui::key_escape)
   t.run_shown(400.0)
-  debug_assert(t.query(view::Role::Menu, label=comma_app::msg("settings_default_home_view")) is None, "the menu closed")
+  debug_assert(t.query(view::Role::Listbox, label=comma_app::msg("settings_default_home_view")) is None, "the menu closed")
   debug_assert(signals::untracked(fn() { m.settings.get() }) == Some(comma_app_state::SettingsTab::General), "Settings kept")
   t.key(ui::key_escape)
   t.run_shown(400.0)
   debug_assert(signals::untracked(fn() { m.settings.get() }) == None, "then Settings closes")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "P1-251, P1-252: Theme Studio's sample, its scheme and the font family come back after a restart, drawn" {
@@ -60,4 +61,6 @@ test "P1-251, P1-252: Theme Studio's sample, its scheme and the font family come
   debug_assert(signals::untracked(fn() { m2.pref("fontFamily", "") }) == "Menlo", "the font family kept")
   comma_ui::set_theme(None)
   comma_ui::set_dark(Some(false))
+  r.b.assert_current()
+  r2.b.assert_current()
 }

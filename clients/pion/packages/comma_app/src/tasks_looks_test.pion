@@ -1,0 +1,992 @@
+// How Tasks' parts look and move as the React app's (task-list.css, coding-changes.css, task-details.css,
+// task-context-and-inbox.css, task-feed.css, TaskCardReorder.tsx, TaskFeedEntryRow.tsx, useTaskDateFilter.tsx,
+// taskLoopLabels.ts): a chip coming and going, a List squeezed, the details opening and closing, a card carried down its
+// column, a reply opened under an entry, the filter's dates, a Loop's zone.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (`words` as drawn now: its box and how opaque; none drawn, none)
+fn tl_word(t : ui::Tester, words : String) -> Option[view::Drawn] {
+  for d in t.drawn() {
+    if d.words == words {
+      return Some(d)
+    }
+  }
+  None
+}
+
+fn tl_alpha(t : ui::Tester, words : String) -> Double {
+  match tl_word(t, words) { Some(d) => d.alpha; None => 0.0 }
+}
+
+// (the bordered pill round `words`)
+fn tl_chip(t : ui::Tester, words : String) -> view::Drawn {
+  let w = match tl_word(t, words) { Some(d) => d; None => abort("no \{words}: \{tlf_said(t)}") }
+  let mut best : Option[view::Drawn] = None
+  for d in t.drawn() {
+    if d.edge.0 > 0.0 && d.x <= w.x && d.x + d.w >= w.x + 8.0 && d.y <= w.y + 1.0 && d.y + d.h >= w.y + w.h - 1.0 && d.h < 30.0 {
+      match best { Some(b) if b.w <= d.w => (); _ => best = Some(d) }
+    }
+  }
+  match best { Some(b) => b; None => abort("no chip round \{words}") }
+}
+
+fn tl_labels(m : comma_app_state::AppModel, names : Array[String]) -> Unit {
+  let rows : Array[comma_app_state::LabelRow] = []
+  for n in names {
+    rows.push(tfd_label("l-" + n, n, "blue"))
+  }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some(rows) })))
+}
+
+fn tl_wears(m : comma_app_state::AppModel, meta : comma_app_state::TaskMeta) -> Unit {
+  tbp_fed(m, comma_app_state::MoreFeed::TaskMeta([meta]))
+}
+
+fn tl_tasks(v : comma_app_state::TasksView, w~ : Double = 1440.0) -> (comma_app_state::AppModel, ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(v, None, None), tasks=[tlf_task("a", "Alpha", comma_app_state::TaskState::InProgress)], w~)
+  tl_labels(m, ["Bug", "Docs", "Ops", "Web"])
+  (m, page(m, w~))
+}
+
+test "Tasks S-12: a label put on a Task fades its chip in over menu-enter, the ones there still whole; with motion reduced it fades alone" {
+  for v in [comma_app_state::TasksView::List, comma_app_state::TasksView::Board] {
+    for reduced in [false, true] {
+      let (m, t) = tl_tasks(v)
+      t.set_reduce_motion(reduced)
+      tl_wears(m, comma_app_state::TaskMeta::{ ..tfd_meta("a"), labels: ["l-Bug"] })
+      t.run_for(400.0)
+      debug_assert(tl_alpha(t, "Bug") > 0.99, "there")
+      let rest = tl_chip(t, "Bug").w
+      tl_wears(m, comma_app_state::TaskMeta::{ ..tfd_meta("a"), labels: ["l-Bug", "l-Docs"] })
+      t.frame(ms=16.0)
+      t.frame(ms=16.0)
+      let on = tl_alpha(t, "Docs")
+      debug_assert(on > 0.01 && on < 0.95, "\{v == comma_app_state::TasksView::List} reduced=\{reduced}: Docs on its way in: \{on}")
+      debug_assert(tl_alpha(t, "Bug") > 0.99 && (tl_chip(t, "Bug").w - rest).abs() < 0.01, "Bug as it was")
+      t.run_for(comma_tokens::ms_menu_enter)
+      debug_assert(tl_alpha(t, "Docs") > 0.99, "whole after menu-enter")
+      t.dispose()
+    }
+  }
+}
+
+test "Tasks S-12: a long List scrolled has each row's labels whole as it comes, its many chips told of the list's room as one" {
+  let rows : Array[comma_app_state::TaskItem] = []
+  let metas : Array[comma_app_state::TaskMeta] = []
+  let names = ["Bug", "Docs", "Ops", "Web"]
+  for i in 0..<80 {
+    rows.push(tlf_task("k\{i}", "Task \{i}", comma_app_state::TaskState::InProgress))
+    metas.push(comma_app_state::TaskMeta::{ ..tfd_meta("k\{i}"), labels: ["l-" + names[i % 4]] })
+  }
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None), tasks=rows, w=1440.0)
+  tl_labels(m, names)
+  tbp_fed(m, comma_app_state::MoreFeed::TaskMeta(metas))
+  let t = page(m, w=1440.0)
+  t.set_reduce_motion(false)
+  t.run_for(600.0)
+  let mut seen = 0
+  for _i in 0..<30 {
+    t.wheel(720.0, 500.0, 60.0)
+    t.frame(ms=16.0)
+    for d in t.drawn() {
+      if names.contains(d.words) {
+        seen += 1
+        debug_assert(d.alpha > 0.99, "\{d.words} at \{d.y}: \{d.alpha}")
+      }
+    }
+  }
+  debug_assert(seen > 0 && !shows(t, "Task 0"), "scrolled past the first rows: \{seen}")
+  t.dispose()
+}
+
+test "Tasks S-12: a Task's first label fades in too, on a row or a card that stood for another Task before it was scrolled to as well" {
+  for v in [comma_app_state::TasksView::List, comma_app_state::TasksView::Board] {
+    for scrolled in [false, true] {
+      let rows : Array[comma_app_state::TaskItem] = []
+      for i in 0..<80 {
+        rows.push(tlf_task("k\{i}", "Task \{i}", comma_app_state::TaskState::InProgress))
+      }
+      let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(v, None, None), tasks=rows, w=1440.0)
+      tl_labels(m, ["Bug"])
+      let t = page(m, w=1440.0)
+      t.set_reduce_motion(false)
+      t.run_for(600.0)
+      if scrolled {
+        // (over the first rows, wherever the view stands them)
+        let (x, y) = tlf_at(t, "Task 10")
+        for _i in 0..<30 {
+          t.wheel(x, y, 60.0)
+          t.frame(ms=16.0)
+        }
+        t.run_past_glides()
+        debug_assert(!shows(t, "Task 0"), "\{v == comma_app_state::TasksView::List}: scrolled past the first rows")
+      }
+      // (those in sight from 300 down; their cards grow by the labels' row at once, as the React card's do)
+      let down : Array[comma_app_state::TaskMeta] = []
+      for i in 0..<80 {
+        if tl_word(t, "Task \{i}") is Some(d) && d.y > 300.0 { down.push(comma_app_state::TaskMeta::{ ..tfd_meta("k\{i}"), labels: ["l-Bug"] }) }
+      }
+      tbp_fed(m, comma_app_state::MoreFeed::TaskMeta(down))
+      t.frame(ms=16.0)
+      let mut seen = 0
+      for d in t.drawn() {
+        if d.words == "Bug" {
+          seen += 1
+          debug_assert(d.alpha > 0.01 && d.alpha < 0.95, "\{v == comma_app_state::TasksView::List} scrolled=\{scrolled}: Bug at \{d.y} on its way in: \{d.alpha}")
+        }
+      }
+      debug_assert(seen > 3, "\{seen} labels in sight")
+      t.dispose()
+    }
+  }
+}
+
+test "Tasks S-12: a chip's ground comes over feedback-in under the pointer" {
+  let (m, t) = tl_tasks(comma_app_state::TasksView::List)
+  tl_wears(m, comma_app_state::TaskMeta::{ ..tfd_meta("a"), labels: ["l-Bug"] })
+  t.run_for(400.0)
+  let c = tl_chip(t, "Bug")
+  t.move_to(c.x + c.w / 2.0, c.y + c.h / 2.0)
+  let seen : Array[Double] = []
+  for _i in 0..<7 {
+    t.frame(ms=16.0)
+    seen.push((tl_chip(t, "Bug").ground & 0xFFL).to_double() / (comma_ui::colors().bg_quaternary_hover & 0xFFL).to_double())
+  }
+  // (how far the frames are from a way of `over` ms, begun wherever in the first one fits best)
+  let off = fn(over : Double) {
+    let mut best = 1.0
+    for begun in 0..=32 {
+      let mut most = 0.0
+      for i, x in seen {
+        let ms = (i + 1).to_double() * 16.0 - begun.to_double()
+        let want = if ms <= 0.0 { 0.0 } else if ms >= over { 1.0 } else { comma_ui::curve(comma_tokens::ease_smooth_out)(ms / over) }
+        if (x - want).abs() > most { most = (x - want).abs() }
+      }
+      if most < best { best = most }
+    }
+    best
+  }
+  debug_assert(off(comma_tokens::ms_feedback_in) < 0.01 && off(comma_tokens::ms_state_change) > 0.01, "over 120 ms: \{rtg_s(seen)}: \{off(comma_tokens::ms_feedback_in)}, \{off(comma_tokens::ms_state_change)}")
+  t.dispose()
+}
+
+test "Tasks S-12: the labels of a List or a board fade in as it opens, and those of a Task new to it; with motion reduced alike" {
+  for v in [comma_app_state::TasksView::List, comma_app_state::TasksView::Board] {
+    for reduced in [false, true] {
+      let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(v, None, None), tasks=[tlf_task("a", "Alpha", comma_app_state::TaskState::InProgress)], w=1440.0)
+      tl_labels(m, ["Bug", "Docs"])
+      tl_wears(m, comma_app_state::TaskMeta::{ ..tfd_meta("a"), labels: ["l-Bug"] })
+      let t = page(m, w=1440.0)
+      t.set_reduce_motion(reduced)
+      let at = "\{v == comma_app_state::TasksView::List} reduced=\{reduced}"
+      // (its chip less than its title, which comes as its row or card does)
+      t.frame(ms=16.0)
+      t.frame(ms=16.0)
+      debug_assert(tl_word(t, "Bug") is Some(_) && tl_alpha(t, "Bug") < tl_alpha(t, "Alpha") * 0.95, "\{at}: Bug on its way in: \{tl_alpha(t, "Bug")} by \{tl_alpha(t, "Alpha")}")
+      t.run_for(600.0)
+      debug_assert(tl_alpha(t, "Bug") > 0.99, "\{at}: whole")
+      tbp_fed(m, comma_app_state::MoreFeed::TaskMeta([comma_app_state::TaskMeta::{ ..tfd_meta("a"), labels: ["l-Bug"] }, comma_app_state::TaskMeta::{ ..tfd_meta("b"), labels: ["l-Docs"] }]))
+      m.act(comma_app_state::AppAction::TasksLoaded([tlf_task("a", "Alpha", comma_app_state::TaskState::InProgress), tlf_task("b", "Beta", comma_app_state::TaskState::InProgress)]))
+      // (its row or card stands unseen for its first frames, most of its chip's way over by then: the end of it is seen)
+      let mut less = 0
+      for _i in 0..<8 {
+        t.frame(ms=16.0)
+        if tl_word(t, "Docs") is Some(d) && d.alpha > 0.0 && d.alpha < tl_alpha(t, "Beta") * 0.9999 { less += 1 }
+        debug_assert(tl_alpha(t, "Bug") > 0.99, "\{at}: Bug stays")
+      }
+      t.run_for(600.0)
+      debug_assert(less > 0 && tl_alpha(t, "Docs") > 0.99, "\{at}: Docs came with its Task: \{less}")
+      t.dispose()
+    }
+  }
+}
+
+test "Tasks S-12: another Task opened over one has its labels fade in in its details" {
+  let (m, _fx, t) = tfd_task_page(1920.0)
+  tbp_fed(m, comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..tfd_meta("t-q4"), labels: ["l1"] },
+    comma_app_state::TaskMeta::{ ..tfd_meta("t-trip"), labels: ["l2"] },
+  ]))
+  t.run_for(400.0)
+  debug_assert(tl_alpha(t, "Bug") > 0.99 && tl_word(t, "Docs") is None, "the first Task's: \{tlf_said(t)}")
+  m.act(comma_app_state::AppAction::SelectTask(Some("t-trip")))
+  let mut less = 0
+  for _i in 0..<15 {
+    t.frame(ms=16.0)
+    // (less than the section's own heading, whatever way the page comes)
+    if tl_word(t, "Docs") is Some(d) && d.alpha < tl_alpha(t, msg("task_panel_label")) - 0.05 { less += 1 }
+  }
+  debug_assert(less > 1 && tl_word(t, "Bug") is None, "the second Task's on its way: \{less}")
+  t.run_for(300.0)
+  debug_assert(tl_alpha(t, "Docs") > 0.99, "whole")
+  t.dispose()
+}
+
+test "Tasks S-12: a label taken off a Task in its details fades out over menu-exit, its room held till then" {
+  let (m, _fx, t) = tfd_task_page(1920.0)
+  debug_assert(tl_alpha(t, "Bug") > 0.99, "on the Task: \{tlf_said(t)}")
+  tl_wears(m, comma_app_state::TaskMeta::{ ..tfd_meta("t-q4"), labels: ["l2"] })
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  let going = tl_alpha(t, "Bug")
+  let coming = tl_alpha(t, "Docs")
+  debug_assert(going > 0.01 && going < 0.95, "Bug on its way out: \{going}")
+  debug_assert(coming > 0.01 && coming < 0.95, "Docs on its way in: \{coming}")
+  t.run_for(200.0)
+  debug_assert(tl_word(t, "Bug") is None && tl_alpha(t, "Docs") > 0.99, "one gone, one there")
+  t.dispose()
+}
+
+test "Tasks S-13: a request's face stands 2 inside its chip's border in a List row, 4 on a card; the bare add label is 24 across" {
+  let lead = fn(v : comma_app_state::TasksView) {
+    let (m, t) = tl_tasks(v)
+    tl_wears(m, comma_app_state::TaskMeta::{ ..tfd_meta("a"), origin: "task_request", requested_by: "Alice", requested_by_id: "u_alice" })
+    t.run_for(400.0)
+    let c = tl_chip(t, "Alice")
+    let w = match tl_word(t, "Alice") { Some(d) => d.x; None => 0.0 }
+    t.dispose()
+    w - c.x - c.edge.0 - comma_tokens::space_xl - comma_tokens::space_xs
+  }
+  let row = lead(comma_app_state::TasksView::List)
+  let card = lead(comma_app_state::TasksView::Board)
+  debug_assert((row - comma_tokens::space_xxs).abs() < 0.1 && (card - comma_tokens::space_xs).abs() < 0.1, "row \{row}, card \{card}")
+  let (_m, _fx, t) = tfd_task_page(1920.0)
+  let r = t.get(view::Role::Button, label=msg("task_panel_add_label")).rect
+  debug_assert((r.2 - comma_tokens::space_3xl).abs() < 0.1 && (r.3 - comma_tokens::space_3xl).abs() < 0.1, "\{r.2} by \{r.3}")
+  t.dispose()
+}
+
+test "Tasks C-03: a List under 640 wide keeps two chips, 64 to 80 wide, one over the other's end, and says +N labels; wider it says every label" {
+  let daily = comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::EveryMinutes(30), next_run_ms: 0L }
+  let all = ["l-Bug", "l-Docs", "l-Ops", "l-Web"]
+  let more = fn(n : Int) { msg("tasks_labels_more", args=[("count", "\{n}")]) }
+  let (m, t) = tl_tasks(comma_app_state::TasksView::List)
+  tl_wears(m, comma_app_state::TaskMeta::{ ..tfd_meta("a"), labels: all })
+  t.run_for(400.0)
+  debug_assert(shows(t, "Bug") && shows(t, "Docs") && shows(t, "Ops") && shows(t, "Web") && !shows(t, more(2)), "wide: all four: \{tlf_said(t)}")
+  let gap = tl_chip(t, "Docs").x - (tl_chip(t, "Bug").x + tl_chip(t, "Bug").w)
+  debug_assert((gap - comma_tokens::space_xs).abs() < 0.1, "side by side: \{gap}")
+  t.resize(700.0, 900.0)
+  t.run_for(400.0)
+  debug_assert(shows(t, "Bug") && shows(t, "Docs") && !shows(t, "Ops") && !shows(t, "Web") && shows(t, more(2)), "squeezed: two and how many more: \{tlf_said(t)}")
+  let a = tl_chip(t, "Bug")
+  let b = tl_chip(t, "Docs")
+  debug_assert(a.w >= comma_tokens::space_7xl - 0.1 && a.w <= comma_tokens::space_8xl + 0.1 && b.w >= comma_tokens::space_7xl - 0.1, "\{a.w}, \{b.w}")
+  debug_assert((b.x - (a.x + a.w) + comma_tokens::space_lg - comma_tokens::space_xs).abs() < 0.1, "over its end: \{b.x} after \{a.x + a.w}")
+  debug_assert(a.ground == comma_ui::colors().bg_primary, "on bg-primary, what is under it not seen through")
+  // (its title short, the row has the room: each chip as wide as its words, none past 80, nothing cut at the end)
+  let words = match tl_word(t, more(2)) { Some(d) => d; None => abort("no more") }
+  let c = tl_chip(t, more(2))
+  debug_assert((c.x + c.w - words.x - words.w - comma_tokens::space_md - c.edge.0).abs() < 0.6, "its words whole: \{words.w} in \{c.w}")
+  tl_labels(m, ["Customer feedback follow-up", "Docs", "Ops", "Web"])
+  tl_wears(m, comma_app_state::TaskMeta::{ ..tfd_meta("a"), labels: ["l-Customer feedback follow-up", "l-Docs", "l-Ops"] })
+  t.run_for(400.0)
+  let d = tl_chip(t, "Docs")
+  let long = tl_chip(t, "Customer feedback ")
+  debug_assert((long.w - comma_tokens::space_8xl).abs() < 0.1 && d.x > long.x, "a long one 80: \{long.w}")
+  let tail = match tl_word(t, "follow-up") { Some(x) => x; None => abort("no tail") }
+  debug_assert(!tail.words_look.ellipsis(), "its end cut with no ellipsis of its own")
+  // (a long title gives way first, down to its block's 160)
+  tl_labels(m, ["Bug", "Docs", "Ops", "Web"])
+  tl_wears(m, comma_app_state::TaskMeta::{ ..tfd_meta("a"), labels: all })
+  let title = "Check the revenue of the three channels once more before the quarter's report goes out"
+  m.act(comma_app_state::AppAction::TasksLoaded([tlf_task("a", title, comma_app_state::TaskState::InProgress)]))
+  t.run_for(600.0)
+  let e = tl_chip(t, more(2))
+  debug_assert((e.w - c.w).abs() < 0.1, "the title gives way, not the chips: \{e.w}, not \{c.w}")
+  // (a loop's trigger holds the first place)
+  tl_wears(m, comma_app_state::TaskMeta::{ ..tfd_meta("a"), labels: all, repeats: Some(daily) })
+  t.run_for(400.0)
+  debug_assert(shows(t, "Bug") && !shows(t, "Docs") && shows(t, more(3)), "after a trigger, one: \{tlf_said(t)}")
+  t.dispose()
+}
+
+test "Tasks S-08: the docked details come with a fade and a slide from the edge over panel-enter and fade out over panel-exit; motion reduced, the fade alone" {
+  for reduced in [false, true] {
+    let (_m, _fx, t) = tfd_task_page(1920.0)
+    t.set_reduce_motion(reduced)
+    let title = msg("task_panel_properties")
+    let rest = match tl_word(t, title) { Some(d) => d; None => abort("not docked") }
+    t.click(view::Role::Button, label=msg("task_panel_hide"))
+    t.frame(ms=16.0)
+    t.frame(ms=16.0)
+    let going = match tl_word(t, title) { Some(d) => d; None => abort("gone at once, reduced=\{reduced}") }
+    debug_assert(going.alpha > 0.01 && going.alpha < 0.95 && (going.x - rest.x).abs() < 0.01, "fading where it stood: \{going.alpha} at \{going.x}")
+    t.run_for(300.0)
+    debug_assert(tl_word(t, title) is None, "closed")
+    t.click(view::Role::Button, label=msg("task_panel_toggle"))
+    t.frame(ms=16.0)
+    t.frame(ms=16.0)
+    let coming = match tl_word(t, title) { Some(d) => d; None => abort("not coming") }
+    let off = coming.x - rest.x
+    debug_assert(coming.alpha > 0.01 && coming.alpha < 0.95, "fading in: \{coming.alpha}")
+    debug_assert(if reduced { off.abs() < 0.01 } else { off > 0.2 && off <= comma_tokens::motion_distance_reveal_item }, "reduced=\{reduced}: \{off} toward the edge")
+    t.run_for(300.0)
+    let back = match tl_word(t, title) { Some(d) => d; None => abort("not back") }
+    debug_assert(back.alpha > 0.99 && (back.x - rest.x).abs() < 0.01, "there")
+    t.dispose()
+  }
+}
+
+test "Tasks S-08: details folded or docked by the window's own size are there or gone at once" {
+  let (_m, _fx, t) = tfd_task_page(1920.0)
+  let title = msg("task_panel_properties")
+  t.resize(1200.0, 900.0)
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(tl_word(t, title) is None, "gone")
+  t.resize(1920.0, 900.0)
+  let mut seen = false
+  for i in 0..<6 {
+    t.frame(ms=16.0)
+    match tl_word(t, title) {
+      Some(d) => {
+        seen = true
+        debug_assert(d.alpha > 0.99, "frame \{i}: whole: \{d.alpha}")
+      }
+      None => ()
+    }
+  }
+  debug_assert(seen, "docked again")
+  t.dispose()
+}
+
+test "Tasks S-08: the details stand 20 under their column's top" {
+  let (_m, _fx, t) = tfd_task_page(1920.0)
+  let col = t.get(view::Role::ScrollArea, label=msg("task_panel_region")).rect
+  let y = match tl_word(t, msg("task_panel_properties")) { Some(d) => d.y; None => -1.0 }
+  debug_assert((y - col.1 - comma_tokens::space_2xl).abs() < 0.6, "\{y - col.1} under it")
+  t.dispose()
+}
+
+// (three done cards, the first held: how far down one card is to the next)
+fn tl_board() -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester, Double, Double, Double) {
+  let m = tbg_board(s6_cards(3))
+  let fx = effects_of(m)
+  let t = page(m)
+  t.set_reduce_motion(false)
+  t.run_for(500.0)
+  let (x, y) = rs_mid(tbg_card(t, "Card 0."))
+  let span = rs_mid(tbg_card(t, "Card 1.")).1 - y
+  (m, fx, t, x, y, span)
+}
+
+fn tl_ordered(fx : Array[comma_app_state::Effect]) -> Bool {
+  for e in fx {
+    if e is comma_app_state::Effect::More(comma_app_state::MoreCmd::SetTaskOrder(_, _)) {
+      return true
+    }
+  }
+  false
+}
+
+test "Tasks T-04: a card carried down gives its neighbour's place up once its leading edge is past the neighbour's middle, and draws no line" {
+  let (_m, fx, t, x, y, span) = tl_board()
+  let below = s5_word(t, "Card 1.").1
+  // (0.35 of the way: the held card's foot short of the next one's middle)
+  t.hold_drag(x, y, x, y + span * 0.35)
+  t.run_for(400.0)
+  debug_assert((s5_word(t, "Card 1.").1 - below).abs() < 0.5, "not yet")
+  t.hold_move(x, y + span * 0.6)
+  t.run_for(400.0)
+  debug_assert((s5_word(t, "Card 1.").1 - (below - span)).abs() < 1.0, "its foot past the middle: \{s5_word(t, "Card 1.").1}, from \{below}")
+  for d in t.drawn() {
+    debug_assert(!(d.ground == comma_ui::colors().bg_brand_solid && d.h <= 4.0 && d.w > 40.0), "no line where it would fall")
+  }
+  t.release(x, y + span * 0.6)
+  t.run_for(400.0)
+  debug_assert(tl_ordered(fx), "the new order kept")
+  t.dispose()
+}
+
+test "Tasks T-04: Escape, or the window left, puts a carried card back and keeps the order" {
+  for by_key in [true, false] {
+    let (_m, fx, t, x, y, span) = tl_board()
+    let first = s5_word(t, "Card 0.").1
+    let second = s5_word(t, "Card 1.").1
+    t.hold_drag(x, y, x, y + span * 0.8)
+    t.run_for(300.0)
+    debug_assert((s5_word(t, "Card 1.").1 - second).abs() > 10.0, "carried")
+    if by_key { t.key(ui::key_escape) } else { t.app_state(true, false) }
+    t.run_for(400.0)
+    debug_assert((s5_word(t, "Card 0.").1 - first).abs() < 0.5 && (s5_word(t, "Card 1.").1 - second).abs() < 0.5, "by_key=\{by_key}: back before the hand is up: \{s5_word(t, "Card 0.").1}, \{s5_word(t, "Card 1.").1}")
+    t.release(x, y + span * 0.8)
+    t.run_for(300.0)
+    debug_assert(!tl_ordered(fx), "by_key=\{by_key}: no new order")
+    t.dispose()
+  }
+}
+
+test "Tasks T-06: a list read that failed is said in a notice that stays, said once, and goes once a read is well" {
+  let m = tbg_board(s6_cards(3))
+  let t = page(m)
+  t.run_for(300.0)
+  let failed = fn(error : String) { tbp_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::TasksLoad::{ loading: false, error, more_failed: error != "" })) }
+  let words = load_error_words("network")
+  failed("network")
+  t.run_for(20000.0)
+  debug_assert(tl_alpha(t, words) > 0.9, "still said after 20 s: \{tlf_said(t)}")
+  failed("")
+  t.run_for(600.0)
+  debug_assert(!shows(t, words), "well again: gone")
+  failed("network")
+  t.run_for(600.0)
+  debug_assert(shows(t, words), "failed again: said again")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_for(600.0)
+  debug_assert(!shows(t, words), "the page left: gone")
+  t.dispose()
+}
+
+test "Tasks T-06: the notice of a list read that failed goes as Tasks is left, the read still failing, and is said again on coming back" {
+  let m = tbg_board(s6_cards(3))
+  let t = page(m)
+  t.run_for(300.0)
+  tbp_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::TasksLoad::{ loading: false, error: "network", more_failed: true }))
+  let words = load_error_words("network")
+  t.run_for(600.0)
+  debug_assert(shows(t, words), "said on Tasks")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_for(600.0)
+  debug_assert(!shows(t, words), "not on Home: \{tlf_said(t)}")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  t.run_for(600.0)
+  debug_assert(shows(t, words), "back on Tasks, still failing: said again")
+  t.dispose()
+}
+
+test "Tasks T-06: the notice of a list read that failed goes with the page itself, let go while it was on show" {
+  let m = tbg_board(s6_cards(3))
+  let on = signals::signal(true)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    root.show(fn() { on.get() }, fn(v : view::View) -> Unit { tasks_page(v, Frame::{ layer, model: m }) })
+  }, w=1440.0, h=900.0, scale=2.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  tbp_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::TasksLoad::{ loading: false, error: "network", more_failed: true }))
+  t.run_for(300.0)
+  let gone = fn() { m.ui.notices_gone.untracked().contains(tasks_sync_error_key) }
+  debug_assert(m.ui.notice_queue.untracked().length() == 1 && !gone(), "said, and standing")
+  on.set(false)
+  t.run_for(600.0)
+  debug_assert(gone(), "taken back")
+  t.dispose()
+}
+
+fn tl_reply() -> (comma_app_state::AppModel, ui::Tester) {
+  let (m, _fx, t) = tlf_feed_page([tlf_entry("r", comma_app_state::TaskState::NeedsReview, 5L, words="Ready"), tlf_entry("s", comma_app_state::TaskState::NeedsReview, 9L, words="Second")])
+  t.set_reduce_motion(false)
+  t.run_for(300.0)
+  (m, t)
+}
+
+fn tl_field(t : ui::Tester) -> Bool {
+  t.query(view::Role::TextField, label=msg("task_feed_reply_placeholder")) is Some(_)
+}
+
+fn tl_open_reply(t : ui::Tester) -> Unit {
+  let b = t.all(view::Role::Button, label=msg("task_feed_reply"))[0].rect
+  t.tap(b.0 + b.2 / 2.0, b.1 + b.3 / 2.0)
+}
+
+test "Tasks S-14: Reply opens its field down its way, what is under it carried along, and closes it back" {
+  let (_m, t) = tl_reply()
+  let from = tlf_at(t, "Second").1
+  tl_open_reply(t)
+  let ys : Array[Double] = []
+  for _i in 0..<4 {
+    t.frame(ms=16.0)
+    ys.push(tlf_at(t, "Second").1)
+  }
+  t.run_for(500.0)
+  let to = tlf_at(t, "Second").1
+  debug_assert(to > from + 20.0, "room for the field: \{from} -> \{to}")
+  debug_assert(ys[1] > from + 0.5 && ys[1] < to - 0.5 && ys[2] >= ys[1], "on its way: \{rtg_s(ys)} between \{from} and \{to}")
+  let box = match t.query(view::Role::TextField, label=msg("task_feed_reply_placeholder")) { Some(n) => n.rect; None => abort("not open") }
+  // (how much of the field is seen, by what is drawn where it stands: going, it is not read out any more)
+  let field = fn() {
+    for d in t.drawn() {
+      if (d.x - box.0).abs() < 0.5 && (d.w - box.2).abs() < 0.5 && (d.h - box.3).abs() < 0.5 && (d.y - box.1).abs() <= comma_tokens::space_xs {
+        return d.alpha
+      }
+    }
+    0.0
+  }
+  debug_assert(field() == 1.0, "open: \{field()}")
+  tl_open_reply(t)
+  let seen : Array[Double] = []
+  for _i in 0..<3 {
+    t.frame(ms=16.0)
+    seen.push(field())
+  }
+  let back = tlf_at(t, "Second").1
+  debug_assert(back < to - 0.5 && back > from + 0.5 && seen[0] < 1.0 && seen[0] > seen[1] && seen[1] > seen[2] && seen[2] > 0.0, "on its way back, the field fading: \{back} between \{from} and \{to}, \{rtg_s(seen)}")
+  t.run_for(500.0)
+  debug_assert((tlf_at(t, "Second").1 - from).abs() < 0.5 && !tl_field(t), "closed")
+  t.dispose()
+}
+
+test "Tasks S-14: an entry's round action wears its ground over 150 ms, its own size held as it is pressed; the steps' toggle is 32 high" {
+  let (_m, t) = tl_reply()
+  let b = t.all(view::Role::Button, label=msg("task_feed_reply"))[0].rect
+  let ground = fn() {
+    let mut out = (0.0, 0.0)
+    for d in t.drawn() {
+      if (d.x + d.w / 2.0 - b.0 - b.2 / 2.0).abs() < 0.5 && (d.y + d.h / 2.0 - b.1 - b.3 / 2.0).abs() < 0.5 && (d.ground | 0xFFL) == (comma_ui::colors().bg_secondary_hover | 0xFFL) && (d.ground & 0xFFL) > 0L {
+        out = ((d.ground & 0xFFL).to_double() / (comma_ui::colors().bg_secondary_hover & 0xFFL).to_double(), d.w)
+      }
+    }
+    out
+  }
+  t.move_to(b.0 + b.2 / 2.0, b.1 + b.3 / 2.0)
+  t.run_for(300.0)
+  let on = ground()
+  debug_assert(on.0 > 0.99, "worn: \{on.0}")
+  t.move_to(b.0 + b.2 / 2.0, b.1 - 200.0)
+  t.run_for(125.0)
+  t.frame(ms=8.0)
+  debug_assert(ground().0 < 0.02, "gone within 120 ms: \{ground().0}")
+  t.dispose()
+  let steps : Array[comma_app_state::FeedMilestone] = []
+  for i in 0..<3 {
+    steps.push(comma_app_state::FeedMilestone::{ title: "Step \{i}", at_ms: comma_app_state::fixture_now_ms - (50 - i * 10).to_int64() * 60000L, message_id: "m-\{i}" })
+  }
+  let (_m2, _fx, t2) = tlf_feed_page([tlf_entry("p", comma_app_state::TaskState::NeedsReview, 1L, words="Ready", steps~)])
+  let mut tall = 0.0
+  for l in [count_words("task_feed_show_earlier_steps", 2)] {
+    for n in t2.all(view::Role::Button, label=l) {
+      if n.rect.3 > tall { tall = n.rect.3 }
+    }
+  }
+  debug_assert((tall - comma_ui::tw(8.0)).abs() < 0.1, "\{tall} high: \{tlf_said(t2)}")
+  t2.dispose()
+}
+
+test "Tasks S-14: a reply opened at its column's foot is brought whole into the column's sight" {
+  let (m, _fx, t) = tlf_feed_page([])
+  t.set_reduce_motion(false)
+  let many : Array[comma_app_state::FeedEntry] = []
+  for i in 0..<12 { many.push(tlf_entry("n\{i}", comma_app_state::TaskState::NeedsReview, (10 + i).to_int64(), words="Entry \{i}")) }
+  tlf_feed(m, many)
+  t.run_for(300.0)
+  let col = t.get(view::Role::Group, label=msg("task_feed_column_needs_review")).rect
+  let foot = col.1 + col.3
+  let last = fn() -> (Double, Double, Double, Double) {
+    let mut at = (0.0, 0.0, 0.0, 0.0)
+    for b in t.all(view::Role::Button, label=msg("task_feed_reply")) {
+      if b.rect.1 > at.1 && b.rect.1 + b.rect.3 <= foot { at = b.rect }
+    }
+    at
+  }
+  // (scrolled till a Reply stands 4 over the column's foot: under it there is no room for the field)
+  let x = col.0 + col.2 / 2.0
+  let y = col.1 + col.3 / 2.0
+  t.wheel(x, y, 200.0)
+  t.run_for(600.0)
+  let near = last()
+  t.wheel(x, y, near.1 + near.3 + 4.0 - foot)
+  t.run_for(600.0)
+  let at = last()
+  debug_assert(at.2 > 0.0 && (foot - at.1 - at.3 - 4.0).abs() < 1.0, "at the foot: \{at.1} + \{at.3} of \{foot}")
+  t.tap(at.0 + at.2 / 2.0, at.1 + at.3 / 2.0)
+  t.run_for(1200.0)
+  match t.query(view::Role::TextField, label=msg("task_feed_reply_placeholder")) {
+    Some(n) => debug_assert(n.rect.3 > 0.0 && n.rect.1 >= col.1 && n.rect.1 + n.rect.3 <= foot, "whole in sight: \{n.rect.1} + \{n.rect.3} in \{col.1}..\{foot}")
+    None => debug_assert(false, "open")
+  }
+  t.dispose()
+}
+
+test "Tasks S-14: a reply closed, or sent, gives the keyboard back to the Reply it was opened from" {
+  for sends in [false, true] {
+    let (m, t) = tl_reply()
+    // (the second entry's: the first Reply on the page is not the one)
+    let b = t.all(view::Role::Button, label=msg("task_feed_reply"))[1].rect
+    t.tap(b.0 + b.2 / 2.0, b.1 + b.3 / 2.0)
+    t.run_for(500.0)
+    debug_assert(match t.focused() { Some(n) => n.label == msg("task_feed_reply_placeholder"); None => false }, "typed into as it opens: \{t.focus_said()}")
+    if sends {
+      let rows = [tlf_entry("r", comma_app_state::TaskState::NeedsReview, 5L, words="Ready"), tlf_entry("s", comma_app_state::TaskState::NeedsReview, 9L, words="Second")]
+      tlf_feed(m, rows, replies=[("s", "sending")])
+      t.run_for(100.0)
+      tlf_feed(m, rows, replies=[("s", "sent")])
+    } else {
+      t.key(ui::key_escape)
+    }
+    t.run_for(500.0)
+    debug_assert(!tl_field(t), "closed")
+    match t.focused() {
+      Some(n) => debug_assert(n.label == msg("task_feed_reply") && (n.rect.1 - b.1).abs() < 0.5, "sent=\{sends}: back on its Reply: \{t.focus_said()}")
+      None => debug_assert(false, "sent=\{sends}: the keyboard nowhere")
+    }
+    t.dispose()
+  }
+}
+
+test "Tasks S-14: a reply opened, or sent, by a key is there or gone at once; one sent by a pointer closes its way" {
+  let rows = [tlf_entry("r", comma_app_state::TaskState::NeedsReview, 5L, words="Ready"), tlf_entry("s", comma_app_state::TaskState::NeedsReview, 9L, words="Second")]
+  for by_key in [true, false] {
+    let (m, t) = tl_reply()
+    let from = tlf_at(t, "Second").1
+    if by_key {
+      let mut tabs = 0
+      while tabs < 80 && !(match t.focused() { Some(n) => n.label == msg("task_feed_reply"); None => false }) {
+        t.key(ui::key_tab)
+        tabs += 1
+      }
+      t.key(ui::key_enter)
+      t.key_release(ui::key_enter)
+    } else {
+      tl_open_reply(t)
+    }
+    t.frame(ms=16.0)
+    t.frame(ms=16.0)
+    let soon = tlf_at(t, "Second").1
+    t.run_for(600.0)
+    let to = tlf_at(t, "Second").1
+    debug_assert(to > from + 20.0 && by_key == ((soon - to).abs() < 0.5), "by a key \{by_key}: \{from}, \{soon}, \{to}")
+    t.type_text("Looks good")
+    t.run_for(100.0)
+    if by_key {
+      t.key(ui::key_enter)
+      t.key_release(ui::key_enter)
+    } else {
+      let b = t.get(view::Role::Button, label=msg("task_feed_reply_send")).rect
+      t.tap(b.0 + b.2 / 2.0, b.1 + b.3 / 2.0)
+    }
+    tlf_feed(m, rows, replies=[("r", "sending")])
+    t.run_for(100.0)
+    tlf_feed(m, rows, replies=[("r", "sent")])
+    t.frame(ms=16.0)
+    t.frame(ms=16.0)
+    let going = tlf_at(t, "Second").1
+    t.run_for(600.0)
+    let back = tlf_at(t, "Second").1
+    debug_assert((back - from).abs() < 0.5 && by_key == ((going - back).abs() < 0.5), "sent by a key \{by_key}: \{to}, \{going}, \{back}")
+    t.dispose()
+  }
+}
+
+test "Tasks T-07: a click in the open reply, its send among them, is not one outside it" {
+  let (_m, fx, t) = tlf_feed_page([tlf_entry("r", comma_app_state::TaskState::NeedsReview, 5L, words="Ready")])
+  tl_open_reply(t)
+  t.run_for(400.0)
+  t.type_text("Looks good")
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("task_feed_reply_send"))
+  t.run_for(500.0)
+  debug_assert(tlf_more(fx, comma_app_state::MoreCmd::FeedReply("g-1", "r", "Looks good")), "sent")
+  match t.query(view::Role::TextField, label=msg("task_feed_reply_placeholder")) {
+    Some(n) => debug_assert(n.value == "Looks good", "still open with its words till it is sent: \{n.value}")
+    None => debug_assert(false, "closed by its own send")
+  }
+  t.dispose()
+}
+
+test "Tasks T-07: a click anywhere else closes an open reply and does nothing more to its own card; a drag, or a reply on its way, does not" {
+  let (m, t) = tl_reply()
+  tl_open_reply(t)
+  t.run_for(400.0)
+  debug_assert(tl_field(t), "open")
+  let (x, y) = tlf_at(t, "Ready")
+  t.drag(x + 4.0, y + 6.0, x + 40.0, y + 6.0)
+  t.run_for(400.0)
+  debug_assert(tl_field(t), "words dragged over: still open")
+  tlf_feed(m, [tlf_entry("r", comma_app_state::TaskState::NeedsReview, 5L, words="Ready"), tlf_entry("s", comma_app_state::TaskState::NeedsReview, 9L, words="Second")], replies=[("r", "sending")])
+  t.run_for(100.0)
+  t.tap(720.0, 890.0)
+  t.run_for(400.0)
+  debug_assert(tl_field(t), "sending: still open")
+  tlf_feed(m, [tlf_entry("r", comma_app_state::TaskState::NeedsReview, 5L, words="Ready"), tlf_entry("s", comma_app_state::TaskState::NeedsReview, 9L, words="Second")])
+  t.run_for(100.0)
+  t.tap(x + 4.0, y + 6.0)
+  t.run_for(500.0)
+  debug_assert(!tl_field(t) && m.side_tasks().length() == 0, "closed, its Task not opened")
+  t.dispose()
+}
+
+test "Tasks T-09: 1 new update glides the column back to its top; a time hovered says it in full" {
+  let (m, _fx, t) = tlf_feed_page([])
+  t.set_reduce_motion(false)
+  let many : Array[comma_app_state::FeedEntry] = []
+  for i in 0..<12 {
+    many.push(tlf_entry("n\{i}", comma_app_state::TaskState::NeedsReview, (10 + i).to_int64(), words="Entry \{i}"))
+  }
+  tlf_feed(m, many)
+  t.run_for(300.0)
+  let line = tlf_line("Task n0", msg("task_feed_minutes_ago", args=[("count", "10")]))
+  let when = t.run_rects(msg("task_feed_minutes_ago", args=[("count", "10")]))
+  debug_assert(when.length() > 0, "its time on \{line}")
+  t.move_to(when[0].0 + when[0].2 / 2.0, when[0].1 + when[0].3 / 2.0)
+  t.run_for(1200.0)
+  debug_assert(shows(t, feed_full_time(comma_app_state::fixture_now_ms - 600000L)), "in full: \{tlf_said(t)}")
+  let col = t.get(view::Role::Group, label=msg("task_feed_column_needs_review")).rect
+  t.wheel(col.0 + col.2 * 0.5, col.1 + col.3 * 0.5, 240.0)
+  t.run_past_glides()
+  t.run_for(300.0)
+  let more = [tlf_entry("fresh", comma_app_state::TaskState::NeedsReview, 1L, words="Fresh")]
+  for x in many {
+    more.push(x)
+  }
+  tlf_feed(m, more)
+  t.run_for(300.0)
+  t.run_past_glides()
+  let away = tlf_at(t, "Entry 4").1
+  t.click(view::Role::Button, label=count_words("task_feed_new_updates", 1))
+  let mut between = 0
+  t.frame(ms=16.0)
+  let first = tlf_at(t, "Entry 4").1
+  for _i in 0..<30 {
+    t.frame(ms=16.0)
+    if tlf_at(t, "Entry 4").1 != first { between += 1 }
+  }
+  debug_assert(between >= 5 && first - away < 120.0, "glides: \{between} frames on, first at \{first} from \{away}")
+  t.dispose()
+}
+
+test "Tasks T-05: Worker stands right after Status; Dates opens the two dates, each its own windows by their words alone" {
+  let (m, _fx) = tfd_model(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None))
+  let t = page(m)
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::SetTaskFacets(comma_app_state::task_facets_none.put(worker_section, Some(["codex"]))))
+  let ids : Array[String] = []
+  for s in task_filter_sections(m) {
+    ids.push(s.id)
+  }
+  debug_assert(ids[0] == comma_app_state::task_by_status && ids[1] == worker_section, "Status, then Worker: \{joined(ids)}")
+  m.act(comma_app_state::AppAction::SetTaskFacets(comma_app_state::task_facets_none))
+  tfd_open_filter(t, msg("tasks_filter_dates"))
+  debug_assert(t.query(view::Role::MenuItemCheckbox, label=msg("tasks_filter_date_1w")) is None, "no window yet")
+  t.click(view::Role::MenuItem, label=msg("tasks_filter_updated_date"))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::MenuItemCheckbox, label=msg("tasks_filter_date_1w")) is Some(_) && t.query(view::Role::MenuItem, label=msg("tasks_filter_created_date")) is Some(_), "its windows beside the two")
+  t.click(view::Role::MenuItemCheckbox, label=msg("tasks_filter_date_1w"))
+  t.run_for(300.0)
+  debug_assert(m.task_facets.get().date("updated") == "1w" && m.task_facets.get().date("created") == "", "the one chosen")
+  t.dispose()
+}
+
+test "Tasks C-06: a rule in another zone than the reader's says that zone's offset, in the properties, the filter and on hover; in the reader's own none" {
+  let rule = comma_app_state::LoopCadence::Cron("0 9 * * *", "Asia/Shanghai")
+  let winter = 1767571200000L
+  let summer = 1783209600000L
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
+  debug_assert(loop_rule_words(rule, now=winter).ends_with(" · GMT+8"), loop_rule_words(rule, now=winter))
+  let york = comma_app_state::LoopCadence::Cron("0 9 * * *", "America/New_York")
+  debug_assert(loop_rule_words(york, now=winter).ends_with(" · GMT-5") && loop_rule_words(york, now=summer).ends_with(" · GMT-4"), "summer time told")
+  let (m, _fx, t) = tfd_task_page(1920.0)
+  debug_assert(shows(t, loop_rule_words(rule)) && loop_rule_words(rule).ends_with("GMT+8"), "in the properties: \{tlf_said(t)}")
+  t.dispose()
+  let mut found = false
+  for s in task_filter_sections(m) {
+    for o in s.options {
+      if o.label == loop_rule_words(rule) { found = true }
+    }
+  }
+  debug_assert(found, "in the filter")
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 480 })
+  debug_assert(!loop_rule_words(rule).contains("GMT"), "the reader's own: \{loop_rule_words(rule)}")
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
+}
+
+test "Tasks C-06: rules that read the same are told apart in the filter, by their zone where it differs, by what triggers them" {
+  let row = fn(c : comma_app_state::LoopCadence) { comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: c, next_run_ms: 0L } }
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
+  let (m, t) = tl_tasks(comma_app_state::TasksView::List)
+  t.dispose()
+  let tasks : Array[comma_app_state::TaskItem] = []
+  for id in ["a", "b", "c", "d"] { tasks.push(tlf_task(id, id, comma_app_state::TaskState::InProgress)) }
+  m.act(comma_app_state::AppAction::TasksLoaded(tasks))
+  let every = trigger_words(comma_app_state::LoopCadence::EveryMinutes(5))
+  tbp_fed(m, comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..tfd_meta("a"), repeats: Some(row(comma_app_state::LoopCadence::Cron("0 9 * * *", "Asia/Shanghai"))) },
+    comma_app_state::TaskMeta::{ ..tfd_meta("b"), repeats: Some(row(comma_app_state::LoopCadence::Cron("0 9 * * *", "Asia/Taipei"))) },
+    comma_app_state::TaskMeta::{ ..tfd_meta("c"), repeats: Some(row(comma_app_state::LoopCadence::EveryMinutes(5))) },
+    comma_app_state::TaskMeta::{ ..tfd_meta("d"), repeats: Some(row(comma_app_state::LoopCadence::Events(cadence_words(comma_app_state::LoopCadence::EveryMinutes(5))))) },
+  ]))
+  let said : Array[String] = []
+  for s in task_filter_sections(m) {
+    if s.id == comma_app_state::task_by_loop_rule {
+      for o in s.options { said.push(o.label) }
+    }
+  }
+  let nine = msg("task_loop_daily", args=[("time", "9:00 AM")]) + " · GMT+8 · "
+  for w in [nine + "Asia/Shanghai", nine + "Asia/Taipei", cadence_words(comma_app_state::LoopCadence::EveryMinutes(5)) + " · " + every] {
+    debug_assert(said.contains(w), "\{w} among: \{joined(said)}")
+  }
+}
+
+test "Tasks: the Board's cards stand 6 apart; the List's rows stand on one another, 2 under their group's name, a group 4 under the last" {
+  let tasks = [
+    tlf_task("a", "Alpha", comma_app_state::TaskState::InProgress),
+    tlf_task("b", "Beta", comma_app_state::TaskState::InProgress),
+    tlf_task("c", "Gamma", comma_app_state::TaskState::NeedsReview),
+  ]
+  let boxes = fn(v : comma_app_state::TasksView, names : Array[String]) -> Array[(Double, Double)] {
+    let (m, t) = tl_tasks(v)
+    m.act(comma_app_state::AppAction::TasksLoaded(tasks))
+    t.run_for(600.0)
+    let out : Array[(Double, Double)] = []
+    for n in names {
+      let r = t.get(view::Role::Button, label=n).rect
+      out.push((r.1, r.1 + r.3))
+    }
+    t.dispose()
+    out
+  }
+  let near = fn(what : String, got : Double, want : Double) { debug_assert((got - want).abs() < 0.1, "\{what}: \{got}, not \{want}") }
+  let cards = boxes(comma_app_state::TasksView::Board, ["Alpha", "Beta"])
+  near("cards", cards[1].0 - cards[0].1, comma_tokens::space_sm)
+  let progress = status_of(comma_app_state::TaskState::InProgress).label(locale())
+  let review = status_of(comma_app_state::TaskState::NeedsReview).label(locale())
+  let rows = boxes(comma_app_state::TasksView::List, [progress, "Alpha", "Beta", review, "Gamma"])
+  near("under the name", rows[1].0 - rows[0].1, comma_tokens::space_xxs)
+  near("rows", rows[2].0, rows[1].1)
+  near("groups", rows[3].0 - rows[2].1, comma_tokens::space_xs)
+  near("a row", rows[1].1 - rows[1].0, comma_ui::tw(9.0))
+}
+
+test "Tasks: a chip's border takes room round its padding, on a card and in a List row" {
+  for v in [(comma_app_state::TasksView::Board, comma_tokens::space_xxs), (comma_app_state::TasksView::List, 0.0)] {
+    let (m, t) = tl_tasks(v.0)
+    tl_wears(m, comma_app_state::TaskMeta::{ ..tfd_meta("a"), labels: ["l-Bug"] })
+    t.run_for(400.0)
+    let c = tl_chip(t, "Bug")
+    let want = comma_tokens::type_small.line + (v.1 + c.edge.0) * 2.0
+    debug_assert(c.edge.0 > 0.0 && (c.h - want).abs() < 0.1, "\{c.h} high, not \{want}")
+    let w = match tl_word(t, "Bug") { Some(d) => d; None => abort("no words") }
+    let end = c.x + c.w - (w.x + w.w)
+    debug_assert((end - comma_tokens::space_md - c.edge.0).abs() < 0.6, "\{end} after its words")
+    t.dispose()
+  }
+}
+
+// (the glyph drawn `side` across in `ink` between `top` and `foot`, and how opaque)
+fn tl_glyph(t : ui::Tester, side : Double, ink : Int64, top : Double, foot : Double, from : Double, to : Double) -> Option[view::Drawn] {
+  for d in t.drawn() {
+    if d.image is Some(_) && d.tint == ink && (d.w - side).abs() < 0.1 && d.y >= top && d.y + d.h <= foot && d.x >= from && d.x + d.w <= to {
+      return Some(d)
+    }
+  }
+  None
+}
+
+test "Tasks: the filter's rows stand 32 tall in the sidebar's inks, 4 from its edges; a date chosen alone has its tick before its words in their own ink, the others the tick's room" {
+  let (m, _fx) = tfd_model(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None))
+  m.act(comma_app_state::AppAction::SetTaskFacets(comma_app_state::task_facets_none.put(worker_section, Some(["codex"]))))
+  let t = page(m)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("tasks_filter_by_status"))
+  t.run_for(300.0)
+  let c = comma_ui::colors()
+  let ink_of = fn(s : String) -> Int64 { match tl_word(t, s) { Some(d) => d.ink; None => 0L } }
+  let row = fn(s : String) { t.get(view::Role::MenuItem, label=s).rect }
+  let menu = t.get(view::Role::Menu, label=msg("tasks_filter")).rect
+  let status = row(msg("tasks_filter_status"))
+  let worker = row(msg("tasks_filter_worker"))
+  debug_assert((status.3 - comma_ui::tw(8.0)).abs() < 0.1 && (worker.1 - status.1 - status.3).abs() < 0.1, "32 tall, one on another: \{status.3}")
+  debug_assert((status.1 - menu.1 - comma_tokens::space_xs - comma_tokens::border_width_0_5).abs() < 0.1, "4 inside the menu's border: \{status.1 - menu.1}")
+  debug_assert(ink_of(msg("tasks_filter_dates")) == c.sidebar_text_secondary, "at rest")
+  debug_assert(tl_glyph(t, comma_ui::tw(3.5), c.sidebar_icon_primary, status.1, status.1 + status.3, status.0, status.0 + status.2) is Some(_), "Status's glyph")
+  debug_assert(tl_glyph(t, comma_ui::tw(3.5), c.sidebar_icon_primary, worker.1, worker.1 + worker.3, worker.0, worker.0 + worker.2) is Some(_), "Worker's glyph")
+  debug_assert(tl_glyph(t, comma_ui::tw(4.0), c.text_quaternary, worker.1, worker.1 + worker.3, worker.0, worker.0 + worker.2) is Some(_), "its chevron")
+  for x in [("tasks_filter_status", 56.0), ("tasks_filter_worker", 56.0), ("tasks_filter_dates", 0.0)] {
+    t.click(view::Role::MenuItem, label=msg(x.0))
+    t.run_for(400.0)
+    debug_assert(ink_of(msg(x.0)) == c.sidebar_text_highlight, "\{x.0} lit")
+    if x.1 > 0.0 {
+      let w = t.get(view::Role::Menu, label=msg(x.0)).rect.2
+      debug_assert((w - comma_ui::tw(x.1)).abs() < 1.1, "\{x.0}'s choices 224 across: \{w}")
+    }
+  }
+  t.click(view::Role::MenuItem, label=msg("tasks_filter_updated_date"))
+  t.run_for(400.0)
+  let tick = fn(s : String) -> (Double, Double, Double) {
+    let r = t.get(view::Role::MenuItemCheckbox, label=s).rect
+    let words = match tl_word(t, s) { Some(d) if d.x >= r.0 && d.x < r.0 + r.2 => d.x; _ => {
+      let mut at = 0.0
+      for d in t.drawn() { if d.words == s && d.x >= r.0 && d.x < r.0 + r.2 { at = d.x } }
+      at
+    } }
+    match tl_glyph(t, comma_ui::tw(3.5), c.text_secondary, r.1, r.1 + r.3, r.0, words) { Some(d) => (d.alpha, words - d.x, d.x - r.0); None => (0.0, words - r.0 - comma_tokens::space_md, comma_tokens::space_md) }
+  }
+  let all = tick(msg("tasks_all"))
+  let week = tick(msg("tasks_filter_date_1w"))
+  debug_assert(all.0 > 0.99 && week.0 < 0.01, "All tasks' tick alone: \{all.0}, \{week.0}")
+  for x in [all, week] {
+    debug_assert((x.1 - comma_ui::tw(3.5) - comma_tokens::space_md).abs() < 0.6 && (x.2 - comma_tokens::space_md).abs() < 0.1, "the words 14 and 8 after where it stands: \{x.1}")
+  }
+  t.click(view::Role::MenuItemCheckbox, label=msg("tasks_filter_date_1w"))
+  t.run_for(300.0)
+  debug_assert(tick(msg("tasks_filter_date_1w")).0 > 0.99 && tick(msg("tasks_all")).0 < 0.01, "the tick goes with the choice")
+  t.dispose()
+}
+
+test "Tasks: a Feed entry's Approve stands 24 tall" {
+  let (_m, _fx, t) = tlf_feed_page([tlf_entry("r", comma_app_state::TaskState::NeedsReview, 5L, words="Ready for review", version=7L)])
+  let h = t.get(view::Role::Button, label=msg("task_feed_approve")).rect.3
+  debug_assert((h - comma_ui::tw(6.0)).abs() < 0.1, "\{h}")
+  t.dispose()
+}
+
+test "Tasks: the toolbar's New task stands its words' line, their padding and its border tall, its plus 14" {
+  let (_m, t) = tl_tasks(comma_app_state::TasksView::Board)
+  let r = t.get(view::Role::Button, label=msg("tasks_create_new")).rect
+  let mut edge = 0.0
+  for d in t.drawn() {
+    if d.edge.0 > 0.0 && (d.x - r.0).abs() < 0.1 && (d.w - r.2).abs() < 0.1 && (d.y - r.1).abs() < 0.1 { edge = d.edge.0 }
+  }
+  let want = comma_tokens::type_mini.line + (comma_tokens::space_xs + edge) * 2.0
+  debug_assert(edge > 0.0 && (r.3 - want).abs() < 0.1, "\{r.3} tall, not \{want}")
+  debug_assert(tl_glyph(t, comma_ui::tw(3.5), comma_ui::colors().text_quaternary, r.1, r.1 + r.3, r.0, r.0 + r.2) is Some(_), "its plus")
+  t.dispose()
+}
+
+test "Tasks: the label picker's rows: the keys' ring round the one with the keys; unavailable, half seen, and no ground under the pointer; Add label's border takes room round its padding" {
+  let (m, _fx, t) = tfd_labelled_page([])
+  let w = match tl_word(t, msg("task_panel_add_label")) { Some(d) => d; None => abort("no Add label") }
+  let pill = tl_chip(t, msg("task_panel_add_label"))
+  let end = pill.x + pill.w - (w.x + w.w)
+  debug_assert((end - comma_tokens::space_lg - pill.edge.0).abs() < 0.1 && (pill.h - w.h - (comma_tokens::space_xxs + pill.edge.0) * 2.0).abs() < 0.1, "\{end} after its words, \{pill.h} high")
+  tfd_open_picker(t)
+  let ringed = fn(label : String) -> Bool {
+    let r = t.get(view::Role::MenuItemCheckbox, label~).rect
+    for d in t.drawn() {
+      if d.ring == (comma_ui::focus_ring_width(), 0.0, comma_ui::focus_ink_gray()) && (d.x - r.0).abs() < 1.0 && (d.y - r.1).abs() < 1.0 && (d.w - r.2).abs() < 1.0 { return true }
+    }
+    false
+  }
+  debug_assert(!ringed("Docs"), "the search has the keys")
+  t.key(ui::key_tab)
+  t.run_for(200.0)
+  debug_assert(ringed("Docs") && !ringed("Bug"), "the first has them: its ring")
+  let row = fn() { t.get(view::Role::MenuItemCheckbox, label="Bug").rect }
+  let grounds = fn() -> Int {
+    let (x, y, rw, h) = row()
+    let mut n = 0
+    for d in t.drawn() {
+      if (d.ground & 0xFFL) != 0L && (d.x - x).abs() < 0.5 && (d.y - y).abs() < 0.5 && (d.w - rw).abs() < 0.5 && (d.h - h).abs() < 0.5 { n += 1 }
+    }
+    n
+  }
+  let (x, y, rw, h) = row()
+  t.move_to(x + rw / 2.0, y + h / 2.0)
+  t.run_for(300.0)
+  debug_assert(grounds() == 1, "lit under the pointer: \{grounds()}")
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), labels_busy: true })
+  t.run_for(300.0)
+  debug_assert(grounds() == 0, "unavailable, not lit")
+  debug_assert((tl_alpha(t, "Bug") - 0.5).abs() < 0.01, "half seen: \{tl_alpha(t, "Bug")}")
+  tfd_fed(m, tfd_detail("t-q4"))
+  t.run_for(300.0)
+  debug_assert(tl_alpha(t, "Bug") > 0.99, "back")
+  t.dispose()
+}

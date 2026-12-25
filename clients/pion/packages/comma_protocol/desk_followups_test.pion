@@ -141,3 +141,19 @@ test "oauth resume: only a UUID handle is kept, lower case; every handle is scru
   debug_assert(!is_oauth_handle("3f2504e0x4f89-11d3-9a0c-0305e82c3301"), "dash missing")
   debug_assert(oauth_resume_url("https://api.example.com//", "3f2504e0-4f89-11d3-9a0c-0305e82c3301") == "https://api.example.com/oauth2/authorize?resume=3f2504e0-4f89-11d3-9a0c-0305e82c3301", "resume on the API origin")
 }
+
+test "briefing envelope: the summary's links, each with its place, its source and the words right around it" {
+  let summary = "\"summary\":[{\"kind\":\"markdown\",\"text\":\"Two threads wait for you. At 10:30 \"},{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/cal/1\",\"label\":\"Hiring review\",\"sourceId\":\"conn_1\"}},{\"kind\":\"markdown\",\"text\":\" then \"},{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/cal/2\",\"label\":\"Budget sync\"}}]"
+  match decode_recommendation_envelope(pj(sample_envelope(3).replace("\"summary\":[{\"kind\":\"markdown\",\"text\":\"Two threads wait for you.\"}]", summary)), "$") {
+    Ok(e) => {
+      let s = match e.snapshot { Some(s) => s; None => panic("no snapshot") }
+      debug_assert(s.summary_links.length() == 2, "both links: \{s.summary_links.length()}")
+      let (a, b) = (s.summary_links[0], s.summary_links[1])
+      debug_assert(a.index == 1 && a.link.label == "Hiring review" && a.link.href == "https://example.com/cal/1" && a.link.source_id == Some("conn_1"), "the first link")
+      debug_assert(a.before == "Two threads wait for you. At 10:30 " && a.after == " then ", "the words around it")
+      debug_assert(b.index == 3 && b.link.label == "Budget sync" && b.before == " then " && b.after == "", "the last has none after it")
+      debug_assert(s.summary.contains("Hiring review") && s.summary.contains("Budget sync"), "the summary's words as before")
+    }
+    Err(err) => debug_assert(false, err.to_string())
+  }
+}

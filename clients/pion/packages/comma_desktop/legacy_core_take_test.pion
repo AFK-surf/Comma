@@ -1,0 +1,516 @@
+// The Electron core's databases read for this app (src/legacy_core_take.pion), on real SQLite files left as a killed
+// Electron app leaves them (the last writes only in the `-wal`): their rows handed over, its files byte for byte as they
+// were and none added, no copy left; the paired devices merged one by one; each part by itself.
+
+import "comma_net"
+import "comma_protocol"
+import "crypto"
+import "json"
+import "sqlite"
+
+fn lkt_ok[T](r : Result[T, sqlite::SqliteError]) -> T {
+  match r {
+    Ok(x) => x
+    Err(e) => abort("fixture: " + e.to_string())
+  }
+}
+
+// (a database at `path` with `sqls` run in it, the last of them left in its log)
+fn lkt_db(w : World, path : String, sqls : Array[String], fill : (sqlite::Db) -> Unit) -> Unit {
+  let _ = fs_mkdir_private(parent_of_path(path))
+  let work = path + ".work"
+  let db = lkt_ok(sqlite::Db::open(w, work))
+  let _ = lkt_ok(db.pragma_text("journal_mode=WAL"))
+  for s in sqls {
+    lkt_ok(db.exec(s))
+  }
+  fill(db)
+  for end in ["", "-wal"] {
+    let b = ls_fs_read_bytes(work + end).unwrap_or(Bytes::new(0))
+    debug_assert(native_write_private(path + end, b), "fixture " + path + end)
+  }
+  debug_assert(ls_fs_size(path + "-wal") > 0L, "the log holds writes")
+  let _ = db.close()
+  for end in ["", "-wal", "-shm"] {
+    let _ = ls_fs_remove(work + end)
+  }
+}
+
+let LKT_TABLES : Array[String] = [
+  "CREATE TABLE doc(name TEXT PRIMARY KEY, json TEXT NOT NULL)", "CREATE TABLE meta(key TEXT PRIMARY KEY, json TEXT NOT NULL)",
+  "CREATE TABLE station(id TEXT PRIMARY KEY, workspace TEXT NOT NULL)",
+]
+
+fn lkt_account(w : World, electron : String, name : String, rows : Array[String]) -> Unit {
+  let sqls = LKT_TABLES.copy()
+  for r in rows {
+    sqls.push(r)
+  }
+  lkt_db(w, electron + "/core/" + name + ".sqlite", sqls, fn(_ : sqlite::Db) { () })
+}
+
+let LKT_PASSWORD : String = "made-up-password"
+
+fn lkt_record(id : String, name : String, confirmed : Bool) -> String {
+  "{\"deviceId\":\"" + id + "\",\"connectorToken\":\"tok_" + id + "\",\"voiceKeyId\":\"vk\",\"name\":\"" + name + "\",\"createdAt\":1,\"confirmed\":" + (if confirmed { "true" } else { "false" }) + "}"
+}
+
+let LKT_SCOPE : String = "[\"https://salix.example.com\",\"u_lin\",\"ws_1\"]"
+
+fn lkt_devices(w : World, electron : String, rows : Array[(String, Bool, Bytes)]) -> Unit {
+  lkt_db(w, electron + "/core/paired-devices.sqlite", ["CREATE TABLE paired(scope TEXT NOT NULL, id TEXT NOT NULL, pending INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY(scope,id))"], fn(db : sqlite::Db) {
+    for r in rows {
+      let st = lkt_ok(db.prepare("INSERT INTO paired VALUES(?1, ?2, ?3, ?4)"))
+      lkt_ok(st.bind_text(1, LKT_SCOPE))
+      lkt_ok(st.bind_text(2, r.0))
+      lkt_ok(st.bind_int64(3, if r.1 { 1L } else { 0L }))
+      lkt_ok(st.bind_blob(4, r.2))
+      let _ = lkt_ok(st.step())
+      let _ = st.finalize()
+    }
+  })
+}
+
+fn lkt_sealed(text : String) -> Bytes {
+  encrypt_chromium_cbc_cookie(text, chromium_cookie_key(LKT_PASSWORD), "", 0)
+}
+
+fn lkt_open(sealed : Bytes) -> Result[Option[String], String] {
+  Ok(open_electron_session_mac(sealed, LKT_PASSWORD))
+}
+
+fn lkt_take(w : World, electron : String, pion : String, secrets : comma_net::MemorySecretStore, open~ : (Bytes) -> Result[Option[String], String] = lkt_open) -> Option[String] {
+  legacy_core_take(w, legacy_profile_of(electron, ls_fs_kind), "/", pion, secrets as dyn comma_net::SecretStore, open, log=fn(_ : String) { () })
+}
+
+// (every file under `dir`/core and its bytes)
+fn lkt_files(electron : String) -> Array[String] {
+  let names = ls_fs_list_dir(electron + "/core")
+  names.sort()
+  let out : Array[String] = []
+  for n in names {
+    out.push(n + " " + bytes_to_hex(crypto::sha256(ls_fs_read_bytes(electron + "/core/" + n).unwrap_or(Bytes::new(0)))))
+  }
+  out
+}
+
+fn lkt_no_copies(pion : String) -> Unit {
+  for n in ls_fs_list_dir(pion) {
+    debug_assert(!n.starts_with(LEGACY_CORE_COPY), "a copy left: " + n)
+  }
+}
+
+fn lkt_said(text : Option[String]) -> String {
+  match json::parse(text.unwrap_or("")) {
+    Ok(v) => comma_protocol::encode(v)
+    Err(_) => ""
+  }
+}
+
+test "earlier app's databases: an account's unsent rows handed over, its log's included, its files as they were" (w : World) {
+  let (pion, electron) = lct_dirs()
+  lkt_account(w, electron, "account-salix.example.com-u_lin", [
+    "INSERT INTO doc VALUES('chatDraft:g/c', '\"words\"')", "INSERT INTO doc VALUES('chat:g/old', '{\"messages\":[\"a long transcript\"],\"draft\":\"older\",\"pending\":[]}')",
+    "INSERT INTO doc VALUES('chat:g/read', '{\"messages\":[1]}')", "INSERT INTO doc VALUES('downloads', '[1]')", "INSERT INTO meta VALUES('activeWorkspace', '\"ws_1\"')",
+    "INSERT INTO meta VALUES('tasksFocus', '1')", "INSERT INTO station VALUES('mac-1', 'ws_1')",
+  ])
+  let before = lkt_files(electron)
+  let got = lkt_take(w, electron, pion, comma_net::MemorySecretStore::new())
+  let want = "{\"accounts\":[{\"db\":\"account-salix.example.com-u_lin\",\"docs\":{\"chatDraft:g/c\":\"words\",\"chat:g/old\":{\"draft\":\"older\"}},\"metas\":{\"activeWorkspace\":\"ws_1\"},\"stations\":{\"mac-1\":\"ws_1\"}}]}"
+  debug_assert(lkt_said(got) == lkt_said(Some(want)), got.unwrap_or("none"))
+  debug_assert(lkt_files(electron) == before, "the old app's files as they were, none added")
+  lkt_no_copies(pion)
+  // (until the core says it took them, each launch hands them over; then no more)
+  debug_assert(lkt_take(w, electron, pion, comma_net::MemorySecretStore::new()) == got, "again")
+  legacy_core_settled(pion, ["account-salix.example.com-u_lin"])
+  debug_assert(lkt_take(w, electron, pion, comma_net::MemorySecretStore::new()) is None, "no more")
+}
+
+test "earlier app's databases: none, one with nothing to take and one that is no database hold nothing back" (w : World) {
+  let (pion, electron) = lct_dirs()
+  debug_assert(lkt_take(w, electron, pion, comma_net::MemorySecretStore::new()) is None && legacy_config_done(pion).unwrap_or([]) == ["paired-devices"], "no core folder")
+  lkt_account(w, electron, "account-a-empty", [])
+  // (a database of another shape: no such tables)
+  lkt_db(w, electron + "/core/account-a-other.sqlite", ["CREATE TABLE other(a TEXT)"], fn(_ : sqlite::Db) { () })
+  lct_put(electron + "/core/account-a-torn.sqlite", "not a database, but long enough to be looked at as one, and then found not to be: " + LKT_PASSWORD + LKT_SCOPE)
+  lkt_account(w, electron, "account-a-good", ["INSERT INTO doc VALUES('chatDraft:g/c', '\"words\"')"])
+  // (a folder by a database's name: cannot be told now)
+  let _ = fs_mkdir_private(electron + "/core/account-a-later.sqlite")
+  let got = lkt_take(w, electron, pion, comma_net::MemorySecretStore::new()).unwrap_or("")
+  debug_assert(got.contains("account-a-good") && !got.contains("account-a-torn") && !got.contains("account-a-empty"), got)
+  let done = legacy_config_done(pion).unwrap_or([])
+  debug_assert(done.contains("core:account-a-empty") && done.contains("core:account-a-other"), "both written down")
+  debug_assert(!done.contains("core:account-a-good") && !done.contains("core:account-a-torn") && !done.contains("core:account-a-later"), "these not yet")
+  lkt_no_copies(pion)
+}
+
+test "earlier app's databases: a copy an earlier launch was stopped over is removed" (w : World) {
+  let (pion, electron) = lct_dirs()
+  lct_put(pion + "/" + LEGACY_CORE_COPY + "0123/db", "left")
+  lct_put(pion + "/" + LEGACY_CORE_COPY + "0123/db-wal", "left")
+  let _ = lkt_take(w, electron, pion, comma_net::MemorySecretStore::new())
+  lkt_no_copies(pion)
+}
+
+fn lkt_ids(s : comma_net::MemorySecretStore) -> Array[String] {
+  let out : Array[String] = []
+  for r in DeviceRecordStore::new(s as dyn comma_net::SecretStore).read(DEVICE_STORE_PREFIX + LKT_SCOPE).unwrap_or([]) {
+    out.push(dstore_str(r, "deviceId") + "=" + dstore_str(r, "name"))
+  }
+  out
+}
+
+test "earlier app's paired devices: added beside this app's own, which stay; one that does not open is passed over" (w : World) {
+  let (pion, electron) = lct_dirs()
+  lkt_devices(w, electron, [
+    ("d_1", false, lkt_sealed(lkt_record("d_1", "theirs", true))), ("d_2", false, lkt_sealed(lkt_record("d_2", "two", true))),
+    ("d_3", true, lkt_sealed(lkt_record("d_3", "three", false))), ("d_4", false, "v10garbage-garbage".to_bytes()), ("d_5", false, lkt_sealed("{\"deviceId\":\"d_5\"}")),
+  ])
+  let before = lkt_files(electron)
+  let s = comma_net::MemorySecretStore::new()
+  let own = DeviceRecordStore::new(s as dyn comma_net::SecretStore)
+  let mine = match json::parse(lkt_record("d_1", "mine", true)) { Ok(v) => v; Err(_) => json::Json::Null }
+  debug_assert(own.write(DEVICE_STORE_PREFIX + LKT_SCOPE, [mine]) is Ok(_), "own kept")
+  let _ = lkt_take(w, electron, pion, s)
+  debug_assert(lkt_ids(s) == ["d_1=mine", "d_3=three", "d_2=two"], "merged, those still to confirm first")
+  debug_assert(lkt_files(electron) == before, "the old app's files as they were")
+  debug_assert(legacy_config_done(pion).unwrap_or([]).contains("paired-devices"), "written down")
+  lkt_no_copies(pion)
+  // (one removed here since does not come back)
+  debug_assert(own.write(DEVICE_STORE_PREFIX + LKT_SCOPE, [mine]) is Ok(_), "removed")
+  let _ = lkt_take(w, electron, pion, s)
+  debug_assert(lkt_ids(s) == ["d_1=mine"], "once")
+}
+
+test "earlier app's paired devices: at most 200 an owner, this app's own never let go" (w : World) {
+  let (pion, electron) = lct_dirs()
+  lkt_devices(w, electron, [("d_a", false, lkt_sealed(lkt_record("d_a", "a", true))), ("d_b", false, lkt_sealed(lkt_record("d_b", "b", true)))])
+  let s = comma_net::MemorySecretStore::new()
+  let mine : Array[json::Json] = []
+  for i in 0..<(DEVICE_STORE_MAX - 1) {
+    match json::parse(lkt_record("m_" + i.to_string(), "m", true)) { Ok(v) => mine.push(v); Err(_) => () }
+  }
+  debug_assert(DeviceRecordStore::new(s as dyn comma_net::SecretStore).write(DEVICE_STORE_PREFIX + LKT_SCOPE, mine) is Ok(_), "own kept")
+  let _ = lkt_take(w, electron, pion, s)
+  let ids = lkt_ids(s)
+  debug_assert(ids.length() == DEVICE_STORE_MAX && ids[0] == "m_0=m" && ids[DEVICE_STORE_MAX - 1] == "d_a=a", "one more fits")
+}
+
+test "earlier app's paired devices: the key refused, or this app's store not writing: all of it at the next launch" (w : World) {
+  let (pion, electron) = lct_dirs()
+  lkt_devices(w, electron, [("d_1", false, lkt_sealed(lkt_record("d_1", "one", true)))])
+  lkt_account(w, electron, "account-a-good", ["INSERT INTO doc VALUES('chatDraft:g/c', '\"words\"')"])
+  let s = comma_net::MemorySecretStore::new()
+  let got = lkt_take(w, electron, pion, s, open=fn(_ : Bytes) { Err("refused") })
+  debug_assert(got is Some(_) && lkt_ids(s).length() == 0 && !legacy_config_done(pion).unwrap_or(["paired-devices"]).contains("paired-devices"), "waits, the account's rows not held back")
+  let _ = lkt_take(w, electron, pion, s)
+  debug_assert(lkt_ids(s) == ["d_1=one"], "taken once the key answers")
+  let (pion2, electron2) = lct_dirs()
+  lkt_devices(w, electron2, [("d_1", false, lkt_sealed(lkt_record("d_1", "one", true)))])
+  let broken = comma_net::MemorySecretStore::new()
+  broken.break_writes()
+  let _ = lkt_take(w, electron2, pion2, broken)
+  debug_assert(!legacy_config_done(pion2).unwrap_or(["paired-devices"]).contains("paired-devices"), "not written: waits")
+  // (this app's own item there but not readable: never written over)
+  let odd = comma_net::MemorySecretStore::new()
+  let _ = (odd as dyn comma_net::SecretStore).set(DEVICE_STORE_PREFIX + LKT_SCOPE, "{oops")
+  let _ = lkt_take(w, electron2, pion2, odd)
+  debug_assert((odd as dyn comma_net::SecretStore).get(DEVICE_STORE_PREFIX + LKT_SCOPE) is Ok(Some("{oops")), "as it was")
+}
+
+test "earlier app's paired devices: the key is asked for on two launches at most, counted before it is asked" (w : World) {
+  let (pion, electron) = lct_dirs()
+  // (no device kept: no question, no count)
+  lkt_devices(w, electron, [])
+  let asked = [0]
+  let refuse = fn(_ : Bytes) -> Result[Option[String], String] {
+    // (what an app ended while the question stands leaves)
+    debug_assert(legacy_tries(pion, "paired-devices:key") == (asked[0] + 1).to_int64(), "counted already")
+    asked[0] = asked[0] + 1
+    Err("refused")
+  }
+  let (idle, _) = lct_dirs()
+  let _ = lkt_take(w, electron, idle, comma_net::MemorySecretStore::new(), open=refuse)
+  debug_assert(asked[0] == 0 && legacy_config_done(idle).unwrap_or([]).contains("paired-devices"), "nothing to ask for")
+  let _ = ls_fs_remove(electron + "/core/paired-devices.sqlite")
+  let _ = ls_fs_remove(electron + "/core/paired-devices.sqlite-wal")
+  lkt_devices(w, electron, [("d_1", false, lkt_sealed(lkt_record("d_1", "one", true))), ("d_2", false, lkt_sealed(lkt_record("d_2", "two", true)))])
+  let before = lkt_files(electron)
+  for _i in 0..<5 {
+    let _ = lkt_take(w, electron, pion, comma_net::MemorySecretStore::new(), open=refuse)
+  }
+  debug_assert(asked[0] == 2, "asked " + asked[0].to_string() + " times")
+  debug_assert(legacy_config_done(pion).unwrap_or([]).contains("paired-devices") && legacy_tries(pion, "paired-devices:key") == 0L, "written down, its count gone")
+  debug_assert(lkt_files(electron) == before, "the old app's files as they were")
+  // (the count not written: never asked)
+  let (blocked, electron2) = lct_dirs()
+  lkt_devices(w, electron2, [("d_1", false, lkt_sealed(lkt_record("d_1", "one", true)))])
+  let put = legacy_devices(w, electron2 + "/core/paired-devices.sqlite", blocked, LEGACY_DB_MOST, native_write_private, comma_net::MemorySecretStore::new() as dyn comma_net::SecretStore, fn(b : Bytes) -> Result[Option[String], String] { lkt_open(b) })
+  debug_assert(put is LegacyPart::Settled(_), "with a record that is written")
+  lct_put(blocked + "/" + LEGACY_CONFIG_RECORD, "{oops")
+  let held = legacy_devices(w, electron2 + "/core/paired-devices.sqlite", blocked, LEGACY_DB_MOST, native_write_private, comma_net::MemorySecretStore::new() as dyn comma_net::SecretStore, fn(_ : Bytes) -> Result[Option[String], String] { abort("asked") })
+  debug_assert(held is LegacyPart::Later(_), "not counted, not asked")
+  // (no device kept: settled without a count, so without a record to count in)
+  let (_, electron3) = lct_dirs()
+  lkt_devices(w, electron3, [])
+  let none = legacy_devices(w, electron3 + "/core/paired-devices.sqlite", blocked, LEGACY_DB_MOST, native_write_private, comma_net::MemorySecretStore::new() as dyn comma_net::SecretStore, fn(_ : Bytes) -> Result[Option[String], String] { abort("asked") })
+  debug_assert(none is LegacyPart::Settled(_), "nothing to count")
+}
+
+test "earlier app's databases: one that never reads is given up after three launches; a healthy one never" (w : World) {
+  let (pion, electron) = lct_dirs()
+  let torn = "not a database, but long enough to be looked at as one, and then found not to be: " + LKT_PASSWORD + LKT_SCOPE
+  lct_put(electron + "/core/account-a-torn.sqlite", torn)
+  lct_put(electron + "/core/paired-devices.sqlite", torn)
+  lkt_account(w, electron, "account-a-good", ["INSERT INTO doc VALUES('chatDraft:g/c', '\"words\"')"])
+  let before = lkt_files(electron)
+  let s = comma_net::MemorySecretStore::new()
+  let given_up = fn() -> (Bool, Bool) {
+    let done = legacy_config_done(pion).unwrap_or([])
+    (done.contains("core:account-a-torn"), done.contains("paired-devices"))
+  }
+  for i in 1..<13 {
+    let got = lkt_take(w, electron, pion, s).unwrap_or("")
+    debug_assert(got.contains("account-a-good"), "still handed over on launch " + i.to_string())
+    debug_assert(given_up() == (i >= 3, i >= 3), "launch " + i.to_string())
+  }
+  debug_assert(legacy_config_done(pion).unwrap_or(["core:account-a-good"]).contains("core:account-a-good") == false, "the one never signed in is not written down")
+  debug_assert(lkt_files(electron) == before, "the old app's files as they were")
+  lkt_no_copies(pion)
+}
+
+test "earlier app's databases: an error of any kind with its tables there is not taken for a database of another shape" (w : World) {
+  let (pion, electron) = lct_dirs()
+  // (each: SQLite's general error, on a table that is there without a column asked for, or with one of the two gone)
+  let shapes = [
+    ("doc", ["CREATE TABLE doc(name TEXT PRIMARY KEY)", LKT_TABLES[1], LKT_TABLES[2]]),
+    ("meta", [LKT_TABLES[0], "CREATE TABLE meta(key TEXT PRIMARY KEY)", LKT_TABLES[2]]),
+    ("nometa", [LKT_TABLES[0], LKT_TABLES[2]]),
+    ("station", [LKT_TABLES[0], LKT_TABLES[1], "CREATE TABLE station(id TEXT PRIMARY KEY)", "INSERT INTO doc VALUES('chatDraft:g/c', '\"words\"')"]),
+  ]
+  for s in shapes {
+    let sqls = s.1.copy()
+    if s.0 == "doc" { sqls.push("INSERT INTO doc VALUES('chatDraft:g/c')") }
+    lkt_db(w, electron + "/core/account-a-" + s.0 + ".sqlite", sqls, fn(_ : sqlite::Db) { () })
+  }
+  lkt_db(w, electron + "/core/paired-devices.sqlite", ["CREATE TABLE paired(scope TEXT NOT NULL)"], fn(_ : sqlite::Db) { () })
+  // (surely another database: none of the tables; an older one of the Electron app's: no stations yet)
+  lkt_db(w, electron + "/core/account-a-other.sqlite", ["CREATE TABLE other(a TEXT)"], fn(_ : sqlite::Db) { () })
+  lkt_db(w, electron + "/core/account-a-older.sqlite", [LKT_TABLES[0], LKT_TABLES[1], "INSERT INTO doc VALUES('chatDraft:g/c', '\"words\"')"], fn(_ : sqlite::Db) { () })
+  // (its own list of tables damaged, the file's head whole)
+  let work = electron + "/core/listless.work"
+  let db = lkt_ok(sqlite::Db::open(w, work))
+  lkt_ok(db.exec(LKT_TABLES[0]))
+  let _ = db.close()
+  let bytes = ls_fs_read_bytes(work).unwrap_or(Bytes::new(0))
+  debug_assert(bytes.length() > 200, "fixture")
+  for i in 100..<108 {
+    bytes[i] = (0xEE).to_byte()
+  }
+  debug_assert(native_write_private(electron + "/core/account-a-listless.sqlite", bytes) && ls_fs_remove(work), "fixture")
+  for i in 1..<4 {
+    let got = lkt_take(w, electron, pion, comma_net::MemorySecretStore::new()).unwrap_or("")
+    debug_assert(got.contains("account-a-older") && !got.contains("account-a-station"), "the older one handed over, none without its stations' names: " + got)
+    let done = legacy_config_done(pion).unwrap_or([])
+    debug_assert(done.contains("core:account-a-other"), "another database: settled at once")
+    for s in shapes {
+      debug_assert(done.contains("core:account-a-" + s.0) == (i >= 3), s.0 + " on launch " + i.to_string())
+    }
+    debug_assert(done.contains("core:account-a-listless") == (i >= 3), "one whose tables cannot be listed on launch " + i.to_string())
+    debug_assert(done.contains("paired-devices") == (i >= 3), "the paired devices on launch " + i.to_string())
+  }
+}
+
+test "earlier app's databases: only launches in a row count; one that reads again is handed over" (w : World) {
+  let (pion, electron) = lct_dirs()
+  let path = electron + "/core/account-a-good.sqlite"
+  lkt_account(w, electron, "account-a-good", ["INSERT INTO doc VALUES('chatDraft:g/c', '\"words\"')"])
+  let good = ls_fs_read_bytes(path).unwrap_or(Bytes::new(0))
+  let wal = ls_fs_read_bytes(path + "-wal").unwrap_or(Bytes::new(0))
+  let set = fn(ok : Bool) {
+    let _ = ls_fs_remove(path)
+    let _ = ls_fs_remove(path + "-wal")
+    if ok {
+      debug_assert(native_write_private(path, good) && native_write_private(path + "-wal", wal), "fixture")
+    } else {
+      lct_put(path, "not a database, but long enough to be looked at as one, and then found not to be: " + LKT_SCOPE)
+    }
+  }
+  for _round in 0..<3 {
+    for _i in 0..<2 {
+      set(false)
+      debug_assert(lkt_take(w, electron, pion, comma_net::MemorySecretStore::new()) is None, "not readable now")
+    }
+    set(true)
+    debug_assert(lkt_take(w, electron, pion, comma_net::MemorySecretStore::new()) is Some(_), "handed over once it reads")
+  }
+}
+
+test "earlier app's databases: one too large with its logs is never read, and taken once it is not" (w : World) {
+  let (pion, electron) = lct_dirs()
+  let path = electron + "/core/account-a-large.sqlite"
+  lkt_account(w, electron, "account-a-large", ["INSERT INTO doc VALUES('chatDraft:g/c', '\"words\"')"])
+  let size = ls_fs_size(path) + ls_fs_size(path + "-wal")
+  let take = fn(most : Int64) -> Option[String] {
+    legacy_core_take(w, legacy_profile_of(electron, ls_fs_kind), "/", pion, comma_net::MemorySecretStore::new() as dyn comma_net::SecretStore, lkt_open, log=fn(_ : String) { () }, most~)
+  }
+  for _i in 0..<5 {
+    debug_assert(take(size - 1L) is None, "not read")
+  }
+  debug_assert(!legacy_config_done(pion).unwrap_or(["core:account-a-large"]).contains("core:account-a-large") && legacy_tries(pion, "core:account-a-large") == 0L, "nor given up")
+  debug_assert(take(size) is Some(_), "taken at the limit")
+  debug_assert(LEGACY_DB_MOST >= 268435456L, "an ordinary database is far below it")
+}
+
+test "earlier app's databases: no room for a copy is not a database that does not read, on however many launches" (w : World) {
+  let (_, electron) = lct_dirs()
+  lkt_account(w, electron, "account-a-good", ["INSERT INTO doc VALUES('chatDraft:g/c', '\"words\"')"])
+  // (a data directory that is not there: no copy can be made in it)
+  let r = legacy_db(w, electron + "/core/account-a-good.sqlite", electron + "/gone", LEGACY_DB_MOST, native_write_private, ["doc"], fn(_ : sqlite::Db) { Ok(()) })
+  debug_assert(r is Err(LegacyMiss::NoRoom), "not taken for one that does not read")
+  // (SQLite itself with no page left for its copy)
+  let (pion, _) = lct_dirs()
+  let f = legacy_db(w, electron + "/core/account-a-good.sqlite", pion, LEGACY_DB_MOST, native_write_private, ["doc"], fn(db : sqlite::Db) {
+    db.exec("PRAGMA max_page_count = 1")?
+    db.exec("INSERT INTO doc VALUES('large', hex(zeroblob(200000)))")
+  })
+  debug_assert(f is Err(LegacyMiss::NoRoom), "nor one whose copy has no room to be worked on")
+  lkt_no_copies(pion)
+  // (as many launches with no room as it takes, then room again: everything taken)
+  lkt_devices(w, electron, [("d_1", false, lkt_sealed(lkt_record("d_1", "one", true)))])
+  let s = comma_net::MemorySecretStore::new()
+  let take = fn(put : (String, Bytes) -> Bool) -> Option[String] {
+    legacy_core_take(w, legacy_profile_of(electron, ls_fs_kind), "/", pion, s as dyn comma_net::SecretStore, lkt_open, log=fn(_ : String) { () }, put~)
+  }
+  for _i in 0..<5 {
+    debug_assert(take(fn(_ : String, _ : Bytes) { false }) is None, "no room")
+  }
+  debug_assert(legacy_config_done(pion).unwrap_or(["x"]).length() == 0 && legacy_counts(pion).length() == 0, "nothing given up, nothing counted")
+  debug_assert(take(native_write_private) is Some(_) && lkt_ids(s) == ["d_1=one"], "taken once there is room")
+}
+
+// (what a launch takes in all, `asked` how often a sealed record was to be opened)
+fn lkt_all(w : World, electron : String, pion : String, secrets : comma_net::MemorySecretStore, asked : Array[Int]) -> LegacyTaken {
+  legacy_take(w, legacy_profile_of(electron, ls_fs_kind), "/", pion, secrets as dyn comma_net::SecretStore, fn(b : Bytes) -> Result[Option[String], String] {
+    asked[0] = asked[0] + 1
+    lkt_open(b)
+  }, log=fn(_ : String) { () })
+}
+
+fn lkt_whole(w : World, electron : String) -> Unit {
+  for f in lct_old(electron) {
+    lct_put(f.0, f.1)
+  }
+  lkt_devices(w, electron, [("d_1", false, lkt_sealed(lkt_record("d_1", "one", true)))])
+  lkt_account(w, electron, "account-a-good", ["INSERT INTO doc VALUES('chatDraft:g/c', '\"words\"')"])
+}
+
+test "app reset: nothing of the earlier app's is taken again, on any launch after" (w : World) {
+  let (pion, electron) = lct_dirs()
+  lkt_whole(w, electron)
+  // (one that was not reset takes all of it: settings, accounts, devices, files)
+  let (other, _) = lct_dirs()
+  let kept = comma_net::MemorySecretStore::new()
+  let all = lkt_all(w, electron, other, kept, [0])
+  debug_assert(all.files == electron && all.rows is Some(_) && all.settings is Some(_) && lkt_ids(kept) == ["d_1=one"], "taken before a reset")
+  debug_assert(legacy_import_ended(pion) == Some(false) && legacy_import_end(pion) && legacy_import_ended(pion) == Some(true), "the reset's word")
+  let before = lkt_files(electron)
+  for _i in 0..<3 {
+    let asked = [0]
+    let s = comma_net::MemorySecretStore::new()
+    let got = lkt_all(w, electron, pion, s, asked)
+    debug_assert(got.files == "" && got.rows is None && got.settings is None, "nothing for this app's core or its station")
+    debug_assert(asked[0] == 0 && lkt_ids(s).length() == 0, "no key asked for, no device")
+    debug_assert(ls_fs_kind(pion + "/desktop-prefs.json") == "none" && ls_fs_kind(mac_switches_path(pion)) == "none", "no file")
+  }
+  debug_assert(lkt_files(electron) == before, "the old app's files as they were")
+  // (whether it was reset cannot be told: nothing either; and a reset is written over a record that does not read)
+  lct_put(other + "/" + LEGACY_CONFIG_RECORD, "{oops")
+  let odd = lkt_all(w, electron, other, comma_net::MemorySecretStore::new(), [0])
+  debug_assert(odd.files == "" && odd.rows is None && odd.settings is None, "cannot tell")
+  debug_assert(legacy_import_end(other) && legacy_import_ended(other) == Some(true), "written over it")
+  // (what settles after it keeps its word)
+  legacy_core_settled(pion, ["account-a-good"])
+  debug_assert(legacy_import_ended(pion) == Some(true), "still")
+}
+
+test "app reset: sign-ins still to be taken over are not, and wait while it cannot be told" {
+  let (pion, _) = lct_dirs()
+  debug_assert(handoff_sign_ins(pion, fn() { "imported" }) == "imported", "before")
+  debug_assert(legacy_import_end(pion), "reset")
+  debug_assert(handoff_sign_ins(pion, fn() { abort("read") }) == "skipped", "after")
+  lct_put(pion + "/" + LEGACY_CONFIG_RECORD, "{oops")
+  debug_assert(handoff_sign_ins(pion, fn() { abort("read") }) == "retry", "cannot tell")
+}
+
+test "app reset: local file snapshots still being copied stop at it" {
+  let (pion, electron) = lct_dirs()
+  let src = LocalFileSnapshotStore::new(electron)
+  let t0 = 1000000L
+  let file = lfc_snap(src, electron, "draft.txt", t0)
+  let to = LocalFileSnapshotStore::new(pion)
+  let l = LegacySnapshots::new(electron, pion)
+  debug_assert(legacy_import_end(pion), "reset")
+  l.step(to, t0)
+  debug_assert(l.finished && !lfc_there(to, file) && legacy_config_done(pion) == Some([LEGACY_ENDED]), "none copied after it")
+}
+
+// (the rollback journal SQLite leaves of a write over `before` it was stopped in: each page as it was)
+fn lkt_journal(before : Bytes) -> Bytes {
+  let page = before[16].to_int() * 256 + before[17].to_int()
+  let pages = before.length() / page
+  let out = Bytes::new(512 + pages * (page + 8))
+  let put = fn(at : Int, n : Int) {
+    for i in 0..<4 {
+      out[at + i] = ((n >> (24 - 8 * i)) & 0xFF).to_byte()
+    }
+  }
+  let magic = [0xD9, 0xD5, 0x05, 0xF9, 0x20, 0xA1, 0x63, 0xD7]
+  for i in 0..<8 {
+    out[i] = magic[i].to_byte()
+  }
+  put(8, pages)
+  put(16, pages)
+  put(20, 512)
+  put(24, page)
+  for p in 0..<pages {
+    let at = 512 + p * (page + 8)
+    put(at, p + 1)
+    let mut sum = 0
+    for i in 0..<page {
+      out[at + 4 + i] = before[p * page + i]
+      if i > 0 && (page - i) % 200 == 0 {
+        sum = sum + before[p * page + i].to_int()
+      }
+    }
+    put(at + 4 + page, sum)
+  }
+  out
+}
+
+test "earlier app's paired devices: a write it was stopped in is undone on the copy, never in its own file" (w : World) {
+  let (pion, electron) = lct_dirs()
+  let path = electron + "/core/paired-devices.sqlite"
+  let _ = fs_mkdir_private(electron + "/core")
+  // (as secure-device-store.ts opens it: SQLite's own rollback journal)
+  let db = lkt_ok(sqlite::Db::open(w, path))
+  lkt_ok(db.exec("CREATE TABLE paired(scope TEXT NOT NULL, id TEXT NOT NULL, pending INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY(scope,id))"))
+  let put = fn(name : String) {
+    let st = lkt_ok(db.prepare("INSERT OR REPLACE INTO paired VALUES(?1, 'd_1', 0, ?2)"))
+    lkt_ok(st.bind_text(1, LKT_SCOPE))
+    lkt_ok(st.bind_blob(2, lkt_sealed(lkt_record("d_1", name, true))))
+    let _ = lkt_ok(st.step())
+    let _ = st.finalize()
+  }
+  put("kept")
+  let before = ls_fs_read_bytes(path).unwrap_or(Bytes::new(0))
+  put("torn")
+  let _ = db.close()
+  debug_assert(before.length() > 0 && ls_fs_size(path) == before.length().to_int64(), "the same pages")
+  debug_assert(native_write_private(path + "-journal", lkt_journal(before)), "its journal")
+  let files = lkt_files(electron)
+  let s = comma_net::MemorySecretStore::new()
+  let _ = lkt_take(w, electron, pion, s)
+  debug_assert(lkt_ids(s) == ["d_1=kept"], "the last whole write")
+  debug_assert(lkt_files(electron) == files, "the old app's files as they were")
+}

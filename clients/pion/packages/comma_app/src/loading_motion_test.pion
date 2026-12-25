@@ -48,9 +48,9 @@ test "Loading motion: People starts a task together" {
   check_loading_motion(fn(root : view::View) {
     let layer = comma_ui::Layer::new()
     comma_ui::layer_node(root, layer)
-    together_pane(root, Frame::{ layer, model: pp_model() }, comma_app_state::TogetherDraft::{
+    together_pane(root, Frame::{ layer, model: pp_model() }, fn() { comma_app_state::TogetherDraft::{
       with: [], emails: ["lin@example.com"], key: "draft", stage: comma_app_state::TogetherStage::TogetherStarting, inviting: false,
-    })
+    } })
   })
 }
 

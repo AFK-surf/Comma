@@ -29,9 +29,9 @@ test "the theme and Theme Studio's sample are kept as preferences and read back"
 test "the search finds a setting by its words, its title first, grouped by category and section" {
   let label = fn(t : SettingsTab) { t.id() }
   let items = [
-    SettingsItem::{ tab: SettingsTab::General, section: "General", title: "Language", description: "Launch the app in this language", keywords: [] },
-    SettingsItem::{ tab: SettingsTab::General, section: "General", title: "Launch at login", description: "Open Comma when you log in", keywords: [] },
-    SettingsItem::{ tab: SettingsTab::UsageBilling, section: "Redeem credits", title: "Redeem code", description: "Add credits", keywords: [] },
+    SettingsItem::{ tab: SettingsTab::General, section: "General", title: "Language", description: "Launch the app in this language", keywords: [], hay: [] },
+    SettingsItem::{ tab: SettingsTab::General, section: "General", title: "Launch at login", description: "Open Comma when you log in", keywords: [], hay: [] },
+    SettingsItem::{ tab: SettingsTab::UsageBilling, section: "Redeem credits", title: "Redeem code", description: "Add credits", keywords: [], hay: [] },
   ]
   let found = settings_search(items, "  Launch ", label)
   debug_assert(found.length() == 1 && found[0].2.length() == 2 && found[0].2[0].title == "Launch at login", "the title first")
@@ -41,8 +41,8 @@ test "the search finds a setting by its words, its title first, grouped by categ
   debug_assert(settings_search_context(items[0], "launch") == "Launch the app in this language", "its words under it")
   debug_assert(settings_search(items, "\u{3000}\t\n", label).length() == 0, "pure ES whitespace yields empty")
   let uni = [
-    SettingsItem::{ tab: SettingsTab::General, section: "Café", title: "Über Ω Mode", description: "Unrelated copy", keywords: ["Ωmega-key"] },
-    SettingsItem::{ tab: SettingsTab::General, section: "Café", title: "Roast", description: "Launch\u{00A0}café tools", keywords: [] },
+    SettingsItem::{ tab: SettingsTab::General, section: "Café", title: "Über Ω Mode", description: "Unrelated copy", keywords: ["Ωmega-key"], hay: [] },
+    SettingsItem::{ tab: SettingsTab::General, section: "Café", title: "Roast", description: "Launch\u{00A0}café tools", keywords: [], hay: [] },
   ]
   debug_assert(settings_search(uni, "\u{3000}café\u{3000}", label).length() == 1, "Unicode café matched")
   debug_assert(settings_search(uni, "cafe", label).length() == 1, "NFKD lets plain cafe match Café")

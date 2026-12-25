@@ -668,7 +668,7 @@ fn report_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel, owner :
   }
   comma_ui::dialog_node(layer, open, owner=owner, fn() { msg("mini_app_report_title", args=[("name", target.get().1)]) }, description=fn() { msg("mini_app_report_description") }, body=fn(b : view::View) {
     let _ = b.says(view::Live::Is(Some(view::said(view::Role::Group, label="mini-app-report"))))
-    let _ = comma_ui::input_node(b, reason, placeholder=msg("mini_app_report_reason"), label=msg("mini_app_report_reason"))
+    let _ = comma_ui::input_node(b, reason, placeholder=msg("mini_app_report_reason"), label=msg("mini_app_report_reason"), autofocus=true)
   }, actions=fn(f : view::View) {
     let _ = comma_ui::dialog_action_node(f, fn() { msg("mini_app_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
     let _ = comma_ui::dialog_action_node(f, fn() { msg("mini_app_report_send") }, send, hierarchy=comma_ui::Hierarchy::Destructive, disabled=blank)
@@ -1389,7 +1389,7 @@ fn app_settings_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel, o
   })
   // (a secret's value: `type="password"`, Save off while it is empty)
   comma_ui::dialog_node(layer, secret_open, owner=owner, fn() { msg("mini_app_secret_value", args=[("name", secret_name.get())]) }, body=fn(b : view::View) {
-    let _ = comma_ui::input_node(b, secret_value, label=msg("mini_app_secret_value", args=[("name", signals::untracked(fn() { secret_name.get() }))]), secret=true)
+    let _ = comma_ui::input_node(b, secret_value, label=msg("mini_app_secret_value", args=[("name", signals::untracked(fn() { secret_name.get() }))]), secret=true, autofocus=true)
   }, actions=fn(f : view::View) {
     let _ = comma_ui::dialog_action_node(f, fn() { msg("mini_app_cancel") }, fn() { comma_ui::cause(fn() { secret_open.set(false) }) })
     let _ = comma_ui::dialog_action_node(f, fn() { msg("mini_app_save") }, fn() {
@@ -1507,7 +1507,7 @@ fn app_settings_sections(v : view::View, layer : comma_ui::Layer, m : comma_app_
         }
         let chosen = signals::signal(at)
         row(card, msg("mini_app_visibility"), if links { "" } else { msg("team_workspace_public_link_unavailable") }, fn(c : view::View) {
-          let _ = comma_ui::dropdown_node(c, layer, words, chosen, label=msg("mini_app_visibility"), size=comma_ui::ControlSize::ControlSm, disabled=own(c, busy))
+          let _ = comma_ui::dropdown_node(c, layer, words, chosen, label=msg("mini_app_visibility"), rows=comma_ui::SelectRows::RowsSm, disabled=own(c, busy))
         }, last=shown.visibility != "link")
         card.reacts(fn() { chosen.get() }, fn(i : Int) {
           let next = ids[i]

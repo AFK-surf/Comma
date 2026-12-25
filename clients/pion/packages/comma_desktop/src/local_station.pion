@@ -1082,7 +1082,7 @@ pub fn local_models_feed_for_workspace(
     saving: false,
     error: "WORKSPACE_MISSING",
     action_error: "",
-    runtimes: [].to_imm(),
+    runtimes: ImmArray::new(),
   }
 }
 
@@ -1216,6 +1216,7 @@ pub fn ls_proactivity_stat(path : String) -> Option[HotFileStat] {
 }
 extern "C" fn comma_proactivity_doc_lstat(path : Ptr, out : Ptr) -> Int
 extern "C" fn comma_proactivity_realpath(path : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn comma_proactivity_realpath_within(path : Ptr, ms : Int64, out_len : Ptr) -> Ptr
 extern "C" fn comma_proactivity_doc_read(path : Ptr, size : Int64, out : Ptr, out_len : Ptr) -> Ptr
 
 fn ls_doc_stat(b : Ptr) -> LocalDocStat {
@@ -1225,15 +1226,26 @@ fn ls_doc_stat(b : Ptr) -> LocalDocStat {
 ///| A path made real (`realpath(3)`), none where it cannot be.
 pub fn ls_realpath(path : String) -> Option[String] {
   if path == "" { return None }
-  let lb = ptr_alloc(8L); let p = comma_proactivity_realpath(path.as_cstr(), lb); let _ = path.length(); let n = ptr_read_i64(lb, 0L); ptr_free(lb)
+  let lb = ptr_alloc(8L); let p = comma_proactivity_realpath(path.as_cstr(), lb); let _ = path.length()
+  ls_realpath_said(p, lb)
+}
+///| The same within `ms` (`createRealpathProbe`): none too when the volume has not answered by then, which holds up nobody.
+pub fn ls_realpath_within(path : String, ms : Int64) -> Option[String] {
+  if path == "" { return None }
+  let lb = ptr_alloc(8L); let p = comma_proactivity_realpath_within(path.as_cstr(), ms, lb); let _ = path.length()
+  ls_realpath_said(p, lb)
+}
+fn ls_realpath_said(p : Ptr, lb : Ptr) -> Option[String] {
+  let n = ptr_read_i64(lb, 0L); ptr_free(lb)
   if ptr_is_null(p) { return None }
   let res = if n > 0L { Some(bytes_from_ptr(p, n.to_int()).to_string()) } else { None }
   comma_browser_free(p); res
 }
-///| The file system as Lane R's document read asks it (`LocalDocFsPort`), run on the proactivity fs worker only.
-pub fn ls_local_doc_fs_port() -> LocalDocFsPort {
+///| The file system as Lane R's document read asks it (`LocalDocFsPort`), run on the proactivity fs worker only. A path
+/// not made real within `realpath_ms`, the time all the documents have, is one that came too late for them anyway.
+pub fn ls_local_doc_fs_port(realpath_ms~ : Int64 = LOCAL_DOCS_DEADLINE_MS) -> LocalDocFsPort {
   LocalDocFsPort::{
-    realpath: ls_realpath,
+    realpath: fn(path : String) { ls_realpath_within(path, realpath_ms) },
     lstat: fn(path : String) {
       let b = ptr_alloc(64L); let ok = comma_proactivity_doc_lstat(path.as_cstr(), b) == 1; let _ = path.length()
       let res = if ok { Some(ls_doc_stat(b)) } else { None }

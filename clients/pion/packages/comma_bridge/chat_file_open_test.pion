@@ -1,0 +1,116 @@
+// A chat file's Open in (fileOpenActions.ts `createResolvedFileOpenInAction`): saved to Downloads without a word, then
+// handed to the host; saved once however often it is opened; what it cannot do told where it was asked.
+
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+let OF_KEY : String = "file:" + DL_PATH
+
+let OF_AT : String = "/v1/comma/groups/g_p" + DL_PATH
+
+fn of_press(b : Bridge, key : String, app : String, said~ : Bool = false) -> Unit {
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenChatFile(key, "clip.mp4", app, said))))
+}
+
+// (a desktop's shell: what it was handed, and whether the system takes the file)
+fn of_host(b : Bridge, takes : signals::Ref[Bool]) -> Array[(String, String)] {
+  let got : Array[(String, String)] = []
+  b.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::OpenSavedFile(key, path, app)) => {
+        got.push((path, app))
+        b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::FileOpen(key, if takes.v { comma_app_state::FileOpen::OpenIdle } else { comma_app_state::FileOpen::OpenFailed }))))
+      }
+      _ => ()
+    }
+  })
+  got
+}
+
+fn of_asked(host : comma_core::FakeHost) -> Int {
+  let mut n = 0
+  for r in host.sent {
+    if r.req.method == "GET" && r.req.path.starts_with(OF_AT) {
+      n += 1
+    }
+  }
+  n
+}
+
+test "a chat file opened is saved without a word, handed over once saved, and saved once for every time" {
+  let (host, b, settle) = dl_synced_fake(comma_app_state::Platform::MacOS)
+  let got = of_host(b, signals::ref_new(true))
+  let before = match b.model.ui.notice.get() { Some(n) => n.serial; None => -1 }
+  let notice = fn() { match b.model.ui.notice.get() { Some(n) => n.serial; None => -1 } }
+  of_press(b, OF_KEY, "app.words")
+  debug_assert(b.model.file_open_of(OF_KEY) == comma_app_state::FileOpen::OpenBusy && got.length() == 0, "under way, not handed over yet")
+  of_press(b, OF_KEY, "app.words")
+  debug_assert(of_asked(host) == 1, "a second press while under way asks nothing")
+  debug_assert(host.respond_bytes("GET", OF_AT, 200, Bytes::new(4096)), "the file asked for")
+  settle()
+  debug_assert(got.length() == 1 && got[0].0.ends_with("clip.mp4") && got[0].1 == "app.words", "handed to the app by where it was saved: \{got.length()}")
+  debug_assert(b.model.file_open_of(OF_KEY) == comma_app_state::FileOpen::OpenIdle, "done")
+  debug_assert(notice() == before && b.model.chat_download_of(OF_KEY) == comma_app_state::ChatDownload::DownloadIdle, "nothing said of a download no one asked for")
+  // (shown in Finder next: the same saved file)
+  of_press(b, OF_KEY, "")
+  settle()
+  debug_assert(of_asked(host) == 1 && got.length() == 2 && got[1] == (got[0].0, ""), "the same file, not read again")
+  // (a Download of its own is still said)
+  dl_press(b, OF_KEY, "clip.mp4")
+  debug_assert(dl_notice(b).said == "file_download_started_title", "a Download pressed is said")
+}
+
+test "a chat file the system does not take is told failed, and saved anew the next time" {
+  let (host, b, settle) = dl_synced_fake(comma_app_state::Platform::MacOS)
+  let takes = signals::ref_new(false)
+  let got = of_host(b, takes)
+  of_press(b, OF_KEY, "gone.app")
+  debug_assert(host.respond_bytes("GET", OF_AT, 200, Bytes::new(16)), "the file asked for")
+  settle()
+  debug_assert(got.length() == 1 && b.model.file_open_of(OF_KEY) == comma_app_state::FileOpen::OpenFailed, "told failed")
+  takes.v = true
+  of_press(b, OF_KEY, "app.words")
+  debug_assert(of_asked(host) == 2, "saved anew")
+  debug_assert(host.respond_bytes("GET", OF_AT, 200, Bytes::new(16)), "the file asked for again")
+  settle()
+  debug_assert(got.length() == 2 && b.model.file_open_of(OF_KEY) == comma_app_state::FileOpen::OpenIdle, "opened")
+}
+
+test "a chat file that cannot be saved is told failed: on its card alone, or in a notice for the Task's Files" {
+  let (host, b, settle) = dl_synced_fake(comma_app_state::Platform::MacOS)
+  let got = of_host(b, signals::ref_new(true))
+  let notice = fn() { match b.model.ui.notice.get() { Some(n) => n.said; None => "" } }
+  of_press(b, OF_KEY, "app.words")
+  debug_assert(host.fail("GET", OF_AT, "network"), "the file asked for")
+  settle()
+  debug_assert(got.length() == 0 && b.model.file_open_of(OF_KEY) == comma_app_state::FileOpen::OpenFailed, "told failed")
+  debug_assert(!notice().starts_with("file_download"), "no notice: \{notice()}")
+  of_press(b, OF_KEY, "app.words", said=true)
+  debug_assert(host.fail("GET", OF_AT, "network"), "asked for again")
+  settle()
+  debug_assert(notice() == "file_download_open_failed_title", "said: \{notice()}")
+  // (a station's file no one here can read: told at the press)
+  let key = sf_station_file(b)
+  of_press(b, key, "app.words")
+  debug_assert(b.model.file_open_of(key) == comma_app_state::FileOpen::OpenFailed, "refused at once")
+}
+
+test "a Download and an Open in of one file share its save, each told as it is" {
+  let (host, b, settle) = dl_synced_fake(comma_app_state::Platform::MacOS)
+  let got = of_host(b, signals::ref_new(true))
+  of_press(b, OF_KEY, "app.words")
+  dl_press(b, OF_KEY, "clip.mp4")
+  debug_assert(of_asked(host) == 1 && b.model.chat_download_of(OF_KEY) == comma_app_state::ChatDownload::DownloadBusy, "one read, the Download under way")
+  debug_assert(host.respond_bytes("GET", OF_AT, 200, Bytes::new(16)), "the file asked for")
+  settle()
+  debug_assert(got.length() == 1, "opened")
+  debug_assert(dl_notice(b).said == "file_download_complete_title" && b.model.chat_download_of(OF_KEY) is comma_app_state::ChatDownload::DownloadSaved(_), "and said saved")
+  // (another account opens nothing of it, and is told nothing of what failed here)
+  let none = sf_station_file(b)
+  of_press(b, none, "app.words")
+  debug_assert(b.model.file_open_of(none) == comma_app_state::FileOpen::OpenFailed, "one that failed")
+  b.sign_out()
+  settle()
+  debug_assert(b.model.file_open_of(none) == comma_app_state::FileOpen::OpenIdle && b.model.file_open_of(OF_KEY) == comma_app_state::FileOpen::OpenIdle && b.wire.copies.get(OF_KEY) is None, "let go of at the sign-out")
+}

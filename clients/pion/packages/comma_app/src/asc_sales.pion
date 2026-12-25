@@ -358,8 +358,8 @@ fn asc_countries(p : view::View, countries : Array[(String, Int)], all : signals
     if rows.length() > 5 {
       let progress = comma_ui::eased_by(c, fn() { all.get() }, comma_tokens::ms_spatial_move, comma_tokens::ease_spatial_move)
       c.show(fn() { all.get() }, leave=comma_tokens::ms_spatial_move, fn(extra : view::View) {
-        let height = (rows.length() - 5).to_double() * (comma_ui::tw(11.0) + comma_tokens::border_width_0_5)
-        let _ = extra.clips(view::Live::Is(true)).height(view::Live::By(fn() { Some(height * progress.shown(c)) }))
+        let height = fn() { (rows.length() - 5).to_double() * (comma_ui::tw(11.0) + comma_ui::line_width(extra, comma_tokens::border_width_0_5)) }
+        let _ = extra.clips(view::Live::Is(true)).height(view::Live::By(fn() { Some(height() * progress.shown(c)) }))
         render(extra, 5, rows.length())
       })
       asc_divider(c, comma_tokens::space_lg)

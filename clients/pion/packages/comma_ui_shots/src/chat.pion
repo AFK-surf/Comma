@@ -1,0 +1,319 @@
+// A chat: its thread's rows and rich cards, and the Chat Sidebar's browser and New tab.
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+import "signals"
+import "ui"
+import "view"
+
+fn chat_sidebar_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    ("15-chat-attachments", 1440.0, 900.0, 31),
+    ("09-chat-sidebar-browser", 1440.0, 900.0, 32),
+    ("09-chat-sidebar-browser-agent-320", 1440.0, 900.0, 2471),
+    ("09-chat-sidebar-browser-human-320", 1440.0, 900.0, 2472),
+    ("09-chat-sidebar-browser-agent-540", 1440.0, 900.0, 2473),
+    ("09-chat-sidebar-browser-human-540", 1440.0, 900.0, 2474),
+    // (the window bar's sidebar switch on Home: a New tab with its address bar)
+    ("09-chat-sidebar-new-tab", 1440.0, 900.0, 241),
+    ("09-chat-sidebar-new-tab-hover", 1440.0, 900.0, 241),
+  ]
+}
+
+fn chat_core_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // (the chat thread's rows as the React thread draws them: the person's long bubble folded at 480 under Show more,
+    // their picture and file pill over their bubble; a wide code block and a wide table scrolled across, a send
+    // refused for credits; a Task together's runs named and faced, another person's bubbles on the left, a reply's
+    // line and a preview of a message gone, Copy on hover)
+    ("30-chat-core-home", 1440.0, 900.0, 70),
+    ("30-chat-core-home-files", 1440.0, 1700.0, 70),
+    // (the person's lone picture under the pointer: its Copy toolbar at its top end (ChatPanelImageGroup.tsx))
+    ("30-chat-core-home-image-copy", 1440.0, 1700.0, 70),
+    ("30-chat-core-code-table", 1440.0, 900.0, 71),
+    ("30-chat-core-task", 1440.0, 900.0, 72),
+    ("30-chat-core-task-hover", 1440.0, 900.0, 72),
+    // (P-37: a Task together's members by their collaboration photo, one with no name as the person silhouette)
+    ("97-p37-collab-chat-avatars", 1440.0, 900.0, 972),
+  ]
+}
+
+fn chat_rich_card_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // Chat rich cards & quota reminder bar (165-169)
+    ("38-chat-mini-app-card", 1440.0, 900.0, 165),
+    ("38-chat-publish-app-dialog", 1440.0, 900.0, 166),
+    ("38-chat-mac-app-cards", 1440.0, 900.0, 167),
+    ("38-chat-quota-reminder", 1440.0, 900.0, 168),
+    // Structured station turn failure cards in a Task conversation (standing + historical)
+    ("39-task-turn-failed", 1440.0, 900.0, 210),
+    ("90-wave42-claude-updating", 1440.0, 900.0, 210),
+    ("38-chat-selection-quote", 1440.0, 900.0, 169),
+  ]
+}
+
+// (a picture of these drawn on a page of its own: whether `which` was one)
+fn chat_own_page(root : view::View, which : Int, w : Double, h : Double) -> Bool {
+  if which >= 165 && which <= 169 {
+    chat_rich_cards_shot_page(root, which, w, h)
+    return true
+  }
+  false
+}
+
+// (what the app holds in picture `which`, over the fixture: app_page.pion)
+fn chat_state(root : view::View, m : comma_app_state::AppModel, which : Int) -> Unit {
+  match which {
+    31 => {
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Picked(comma_app_state::PickFor::PickAttach, [comma_app_state::PickedFile::{ name: "launch-checklist.pdf", size: 182000L }, comma_app_state::PickedFile::{ name: "screen.png", size: 286720L }])))
+      let a = m.ui.attachments.get()
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AttachmentSaid(a[0].id, comma_app_state::AttachStage::Attached("/uploads/x-launch-checklist.pdf"))))
+    }
+    32 => {
+      let _ = m.dispatch(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("example.com")))
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("docs.comma.surf/guide")))
+    }
+    // (the sidebar's browser while an Agent works in its page (2471, 2473) or the person has taken it (2472, 2474), the
+    // sidebar 320 (2471, 2472) and 540 (2473, 2474) wide)
+    2471 | 2472 | 2473 | 2474 => {
+      m.sidebar_width.set(if which <= 2472 { 320.0 } else { 540.0 })
+      let _ = m.dispatch(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("example.com")))
+      let at = signals::untracked(fn() { m.ui.browser_at.get() })
+      let _ = m.dispatch(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::PageControl(at, Some(if which % 2 == 1 { comma_app_state::BrowserControl::ByAgent } else { comma_app_state::BrowserControl::ByHuman }))))
+    }
+    70 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
+        comma_app_state::ChatFile::{ message: "cu-files", index: 0, name: "conversion.png", mime: "image/png", kind: "image", path: "", size: 48213L, local: false, hosted: false },
+        comma_app_state::ChatFile::{ message: "cu-files", index: 1, name: "friday-plan.pdf", mime: "application/pdf", kind: "file", path: "", size: 2457600L, local: false, hosted: false },
+      ]))))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media("att:cu-files:0", comma_app_state::MediaState::MediaHere(comma_app::sample_png(), "image/png")))))
+    }
+    71 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Change("send:cu-failed", "failed:billing_unavailable:insufficient_credits:"))))
+    }
+    72 | 972 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Roster([comma_app_state::CollabMember::{ id: "user-kai", name: "Kai Chen", email: "kai@example.com", pending: false }]))))
+      // (972: the Task together's people as its membership reads them: Kai with his collaboration photo, Mia with none
+      // and no name (the person silhouette, never the dashed placeholder))
+      if which == 972 {
+        let kai_face = comma_app::collab_avatar_key("g-smoke", "t-smoke", "user-kai", "av-kai")
+        let person = fn(id : String, name : String, role : String, avatar : String) { comma_app_state::TaskPerson::{ id, name, email: "", seat: "", at_sign: false, guest: false, role, avatar } }
+        let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::People([comma_app_state::TaskPeople::{ task: "t-smoke", role: "member", membership: "mb-smoke", people: [
+          person("user-ray", "Ray Ortiz", "host", ""),
+          person("user-kai", "Kai Chen", "active", kai_face),
+          person("user-mia", "", "active", ""),
+        ], open: false, limit: 0, count: 0 }])))))
+        let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(kai_face, comma_app_state::MediaState::MediaHere(comma_app::sample_portrait(0xC9D8F2, 0xF1C7A8, 0x2B1D16, 0x3E5C8A), "image/png")))))
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatSenders([
+        comma_app_state::ChatSender::{ message: "tu-1", role: "self", actor: "user-lin", participant: "", name: "", platform: false, root: "tu-1" },
+        comma_app_state::ChatSender::{ message: "ta-1", role: "router", actor: "ag-r", participant: "p-r", name: "", platform: false, root: "tu-1" },
+        comma_app_state::ChatSender::{ message: "ta-2", role: "router", actor: "ag-r", participant: "p-r", name: "", platform: false, root: "tu-1" },
+        comma_app_state::ChatSender::{ message: "tw-1", role: "worker", actor: "ag-w", participant: "p-w", name: "", platform: false, root: "tu-1" },
+        comma_app_state::ChatSender::{ message: "tk-1", role: "member", actor: "user-kai", participant: "", name: "", platform: false, root: "tk-1" },
+        comma_app_state::ChatSender::{ message: "tk-2", role: "member", actor: if which == 972 { "user-mia" } else { "user-kai" }, participant: "", name: "", platform: false, root: "tk-2" },
+        comma_app_state::ChatSender::{ message: "tw-2", role: "worker", actor: "ag-w", participant: "p-w", name: "", platform: false, root: "tk-2" },
+        comma_app_state::ChatSender::{ message: "tu-2", role: "self", actor: "user-lin", participant: "", name: "", platform: false, root: "tu-2" },
+      ]))))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([
+        comma_app_state::ReplyLink::{ message: "tw-1", reply_to: "ta-2", thread_root: "tu-1" },
+        comma_app_state::ReplyLink::{ message: "tw-2", reply_to: "m-earlier", thread_root: "m-earlier" },
+      ]))))
+    }
+    210 => {
+      let run = comma_app_state::TaskRunView::{ place: "station", device_id: "dev-1", place_name: "Studio Mac", sandbox_state: "", repo: "", model_kind: "runtime", model_name: "Claude Opus", model_provider: "claude", vendor: "anthropic" }
+      let outdated = comma_app_state::TurnFailure::{
+        reason: "failed",
+        error: "Your version of Claude Code does not support this model. Please run claude update.",
+        code: "claude_code_version_too_old",
+      }
+      let prior_oom = comma_app_state::TurnFailure::{
+        reason: "oom",
+        error: "Process terminated with SIGKILL (exit 137).",
+        code: "",
+      }
+      let msgs : Array[comma_app_state::Message] = [
+        comma_app_state::Message::{ id: "m-u1", from: "", at_ms: comma_app_state::fixture_now_ms - 180000L, parts: [comma_app_state::Part::Said("Run the release verification suite on Studio Mac.")] },
+        comma_app_state::Message::{ id: "m-oom", from: "Worker", at_ms: comma_app_state::fixture_now_ms - 120000L, parts: [comma_app_state::Part::TurnFailed(prior_oom)] },
+        comma_app_state::Message::{ id: "m-u2", from: "", at_ms: comma_app_state::fixture_now_ms - 60000L, parts: [comma_app_state::Part::Said("Try again with lower concurrency.")] },
+        comma_app_state::Message::{ id: "m-fail", from: "Worker", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::TurnFailed(outdated)] },
+      ]
+      let _ = m.dispatch(comma_app_state::AppAction::ChatLoaded("t-q4", msgs))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskDetail(Some(comma_app_state::TaskDetail::{
+        id: "t-q4",
+        status: "",
+        labels_busy: false,
+        labels_failed: false,
+        run: Some(run),
+        workers: [],
+        switching: false,
+        refusal: "",
+        refusal_words: "",
+        switched: 0,
+        blocked: None,
+        turn_failed: Some(("m-fail", outdated)),
+        activity: [],
+        activity_earlier: "",
+        live_milestone: "",
+        files: [],
+        files_status: "ready",
+      })))))
+      let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4"))))
+      // (90-wave42-claude-updating: Update Claude Code pressed, the station's answer 0.7 s on: updating, 42%; its label
+      // grows at once as the station's answer comes, as the Electron button does, Switch model after it: two size changes known)
+      ui::sizes_across_known([("", 2)])
+      let _ = ui::after(root, 700.0, fn() {
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::RuntimeUpdate("t-q4", comma_app_state::RuntimeUpdateSaid::{ serial: 1, station: "st-1", found: true, state: "updating", progress: "Downloading", percent: Some(41.6), version: "", message: "", error: "" }))))
+      })
+    }
+    _ => ()
+  }
+}
+
+// (what is done to picture `name` before it is taken, as a person would; "" nothing)
+fn chat_script(name : String) -> String {
+  if name == "90-wave42-claude-updating" {
+    "tap " + comma_app::msg("task_turn_failed_update_claude") + "\nwait 300"
+  } else if name == "30-chat-core-task-hover" {
+    "move 560 560\nwait 400"
+  } else if name == "30-chat-core-home-image-copy" {
+    "move 803 365\nwait 400"
+  } else if name == "09-chat-sidebar-new-tab" {
+    "tap " + comma_app::msg("settings_toggle_right_sidebar") + "\nwait 800"
+  } else if name == "09-chat-sidebar-new-tab-hover" {
+    // (the pointer over the New tab, its Close shown (right-sidebar-tabs.css `:hover` under `(hover: hover) and
+    // (pointer: fine)`))
+    "tap " + comma_app::msg("settings_toggle_right_sidebar") + "\nwait 800\nmove 1061 63\nwait 600"
+  } else {
+    ""
+  }
+}
+
+fn chat_rich_cards_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let now = comma_app_state::fixture_now_ms
+  let mini_live = comma_app_state::MiniAppCard::{
+    id: "mini-app:shot-1:a-standup:3",
+    app_id: "a-standup",
+    version: 3L,
+    name: "Standup Board",
+    summary: "Daily updates and blockers for the release team",
+    conversation_id: "t-smoke",
+    group_id: "g-smoke",
+    review_version: 2L,
+    collab_group: "",
+    collab_task: "",
+    gone: "",
+  }
+  let mini_gone = comma_app_state::MiniAppCard::{
+    id: "mini-app:shot-2:a-old:1",
+    app_id: "a-old",
+    version: 1L,
+    name: "Legacy Checklist",
+    summary: "Archived checklist app",
+    conversation_id: "t-smoke",
+    group_id: "g-smoke",
+    review_version: 0L,
+    collab_group: "",
+    collab_task: "",
+    gone: "unavailable",
+  }
+  let cal_card = comma_app_state::MacAppItemCard::{
+    id: "mac-app:shot-cal",
+    app: "calendar",
+    item_id: "ev-1",
+    title: "Release Readiness Review",
+    start: "2026-12-10T10:00:00Z",
+    end: "2026-12-10T11:00:00Z",
+    all_day: false,
+    calendar: "Engineering",
+    color: "#3b82f6",
+    location: "Bridge Room",
+    due: "",
+    completed: false,
+    list: "",
+    folder: "",
+    detail: "",
+    address: "",
+    latitude: None,
+    longitude: None,
+    category: "",
+  }
+  let rem_card = comma_app_state::MacAppItemCard::{
+    id: "mac-app:shot-rem",
+    app: "reminders",
+    item_id: "550e8400-e29b-41d4-a716-446655440000",
+    title: "Verify macOS notarization ticket",
+    start: "",
+    end: "",
+    all_day: false,
+    calendar: "",
+    color: "#f97316",
+    location: "",
+    due: "2026-12-11T09:00:00Z",
+    completed: true,
+    list: "Release",
+    folder: "",
+    detail: "",
+    address: "",
+    latitude: None,
+    longitude: None,
+    category: "",
+  }
+  let contact_card = comma_app_state::MacAppItemCard::{
+    id: "mac-app:shot-con",
+    app: "contacts",
+    item_id: "ABPerson-1234",
+    title: "Ada Park",
+    start: "",
+    end: "",
+    all_day: false,
+    calendar: "",
+    color: "",
+    location: "",
+    due: "",
+    completed: false,
+    list: "",
+    folder: "",
+    detail: "ada@example.com",
+    address: "",
+    latitude: None,
+    longitude: None,
+    category: "",
+  }
+  let msgs : Array[comma_app_state::Message] = match which {
+    165 | 166 => [
+      comma_app_state::Message::{ id: "u-1", from: "", at_ms: now - 120000L, parts: [comma_app_state::Part::Said("Build a Standup Board mini app for the release team.")] },
+      comma_app_state::Message::{ id: "a-1", from: "Worker", at_ms: now - 60000L, parts: [comma_app_state::Part::Markdown("I deployed version 3 of Standup Board for your review."), comma_app_state::Part::Card(comma_app_state::Card::MiniApp(mini_live)), comma_app_state::Part::Card(comma_app_state::Card::MiniApp(mini_gone))] },
+    ]
+    167 => [
+      comma_app_state::Message::{ id: "u-2", from: "", at_ms: now - 120000L, parts: [comma_app_state::Part::Said("Schedule the release review, remind me about notarization, and find Ada's contact.")] },
+      comma_app_state::Message::{ id: "a-2", from: "Comma", at_ms: now - 60000L, parts: [comma_app_state::Part::Markdown("Done — I added the event and reminder and pulled up Ada's contact:"), comma_app_state::Part::Card(comma_app_state::Card::MacAppItem(cal_card)), comma_app_state::Part::Card(comma_app_state::Card::MacAppItem(rem_card)), comma_app_state::Part::Card(comma_app_state::Card::MacAppItem(contact_card))] },
+    ]
+    168 => [
+      comma_app_state::Message::{ id: "u-3", from: "", at_ms: now - 90000L, parts: [comma_app_state::Part::Said("Summarize today's CI runs.")] },
+      comma_app_state::Message::{ id: "a-3", from: "Comma", at_ms: now - 30000L, parts: [comma_app_state::Part::Markdown("All 14 suites finished cleanly in 3m 42s.")] },
+    ]
+    _ => [
+      comma_app_state::Message::{ id: "u-4", from: "", at_ms: now - 120000L, parts: [comma_app_state::Part::Quote("Release candidate 2 passed all checks cleanly."), comma_app_state::Part::Said("Let's promote this build to staging.")] },
+      comma_app_state::Message::{ id: "a-4", from: "Worker", at_ms: now - 60000L, parts: [comma_app_state::Part::Markdown("Staging promotion is queued. Select any line here and press ⌘L to quote it into your reply.")] },
+    ]
+  }
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")),
+    threads=[("t-smoke", msgs)],
+    w~,
+    h~,
+    platform=comma_app_state::Platform::MacOS,
+  )
+  if which == 166 {
+    let _ = m.dispatch(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenPublishDialog("a-standup", "Standup Board", 3L, "g-smoke", "t-smoke", 2L)))
+  } else if which == 168 {
+    let _ = m.dispatch(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::SetCreditWarning(Some(comma_app_state::CreditWarningState::{ threshold: 0, percent: 0, exhaustion_scope: "team_member_cap" }))))
+  } else if which == 169 {
+    let _ = m.dispatch(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::AddQuote("t-smoke", "Staging promotion is queued. Select any line here and press ⌘L to quote it into your reply.")))
+  }
+  comma_app::app_root(root, m)
+}

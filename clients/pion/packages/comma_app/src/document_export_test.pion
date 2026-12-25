@@ -27,10 +27,17 @@ test "P-184 export: the HTML holds headings, lists (nested), tables, code and li
   debug_assert(html.starts_with("<meta charset=\"utf-8\"><h1>Plan</h1>"), "its head and the heading: \{html}")
   debug_assert(html.contains("<p>Intro <strong>bold</strong> and <em>it</em> <a href=\"https://example.com\">site</a>.</p>"), "inline marks and a link: \{html}")
   debug_assert(html.contains("<ul><li>a<ul><li>b</li></ul></li><li>c</li></ul><ol><li>x</li></ol>"), "nested lists: \{html}")
-  debug_assert(html.contains("<table><thead><tr><th>Name</th><th style=\"text-align: center\">Score</th></tr></thead><tbody><tr><td>Lin</td><td style=\"text-align: center\">9</td></tr></tbody></table>"), "the table: \{html}")
-  debug_assert(html.contains("<pre><code class=\"language-js\">if (a &lt; b) {}</code></pre>"), "code escaped: \{html}")
+  debug_assert(html.contains("<table><thead><tr><th style=\"text-align: left\">Name</th><th style=\"text-align: center\">Score</th></tr></thead><tbody><tr><td style=\"text-align: left\">Lin</td><td style=\"text-align: center\">9</td></tr></tbody></table>"), "the table: \{html}")
+  debug_assert(html.contains("<pre><code class=\"language-js\">if (a &lt; b) {}\n</code></pre>"), "code escaped: \{html}")
   debug_assert(html.contains("<hr>") && html.contains("<blockquote><p>quoted</p></blockquote>"), "a rule and a quote")
   debug_assert(!html.contains("front: x"), "no front matter")
+}
+
+test "P-580 export: a row's cells past its table's columns are in the Markdown copied and in no column of the HTML" {
+  let md = "| a |\n|---|\n| 1 | 多 |\n\n```js title=\"x\"\ny\n```\n"
+  debug_assert(document_portable_markdown(md) == "| a |\n| --- |\n| 1 | 多 |\n\n```js title=\"x\"\ny\n```\n", document_portable_markdown(md))
+  let html = document_html(md)
+  debug_assert(!html.contains("多") && html.contains(">1</td></tr>") && html.contains("<code class=\"language-js\">"), html)
 }
 
 test "P-184 export: HTML in the document, script links and hostile attributes never reach the copy as markup" {
@@ -38,12 +45,12 @@ test "P-184 export: HTML in the document, script links and hostile attributes ne
   let html = document_html(md)
   debug_assert(!html.contains("<img src=x") && html.contains("&lt;img src=x onerror=alert(1)&gt;"), "a picture element of the document's as its words: \{html}")
   debug_assert(!html.contains("<script"), "no script element: \{html}")
-  debug_assert(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;") && html.contains("&amp; \"q\""), "its words escaped: \{html}")
+  debug_assert(html.contains("<p>Hi alert(1) &amp; \"q\""), "its words alone, escaped: \{html}")
   debug_assert(!html.contains("javascript:") && !html.contains("data:text"), "no script or data address: \{html}")
   debug_assert(html.contains("<a href=\"mailto:lin@example.com\">ok</a>"), "a mail link kept: \{html}")
   debug_assert(html.contains("<span data-color=\"red\">red</span>"), "a palette colour written anew: \{html}")
-  debug_assert(!html.contains("onclick") || html.contains("&lt;span data-color=\"evil\" onclick=\"x\"&gt;"), "an unknown colour's tag as text: \{html}")
-  debug_assert(html.contains("<pre><code>\"&gt;&lt;script&gt;\n&lt;b&gt;</code></pre>"), "code's words escaped: \{html}")
+  debug_assert(!html.contains("onclick") && html.contains(" no</p>"), "an unknown colour's words alone: \{html}")
+  debug_assert(html.contains("<pre><code>\"&gt;&lt;script&gt;\n&lt;b&gt;\n</code></pre>"), "code's words escaped: \{html}")
   debug_assert(safe_href(" JavaScript:alert(1)") == "" && safe_href("HTTPS://a.example") == "HTTPS://a.example" && safe_href("#top") == "#top", "only the web, mail and the page")
 }
 
@@ -148,7 +155,7 @@ test "P-184 lists: a numbered list's first number kept through the editor, its s
   doc_editing_close("lists-doc")
   // (numbered, bulleted, numbered at one depth: the second numbered list from 1 again)
   let mixed = "1. a\n2. b\n- c\n1. d\n"
-  debug_assert(document_portable_markdown(mixed) == "1. a\n2. b\n- c\n1. d\n", "copied: \{document_portable_markdown(mixed)}")
+  debug_assert(document_portable_markdown(mixed) == "1. a\n2. b\n\n- c\n\n1. d\n", "copied: \{document_portable_markdown(mixed)}")
   let (f2, b2) = comma_app_state::document_blocks(mixed)
   debug_assert(comma_app_state::document_markdown(f2, b2) == "1. a\n2. b\n\n- c\n\n1. d\n", "saved: \{comma_app_state::document_markdown(f2, b2)}")
   debug_assert(document_html(mixed) == "<meta charset=\"utf-8\"><ol><li>a</li><li>b</li></ol><ul><li>c</li></ul><ol><li>d</li></ol>", "its HTML: \{document_html(mixed)}")
@@ -181,14 +188,35 @@ test "P-184 lists: one count for the page, its save and its copy: a parent's 3 g
 }
 
 
-test "CH2 export keeps unmatched delimiters literal" {
-  for piece in ["[", "*a "] {
-    let src = StringBuilder()
-    for _ in 0..<(16384 / piece.length()) {
-      src.write_string(piece)
-    }
-    let value = src.to_string()
-    debug_assert(plain_words(inline_nodes(value)) == value, "literal")
+fn ch2_times(piece : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n {
+    sb.write_string(piece)
   }
-  debug_assert(plain_words(inline_nodes("[[link](url)")) == "[link", "inner link still closes")
+  sb.to_string()
+}
+
+test "CH2 export keeps unmatched delimiters literal" {
+  for pair in [("[", "\\["), ("*a ", "\\*a ")] {
+    let (piece, written) = pair
+    let n = 16384 / piece.length()
+    let value = ch2_times(piece, n)
+    let out = document_portable_markdown(value)
+    debug_assert(out == ch2_times(written, n).trim(" ").to_string() + "\n", "literal")
+    // (the words a rich editor shows, and those the document is saved as)
+    debug_assert(document_html(value) == "<meta charset=\"utf-8\"><p>" + value.trim(" ").to_string() + "</p>", "its words")
+    let (front, blocks) = comma_app_state::document_blocks(value)
+    debug_assert(comma_app_state::document_markdown(front, blocks) == out, "saved")
+  }
+  debug_assert(document_portable_markdown("[[link](url)") == "\\[[link](url)\n", "inner link still closes")
+  debug_assert(document_html("[[link](https://example.com)") == "<meta charset=\"utf-8\"><p>[<a href=\"https://example.com\">link</a></p>", "inner link still a link")
+  // (past what is read, as it was written: an address that never closes, items thousands deep; its app still there)
+  for value in [ch2_times("- ", 12000) + "x", ch2_times("- ", 6000) + "x", ch2_times("[a](", 40000)] {
+    debug_assert(document_portable_markdown(value) == value + "\n", "kept as written")
+    debug_assert(document_html(value).contains(value), "its words")
+    let (front, blocks) = comma_app_state::document_blocks(value)
+    debug_assert(comma_app_state::document_markdown(front, blocks) == value + "\n", "saved as written")
+  }
+  let notes = document_portable_markdown(ch2_times("text[^n]\n\n[^n]: note\n\n", 8000))
+  debug_assert(notes == ch2_times("text[^n]\n\n", 8000) + ch2_times("[^n]: note\n\n", 7999) + "[^n]: note\n", "each footnote kept")
 }

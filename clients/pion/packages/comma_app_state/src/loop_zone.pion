@@ -1,0 +1,43 @@
+// A Loop's time zone as its rule says it (app taskLoopLabels.ts `taskLoopForeignZone`): its times are the cron's own
+// wall clock, so a zone that is not at the reader's offset is said after them. The zones are the IANA database's
+// (`tzdb`), read as `time` reads it, summer time told.
+
+import "signals"
+import "time"
+import "tzdb"
+
+// (the zones read, by name as asked: a list says the same few over and over)
+let zones_read : signals::Ref[Map[String, Option[time::TimeZone]]] = signals::ref_new(Map::new())
+
+fn zone_named(name : String) -> Option[time::TimeZone] {
+  match zones_read.v.get(name) {
+    Some(z) => return z
+    None => ()
+  }
+  // (`Factory` is the database's own "not set": no zone to `Intl` either)
+  let z = match tzdb::get_ignore_ascii_case(name) {
+    Some((known, file)) if known != "Factory" => match time::TimeZone::from_tzif(known, file) { Ok(z) => Some(z); Err(_) => None }
+    _ => None
+  }
+  zones_read.v.set(name, z)
+  z
+}
+
+///|
+/// The offset of the zone `name` at `now` (Unix ms) as `Intl`'s `shortOffset` writes it ("GMT+8", "GMT-3:30", "GMT+0"),
+/// only where it is not this machine's then; none for a zone the database does not know, and for no zone.
+pub fn foreign_zone_offset(name : String, now : Int64) -> Option[String] {
+  if name == "" {
+    return None
+  }
+  let zone = zone_named(name)?
+  let at = match time::Timestamp::from_millisecond(now) { Ok(t) => t; Err(_) => return None }
+  let minutes = zone.to_offset(at).seconds / 60
+  if minutes == local_offset_min(now) {
+    return None
+  }
+  let far = if minutes < 0 { -minutes } else { minutes }
+  let past = far % 60
+  let tail = if past == 0 { "" } else if past < 10 { ":0\{past}" } else { ":\{past}" }
+  Some("GMT\{if minutes < 0 { "-" } else { "+" }}\{far / 60}\{tail}")
+}

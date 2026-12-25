@@ -42,6 +42,7 @@ test "analytics batch 2: Settings pages counted as entered, Usage & billing with
   b.sync()
   b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::SetCreditWarning(None)))
   debug_assert(b2_events(got, "comma_billing_opened") == ["billing_entry=menu_bar", "billing_entry=settings"], "entered twice, from where; a notice followed while it is open not again: " + b2_events(got, "comma_billing_opened").join(" | "))
+  b.assert_current()
 }
 
 test "analytics batch 2: a page shown as the reporting starts is not counted; one entered while off never is" {
@@ -53,6 +54,7 @@ test "analytics batch 2: a page shown as the reporting starts is not counted; on
   b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(true))))
   b.sync()
   debug_assert(b2_events(got, "comma_channels_opened").length() == 0, "entered while off, kept open as it starts: none")
+  b.assert_current()
 }
 
 // (a signed-in bridge over a FakeHost answered by hand, analytics on, its events kept)
@@ -117,6 +119,7 @@ test "analytics batch 2: a checkout asked, opened, returned from twice: requeste
   debug_assert(host.respond("POST", checkout, 500, "{\"error\":{\"code\":\"internal\"}}"), "refused")
   b.sync()
   debug_assert(b2_events(got, "comma_checkout_requested").contains("") && b2_events(got, "comma_checkout_open_failed") == ["error_kind=request_failed"], "a plan not a key's shape left out; refused: request_failed: " + wired_names(got))
+  b.assert_current()
 }
 
 fn b2_claim(got : Array[comma_app_state::AnalyticsRecord]) -> String {
@@ -157,6 +160,7 @@ test "analytics batch 2: an IM claim's page, viewed, replaced, then connected" {
   b.sync()
   let said = b2_claim(got)
   debug_assert(said == "viewed(imessage,valid) confirmed(imessage) failed(imessage,channel_already_linked) confirmed(imessage) succeeded(imessage,connected)", "counted as the desktop app does: " + said)
+  b.assert_current()
 }
 
 // experience.ts per surface: Home's Router chat ready once while shown; out of sight and back, ready again.
@@ -181,6 +185,7 @@ test "analytics batch 2: a conversation shown is ready once each time it is show
       debug_assert(on_home, "on Home")
     }
   }
+  b.assert_current()
 }
 
 // (a conversation as the core shows it: its person's messages (id, request id), the reply's draft (words, sources),
@@ -199,7 +204,7 @@ fn b2_view(ready : Bool, users : Array[(String, String)], draft : Option[(String
     None => ()
   }
   let ps = match error {
-    Some(at) => Some(comma_protocol::ParticipantStatus::{ conversation_id: "c_1", participant_id: "p_1", state: "error", updated_at: at, issue: "runtime_failed", issue_trigger: "", issue_source: "", issue_profile_id: "", issue_credits: false, issue_profile_name: "", issue_reset_at_ms: 0L, issue_scope: "", loop_wake: false, waiting: false, wait_tool: "", wait_started_at: 0L, working_conversation_ids: [], actor_role: "", tool_name: "", tool_goal: "", tool_target: "" })
+    Some(at) => Some(comma_protocol::ParticipantStatus::{ conversation_id: "c_1", participant_id: "p_1", state: "error", updated_at: at, issue: "runtime_failed", issue_trigger: "", issue_source: "", issue_profile_id: "", issue_credits: false, issue_profile_name: "", issue_reset_at_ms: 0L, issue_scope: "", loop_wake: false, working_provider: "", waiting: false, wait_tool: "", wait_started_at: 0L, working_conversation_ids: [], actor_role: "", tool_name: "", tool_goal: "", tool_target: "" })
     None => None
   }
   comma_core::ChatView::{ hosted: false, conversation_id: "c_1", group_id: "g_1", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: true, error: None, history_known: ready, reply_to: None, participant_status: ps, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
@@ -210,14 +215,15 @@ fn b2_view(ready : Bool, users : Array[(String, String)], draft : Option[(String
 test "analytics batch 2: re-authentication, the observer's three moments" {
   let (_, b, got, _) = wired_signed_in()
   got.clear()
-  b.analytics_conversation("route", true, Some(b2_view(true, [], None, Some(1L))), Some("u_a"), None, "live")
+  b.analytics_conversation("route", "route", true, Some(b2_view(true, [], None, Some(1L))), Some("u_a"), None, "live")
   debug_assert(b2_events(got, "comma_conversation_ready").length() == 1 && b2_events(got, "comma_participant_failed").length() == 0, "(a) ready with an error already: ready alone: " + wired_names(got))
-  b.analytics_conversation("route", true, Some(b2_view(true, [], None, Some(1L))), None, None, "live")
+  b.analytics_conversation("route", "route", true, Some(b2_view(true, [], None, Some(1L))), None, None, "live")
   debug_assert(b2_events(got, "comma_conversation_ready").length() == 2 && b2_events(got, "comma_participant_failed").length() == 0, "another identity: from nothing: " + wired_names(got))
-  b.analytics_conversation("route", true, Some(b2_view(true, [], None, Some(2L))), None, None, "live")
+  b.analytics_conversation("route", "route", true, Some(b2_view(true, [], None, Some(2L))), None, None, "live")
   debug_assert(b2_events(got, "comma_participant_failed").length() == 1, "(b) a new error under it: " + wired_names(got))
-  b.analytics_conversation("route", true, Some(b2_view(true, [], None, Some(2L))), Some("u_a"), None, "live")
+  b.analytics_conversation("route", "route", true, Some(b2_view(true, [], None, Some(2L))), Some("u_a"), None, "live")
   debug_assert(b2_events(got, "comma_conversation_ready").length() == 3 && b2_events(got, "comma_participant_failed").length() == 1, "(c) A again: from nothing: " + wired_names(got))
+  b.assert_current()
 }
 
 // (the reviewer's) A turn waited on, no longer waited on (its 150 s run out), then its first words: counted, its source
@@ -225,12 +231,12 @@ test "analytics batch 2: re-authentication, the observer's three moments" {
 test "analytics batch 2: the first words after the wait ran out are still counted" {
   let (_, b, got, _) = wired_signed_in()
   let src = "msg1_0000000000000000042"
-  b.analytics_conversation("rail", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "live")
-  b.analytics_conversation("rail", true, Some(b2_view(true, [(src, "cr_1")], None, None)), Some("u_a"), Some("cr_1"), "live")
-  b.analytics_conversation("rail", true, Some(b2_view(true, [(src, "cr_1")], None, None)), Some("u_a"), None, "live")
+  b.analytics_conversation("rail", "rail", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "live")
+  b.analytics_conversation("rail", "rail", true, Some(b2_view(true, [(src, "cr_1")], None, None)), Some("u_a"), Some("cr_1"), "live")
+  b.analytics_conversation("rail", "rail", true, Some(b2_view(true, [(src, "cr_1")], None, None)), Some("u_a"), None, "live")
   got.clear()
-  b.analytics_conversation("rail", true, Some(b2_view(true, [(src, "cr_1")], Some(("Here", [src])), None)), Some("u_a"), None, "live")
-  b.analytics_conversation("rail", true, Some(b2_view(true, [(src, "cr_1")], Some(("Here it is", [src])), None)), Some("u_a"), None, "live")
+  b.analytics_conversation("rail", "rail", true, Some(b2_view(true, [(src, "cr_1")], Some(("Here", [src])), None)), Some("u_a"), None, "live")
+  b.analytics_conversation("rail", "rail", true, Some(b2_view(true, [(src, "cr_1")], Some(("Here it is", [src])), None)), Some("u_a"), None, "live")
   let first = b2_events(got, "comma_reply_first_visible")
   debug_assert(first.length() == 1, "once: " + wired_names(got))
   let mut told = ""
@@ -242,6 +248,7 @@ test "analytics batch 2: the first words after the wait ran out are still counte
     }
   }
   debug_assert(told == src, "its source: " + told)
+  b.assert_current()
 }
 
 
@@ -249,10 +256,10 @@ test "analytics batch 2: the first words after the wait ran out are still counte
 // reconnecting then live told with how long it took.
 test "analytics batch 2: a conversation's connection, reconnecting then live with its time" {
   let (_, b, got, _) = wired_signed_in()
-  b.analytics_conversation("route", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "live")
+  b.analytics_conversation("route", "route", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "live")
   got.clear()
-  b.analytics_conversation("route", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "reconnecting")
-  b.analytics_conversation("route", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "live")
+  b.analytics_conversation("route", "route", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "reconnecting")
+  b.analytics_conversation("route", "route", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "live")
   let said : Array[String] = []
   for r in got {
     if r.event.name == "comma_connection_state_changed" {
@@ -266,6 +273,7 @@ test "analytics batch 2: a conversation's connection, reconnecting then live wit
     }
   }
   debug_assert(said == ["reconnecting", "live+time"], "told: " + said.join(" "))
+  b.assert_current()
 }
 
 // (the reviewer's cases, as given: a redeem's 404 is no second preview; a portal's session opens no checkout; white
@@ -284,6 +292,7 @@ test "analytics batch 2: independent rejected redeem is not a second preview" {
   b.sync()
   let said = b2_claim(got)
   debug_assert(said == "viewed(imessage,valid) confirmed(imessage) failed(imessage,invalid)", "events: " + said)
+  b.assert_current()
 }
 
 test "analytics batch 2: independent portal cannot open another checkout" {
@@ -301,16 +310,18 @@ test "analytics batch 2: independent portal cannot open another checkout" {
   let f = b2_events(got,"comma_checkout_open_failed")
   let r = b2_events(got,"comma_billing_returned")
   debug_assert(f.length() == 1 && r.length() == 0, "failed=" + f.length().to_string() + ", returned=" + r.length().to_string())
+  b.assert_current()
 }
 
 test "analytics batch 2: independent whitespace is not first visible words" {
   let (_, b, got, _) = wired_signed_in()
   let src = "msg1_0000000000000000042"
-  b.analytics_conversation("rail", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "live")
-  b.analytics_conversation("rail", true, Some(b2_view(true, [(src,"cr")], None, None)), Some("u_a"), Some("cr"), "live")
+  b.analytics_conversation("rail", "rail", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "live")
+  b.analytics_conversation("rail", "rail", true, Some(b2_view(true, [(src,"cr")], None, None)), Some("u_a"), Some("cr"), "live")
   got.clear()
-  b.analytics_conversation("rail", true, Some(b2_view(true, [(src,"cr")], Some(("\n\t", [src])), None)), Some("u_a"), None, "live")
+  b.analytics_conversation("rail", "rail", true, Some(b2_view(true, [(src,"cr")], Some(("\n\t", [src])), None)), Some("u_a"), None, "live")
   debug_assert(b2_events(got,"comma_reply_first_visible").length() == 0, "blank tab and newline emitted first visible")
+  b.assert_current()
 }
 
 // (the reviewer's) Usage & billing opened before the workspace list is answered: counted once it is.
@@ -360,6 +371,7 @@ test "independent old gate billing waits for workspace preference" {
   b.sync()
   let after = b2_events(got,"comma_billing_opened")
   debug_assert(before == 0 && after == ["billing_entry=menu_bar"], "before workspace resolved=" + before.to_string() + ", final=" + after.join(","))
+  b.assert_current()
 }
 
 // (the reviewer's second round, as given: the workspace list's answer is one account's; a page entered and waiting is
@@ -367,11 +379,12 @@ test "independent old gate billing waits for workspace preference" {
 test "analytics batch 2: independent unicode whitespace is not first visible words" {
   let (_, b, got, _) = wired_signed_in()
   let src = "msg1_0000000000000000042"
-  b.analytics_conversation("rail", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "live")
-  b.analytics_conversation("rail", true, Some(b2_view(true, [(src,"cr")], None, None)), Some("u_a"), Some("cr"), "live")
+  b.analytics_conversation("rail", "rail", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "live")
+  b.analytics_conversation("rail", "rail", true, Some(b2_view(true, [(src,"cr")], None, None)), Some("u_a"), Some("cr"), "live")
   got.clear()
-  b.analytics_conversation("rail", true, Some(b2_view(true, [(src,"cr")], Some(("　", [src])), None)), Some("u_a"), None, "live")
+  b.analytics_conversation("rail", "rail", true, Some(b2_view(true, [(src,"cr")], Some(("　", [src])), None)), Some("u_a"), None, "live")
   debug_assert(b2_events(got,"comma_reply_first_visible").length() == 0, "U+3000 emitted first visible")
+  b.assert_current()
 }
 
 test "analytics batch 2: independent re-enter claim" {
@@ -387,6 +400,7 @@ test "analytics batch 2: independent re-enter claim" {
   debug_assert(host.respond("GET", "/v1/comma/public/im-guest/claims/cimc_live1234", 200, "{\"provider\":\"imessage\",\"peer_hint\":\"example\",\"expires_at\":2000000000}"), "preview")
   b.sync()
   debug_assert(b2_events(got,"comma_im_claim_viewed").length() == 2, b2_claim(got))
+  b.assert_current()
 }
 test "analytics batch 2: independent billing ready while off" {
   let (h,b,got) = b2_without_workspace()
@@ -399,6 +413,7 @@ test "analytics batch 2: independent billing ready while off" {
   b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(true))))
   b.sync()
   debug_assert(b2_events(got,"comma_billing_opened").length() == 0,"resumed onto billing: " + wired_names(got))
+  b.assert_current()
 }
 
 // The one fact of the process: a checkout opened while usage analytics was off is still one this run opened; a
@@ -417,19 +432,21 @@ test "analytics batch 2: a checkout opened while off, its return counted once on
   b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkBillingReturn("success")))
   b.sync()
   debug_assert(b2_events(got, "comma_billing_returned") == ["state=success"] && b2_events(got, "comma_checkout_requested").length() == 0, "the return counted once, nothing made while off: " + wired_names(got))
+  b.assert_current()
 }
 
 // JS `String.prototype.trim`'s set: U+FEFF is white space, U+0085 is not.
 test "analytics batch 2: a draft of U+FEFF alone is no words, one of U+0085 is" {
   let (_, b, got, _) = wired_signed_in()
   let src = "msg1_0000000000000000042"
-  b.analytics_conversation("rail", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "live")
-  b.analytics_conversation("rail", true, Some(b2_view(true, [(src, "cr")], None, None)), Some("u_a"), Some("cr"), "live")
+  b.analytics_conversation("rail", "rail", true, Some(b2_view(true, [], None, None)), Some("u_a"), None, "live")
+  b.analytics_conversation("rail", "rail", true, Some(b2_view(true, [(src, "cr")], None, None)), Some("u_a"), Some("cr"), "live")
   got.clear()
-  b.analytics_conversation("rail", true, Some(b2_view(true, [(src, "cr")], Some(("\u{FEFF}", [src])), None)), Some("u_a"), None, "live")
+  b.analytics_conversation("rail", "rail", true, Some(b2_view(true, [(src, "cr")], Some(("\u{FEFF}", [src])), None)), Some("u_a"), None, "live")
   debug_assert(b2_events(got, "comma_reply_first_visible").length() == 0, "U+FEFF: none")
-  b.analytics_conversation("rail", true, Some(b2_view(true, [(src, "cr")], Some(("\u{0085}", [src])), None)), Some("u_a"), None, "live")
+  b.analytics_conversation("rail", "rail", true, Some(b2_view(true, [(src, "cr")], Some(("\u{0085}", [src])), None)), Some("u_a"), None, "live")
   debug_assert(b2_events(got, "comma_reply_first_visible").length() == 1, "U+0085: words")
+  b.assert_current()
 }
 
 
@@ -479,6 +496,7 @@ test "analytics batch 2: review leases under out-of-order replies" {
   let _ = b.ports.signals.apply(host.core)
   b.sync()
   debug_assert(b2_events(got,"comma_billing_opened") == ["billing_entry=menu_bar"], "late stale response counted twice")
+  b.assert_current()
 }
 
 // useUsageBillingCategory.tsx:206-228: a checkout's session the host refuses to open is open_failed, and no return
@@ -494,4 +512,5 @@ test "analytics batch 2: a checkout's session the host refuses to open" {
   b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkBillingReturn("success")))
   b.sync()
   debug_assert(b2_events(got, "comma_checkout_open_failed") == ["plan_key=pro,error_kind=open_failed"] && b2_events(got, "comma_billing_returned").length() == 0, "open_failed, no return: " + wired_names(got) + " " + b2_events(got, "comma_checkout_open_failed").join("|"))
+  b.assert_current()
 }

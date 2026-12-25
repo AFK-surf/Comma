@@ -60,7 +60,7 @@ struct MarkdownBubbles: View {
                                 VStack(alignment: .leading, spacing: 0) {
                                     ForEach(Array(blocks.enumerated()), id: \.offset) { position, block in
                                         MarkdownBlockView(block: block, style: style)
-                                            .padding(.top, position == 0 ? 0 : style.spacing(before: block))
+                                            .padding(.top, position == 0 ? 0 : style.spacing(before: block, after: blocks[position - 1]))
                                     }
                                 }
                             }
@@ -69,6 +69,7 @@ struct MarkdownBubbles: View {
                         .fixedSize(horizontal: false, vertical: true)
                     }
                     .messageBubbleContextMenu(radius: radius)
+                    .messageMeasure()
                     .padding(.trailing, trailingBubbleInset)
                 case .code(let language, let text):
                     ChatBubbleSurface(fill: CommaTheme.markdownTable, tail: tail && last ? .leading : .none, radius: radius) {
@@ -134,20 +135,30 @@ struct MarkdownBubbles: View {
 /// size, a first-level heading at the 20pt title size, other headings at the body size in semibold.
 struct MarkdownStyle {
     var compact = false
+    var inTable = false
     var body: Font { .body }
     /// SF Mono reads larger than SF Pro at one size, so code, inline or in a block, sits a step below the prose.
     var code: Font { .subheadline.monospaced() }
-    var inlineCode: Font { code }
-    var table: Font { .subheadline }
+    var inlineCode: Font { inTable ? .footnote.monospaced() : code }
+    /// Digits one width, so a column's numbers line up.
+    var table: Font { .subheadline.monospacedDigit() }
+    /// The style of a table's cells, whose inline code sits a step below the table's own text.
+    var cells: MarkdownStyle { var style = self; style.inTable = true; return style }
 
     func heading(_ level: Int) -> Font {
         level == 1 ? .title3.weight(.semibold) : .headline
     }
 
-    /// Desktop rhythm: 12pt between blocks, 20pt before a heading.
-    func spacing(before block: MarkdownBlock) -> CGFloat {
-        if case .heading = block { return compact ? 14 : 20 }
-        return compact ? 8 : 12
+    /// Between a list's items.
+    var itemSpacing: CGFloat { compact ? 7 : 10 }
+
+    /// Desktop rhythm over the space a text's lines keep between them, which its last line leaves out: blocks stand
+    /// clearly further apart than lines, and a heading nearer to what it opens than to what it follows. `nested` blocks,
+    /// in a list's item or a quote, stand as near as items do.
+    func spacing(before block: MarkdownBlock, after previous: MarkdownBlock, nested: Bool = false) -> CGFloat {
+        if case .heading = previous { return compact ? 5 : 8 }
+        if case .heading = block { return compact ? 16 : 22 }
+        return nested ? itemSpacing : compact ? 10 : 14
     }
 }
 
@@ -165,9 +176,10 @@ struct MarkdownBlockView: View {
             let text = inlineText(value)
             // Selection is set on the text, not the bubble, so the pills beneath it keep their renderer.
             text.font(style.body).foregroundStyle(CommaTheme.textPrimary)
-                .lineSpacing(3)
+                .lineSpacing(CommaTheme.replyLineSpacing)
                 .selectableMessageText()
-                .inlineTaskPills(text.font(style.body), has: MarkdownInline.namesTask(value), iconSide: taskIconSide, lineSpacing: 3)
+                .inlineTaskPills(text.font(style.body), has: MarkdownInline.namesTask(value), iconSide: taskIconSide,
+                                 lineSpacing: CommaTheme.replyLineSpacing)
                 .fixedSize(horizontal: false, vertical: true)
         case .heading(let level, let value):
             let text = inlineText(value)
@@ -180,11 +192,7 @@ struct MarkdownBlockView: View {
         case .quote(let blocks):
             HStack(alignment: .top, spacing: 12) {
                 RoundedRectangle(cornerRadius: 2).fill(CommaTheme.markdownBorder).frame(width: 4)
-                VStack(alignment: .leading, spacing: style.compact ? 6 : 8) {
-                    ForEach(Array(blocks.enumerated()), id: \.offset) { _, child in
-                        MarkdownBlockView(block: child, style: style)
-                    }
-                }
+                MarkdownNestedBlocks(blocks: blocks, style: style)
             }
             .fixedSize(horizontal: false, vertical: true)
         case .code(let language, let code):
@@ -204,6 +212,22 @@ struct MarkdownBlockView: View {
     }
 }
 
+/// The blocks of a list's item or a quote.
+private struct MarkdownNestedBlocks: View {
+    let blocks: [MarkdownBlock]
+    let style: MarkdownStyle
+    var listDepth = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { position, child in
+                MarkdownBlockView(block: child, style: style, listDepth: listDepth)
+                    .padding(.top, position == 0 ? 0 : style.spacing(before: child, after: blocks[position - 1], nested: true))
+            }
+        }
+    }
+}
+
 /// Bullets cycle disc → circle → square with depth; ordered markers use tabular digits.
 struct MarkdownListView: View {
     let items: [MarkdownListItem]
@@ -213,15 +237,11 @@ struct MarkdownListView: View {
     let style: MarkdownStyle
 
     var body: some View {
-        VStack(alignment: .leading, spacing: style.compact ? 5 : 8) {
+        VStack(alignment: .leading, spacing: style.itemSpacing) {
             ForEach(Array(items.enumerated()), id: \.offset) { index, item in
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     marker(index, item)
-                    VStack(alignment: .leading, spacing: style.compact ? 5 : 8) {
-                        ForEach(Array(item.blocks.enumerated()), id: \.offset) { _, child in
-                            MarkdownBlockView(block: child, style: style, listDepth: depth + 1)
-                        }
-                    }
+                    MarkdownNestedBlocks(blocks: item.blocks, style: style, listDepth: depth + 1)
                 }
             }
         }

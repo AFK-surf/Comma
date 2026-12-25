@@ -52,6 +52,14 @@ const BUILD_SKIP = new Set(["prod/rel"]);
 
 const mtimeMs = (stat) => Number(stat.mtimeNs / 1000000n);
 
+// utimes takes seconds as a double and cuts it to nanoseconds, so a whole
+// millisecond often lands just below itself and reads back 1 ms earlier. One
+// microsecond more keeps it in its millisecond.
+function setMtime(path, ms) {
+  const seconds = (ms + 0.001) / 1000;
+  utimesSync(path, seconds, seconds);
+}
+
 function lstatOrNull(path) {
   try {
     return lstatSync(path, { bigint: true });
@@ -140,8 +148,7 @@ export function mirror(from, to, skip = () => false, base = from) {
       }
       copyFileSync(source, target);
       chmodSync(target, Number(stat.mode & 0o7777n));
-      const mtime = new Date(mtimeMs(stat));
-      utimesSync(target, mtime, mtime);
+      setMtime(target, mtimeMs(stat));
     }
   }
   for (const entry of readdirSync(to)) {
@@ -168,7 +175,7 @@ export function restore(cache, build, roots, now = Date.now(), options = {}) {
       const mtime = previous?.sha256 === sha256 ? previous.mtime : now;
       if (mtime === now) changed += 1;
       else kept += 1;
-      utimesSync(path, new Date(mtime), new Date(mtime));
+      setMtime(path, mtime);
       sources[path] = { sha256, mtime };
     }
   }

@@ -194,7 +194,7 @@ test "local Drive: a list change and a proxy rewrite meet: a write begun after t
   let none = fn(_ : StationEv) { () }
   publish_drive_grants(grants, ["ws_p"])
   station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_p"), none)
-  let tok = comma_protocol::ConnectorToken::{ token: "tok_p", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_p"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: [].to_imm() }
+  let tok = comma_protocol::ConnectorToken::{ token: "tok_p", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_p"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: ImmArray::new() }
   station_step_at(1000L, "", st, StationCmd::TokenCreated("ws_p", Ok(tok)), none)
   let cfg = connector_instance_config_path(tmp + "/station", "ws_p")
   let bin = connector_workspace_state_dir(tmp, "ws_p") + "/bin/synch"
@@ -249,7 +249,7 @@ test "team workspace connector: pruned on removal from GET /workspaces, revokes 
     access_scope: None,
     expires_at: Some(2000003600L),
     station_device_cutover: false,
-    env: [].to_imm(),
+    env: ImmArray::new(),
   }
   debug_assert(r.st.connector.apply_token("ws_2", renewed, 1500L).is_ok(), "renewed token applied for ws_2")
   let cfg_path = connector_instance_config_path(r.tmp + "/station", "ws_2")
@@ -377,7 +377,7 @@ test "PruneWorkspaces failing an in-flight batch keeps dispatched next_idx draft
   debug_assert(st.snapshots.read_entry(ref0).is_some() && st.snapshots.read_entry(ref1).is_some(), "both drafts exist before prune")
   events.clear()
 
-  station_step_at(2000L, "", st, StationCmd::PruneWorkspaces("u_1", [].to_imm()), emit)
+  station_step_at(2000L, "", st, StationCmd::PruneWorkspaces("u_1", ImmArray::new()), emit)
   debug_assert(st.batches.get(77).is_none(), "batch removed on prune")
   let mut saw_failed = false
   for ev in events {

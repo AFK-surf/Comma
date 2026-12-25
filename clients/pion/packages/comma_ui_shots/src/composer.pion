@@ -1,0 +1,108 @@
+// The composer: tokens, dictation, its menus, and Quick Chat's window.
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn composer_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // (the composer (Wave E-18D): a Task picked as a token, a long paste's text card and a file that failed holding the
+    // message; dictation's strip listening and transcribing; the `/` menu's groups; `@`'s whole menu and a person's two
+    // ways; Quick Chat's window at one line)
+    ("33-composer-token-paste-failed", 1440.0, 900.0, 110),
+    ("33-composer-recording", 1440.0, 900.0, 111),
+    ("33-composer-transcribing", 1440.0, 900.0, 112),
+    ("33-composer-slash-menu", 1440.0, 900.0, 113),
+    ("33-composer-mention-menu", 1440.0, 900.0, 114),
+    ("33-composer-mention-person", 1440.0, 900.0, 115),
+    ("33-quick-chat", 560.0, 54.0, 116),
+  ]
+}
+
+// (a picture of these drawn on a page of its own: whether `which` was one)
+fn composer_own_page(root : view::View, which : Int) -> Bool {
+  if which == 116 {
+    quick_chat_page(root)
+    return true
+  }
+  false
+}
+
+// (what the app holds in picture `which`, over the fixture: app_page.pion)
+fn composer_state(m : comma_app_state::AppModel, which : Int) -> Unit {
+  if which >= 110 && which <= 115 {
+    shot_composer(m, which)
+  }
+}
+
+// (what is done to picture `name` before it is taken, as a person would; "" nothing)
+fn composer_script(name : String) -> String {
+  let field = comma_app::msg("chat_composer_placeholder")
+  match name {
+    "33-composer-token-paste-failed" => "tap " + field + "\ntype 请看 @整理\nwait 400\nkey enter\nwait 300\ntype 并补充结论\nwait 600"
+    "33-composer-slash-menu" => "tap " + field + "\ntype /\nwait 800"
+    "33-composer-mention-menu" => "tap " + field + "\ntype @\nwait 800"
+    "33-composer-mention-person" => "tap " + field + "\ntype @Ada\nwait 500\ntap Ada Park\nwait 800"
+    "33-quick-chat" => "tap " + comma_app::en_zh("Ask Comma anything", "向 Comma 提问") + "\ntype 帮我整理今天的会议纪要\nwait 400"
+    _ => ""
+  }
+}
+
+// (the composer's pictures: a file that failed and a long paste staged at Home; dictation listening (the levels the
+// microphone heard) or transcribing; the workspace's skills; People's contacts. Made-up names)
+fn shot_composer(m : comma_app_state::AppModel, which : Int) -> Unit {
+  let dictate = fn(e : comma_app_state::DictationEvent) { let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(e))) }
+  match which {
+    110 => {
+      let (a, _) = comma_app_state::Attachments::new().add([("k-spec", "launch-spec.pdf", 48213L)], true)
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("home", a.uploaded("k-spec", Err("http_500")))))))
+      let long = StringBuilder::new()
+      long.write_string("Release notes draft for 0.2\n")
+      for i in 0..<120 {
+        long.write_string("Line \{i + 1}: the desktop build, its delta patches and the staging checks are listed here in full. ")
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::StagePaste("home", long.to_string())))
+    }
+    111 | 112 => {
+      dictate(comma_app_state::DictationEvent::Start)
+      dictate(comma_app_state::DictationEvent::Ticket)
+      for i in 0..<160 {
+        let x = (i * 37 % 23).to_double() / 23.0
+        comma_app::dictation_level(0.01 + 0.2 * x * x)
+      }
+      if which == 112 {
+        dictate(comma_app_state::DictationEvent::Stop)
+        dictate(comma_app_state::DictationEvent::Ended(""))
+      }
+    }
+    113 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Skills([
+        comma_app_state::SkillRow::{ id: "computer-use", name: "Computer Use", description: "" },
+        comma_app_state::SkillRow::{ id: "browser-use", name: "Browser Use", description: "" },
+        comma_app_state::SkillRow::{ id: "release-notes", name: "Release Notes", description: "Draft release notes from merged changes" },
+        comma_app_state::SkillRow::{ id: "weekly-report", name: "Weekly Report", description: "Summarize the week's Tasks" },
+      ], false))))
+    }
+    _ => {
+      // (Ada with a photo, as People reads it; Ben keeps his initials)
+      let row = fn(id : String, name : String, receives : String, avatar : String) { comma_app_state::PersonRow::{ id, name, email: id + "@example.com", sends: None, receives, blocked: false, avatar } }
+      let ada_face = comma_app::person_avatar_key("ada", "p1")
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), people: Some([row("ada", "Ada Park", "g-ada", ada_face), row("ben", "Ben Liu", "", "")]) })))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(ada_face, comma_app_state::MediaState::MediaHere(comma_app::sample_portrait(0xC9D8F2, 0xF1C7A8, 0x2B1D16, 0x3E5C8A), "image/png")))))
+    }
+  }
+}
+
+// (Quick Chat's window at one line: the composer at its foot on the app's ground, `md` round it, its own layer)
+fn quick_chat_page(root : view::View) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=560.0, h=54.0, clock=comma_app_state::fixture_now_ms)
+  comma_ui::set_theme(None)
+  let _ = root.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_window })).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).lies_along(view::Live::Is(view::Lies::End))
+  let layer = comma_app::own_layer(root, None)
+  comma_app::set_chat_layer(layer)
+  let _ = comma_app::compact_composer(root, ui::Field::new(), fn(_w : String) { () }, placeholder=comma_app::en_zh("Ask Comma anything", "向 Comma 提问"), model=m, thread="home", keeps_draft=false)
+}

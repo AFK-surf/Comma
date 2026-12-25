@@ -83,7 +83,7 @@ test "Voice: Preview where this computer plays samples; Play reads one, Stop whi
 
 test "Shared tasks: Documents lists each document link, its Task and when; Stop sharing stops that one; none and a failed read said" {
   let (m, t, fx) = vd_open(comma_app_state::SettingsTab::SharedTasks)
-  debug_assert(shows(t, msg("document_share_section")) && shows(t, msg("common_loading")), "Documents, read: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("document_share_section")) && t.query(view::Role::Status, label=msg("common_loading")) is Some(_), "Documents, read: \{joined(drawn_words(t))}")
   let row = comma_app_state::SharedDocRow::{ conversation: "t-q4", file_name: "Q4 report.pdf", task: "Q4 plan", url: "https://comma.surf/d/x", shared_ms: 1719950000000L }
   vd_fed(m, comma_app_state::MoreFeed::SharedDocs(comma_app_state::SharedDocs::{ ..comma_app_state::shared_docs_none, rows: Some([row]) }))
   t.run_for(300.0)

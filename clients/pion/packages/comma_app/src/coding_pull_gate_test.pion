@@ -1,0 +1,344 @@
+// A coding Task's pull request as a person makes, reads and edits it (CodingPullRequestPrompt.tsx,
+// CodingPullRequestDialogs.tsx, CodingSession.tsx `CodingChangesSection`; styles/coding-task.css): the split chip that
+// creates it, the dialog that edits it, and its line in the Task's details.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn cpg_changes() -> comma_app_state::ChangesView {
+  comma_app_state::ChangesView::{ github: false, base: "main", branch: "comma/fix-login", files: [comma_app_state::ChangedFile::{ path: "src/login.ts", status: "modified", additions: 12, deletions: 5, binary: false, truncated: false, patch: Some("@@ -1,2 +1,3 @@\n-a\n+b\n+c") }], commits: [], uncommitted: false }
+}
+
+fn cpg_pull(state : String, checks~ : Option[comma_app_state::PullChecks] = None) -> comma_app_state::PullView {
+  comma_app_state::PullView::{ url: "https://github.com/acme/web/pull/42", number: 42L, title: "Fix the login", body: "It failed on a stale session.", head: "", state, mergeable: "", checks, new_commits: false }
+}
+
+fn cpg_feed(m : comma_app_state::AppModel, pull : Option[comma_app_state::PullView], busy~ : Bool = false, working~ : Bool = false) -> Unit {
+  tcm_work(m, comma_app_state::WorkFeed::Coding([comma_app_state::CodingTask::{ ..tcm_coding("t-q4", tcm_sandbox("ready")), changes: Some(cpg_changes()), pull_known: true, pull, busy, working }]))
+}
+
+// (the Task's page, the Task in review)
+fn cpg_page(pull : Option[comma_app_state::PullView]) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let tasks = [comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id: "t-q4", title: "Fix the login", state: comma_app_state::TaskState::NeedsReview }]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")), tasks~)
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let t = page(m, w=1920.0)
+  t.run_for(400.0)
+  tcm_sandbox_run(m, "t-q4", "ready")
+  cpg_feed(m, pull)
+  t.run_for(400.0)
+  (m, fx, t)
+}
+
+fn cpg_middle(r : (Double, Double, Double, Double)) -> (Double, Double) {
+  (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+}
+
+fn cpg_said(r : (Double, Double, Double, Double)) -> String {
+  "(\{r.0}, \{r.1}, \{r.2}, \{r.3})"
+}
+
+// (what is drawn exactly where a part is, its own ground; 0 one not seen)
+fn cpg_ground(t : ui::Tester, r : (Double, Double, Double, Double)) -> Int64 {
+  let mut g = 0L
+  for d in t.drawn() {
+    if (d.x - r.0).abs() < 0.1 && (d.y - r.1).abs() < 0.1 && (d.w - r.2).abs() < 0.1 && (d.h - r.3).abs() < 0.1 && (d.ground & 0xFFL) != 0L {
+      g = d.ground
+    }
+  }
+  g
+}
+
+// (the split chip: the smallest edged pill that holds both of its parts)
+fn cpg_chip(t : ui::Tester, a : (Double, Double, Double, Double), b : (Double, Double, Double, Double)) -> Option[view::Drawn] {
+  let mut out : Option[view::Drawn] = None
+  for d in t.drawn() {
+    if d.edge.0 > 0.0 && d.x <= a.0 && d.y <= a.1 && d.x + d.w >= b.0 + b.2 && d.y + d.h >= b.1 + b.3 {
+      match out {
+        Some(o) if o.w * o.h <= d.w * d.h => ()
+        _ => out = Some(d)
+      }
+    }
+  }
+  out
+}
+
+test "S-05: Create PR and the chevron that switches it are one pill; each fills in its own end, and what is chosen is what is asked for" {
+  let (m, fx, t) = cpg_page(None)
+  let main = fn() { t.get(view::Role::Button, label=msg("coding_create_pr"), within=t.get(view::Role::Status, has=msg("coding_pr_prompt", args=[("branch", "comma/fix-login")]))) }
+  let caret = fn() { t.get(view::Role::Button, label=msg("coding_pr_prompt_menu")) }
+  let (a, b) = (main().rect, caret().rect)
+  let line = comma_tokens::border_width_default
+  debug_assert(a.1 == b.1 && a.3 == b.3, "as tall as each other: \{cpg_said(a)} \{cpg_said(b)}")
+  debug_assert(b.0 - (a.0 + a.2) > 0.0 && b.0 - (a.0 + a.2) <= line, "a hairline apart: \{cpg_said(a)} \{cpg_said(b)}")
+  debug_assert(b.2 == comma_tokens::space_xl + 2.0 * comma_tokens::space_xs, "the chevron's end: \{cpg_said(b)}")
+  match cpg_chip(t, a, b) {
+    Some(d) => {
+      debug_assert(d.w <= a.2 + b.2 + 3.0 * line && d.h <= a.3 + 2.0 * line, "round the two alone: \{d.w}x\{d.h}")
+      debug_assert(d.radius >= d.h / 2.0 && d.ground == comma_ui::colors().fg_button && d.edge.1 == comma_ui::colors().border_primary, "one pill")
+    }
+    None => debug_assert(false, "no chip")
+  }
+  debug_assert(cpg_ground(t, a) == 0L && cpg_ground(t, b) == 0L, "neither has a ground of its own at rest")
+  let lit = comma_ui::colors().bg_quaternary_hover
+  let (x, y) = cpg_middle(a)
+  t.move_to(x, y)
+  t.run_for(300.0)
+  debug_assert(cpg_ground(t, a) == lit && cpg_ground(t, b) == 0L, "the action alone filled")
+  let (x2, y2) = cpg_middle(b)
+  t.move_to(x2, y2)
+  t.run_for(300.0)
+  debug_assert(cpg_ground(t, a) == 0L && cpg_ground(t, b) == lit, "the chevron alone filled")
+  for d in t.drawn() {
+    if (d.x - b.0).abs() < 0.1 && d.w == b.2 && d.ground == lit {
+      debug_assert((match d.corners { Some(c) => c.0 == 0.0 && c.3 == 0.0 && c.1 > 0.0 && c.2 > 0.0; None => false }), "round at the pill's end alone")
+    }
+  }
+  t.click(view::Role::Button, label=msg("coding_pr_prompt_menu"))
+  t.run_for(300.0)
+  t.move_to(2.0, 2.0)
+  t.run_for(300.0)
+  debug_assert(cpg_ground(t, b) == lit, "filled while its menu is open")
+  t.click(view::Role::MenuItem, label=msg("coding_create_draft_pr"))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("coding_create_draft_pr"))
+  t.run_for(300.0)
+  debug_assert(tcm_asked(fx, comma_app_state::WorkCmd::OpenPull("t-q4", true)), "the draft asked for")
+  let _ = m
+  t.dispose()
+}
+
+test "S-05: by the keyboard the ring is the whole pill's; while its Agent works the action is dimmed, does not fill and asks for nothing" {
+  let (m, fx, t) = cpg_page(None)
+  let prompt = fn() { t.get(view::Role::Status, has=msg("coding_pr_prompt", args=[("branch", "comma/fix-login")])) }
+  let a = t.get(view::Role::Button, label=msg("coding_create_pr"), within=prompt()).rect
+  let b = t.get(view::Role::Button, label=msg("coding_pr_prompt_menu")).rect
+  let mut met = false
+  for _i in 0..<200 {
+    t.key(ui::key_tab)
+    t.run_for(20.0)
+    match t.focused() {
+      Some(n) if n.label == msg("coding_pr_prompt_menu") => {
+        met = true
+        break
+      }
+      _ => ()
+    }
+  }
+  debug_assert(met, "the chevron met by Tab")
+  let mut rings = 0
+  for d in t.drawn() {
+    if d.ring.0 > 0.0 && d.x >= a.0 - 2.0 && d.x + d.w <= b.0 + b.2 + 2.0 && (d.y - a.1).abs() <= 2.0 {
+      rings += 1
+      debug_assert(d.x < a.0 && d.x + d.w > b.0 + b.2 && d.ring == (comma_ui::focus_ring_width(), 0.0, comma_ui::focus_ink_gray()), "round both: \{d.x} \{d.w}")
+    }
+  }
+  debug_assert(rings == 1, "one ring: \{rings}")
+  // (how far seen the action's words are)
+  let seen = fn() { match cpg_words(t, a, msg("coding_create_pr")) { Some(d) => d.alpha; None => -1.0 } }
+  debug_assert(seen() == 1.0, "not dimmed before: \{seen()}")
+  cpg_feed(m, None, working=true)
+  t.run_for(300.0)
+  debug_assert((seen() - comma_tokens::opacity_disabled).abs() < 0.001, "dimmed: \{seen()}")
+  let (x, y) = cpg_middle(a)
+  t.move_to(x, y)
+  t.run_for(300.0)
+  debug_assert(cpg_ground(t, a) == 0L, "not filled")
+  t.tap(x, y)
+  t.run_for(300.0)
+  debug_assert(!tcm_asked(fx, comma_app_state::WorkCmd::OpenPull("t-q4", false)), "nothing asked for")
+  t.dispose()
+}
+
+fn cpg_edit(t : ui::Tester) -> Unit {
+  // (the `…` is there once the pointer has come to it)
+  let (x, y) = cpg_middle(t.get(view::Role::Button, label=msg("coding_changes_menu")).rect)
+  t.move_to(x, y)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("coding_changes_menu"))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("coding_pr_edit"))
+  t.run_for(400.0)
+}
+
+// (the words `w` as drawn inside `r`)
+fn cpg_words(t : ui::Tester, r : (Double, Double, Double, Double), w : String) -> Option[view::Drawn] {
+  for d in t.drawn() {
+    if d.words == w && d.x >= r.0 && d.x + d.w <= r.0 + r.2 + 0.5 && d.y >= r.1 && d.y + d.h <= r.1 + r.3 + 0.5 {
+      return Some(d)
+    }
+  }
+  None
+}
+
+test "S-06: the pull request's dialog: its number before the title row, the title large and the description eight lines, neither in a box" {
+  let (m, _, t) = cpg_page(Some(cpg_pull("draft")))
+  cpg_edit(t)
+  let dialog = t.get(view::Role::Dialog, label=msg("coding_pr_edit_title")).rect
+  debug_assert(dialog.2 == comma_tokens::dialog_width_compose, "as wide as one that writes: \{cpg_said(dialog)}")
+  match (cpg_words(t, dialog, "#42"), cpg_words(t, dialog, msg("coding_pr_edit_title"))) {
+    (Some(n), Some(h)) => {
+      debug_assert(n.x + n.w < h.x && (n.y + n.h / 2.0 - (h.y + h.h / 2.0)).abs() < 0.6, "the number, then the dialog's name, on one line")
+      debug_assert(h.h == comma_tokens::type_small.line && h.ink == comma_ui::colors().text_primary && n.ink == comma_ui::colors().text_secondary, "said small: \{h.h}")
+      let mut glyph = 0L
+      for d in t.drawn() {
+        if d.image is Some(_) && d.x >= dialog.0 && d.x < n.x && (d.y + d.h / 2.0 - (n.y + n.h / 2.0)).abs() < 1.0 {
+          glyph = d.tint
+        }
+      }
+      debug_assert(glyph == comma_ui::colors().fg_quaternary, "a draft's glyph gray")
+    }
+    _ => debug_assert(false, "no title row: \{joined(drawn_words(t))}")
+  }
+  let title = t.get(view::Role::TextField, label=msg("coding_pr_field_title"))
+  let body = t.get(view::Role::TextField, label=msg("coding_pr_field_body"))
+  debug_assert(title.value == "Fix the login" && body.value == "It failed on a stale session.", "as GitHub has them: \{title.value} \{body.value}")
+  debug_assert(title.rect.3 == comma_tokens::type_large.line, "the title large: \{cpg_said(title.rect)}")
+  debug_assert(body.rect.3 == comma_tokens::type_small.line * 8.0, "eight lines: \{cpg_said(body.rect)}")
+  debug_assert(body.rect.1 - (title.rect.1 + title.rect.3) == comma_tokens::space_md, "`gap-md`")
+  // (what is drawn after the dialog's own ground: before it, the page under it)
+  let mut inside = false
+  let mut boxes = 0
+  for d in t.drawn() {
+    if d.x == dialog.0 && d.w == dialog.2 && d.h == dialog.3 {
+      inside = true
+    }
+    if inside && d.edge.0 > 0.0 && d.x > dialog.0 && d.x + d.w < dialog.0 + dialog.2 {
+      boxes += 1
+      debug_assert(d.y + d.h <= title.rect.1 || d.y >= body.rect.1 + body.rect.3, "no box round a field: \{d.y} \{d.h}")
+    }
+  }
+  debug_assert(boxes > 0, "its buttons' outlines met")
+  // (ready for review: green)
+  cpg_feed(m, Some(cpg_pull("open")))
+  t.run_for(300.0)
+  let mut green = false
+  for d in t.drawn() {
+    if d.image is Some(_) && d.tint == comma_ui::colors().fg_success_primary && d.x >= dialog.0 && d.x < dialog.0 + 40.0 && d.y >= dialog.1 && d.y < dialog.1 + 40.0 {
+      green = true
+    }
+  }
+  debug_assert(green, "an open one's glyph green")
+  // (closed, and by its cross)
+  t.click(view::Role::Button, label=msg("common_close"), within=t.get(view::Role::Dialog, label=msg("coding_pr_edit_title")))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("coding_pr_edit_title")) is None, "closed")
+  t.dispose()
+}
+
+test "S-06: Enter in the title saves nothing, command Enter saves once there is something to; while it saves the words stay as they are, and read" {
+  let (m, fx, t) = cpg_page(Some(cpg_pull("open")))
+  let saved = fn() { let mut n = 0; for e in fx { match e { comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::UpdatePull(_, _, _, _))) => n += 1; _ => () } }; n }
+  cpg_edit(t)
+  t.click(view::Role::TextField, label=msg("coding_pr_field_title"))
+  t.run_for(100.0)
+  t.key(ui::key_enter, mods=ui::mod_cmd)
+  t.run_for(100.0)
+  debug_assert(saved() == 0, "unchanged: nothing to save")
+  t.key(ui::key_code_end)
+  t.type_text(" page")
+  t.run_for(100.0)
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  debug_assert(saved() == 0 && t.get(view::Role::TextField, label=msg("coding_pr_field_title")).value == "Fix the login page", "Enter alone: no save, no new line")
+  t.compose(" now")
+  t.key(ui::key_enter, mods=ui::mod_cmd)
+  t.run_for(100.0)
+  debug_assert(saved() == 0, "words being composed are put in, not saved")
+  t.key(ui::key_enter, mods=ui::mod_cmd)
+  t.run_for(100.0)
+  debug_assert(tcm_asked(fx, comma_app_state::WorkCmd::UpdatePull("t-q4", "Fix the login page now", Some("It failed on a stale session."), false)) && saved() == 1, "saved: \{saved()}")
+  cpg_feed(m, Some(cpg_pull("open")), busy=true)
+  t.run_for(300.0)
+  t.type_text(" again")
+  t.key(ui::key_enter, mods=ui::mod_cmd)
+  t.run_for(100.0)
+  debug_assert(t.get(view::Role::TextField, label=msg("coding_pr_field_title")).value == "Fix the login page now" && saved() == 1, "read only while it saves")
+  let dialog = t.get(view::Role::Dialog, label=msg("coding_pr_edit_title")).rect
+  match cpg_words(t, dialog, "Fix the login page now") {
+    Some(d) => debug_assert(d.alpha >= 0.99 && d.ink == comma_ui::colors().text_primary, "not dimmed: \{d.alpha}")
+    None => ()
+  }
+  t.dispose()
+}
+
+// (how far seen the `…` of the changes is)
+fn cpg_dots(t : ui::Tester) -> Double {
+  let r = t.get(view::Role::Button, label=msg("coding_changes_menu")).rect
+  for d in t.drawn() {
+    if d.image is Some(_) && d.x >= r.0 && d.x + d.w <= r.0 + r.2 && d.y >= r.1 && d.y + d.h <= r.1 + r.3 {
+      return d.alpha
+    }
+  }
+  0.0
+}
+
+test "S-07: the changes' `…` waits for the pointer anywhere on its row or card, or the keyboard, and stays while its menu is open" {
+  for pull in [None, Some(cpg_pull("open"))] {
+    let (_, _, t) = cpg_page(pull)
+    t.move_to(2.0, 2.0)
+    t.run_for(400.0)
+    debug_assert(cpg_dots(t) == 0.0, "not there at rest: \{cpg_dots(t)}")
+    let r = t.get(view::Role::Button, label=msg("coding_changes_menu")).rect
+    // (the row's blank beside it; with a pull request, its card's second line)
+    let (x, y) = if pull is Some(_) { (r.0 - comma_tokens::space_6xl, r.1 + r.3 * 1.5) } else { (r.0 - comma_tokens::space_xs, r.1 + r.3 / 2.0) }
+    t.move_to(x, y)
+    t.run_for(60.0)
+    let going = cpg_dots(t)
+    debug_assert(going > 0.0 && going < 1.0, "it comes: \{going}")
+    t.run_for(300.0)
+    debug_assert(cpg_dots(t) == 1.0, "there under the pointer: \{cpg_dots(t)}")
+    t.click(view::Role::Button, label=msg("coding_changes_menu"))
+    t.run_for(300.0)
+    t.move_to(2.0, 2.0)
+    t.run_for(400.0)
+    debug_assert(cpg_dots(t) == 1.0, "there while its menu is open")
+    t.dispose()
+    let (_, _, k) = cpg_page(pull)
+    k.move_to(2.0, 2.0)
+    let mut met = false
+    for _i in 0..<250 {
+      k.key(ui::key_tab)
+      k.run_for(20.0)
+      match k.focused() {
+        Some(n) if n.label == msg("coding_changes_menu") => {
+          met = true
+          break
+        }
+        _ => ()
+      }
+    }
+    k.run_for(300.0)
+    debug_assert(met && cpg_dots(k) == 1.0, "there with the keyboard on it: \{met}")
+    k.dispose()
+  }
+}
+
+test "S-07: while checks run their count shines, still where motion is reduced or once they are done" {
+  let inks = fn(checks : comma_app_state::PullChecks, still : Bool) -> Array[Int64] {
+    let (_, _, t) = cpg_page(Some(cpg_pull("open", checks=Some(checks))))
+    t.set_reduce_motion(still)
+    t.move_to(2.0, 2.0)
+    let out : Array[Int64] = []
+    for _i in 0..<40 {
+      t.run_for(100.0)
+      for d in t.drawn() {
+        if d.words == "\{checks.passed}/\{checks.total}" && !out.contains(d.ink) {
+          out.push(d.ink)
+        }
+      }
+    }
+    t.dispose()
+    out
+  }
+  let running = comma_app_state::PullChecks::{ passed: 3, failed: 0, skipped: 0, total: 7 }
+  let rest = comma_ui::colors().text_tertiary
+  let shining = inks(running, false)
+  debug_assert(shining.length() > 3 && shining.contains(rest), "it shines from its own ink: \{shining.length()}")
+  debug_assert(inks(running, true) == [rest], "still while motion is reduced")
+  debug_assert(inks(comma_app_state::PullChecks::{ ..running, passed: 7 }, false) == [rest], "still once they are done")
+}

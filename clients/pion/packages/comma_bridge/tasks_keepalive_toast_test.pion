@@ -50,6 +50,7 @@ test "P2-067/P2-251: Cold-start workspace keepalive GET, renew/release toasts, a
     Some(k) => debug_assert(!k.active && k.task_ids.length() == 0, "workspace release clears active keepalive state so banner disappears")
     None => ()
   }
+  r.b.assert_current()
 }
 
 test "P2-067/P2-251: Workspace keepalive preserves multi-lease task_ids, 0/0 quota, and credit caps" {
@@ -78,6 +79,7 @@ test "P2-067/P2-251: Workspace keepalive preserves multi-lease task_ids, 0/0 quo
     Some(wk) => debug_assert(!wk.active && wk.task_ids.length() == 0, "all workspace leases cleared on release")
     None => debug_assert(false, "expected cleared workspace_keepalive after release")
   }
+  r.b.assert_current()
 }
 
 test "P1-2: ReleaseWorkspaceKeepalive invalidates in-flight stale workspace & single-task GETs, while a subsequent Renew still re-enables" {
@@ -131,6 +133,7 @@ test "P1-2: ReleaseWorkspaceKeepalive invalidates in-flight stale workspace & si
     Some(k) => debug_assert(k.active && k.until == "2030-01-19T00:00:00Z", "fresh Renew after release re-enables keepalive banner")
     None => debug_assert(false, "expected active keepalive after fresh Renew")
   }
+  b.assert_current()
 }
 
 test "P1-1: Bridge route open, right sidebar, status, labels, Send and RetrySend emit zero Salix requests or streams for station task id" {
@@ -173,6 +176,7 @@ test "P1-1: Bridge route open, right sidebar, status, labels, Send and RetrySend
   }
   debug_assert(!host.stream_open("/v1/comma/groups/g_p/conversations/station:"), "no raw station SSE stream opened")
   debug_assert(!host.stream_open("/v1/comma/groups/g_p/conversations/station%3A"), "no encoded station SSE stream opened")
+  b.assert_current()
 }
 
 test "P1-2b: per-workspace keepalive_gen isolates ws_A release from ws_B in-flight GETs" {
@@ -248,4 +252,5 @@ test "P1-2b: per-workspace keepalive_gen isolates ws_A release from ws_B in-flig
     Some(k) => debug_assert(k.active && k.until == "2030-01-20T00:00:00Z" && k.task_ids == ["t-b"], "ws_b active banner preserved despite ws_a release completing first")
     None => debug_assert(false, "expected ws_b active keepalive banner")
   }
+  b.assert_current()
 }

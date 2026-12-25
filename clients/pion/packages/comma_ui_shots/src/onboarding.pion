@@ -1,0 +1,293 @@
+// Login, the cold start and the desktop onboarding: its steps, its sheet over the desktop, the frameless window and the empty
+// Router chat's.
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_tokens"
+import "view"
+
+fn login_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    ("01-login-desktop", 1440.0, 900.0, 0),
+  ]
+}
+
+fn cold_start_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // Wave E-20C: brand cold-start boot, multi-account + local compute login, desktop 6-step onboarding
+    ("35-boot-loading", 1280.0, 820.0, 140),
+    ("35-login-multi-account", 1280.0, 820.0, 141),
+    ("35-onboarding-intro", 1280.0, 820.0, 143),
+    ("35-onboarding-apps", 1280.0, 820.0, 144),
+    ("35-onboarding-name", 1280.0, 820.0, 145),
+    ("35-onboarding-shortcut", 1280.0, 820.0, 146),
+    ("35-onboarding-welcome", 1280.0, 820.0, 147),
+  ]
+}
+
+fn onboarding_sheet_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // (the desktop onboarding's sheet over the desktop, its light field drawn by the GPU: the intro, the thread a step
+    // deeper, the shortcut's finale over a Dock on the left, the welcome page; and over the product)
+    ("37-onboarding-sheet-intro", 1512.0, 949.0, 180),
+    ("37-onboarding-sheet-thread", 1512.0, 949.0, 181),
+    ("37-onboarding-sheet-shortcut-dock-left", 1512.0, 949.0, 182),
+    ("37-onboarding-sheet-welcome", 1512.0, 949.0, 183),
+    ("37-onboarding-overlay-thread", 1440.0, 900.0, 184),
+  ]
+}
+
+fn onboarding_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // (the empty Router chat's task-first onboarding, RouterOnboardingThread.tsx: the starter set with nothing
+    // connected; this computer's tasks with the week being read after a platform connected; the week's recommended
+    // tasks)
+    ("71-router-onboarding-starter", 1440.0, 900.0, 380),
+    ("71-router-onboarding-computer-scanning", 1440.0, 900.0, 381),
+    ("71-router-onboarding-recommendations", 1440.0, 900.0, 382),
+    // Wave E-25C: frameless desktop onboarding directly on the full-screen light field (195-201)
+    ("40-onboarding-frameless-intro", 1440.0, 900.0, 195),
+    ("40-onboarding-frameless-conversation", 1440.0, 900.0, 196),
+    ("40-onboarding-frameless-shortcut", 1440.0, 900.0, 197),
+    ("40-onboarding-frameless-welcome", 1440.0, 900.0, 198),
+    ("40-onboarding-feishu-setup", 1512.0, 949.0, 199),
+    ("40-onboarding-feishu-member", 1512.0, 949.0, 200),
+    ("40-onboarding-sweep-500ms", 1512.0, 949.0, 201),
+  ]
+}
+
+// (a picture of these drawn on a page of its own: whether `which` was one)
+fn onboarding_own_page(root : view::View, which : Int, w : Double, h : Double) -> Bool {
+  if which >= 180 && which <= 184 {
+    onboarding_sheet_shot(root, which, w, h)
+    return true
+  }
+  if which >= 195 && which <= 201 {
+    onboarding_frameless_shot(root, which, w, h)
+    return true
+  }
+  if which >= 380 && which <= 382 {
+    router_onboarding_shot_page(root, which, w, h)
+    return true
+  }
+  if which >= 140 && which <= 147 {
+    e20c_shot_page(root, which, w, h)
+    return true
+  }
+  false
+}
+
+// (what is done to picture `name` before it is taken, as a person would; "" nothing)
+fn onboarding_script(name : String) -> String {
+  if name == "40-onboarding-sweep-500ms" {
+    "wait 400\ntap " + comma_app::msg("onboarding_shortcut_skip") + "\nwait 500"
+  } else {
+    ""
+  }
+}
+
+fn e20c_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  if which == 140 {
+    // 35-boot-loading: P1-178 cold-start brand loader (zero login copy)
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, w~, h~)
+    let _ = m.dispatch(comma_app_state::AppAction::SessionShown(comma_app_state::SessionGate::GateBooting, false))
+    comma_app::app_root(root, m)
+    return
+  }
+  if which == 141 {
+    // 35-login-multi-account: P1-115 + P2-204 login with kept accounts and live local compute entry
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, w~, h~)
+    let _ = m.dispatch(comma_app_state::AppAction::KeptAccountsLoaded([
+      ("u-lin", "lin@example.com"),
+      ("u-kai", "kai@example.com"),
+    ]))
+    let _ = m.dispatch(comma_app_state::AppAction::LocalComputeLoaded(comma_app_state::LocalComputeState::{
+      available: true,
+      status: "running",
+      workloads: 1,
+      detail: "1 local workload active",
+      busy: false,
+    }))
+    comma_app::app_root(root, m)
+    return
+  }
+  // 35-onboarding-*: P1-123 desktop 6-step onboarding scenes
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w~, h~, platform=comma_app_state::Platform::MacOS)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBegin(true, true)))
+  if which >= 144 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
+  }
+  if which >= 145 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps(["google", "github"], true))))
+  }
+  if which >= 146 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingSetAssistantName("Nova")))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Permissions(2, 3, true, ["notifications"]))))
+  }
+  if which == 147 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingShortcut))
+  }
+  comma_app::app_root(root, m)
+}
+
+// 37-onboarding-*: the desktop onboarding (OnboardingWindowApp.tsx in its sheet over the desktop, OnboardingOverlay over
+// the product) at its intro, a step into the thread, the shortcut and the welcome page. The sheet's desktop is a warm
+// wallpaper's colour, so the picture shows how much of the desktop the clear sheet's veil lets through.
+fn onboarding_sheet_shot(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w~, h~, platform=comma_app_state::Platform::MacOS)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  if which == 181 || which == 182 || which == 183 || which == 184 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps(["google", "github"], true))))
+  }
+  if which == 182 || which == 183 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingSetAssistantName("Nova")))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Named("Nova", true))))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Permissions(2, 3, true, ["notifications"]))))
+  }
+  if which == 183 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingShortcut))
+  }
+  if which == 184 {
+    comma_app::app_root(root, m)
+    return
+  }
+  let _ = root.fill()
+  // (the desktop under the clear sheet)
+  let _ = root.box(fn(desk : view::View) -> Unit {
+    let _ = desk.over(view::Live::Is(true)).ground(view::Live::Is(comma_tokens::palette_orange_400))
+  })
+  let _ = root.box(fn(sheet : view::View) -> Unit {
+    let _ = sheet.over(view::Live::Is(true))
+    let dock = if which == 182 { (2, 80.0) } else { (1, 74.0) }
+    comma_app::onboarding_sheet_tree(sheet, m, dock=fn() { dock })
+  })
+}
+
+// Wave E-25C (195-201): frameless full-screen light-field onboarding across Intro, multi-turn Conversation,
+// physical 3D keycap Shortcut, Welcome finale, plus independent-window Feishu QR scan (199-200) and 500ms sweep (201).
+fn onboarding_frameless_shot(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w~, h~, platform=comma_app_state::Platform::MacOS)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  if which == 199 || which == 200 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
+    let feishu = comma_app_state::Plugin::{
+      id: "feishu",
+      name: "Feishu",
+      summary: "Messages, docs and meetings",
+      description: "",
+      icon: "feishu",
+      kind: comma_app_state::PluginKind::Mcp,
+      category: "Integrations",
+      status: if which == 200 { comma_app_state::PluginStatus::Connected } else { comma_app_state::PluginStatus::Available }, installed: false,
+      tools: [],
+      mcp_ids: [],
+      skills: [],
+      stations: false,
+      tool_groups: false,
+      locked: false,
+      credential: "",
+    }
+    let acting = if which == 199 { [("feishu", comma_app_state::PluginActivity::PluginAuthorizing)] } else { [] }
+    let _ = m.dispatch(comma_app_state::AppAction::PluginsFed([feishu], comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsReady, acting }))
+    let feed = comma_app_state::PluginInstallFeed::{
+      workspace: "",
+      request: 0,
+      plugin_id: "feishu",
+      name: "Feishu",
+      installed: which == 200,
+      kind: "scan",
+      label: "",
+      help_url: "",
+      value: "",
+      attempt: "a1",
+      pending: false,
+      refused: "",
+      said: "",
+      url: if which == 200 { "https://open.feishu.cn/example/member" } else { "https://open.feishu.cn/example/setup" },
+      step: if which == 200 { "member" } else { "" },
+      reconnect: false,
+    }
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(feed)))))
+    let _ = root.fill()
+    let _ = root.box(fn(desk : view::View) -> Unit {
+      let _ = desk.over(view::Live::Is(true)).ground(view::Live::Is(comma_tokens::palette_orange_400))
+    })
+    let _ = root.box(fn(sheet : view::View) -> Unit {
+      let _ = sheet.over(view::Live::Is(true))
+      comma_app::onboarding_sheet_tree(sheet, m, dock=fn() { (1, 74.0) })
+    })
+    return
+  }
+  if which == 201 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps(["google", "github"], true))))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Named("Nova", true))))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Permissions(2, 3, true, ["notifications"]))))
+    let _ = root.fill()
+    let _ = root.box(fn(desk : view::View) -> Unit {
+      let _ = desk.over(view::Live::Is(true)).ground(view::Live::Is(comma_tokens::palette_orange_400))
+    })
+    let _ = root.box(fn(sheet : view::View) -> Unit {
+      let _ = sheet.over(view::Live::Is(true))
+      comma_app::onboarding_sheet_tree(sheet, m, dock=fn() { (1, 74.0) })
+    })
+    return
+  }
+  if which >= 196 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps(["google", "github"], true))))
+  }
+  if which >= 197 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Named("Nova", true))))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Permissions(2, 3, true, ["notifications"]))))
+  }
+  if which == 198 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingShortcut))
+  }
+  comma_app::app_root(root, m)
+}
+
+// (the empty Router chat's onboarding (#7511): 380 the starter set, nothing connected; 381 this computer's tasks,
+// Gmail, Slack and GitHub connected and the week being read; 382 the week's recommended tasks)
+fn router_onboarding_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let plugin = fn(id : String, name : String, installed : Bool) -> comma_app_state::Plugin {
+    comma_app_state::Plugin::{ ..comma_app_state::fixture_plugins()[0], id, name, kind: comma_app_state::PluginKind::Account, category: "plugins_category_integrations", status: if installed { comma_app_state::PluginStatus::Connected } else { comma_app_state::PluginStatus::Available }, installed }
+  }
+  let connected = which != 380
+  let plugins = [plugin("gmail", "Gmail", connected), plugin("slack", "Slack", connected), plugin("github", "GitHub", connected), plugin("google_calendar", "Google Calendar", false)]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, clock=comma_app_state::fixture_now_ms, w~, h~, plugins~)
+  m.ui.workspace_id.set("ws_1")
+  let need = fn(id : String, name : String) { comma_app_state::OnboardingTaskPlugin::{ id, name, brand: id, installed: connected && id != "google_calendar" } }
+  let tasks = if which == 380 {
+    comma_app_state::OnboardingTasks::{ workspace: "ws_1", source: "starter", device_name: "", observed_at: 0L, tasks: [
+      comma_app_state::OnboardingTask::{ id: "gmail", title: "Catch up on unread Gmail and draft the replies that matter", reason: "", prompt: "Summarize my unread Gmail and draft replies", brand: "gmail", required: [need("gmail", "Gmail")] },
+      comma_app_state::OnboardingTask::{ id: "calendar", title: "Prep me for tomorrow's meetings in Google Calendar", reason: "", prompt: "Prep me for tomorrow's meetings", brand: "google_calendar", required: [need("google_calendar", "Google Calendar")] },
+      comma_app_state::OnboardingTask::{ id: "github", title: "Review the open pull requests waiting on me in GitHub", reason: "", prompt: "Review my open pull requests", brand: "github", required: [need("github", "GitHub")] },
+      comma_app_state::OnboardingTask::{ id: "plan", title: "Plan my week from what's on my plate", reason: "", prompt: "Plan my week", brand: "comma", required: [] },
+    ] }
+  } else {
+    comma_app_state::OnboardingTasks::{ workspace: "ws_1", source: "computer", device_name: "Lin's MacBook Pro", observed_at: 1796000000L, tasks: [
+      comma_app_state::OnboardingTask::{ id: "repo", title: "Triage the open PRs in comma", reason: "Active repo comma on feat/onboarding · github.com", prompt: "Triage the open PRs in comma", brand: "github", required: [need("github", "GitHub")] },
+      comma_app_state::OnboardingTask::{ id: "slack", title: "Summarize this week's #launch thread in Slack", reason: "Slack is installed on this Mac", prompt: "Summarize #launch", brand: "slack", required: [need("slack", "Slack")] },
+      comma_app_state::OnboardingTask::{ id: "calendar", title: "Block focus time around tomorrow's meetings", reason: "", prompt: "Block focus time", brand: "google_calendar", required: [need("google_calendar", "Google Calendar")] },
+    ] }
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::OnboardingTasksLoaded(Some(tasks)))
+  if which == 381 {
+    let _ = m.dispatch(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "ws_1", state: "refreshing", refreshing: true }))
+  }
+  if which == 382 {
+    let row = fn(id : String, title : String, app : String, app_name : String, channel : String, prompt : String) -> comma_app_state::RoutineItem {
+      comma_app_state::RoutineItem::{ id, title, text: title, action: Some(comma_app_state::RoutineAction::{ kind: "send_to_comma", label: "Ask", prompt, href: "" }), source_id: app, source_url: "https://example.com/" + id, image_url: "", detail: comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, app_id: app, source_name: app_name, link_href: "https://example.com/" + id, link_label: title, origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, channel } } }
+    }
+    let card = comma_app_state::RoutineCard::{ id: "week", title: "This week", template: "text-list@1", fallback_text: "", items: [
+      row("r1", "Reply to Ana about the launch checklist", "slack", "Slack", "#launch", "Draft a reply to Ana about the launch checklist"),
+      row("r2", "Review the PR that fixes the onboarding crash", "github", "GitHub", "afk/comma#7511", "Review the onboarding crash fix"),
+      row("r3", "Follow up with Ben on the Q1 contract", "gmail", "Gmail", "", "Draft a follow-up to Ben about the Q1 contract"),
+    ] }
+    let _ = m.dispatch(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "ws_1", state: "fresh", has_snapshot: true, cards: [card] }))
+  }
+  comma_app::app_root(root, m)
+}

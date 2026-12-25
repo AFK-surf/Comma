@@ -71,6 +71,9 @@ pub enum ConnectorCmd {
   ForgetCreatedKey
 }
 
+// (how many MCP writes answered are told of; the bridge reads them after every answer)
+let MCP_ENDED_KEPT : Int = 32
+
 #derive(Eq)
 enum ConnReq {
   // (what is read, epoch, the read's number): one a change or a close overtook is dropped
@@ -91,8 +94,8 @@ enum ConnReq {
   WeChatCheck(Int, Int)
   // (what its refusal is kept under, epoch): a Signal change, which answers the whole state
   Signal(String, Int)
-  // (epoch): an MCP write, or a read of the servers while one waits for sign-in
-  Mcp(Int)
+  // (epoch, its number): an MCP write; (epoch): a read of the servers while one waits for sign-in
+  Mcp(Int, Int)
   McpRead(Int)
   Keys(Int, Int)
   KeyCreate(Int)
@@ -146,6 +149,10 @@ pub struct ConnectorsView {
   pub refused : Array[(String, String)]
   // The last change refused: (channel, the server's code).
   pub failed : Option[(String, String)]
+  // An MCP write is asked beside any other under way: the number of the last one sent, and how each lately answered
+  // ended ("" taken, else the server's code).
+  pub mcp_sent : Int
+  pub mcp_ended : Array[(Int, String)]
   // Reads made while a sign-in is followed.
   pub checks : Int
 }
@@ -172,6 +179,9 @@ struct ConnState {
   busy : Array[String]
   errors : Array[String]
   mut failed : Option[(String, String)]
+  mut mcp_sent : Int
+  mut mcp_open : Int
+  mcp_ended : Array[(Int, String)]
   mut refused : Array[(String, String)]
   // Each channel's newest read, its poll timer, and the reads made since the person last acted.
   seqs : Map[String, Int]
@@ -213,6 +223,9 @@ fn new_conn_state() -> ConnState {
     busy: [],
     errors: [],
     failed: None,
+    mcp_sent: 0,
+    mcp_open: 0,
+    mcp_ended: [],
     refused: [],
     seqs: Map::new(),
     polls: Map::new(),
@@ -255,6 +268,8 @@ pub fn Core::connectors(self : Core) -> ConnectorsView {
     errors: s.errors.copy(),
     refused: s.refused.copy(),
     failed: s.failed,
+    mcp_sent: s.mcp_sent,
+    mcp_ended: s.mcp_ended.copy(),
     checks: s.checks,
   }
 }
@@ -399,6 +414,7 @@ fn Core::close_connectors(self : Core) -> Unit {
   s.epoch = s.epoch + 1
   s.reading.clear()
   s.busy.clear()
+  s.mcp_open = 0
   s.logins = []
   s.authorization = None
   s.mcp_until = 0L
@@ -575,11 +591,11 @@ fn Core::on_conn_ws_cmd(self : Core, ws : String, cmd : ConnectorCmd) -> Unit {
   }
   let mcp = fn(method : String, path : String, body : Option[json::Json]) {
     let s = self.conn
-    if s.busy.contains("mcp") {
-      return self.conn_refused("mcp", "busy")
-    }
+    let n = s.mcp_sent + 1
     let gen = self.lease_gen()
-    if self.api_request_within(method, path, body, Pending::Conn(gen, ConnReq::Mcp(e)), comma_protocol::MCP_CONNECT_TIMEOUT_MS).is_some() {
+    if self.api_request_within(method, path, body, Pending::Conn(gen, ConnReq::Mcp(e, n)), comma_protocol::MCP_CONNECT_TIMEOUT_MS).is_some() {
+      s.mcp_sent = n
+      s.mcp_open = s.mcp_open + 1
       add_to(s.busy, "mcp")
       s.failed = None
       self.bump_conn()
@@ -953,7 +969,7 @@ fn Core::on_conn_answer(self : Core, req : ConnReq, r : Result[json::Json, Strin
   let epoch = match req {
     ConnReq::Read(_, e, _) | ConnReq::Peers(e) | ConnReq::Change(_, _, e) | ConnReq::Login(_, e) | ConnReq::Follow(_, e, _) |
     ConnReq::CancelLogin(_, e) | ConnReq::Set(_, e) | ConnReq::WeChat(_, e) | ConnReq::WeChatCheck(e, _) | ConnReq::Signal(_, e) |
-    ConnReq::Mcp(e) | ConnReq::McpRead(e) | ConnReq::Keys(e, _) | ConnReq::KeyCreate(e) => e
+    ConnReq::Mcp(e, _) | ConnReq::McpRead(e) | ConnReq::Keys(e, _) | ConnReq::KeyCreate(e) => e
   }
   if epoch != s.epoch {
     return
@@ -1207,9 +1223,17 @@ fn Core::on_conn_answer(self : Core, req : ConnReq, r : Result[json::Json, Strin
         }
       }
     }
-    ConnReq::Mcp(e) => {
-      drop_from(s.busy, "mcp")
-      match decoded(r, comma_protocol::decode_mcp_answer) {
+    ConnReq::Mcp(e, n) => {
+      s.mcp_open = s.mcp_open - 1
+      if s.mcp_open <= 0 {
+        drop_from(s.busy, "mcp")
+      }
+      let answer = decoded(r, comma_protocol::decode_mcp_answer)
+      if s.mcp_ended.length() >= MCP_ENDED_KEPT {
+        let _ = s.mcp_ended.remove(0)
+      }
+      s.mcp_ended.push((n, match answer { Ok(_) => ""; Err(code) => code }))
+      match answer {
         Ok(a) => {
           self.live.plugins.mcp = a.servers
           match a.organization {

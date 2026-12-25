@@ -1,0 +1,82 @@
+// Drive in the application menu (DriveRoute.tsx `useApplicationMenuCommands`: its four items, each enabled as its owner
+// says and run as its owner does), the list's order by name whatever case a language has (driveStore.ts
+// `sortDriveFiles`), and the short date and time a sync history line shows (DriveSyncHistoryDialog.tsx).
+
+fn dms_model() -> AppModel {
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Abilities([app_menu]))))
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+  let _ = m.dispatch(AppAction::DriveLoaded([
+    DriveSpace::{ id: "s-mine", name: "Mine", remote: false, synced: true, writable: true },
+    DriveSpace::{ id: "s-theirs", name: "Theirs", remote: true, synced: true, writable: false },
+  ], [
+    DriveFile::{ id: "f-1", space: "s-mine", path: [], name: "a.md", folder: false, size: 1L, modified_ms: 0L, versions: 1, kind: FileKind::KindOther, body: "", mime: "" },
+  ]))
+  let _ = m.dispatch(AppAction::OpenDriveSpace("s-mine"))
+  m
+}
+
+fn dms_on(m : AppModel) -> Array[MenuCommand] {
+  let out : Array[MenuCommand] = []
+  for c in m.palette_menus() {
+    match c {
+      MenuCommand::DriveUpload | MenuCommand::DriveUploadFolder | MenuCommand::DriveAddFolder | MenuCommand::DriveDownload => out.push(c)
+      _ => ()
+    }
+  }
+  out
+}
+
+test "app menu: Upload over a space that takes files, Add Local Folder with this device's node on, Download Selected Files with files checked" {
+  let m = dms_model()
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::DriveLocalUpdated(drive_local_off())))
+  debug_assert(dms_on(m) == [MenuCommand::DriveUpload, MenuCommand::DriveUploadFolder], "a writable space, no node, nothing checked")
+  let _ = m.dispatch(AppAction::OpenDriveSpace("s-theirs"))
+  debug_assert(dms_on(m).length() == 0, "a read-only space takes nothing")
+  let _ = m.dispatch(AppAction::OpenDriveSpace("s-mine"))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::DriveLocalUpdated(fixture_drive_local())))
+  debug_assert(dms_on(m).contains(MenuCommand::DriveAddFolder), "the node on: a folder of this device's")
+  m.ui.drive_checked.set(["f-1"])
+  debug_assert(dms_on(m).contains(MenuCommand::DriveDownload), "a file checked")
+  let _ = m.dispatch(AppAction::Navigate(Route::Home))
+  debug_assert(dms_on(m).length() == 0, "none off Drive")
+}
+
+test "app menu: Add Local Folder asks for the folder; Download Selected Files saves the checked files and is done with the selection" {
+  let m = dms_model()
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::DriveLocalUpdated(fixture_drive_local())))
+  let run = fn(c : MenuCommand) -> Array[Effect] {
+    let _ = m.dispatch(AppAction::OpenPalette)
+    m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteMenu(c)))
+  }
+  debug_assert(run(MenuCommand::DriveAddFolder) == [Effect::Surface(SurfaceFx::LocalDriveAddSpace)], "the folder picker")
+  m.ui.drive_checked.set(["f-1"])
+  let mut saved = 0
+  for e in run(MenuCommand::DriveDownload) {
+    match e {
+      Effect::Surface(SurfaceFx::SaveFile(_, "f-1", "a.md")) => saved += 1
+      _ => ()
+    }
+  }
+  debug_assert(saved == 1 && m.ui.drive_checked.get().length() == 0, "saved, the selection done: \{saved}")
+}
+
+test "Drive list: names sort without their case in any language" {
+  let files : Array[DriveFile] = []
+  for n in ["Ärger.md", "äpfel.md", "Ябло.md", "яблоко.md", "b.md", "A.md"] {
+    files.push(DriveFile::{ id: n, space: "s", path: [], name: n, folder: false, size: 1L, modified_ms: 0L, versions: 1, kind: FileKind::KindOther, body: "", mime: "" })
+  }
+  let names : Array[String] = []
+  for f in drive_rows(files, "s", [], drive_sort_default).files {
+    names.push(f.name)
+  }
+  debug_assert(names == ["A.md", "b.md", "äpfel.md", "Ärger.md", "Ябло.md", "яблоко.md"], "by letter, not by case: " + names.join(","))
+}
+
+test "Drive sync history: a line's time is the short date and the time of day" {
+  let at = fixture_now_ms
+  debug_assert(drive_stamp_short_time(at, false).starts_with(drive_stamp_short(at, false) + ", "), "English: " + drive_stamp_short_time(at, false))
+  debug_assert(drive_stamp_short_time(at, true).starts_with(drive_stamp_short(at, true) + " "), "Chinese: " + drive_stamp_short_time(at, true))
+  let clock = drive_stamp_short_time(at, false).slice(drive_stamp_short(at, false).length() + 2, drive_stamp_short_time(at, false).length()).to_string()
+  debug_assert(clock.length() == 5 && clock.code_unit_at(2) == 0x3A, "of 24 hours: " + clock)
+}

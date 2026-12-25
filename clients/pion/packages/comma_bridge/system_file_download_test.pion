@@ -1,0 +1,65 @@
+// A System File downloaded, read for its preview and told its time, as Drive's other files are (P-664): its bytes are
+// its text's, read anew for each save.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+let SFD_NOTES : String = "sys:/memory/notes.md"
+
+fn sfd_reads(r : Run) -> Int {
+  asked(r, "GET", "/v1/comma/groups/g_demo/system-files/content")
+}
+
+test "P-664 System Files: the time the server gives each reaches the page; a skill has none" {
+  let r = signed_in()
+  more(r, comma_app_state::MoreCmd::ListSystemFiles("/"))
+  r.b.sync()
+  let mut seen = 0
+  for f in signals::untracked(fn() { model_now(r).more.system_files.get() }).files {
+    if f.path == "/memory/notes.md" {
+      debug_assert(f.modified_ms == 1719900000000L, "its time: \{f.modified_ms}")
+      seen += 1
+    }
+    if f.path == "/Skills/Standup.md" {
+      debug_assert(f.modified_ms == 0L, "none")
+      seen += 1
+    }
+  }
+  debug_assert(seen == 2, "both listed")
+  r.b.assert_current()
+}
+
+test "P-664 a System File downloads: its text read for the save, saved under its name; downloaded again, read again" {
+  let r = signed_in()
+  let saved : Array[(String, String)] = []
+  r.b.on_save(fn(name : String, data : Bytes) { saved.push((name, data.to_string())); Ok("/Users/lin/Downloads/" + name) })
+  let get = fn() { r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile(SFD_NOTES))); r.b.sync() }
+  get()
+  debug_assert(saved == [("notes.md", "# Notes\n")], "its text: \{saved.length()}")
+  let rows = model_now(r).ui.transfers.get()
+  debug_assert(rows[rows.length() - 1].stage == comma_app_state::TransferStage::Moved("/Users/lin/Downloads/notes.md"), "said where it is")
+  let n = sfd_reads(r)
+  get()
+  debug_assert(saved.length() == 2 && sfd_reads(r) == n + 1, "read anew: \{n} \{sfd_reads(r)}")
+  r.b.assert_current()
+}
+
+test "P-664 a System File's preview reads its bytes by its id, and Retry reads it again" {
+  let r = signed_in()
+  r.b.read_files()
+  debug_assert(r.b.document(SFD_NOTES) is None, "not read yet")
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ReadFileAgain(SFD_NOTES)))
+  r.b.sync()
+  debug_assert(r.b.document(SFD_NOTES) is Some(Ok((_, "text/markdown"))) && comma_app::file_bytes(SFD_NOTES) is Some(Ok(_)), "its text")
+  // (a skill nobody listed is not known: refused, never waited on)
+  let saved : Array[String] = []
+  r.b.on_save(fn(name : String, _d : Bytes) { saved.push(name); Ok("") })
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile("sys:/Skills/Nobody.md")))
+  r.b.sync()
+  let rows = model_now(r).ui.transfers.get()
+  debug_assert(saved.length() == 0 && rows[rows.length() - 1].stage is comma_app_state::TransferStage::Refused(_), "a failed read fails the save")
+  comma_app::set_file_reader(None)
+  r.b.assert_current()
+}

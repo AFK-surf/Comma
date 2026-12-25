@@ -150,7 +150,7 @@ private struct WorkerHistoryRow: View {
                 }
                 .frame(minHeight: line)
                 if !item.summary.isEmpty {
-                    Text(item.summary).font(CommaTheme.messageFont).lineSpacing(3)
+                    Text(item.summary).font(CommaTheme.messageFont).lineSpacing(CommaTheme.replyLineSpacing)
                         .foregroundStyle(item.kind == .thinking ? CommaTheme.textSecondary : CommaTheme.textPrimary)
                         .lineLimit(item.kind == .model || item.kind == .input ? 12 : 4)
                         .textSelection(.enabled)

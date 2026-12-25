@@ -1,0 +1,34 @@
+// A reply's lists in a Task: numbers of one and two digits, bullets three lists deep, tasks. 1440 by 900, light and dark:
+//
+//   chat-lists-{light,dark}.png
+
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "film"
+import "view"
+
+fn chat_lists_page(root : view::View) -> Unit {
+  comma_app::set_web_views(None)
+  let words = "The order of the release:\n\n8. Freeze main.\n9. Check the build:\n   - on macOS\n   - on Windows\n     - both versions\n       1. x64\n       2. arm64\n10. Tell the team.\n\nBefore it goes out:\n\n- Notes read by Ana\n- Signed on both systems\n  - the app\n    - its helper\n- [x] Notes sent\n- [ ] Tags pushed\n"
+  let said = comma_app_state::Message::{ id: "m-lists", from: "Worker", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown(words)] }
+  comma_app::app_root(root, comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", [said])]))
+}
+
+fn chat_lists_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  for dark in [false, true] {
+    let name = "chat-lists-\{if dark { "dark" } else { "light" }}"
+    if !wanted(name) {
+      continue
+    }
+    comma_ui::set_dark(Some(dark))
+    let path = "\{dir}/\{name}.png"
+    let ok = film::picture(chat_lists_page, path~, w=1440.0, h=900.0, scale=2.0, dark~, at=2000.0, theme=comma_ui::ui_theme)
+    film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+    if !ok {
+      failed += 1
+    }
+  }
+  failed
+}

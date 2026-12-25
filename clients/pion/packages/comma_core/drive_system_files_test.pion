@@ -1,0 +1,125 @@
+// System Files as a Drive space of the core (drive/index.ts `#loadSystem`, system-files.ts): listed once every root is,
+// read as any Drive file is, deleted under the hash they were listed with; the instructions deleted by writing none, a
+// skill never.
+
+fn dsf_open(sv : SfServer) -> FakeHost {
+  dsf_opened(wx_host(), sv)
+}
+
+fn dsf_opened(h : FakeHost, sv : SfServer) -> FakeHost {
+  h.cmd(CoreCmd::OpenDrive)
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[],\"truncated\":false}")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/task-files", 200, "{\"data\":[],\"next_cursor\":null}")
+  h.cmd(tx(TeamCmd::LoadSystemFiles))
+  let _ = sv.serve(h)
+  h
+}
+
+// (what Drive lists under System Files: each file's folder and name)
+fn dsf_listed(h : FakeHost) -> Array[String] {
+  let out : Array[String] = []
+  for f in h.core.drive().files {
+    if f.space_id == comma_protocol::DRIVE_SYSTEM_FILES_SPACE {
+      out.push(f.folder_path.unwrap_or("") + ":" + f.name)
+    }
+  }
+  out
+}
+
+fn dsf_spaces(h : FakeHost) -> Array[String] {
+  let out : Array[String] = []
+  for s in h.core.drive().spaces {
+    out.push(s.id)
+  }
+  out
+}
+
+test "P-668 Drive: System Files are a space of their own once listed, read-only, each file in its folder; a listing that fails shows none" {
+  let sv = sf_server(500)
+  sv.files.set("/memory/index.md", "x")
+  sv.files.set("/memory/scoped/trip.md", "plan")
+  sv.fail_root = "/imports/"
+  let h = dsf_open(sv)
+  debug_assert(!dsf_spaces(h).contains(comma_protocol::DRIVE_SYSTEM_FILES_SPACE) && dsf_listed(h).length() == 0, "not listed: no such space")
+  sv.fail_root = ""
+  h.cmd(tx(TeamCmd::LoadSystemFiles))
+  let _ = sv.serve(h)
+  debug_assert(dsf_spaces(h) == [comma_protocol::DRIVE_HOSTED_SPACE, comma_protocol::DRIVE_SYSTEM_FILES_SPACE, comma_protocol::DRIVE_TASK_FILES_SPACE], "between the hosted Drive and Task Files: " + dsf_spaces(h).join(","))
+  debug_assert(dsf_listed(h) == ["memory:index.md", "memory/scoped:trip.md", "Skills:Team-Standup.md", ":Instructions.md"], "each in its folder: " + dsf_listed(h).join(","))
+  for f in h.core.drive().files {
+    debug_assert(f.space_id != comma_protocol::DRIVE_SYSTEM_FILES_SPACE || !f.writable, "not written as a Drive file: " + f.name)
+  }
+}
+
+test "P-668 Drive: a System File is read as a Drive file, whatever it is: a memory file, the instructions, a skill" {
+  let sv = sf_server(500)
+  sv.files.set("/memory/index.md", "remembered")
+  let h = dsf_open(sv)
+  for x in [("/memory/index.md", "remembered"), ("/Instructions.md", "Be brief"), ("/Skills/Team-Standup.md", "# Standup")] {
+    h.cmd(CoreCmd::ReadDriveFile(drive_system_id(x.0)))
+    let _ = sv.serve(h)
+    debug_assert(dr_core_text(h, drive_system_id(x.0)) == x.1, x.0 + ": " + dr_core_text(h, drive_system_id(x.0)))
+  }
+  // (written meanwhile: listed anew, its read let go)
+  sv.files.set("/memory/index.md", "remembered more")
+  h.cmd(tx(TeamCmd::LoadSystemFiles))
+  let _ = sv.serve(h)
+  debug_assert(dr_core_text(h, drive_system_id("/memory/index.md")) == "none" && dr_core_text(h, drive_system_id("/Instructions.md")) == "Be brief", "the changed one let go, the other kept")
+}
+
+test "P-668 Drive: a System File deleted leaves the list; one changed since is kept and said; the instructions are emptied; a skill is refused" {
+  let sv = sf_server(500)
+  sv.files.set("/memory/index.md", "x")
+  sv.files.set("/memory/scoped/trip.md", "plan")
+  let h = dsf_open(sv)
+  h.cmd(CoreCmd::DeleteDriveFile("k1", drive_system_id("/memory/index.md"), None))
+  let _ = sv.serve(h)
+  debug_assert(h.core.drive_write("k1") is Some(DriveWriteState::Written(_)) && sv.files.get("/memory/index.md").is_none(), "deleted at the server")
+  debug_assert(!dsf_listed(h).contains("memory:index.md") && dsf_listed(h).contains("memory/scoped:trip.md"), "out of the list")
+  sv.files.set("/memory/scoped/trip.md", "the Router wrote")
+  h.cmd(CoreCmd::DeleteDriveFile("k2", drive_system_id("/memory/scoped/trip.md"), None))
+  let _ = sv.serve(h)
+  debug_assert(h.core.drive_write("k2") is Some(DriveWriteState::WriteFailed("changed")), "refused: changed since it was listed")
+  debug_assert(sv.files.get("/memory/scoped/trip.md") == Some("the Router wrote") && dsf_listed(h).contains("memory/scoped:trip.md"), "kept")
+  h.cmd(CoreCmd::DeleteDriveFile("k3", drive_system_id("/memory/scoped/trip.md"), None))
+  let _ = sv.serve(h)
+  debug_assert(sv.files.get("/memory/scoped/trip.md").is_none(), "listed anew, deleted at the next try")
+  h.cmd(CoreCmd::DeleteDriveFile("k4", drive_system_id("/Instructions.md"), None))
+  let _ = sv.serve(h)
+  debug_assert(sv.instructions == "" && h.core.drive_write("k4") is Some(DriveWriteState::Written(_)), "the instructions emptied")
+  h.cmd(CoreCmd::DeleteDriveFile("k5", drive_system_id("/Skills/Team-Standup.md"), None))
+  debug_assert(h.core.drive_write("k5") is Some(DriveWriteState::WriteFailed("read_only")) && !h.has_request("DELETE", "/v1/comma/workspaces"), "a skill is never deleted")
+}
+
+test "P-668 Drive: a System File changed since it was listed, then read in its preview, is deleted under what was read" {
+  let sv = sf_server(500)
+  sv.files.set("/memory/index.md", "x")
+  let h = dsf_open(sv)
+  sv.files.set("/memory/index.md", "the Router wrote")
+  h.cmd(tx(TeamCmd::ReadSystemFile("/memory/index.md")))
+  let _ = sv.serve(h)
+  h.cmd(CoreCmd::DeleteDriveFile("k1", drive_system_id("/memory/index.md"), None))
+  let _ = sv.serve(h)
+  debug_assert(h.core.drive_write("k1") is Some(DriveWriteState::Written(_)) && sv.files.get("/memory/index.md").is_none(), "deleted at the first try: what its person saw is what goes")
+}
+
+test "P-668 Drive: another workspace chosen, the System Files of the one before are not its own: not listed, not read, not deleted" {
+  let sv = sf_server(500)
+  sv.files.set("/memory/index.md", "remembered")
+  let h = dsf_opened(cs_host(), sv)
+  let id = drive_system_id("/memory/index.md")
+  debug_assert(dsf_listed(h).contains("memory:index.md") && h.core.drive_file(id).is_some(), "listed in the first")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(dsf_listed(h).length() == 0 && !dsf_spaces(h).contains(comma_protocol::DRIVE_SYSTEM_FILES_SPACE), "no such space before its own listing: " + dsf_listed(h).join(","))
+  debug_assert(h.core.drive_file(id).is_none(), "nor a file of the first's by its id")
+  h.cmd(CoreCmd::DeleteDriveFile("k1", id, None))
+  let _ = sv.serve(h)
+  debug_assert(sv.files.get("/memory/index.md") == Some("remembered"), "the first's file kept")
+  // (the group alone tells whose they are: Drive's state read on into another workspace, not made anew)
+  let h = dsf_opened(cs_host(), sv)
+  h.core.current_workspace = Some("ws_2")
+  h.core.refresh_drive()
+  debug_assert(dsf_listed(h).length() == 0 && !dsf_spaces(h).contains(comma_protocol::DRIVE_SYSTEM_FILES_SPACE), "held for the first, none for the second")
+  debug_assert(h.core.drive_file(id).is_none(), "nor by its id")
+}

@@ -13,10 +13,10 @@ import "ui"
 import "view"
 
 // (a page as a person sees it in English, light, 1440 x 900, settled)
-fn gate_page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0) -> ui::Tester {
+fn gate_page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0, rows_most~ : Int = 50) -> ui::Tester {
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
-  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=w, h=h, theme=comma_ui::ui_theme, platform=0)
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=w, h=h, theme=comma_ui::ui_theme, platform=0, scroll_each_limit=rows_most)
   t.run_for(600.0)
   t
 }
@@ -182,7 +182,8 @@ test "parity gate: Drive's preview has its tab row over its toolbar; the outline
   files.push(comma_app_state::DriveFile::{ id: "f-rp", space: "s-smoke", path: [], name: "release-plan.md", folder: false, size: 2048L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body, mime: "" })
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), files~)
   let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("f-rp")))
-  let t = gate_page(m)
+  // (a document is made whole, as the editor's page is)
+  let t = gate_page(m, rows_most=0)
   // (the file's tab in the Chat Sidebar's strip (RightSidebar.tsx), its toolbar under it)
   let (_lx, ly, _lw, lh) = gate_rect(t, view::Role::TabList, msg("settings_toggle_right_sidebar"))
   let (_nx, ny, _nw, _nh) = gate_rect(t, view::Role::Button, msg("chat_browser_new_tab"))
@@ -196,10 +197,8 @@ test "parity gate: Drive's preview has its tab row over its toolbar; the outline
   t.run_for(300.0)
   t.click(view::Role::MenuItem, label="Rollout")
   t.run_for(300.0)
-  match t.drawn_of("Rollout") {
-    Some((_x, y)) => debug_assert(y > oy && y < oy + 120.0, "Rollout brought up under the toolbar: \{y}")
-    None => debug_assert(false, "Rollout drawn")
-  }
+  let y = t.get(view::Role::Heading, label="Rollout").rect.1
+  debug_assert(y > oy && y < oy + 120.0, "Rollout brought up under the toolbar: \{y}")
   // (the document as the core reads it now: its outline and its copy follow)
   let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), { let fs = m.files.get(); let out : Array[comma_app_state::DriveFile] = []; for x in fs { if x.id == "f-rp" { out.push(comma_app_state::DriveFile::{ ..x, body: "# One\n\n## Two\n\n## Three\n" }) } else { out.push(x) } }; out }))
   t.run_for(300.0)
@@ -642,7 +641,8 @@ test "parity gate: ChatTaskPanel focus strip opens task, +N opens attention popo
     }
   }
   t.run_for(300.0)
-  debug_assert(clicked_focus && m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("r-1")), "clicking focus strip opens top NeedsReview task")
+  // (ChatTaskPanel.tsx `onOpen(task, event.metaKey || event.ctrlKey ? "page" : "chat")`)
+  debug_assert(clicked_focus && m.side_task() == "r-1" && !(m.route.get() is comma_app_state::Route::Tasks(_, _, _)), "clicking focus strip opens top NeedsReview task beside Home")
   t.dispose()
   // 2) Loops-only active tasks use chat_dock_active_loops_count ("1 Loop")
   let ml = comma_app_state::AppModel::new(tasks=[
@@ -653,9 +653,11 @@ test "parity gate: ChatTaskPanel focus strip opens task, +N opens attention popo
   tl.dispose()
 }
 
-test "parity gate: Inbox invitations pass binding_version, LeaveTeam dialog resets & handles sole_owner_must_transfer, Web prompts for desktop app" {
-  // 1) Inbox renders Team Workspace invitations and dispatches Accept with binding_version
-  let mi = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox))
+test "parity gate: workspace invitations are the account menu's alone and pass binding_version, LeaveTeam dialog resets & handles sole_owner_must_transfer, Web prompts for desktop app" {
+  // 1) A Team Workspace invitation is answered from the account menu, never among the Inbox's notifications; Accept
+  // carries its binding_version
+  let mi = comma_app_state::AppModel::new(tasks=[], route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox))
+  mi.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspaceRights(false, true)))
   let inv_fx : Array[comma_app_state::Effect] = []
   mi.on_effect(fn(e : comma_app_state::Effect) { inv_fx.push(e) })
   gate_more(mi, comma_app_state::MoreFeed::Invitations([
@@ -663,7 +665,16 @@ test "parity gate: Inbox invitations pass binding_version, LeaveTeam dialog rese
   ], []))
   let ti = gate_page(mi)
   ui::words_over_known([("", 4)])
-  debug_assert(gate_shows(ti, msg("workspace_invitation_section")) && gate_shows(ti, msg("workspace_invitation_title", args=[("orgName", "Acme Lab")])), "Inbox shows pending workspace invitation")
+  let inv_title = msg("workspace_invitation_title", args=[("orgName", "Acme Lab")])
+  debug_assert(!gate_shows(ti, inv_title) && gate_shows(ti, msg("inbox_empty")), "the Inbox lists no workspace invitation")
+  ti.click(view::Role::Button, label=mi.account.get().workspace)
+  ti.run_for(300.0)
+  ti.click(view::Role::MenuItem, label=msg("nav_workspace_switcher"))
+  ti.run_for(300.0)
+  debug_assert(gate_shows(ti, inv_title), "the account menu does")
+  ti.tap_text(inv_title)
+  ti.run_for(300.0)
+  debug_assert(ti.query(view::Role::Button, label=msg("workspace_invitation_decline")) is Some(_), "with Decline")
   ti.click(view::Role::Button, label=msg("workspace_invitation_accept"))
   ti.run_for(200.0)
   debug_assert(inv_fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::AcceptInvitation("b-inv-1", 2L))), "Accept dispatches AcceptInvitation with binding_version")

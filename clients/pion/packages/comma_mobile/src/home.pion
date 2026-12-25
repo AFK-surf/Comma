@@ -6,6 +6,7 @@
 // 18 and the title in two lines of `.body`, 10 padding, 44 high at least, rows 10 in and 2 apart). The status switcher
 // floats over the page's foot, 12 over the tab bar (TaskStatusSwitcher).
 
+import "comma_phone"
 import "comma_app"
 import "comma_app_state"
 import "comma_icons"
@@ -17,42 +18,6 @@ import "ui"
 import "view"
 
 ///|
-/// The greeting for `hour` (0–23) and `name` (HomeHeader.greeting: morning until noon, afternoon until six).
-pub fn greeting(hour : Int, name : String) -> String {
-  let key = if hour < 12 { "recommendations_greeting_morning" } else if hour < 18 { "recommendations_greeting_afternoon" } else { "recommendations_greeting_evening" }
-  comma_app::msg(key, args=[("name", name)])
-}
-
-///|
-/// The hour (0–23) of the local time of day (the host's clock and zone, `ui::wall_ms` / `ui::utc_offset_min`): a
-/// Tester's or a scripted shot's is the one it sets, so a picture or a test reads the same hour each run.
-pub fn local_hour() -> Int {
-  let wall = ui::wall_ms()
-  let local = wall + ui::utc_offset_min(wall).to_double() * 60000.0
-  let day = 86400000.0
-  let into = local - (local / day).floor() * day
-  (into / 3600000.0).to_int()
-}
-
-///|
-/// A status's name as the switcher and the section's title say it (TaskBucket.label).
-pub fn bucket_label(s : comma_app_state::TaskState) -> String {
-  match s {
-    comma_app_state::TaskState::InProgress => comma_app::msg("tasks_in_progress")
-    comma_app_state::TaskState::NeedsReview => comma_app::en_zh("Needs review", "待审阅")
-    comma_app_state::TaskState::Done => comma_app::msg("tasks_done")
-    comma_app_state::TaskState::Cancelled => comma_app::msg("tasks_cancelled")
-    comma_app_state::TaskState::Loops => comma_app::en_zh("Automated", "自动化")
-  }
-}
-
-///|
-/// The rows Home shows for status `s` (HomeTaskQuery.rows), newest change first.
-pub fn home_rows(tasks : Array[comma_app_state::TaskItem], s : comma_app_state::TaskState) -> Array[comma_app_state::TaskItem] {
-  comma_app_state::filter_tasks(tasks, Some(s))
-}
-
-///|
 /// The room Home's last rows keep under them: the tab bar's, and the switcher floating over it with its gap.
 pub fn home_foot() -> Double {
   tab_bar_room() + switcher_height + switcher_gap
@@ -60,7 +25,7 @@ pub fn home_foot() -> Double {
 
 ///|
 /// Home in `parent` for `m`, `nav` its navigation; `platforms` the connected apps' cards.
-pub fn home_page(parent : view::View, m : comma_app_state::AppModel, nav : MobileNav, platforms : Array[Platform]) -> Unit {
+pub fn home_page(parent : view::View, m : comma_app_state::AppModel, nav : MobileNav, platforms : Array[comma_phone::Platform]) -> Unit {
   // (the search: open under the greeting while asked for; its words filter every status's tasks as they are typed)
   let searching = signals::signal(false)
   let query = signals::signal("")
@@ -77,14 +42,14 @@ pub fn home_page(parent : view::View, m : comma_app_state::AppModel, nav : Mobil
       carousel(
         list,
         platforms,
-        fn(pl : Platform) { ask_about(m, nav, pl) },
+        fn(pl : comma_phone::Platform) { ask_about(m, nav, pl) },
         fn() { nav.select(Tab::Plugins) },
       )
       task_header(list, m, nav)
       list.switch_by(fn() {
         let q = query.get().trim(" ").to_string()
         let matching = searching.get() && q != ""
-        (matching, if matching { search_rows(m.tasks.get(), q) } else { home_rows(m.tasks.get(), nav.bucket.get()) })
+        (matching, if matching { comma_phone::search_rows(m.tasks.get(), q) } else { comma_phone::home_rows(m.tasks.get(), nav.bucket.get()) })
       }, fn(rows : view::View, result : (Bool, Array[comma_app_state::TaskItem])) -> Unit {
         let (matching, items) = result
         let _ = rows.padding(view::Live::Is((comma_tokens::space_lg - 2.0, 0.0, comma_tokens::space_lg - 2.0, 0.0)))
@@ -131,10 +96,10 @@ fn home_header(parent : view::View, m : comma_app_state::AppModel, routine : Boo
     let _ = line.box(fn(g : view::View) -> Unit {
       let _ = g.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
       .words(view::Live::By(fn() {
-        greeting(local_hour(), first_name(m.account.get()))
+        comma_phone::greeting(comma_phone::local_hour(), first_name(m.account.get()))
       }), look=look(type_title3, weight=weight_semibold, wrap=true))
       .ink(view::Live::By(ink_primary))
-      .says(view::Live::By(fn() { Some(view::said(view::Role::Heading, label=greeting(local_hour(), first_name(m.account.get())))) }))
+      .says(view::Live::By(fn() { Some(view::said(view::Role::Heading, label=comma_phone::greeting(comma_phone::local_hour(), first_name(m.account.get())))) }))
     })
     if routine {
       let _ = line.box(fn(c : view::View) -> Unit {
@@ -169,7 +134,7 @@ fn first_name(a : comma_app_state::Account) -> String {
 // 160 wide, at least 140 high, cardPrimary in a 20 rounded 1px borderPrimary outline: its account at the top in
 // `.footnote` textQuaternary, its mark 28 then its name and count in `.body` at the foot, 12 in; under the row, 16
 // below it, its scroll indicator while the cards do not all fit)
-fn carousel(parent : view::View, platforms : Array[Platform], open : (Platform) -> Unit, open_plugins : () -> Unit) -> Unit {
+fn carousel(parent : view::View, platforms : Array[comma_phone::Platform], open : (comma_phone::Platform) -> Unit, open_plugins : () -> Unit) -> Unit {
   // (no connected apps yet: show a direct CTA card naming concrete services instead of hiding the section)
   if platforms.length() == 0 {
     let _ = parent.box(fn(wrap : view::View) -> Unit {
@@ -233,7 +198,7 @@ fn platform_indicator(parent : view::View, sc : view::Scroll) -> Unit {
 ///|
 /// A platform card pressed (PlatformCarousel's `open`: the iOS app's routine sheet for the platform, its pre-Tasks): the
 /// router chat opens with a question about what came in from it in its composer, ready to send.
-pub fn ask_about(m : comma_app_state::AppModel, nav : MobileNav, pl : Platform) -> Unit {
+pub fn ask_about(m : comma_app_state::AppModel, nav : MobileNav, pl : comma_phone::Platform) -> Unit {
   let words = if pl.count > 0 {
     comma_app::en_zh("What needs my attention in " + pl.name + "?", "帮我看看 " + pl.name + " 里有哪些需要我处理的事")
   } else {
@@ -243,7 +208,7 @@ pub fn ask_about(m : comma_app_state::AppModel, nav : MobileNav, pl : Platform) 
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TryPluginInChat(words)))
 }
 
-fn platform_card(parent : view::View, pl : Platform, open : (Platform) -> Unit) -> view::View {
+fn platform_card(parent : view::View, pl : comma_phone::Platform, open : (comma_phone::Platform) -> Unit) -> view::View {
   comma_app::plain_button(parent, fn() { pl.name }, fn() { open(pl) }, fn(cd : view::View) {
     let _ = cd
     .width(view::Live::Is(Some(platform_card_width)))
@@ -277,14 +242,14 @@ fn task_header(parent : view::View, m : comma_app_state::AppModel, nav : MobileN
     let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((page_margin, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_xs)))
     let _ = h.box(fn(t : view::View) -> Unit {
       let _ = t.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-      .words(view::Live::By(fn() { bucket_label(nav.bucket.get()) }), look=look(type_subheadline, weight=weight_semibold))
+      .words(view::Live::By(fn() { comma_phone::bucket_label(nav.bucket.get()) }), look=look(type_subheadline, weight=weight_semibold))
       .ink(view::Live::By(ink_quaternary))
-      .says(view::Live::By(fn() { Some(view::said(view::Role::Heading, label=bucket_label(nav.bucket.get()))) }))
+      .says(view::Live::By(fn() { Some(view::said(view::Role::Heading, label=comma_phone::bucket_label(nav.bucket.get()))) }))
     })
     // (one glass capsule of three buttons: Invar's bar pill, 44 high, the buttons flush in it)
     let _ = lg::liquid_bar_pill_group_node(h, fn(cap : view::View) {
       let next_status = fn() {
-        let all = home_statuses()
+        let all = comma_phone::home_statuses()
         let now = signals::untracked(fn() { nav.bucket.get() })
         let mut at = 0
         for i, s in all {
@@ -385,11 +350,11 @@ fn empty_rows(parent : view::View, _nav : MobileNav) -> Unit {
 /// expands to show its glyph 20 and name (`.subheadline` medium, 6 after it) inside the sliding pill, the others keep
 /// their 36pt glyph slot, with native DampedDrag scrubbing and lifted clear refractive loupe. The node.
 pub fn status_switcher(parent : view::View, nav : MobileNav) -> view::View {
-  let all = home_statuses()
+  let all = comma_phone::home_statuses()
   let labels = fn() -> Array[String] {
     let out : Array[String] = []
     for s in all {
-      out.push(bucket_label(s))
+      out.push(comma_phone::bucket_label(s))
     }
     out
   }
@@ -406,7 +371,7 @@ pub fn status_switcher(parent : view::View, nav : MobileNav) -> view::View {
   let name_look = look(type_subheadline, weight=weight_medium)
   let side = comma_tokens::space_xl - 2.0
   let full_w = fn(s : comma_app_state::TaskState) -> Double {
-    let nw = ui::host_words_measure(bucket_label(s), name_look, -1.0, 1.0).0.ceil()
+    let nw = ui::host_words_measure(comma_phone::bucket_label(s), name_look, -1.0, 1.0).0.ceil()
     side * 2.0 + comma_tokens::space_2xl + comma_tokens::space_sm + nw
   }
   let eases : Array[comma_ui::Eased] = []
@@ -447,7 +412,7 @@ pub fn status_switcher(parent : view::View, nav : MobileNav) -> view::View {
     shown=fn() { !(nav.router_open.get() || nav.menu_shown.get() || nav.archive_shown.get() || nav.task_shown.get() || nav.app_shown.get() || nav.new_shown.get()) },
     render_item=fn(seg : view::View, idx : Int, _on : () -> Bool) -> Unit {
       let st = all[idx]
-      let name_w = fn() { ui::host_words_measure(bucket_label(st), name_look, -1.0, 1.0).0.ceil() }
+      let name_w = fn() { ui::host_words_measure(comma_phone::bucket_label(st), name_look, -1.0, 1.0).0.ceil() }
       let _ = seg.box(fn(row : view::View) -> Unit {
         let _ = row
         .row(view::Live::Is(true))
@@ -462,7 +427,7 @@ pub fn status_switcher(parent : view::View, nav : MobileNav) -> view::View {
           .alpha(view::Live::By(fn() { share_of(n, idx) }))
           .padding(view::Live::Is((comma_tokens::space_sm, 0.0, 0.0, 0.0)))
           let _ = n.box(fn(w : view::View) -> Unit {
-            let _ = w.shrink(view::Live::Is(0.0)).words(view::Live::Is(bucket_label(st)), look=name_look).ink(view::Live::By(ink_primary))
+            let _ = w.shrink(view::Live::Is(0.0)).words(view::Live::Is(comma_phone::bucket_label(st)), look=name_look).ink(view::Live::By(ink_primary))
           })
         })
       })

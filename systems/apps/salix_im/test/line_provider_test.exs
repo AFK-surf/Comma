@@ -70,12 +70,6 @@ defmodule SalixIM.LineProviderTest do
     defp answer(_method, _path, _body, _conn), do: {404, %{"message" => "Not found"}}
   end
 
-  defmodule PausedSwarm do
-    @moduledoc "An AI colleague whose lead paused it (`SalixIM.Ports.CmftVoice`)."
-    def triage_voice(_group_id), do: {:ok, :paused}
-    def swarm_paused?(_group_id), do: {:ok, true}
-  end
-
   setup do
     previous = %{
       s3: SystemsRuntime.get_env(:salix_store, :s3_backend),
@@ -117,21 +111,6 @@ defmodule SalixIM.LineProviderTest do
       suffix: suffix,
       connect: connect
     }
-  end
-
-  # The Group is an AI colleague's, and its lead paused it.
-  defp pause!(group_id) do
-    previous = SystemsRuntime.get_env(:salix_im, :cmft_voice_mod)
-    SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, PausedSwarm)
-    ExUnit.Callbacks.on_exit(fn -> restore(:salix_im, :cmft_voice_mod, previous) end)
-
-    {:ok, _group} =
-      SalixStore.CasRecord.update(
-        SalixStore.Keys.ctl_group(group_id),
-        &Map.put(&1, "operator", true)
-      )
-
-    :ok
   end
 
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
@@ -268,14 +247,6 @@ defmodule SalixIM.LineProviderTest do
 
     assert router_inputs(ctx.group_id, "im_provider:line:#{ctx.connect["connect_id"]}:100001") ==
              []
-  end
-
-  # An error asks LINE to deliver the whole request again, and stops the
-  # events after it (`CommaWeb.LineIntegration.handle_webhook/3`).
-  test "a paused AI colleague's Group takes a person's message without a retry", ctx do
-    pause!(ctx.group_id)
-    assert :ok = deliver(ctx, [message_event("700", "are you there?", private_source())])
-    assert router_inputs(ctx.group_id, "im_provider:line:#{ctx.connect["connect_id"]}:700") == []
   end
 
   test "a private message reaches the Router Conversation once", ctx do

@@ -119,14 +119,16 @@ test "Tasks P2-258: Dates has Created and Updated apart, each its windows with c
   let t = page(m)
   t.run_for(300.0)
   tfd_open_filter(t, msg("tasks_filter_dates"))
-  debug_assert(shows(t, msg("tasks_filter_created_date")) && shows(t, msg("tasks_filter_updated_date")), "the two dates' headings")
-  t.click(view::Role::MenuItemCheckbox, label=msg("tasks_filter_created_date") + " · " + msg("tasks_filter_date_1m"))
+  debug_assert(shows(t, msg("tasks_filter_created_date")) && shows(t, msg("tasks_filter_updated_date")), "the two dates")
+  t.click(view::Role::MenuItem, label=msg("tasks_filter_created_date"))
+  t.run_for(400.0)
+  t.click(view::Role::MenuItemCheckbox, label=msg("tasks_filter_date_1m"))
   t.run_for(300.0)
   debug_assert(m.task_facets.get().date("created") == "1m" && m.task_facets.get().date("updated") == "", "created within a month")
   // (the fixture's Tasks say nothing of when they were made: none is within it)
   debug_assert(shows(t, msg("tasks_filter_no_matches")), "none made within a month: \{joined(drawn_words(t))}")
-  debug_assert(t.query(view::Role::Menu, label=msg("tasks_filter_dates")) is Some(_), "the panel stays")
-  t.click(view::Role::MenuItemCheckbox, label=msg("tasks_filter_created_date") + " · " + msg("tasks_all"))
+  debug_assert(t.query(view::Role::Menu, label=msg("tasks_filter_created_date")) is Some(_), "the panel stays")
+  t.click(view::Role::MenuItemCheckbox, label=msg("tasks_all"))
   t.run_for(300.0)
   debug_assert(m.task_facets.get() == comma_app_state::task_facets_none, "All tasks: no narrowing")
   t.dispose()
@@ -179,6 +181,10 @@ test "Task details P1-160: the status pill opens the status it is in, Done and C
   t.click(view::Role::Button, label=msg("task_panel_status_menu"))
   t.run_for(400.0)
   debug_assert(t.query(view::Role::Menu, label=msg("task_panel_status_menu")) is Some(_), "its menu")
+  let end = t.all(view::Role::MenuItemCheckbox)
+  debug_assert(end.length() == 1, "the status it is in")
+  let glyphs = marks_glyphs(t, end[0].label)
+  debug_assert(glyphs.length() > 0 && glyphs[glyphs.length() - 1].0 > end[0].rect.2 / 2.0, "checked at its end")
   debug_assert(t.query(view::Role::MenuItem, label=msg("tasks_done")) is Some(_) || shows(t, comma_ui::TaskStatus::Done.label(locale())), "Done offered")
   t.click(view::Role::MenuItem, label=comma_ui::TaskStatus::Done.label(locale()))
   t.run_for(300.0)
@@ -198,12 +204,207 @@ test "Task details P1-161: its labels as chips; + opens the catalog in place, a 
   debug_assert(shows(t, "Bug"), "its label's chip")
   t.click(view::Role::Button, label=msg("task_panel_add_label"))
   t.run_for(400.0)
-  debug_assert(t.query(view::Role::Menu, label=msg("task_panel_add_label")) is Some(_) && shows(t, "Docs"), "the catalog in a picker")
+  debug_assert(tfd_picker_open(t) && shows(t, "Docs"), "the catalog in a picker")
   t.click(view::Role::MenuItemCheckbox, label="Docs")
   t.run_for(300.0)
   debug_assert(tfd_did(fx, comma_app_state::MoreCmd::SetTaskLabels("t-q4", ["l1", "l2"])), "Bug and Docs written")
-  debug_assert(t.query(view::Role::Menu, label=msg("task_panel_add_label")) is Some(_), "the picker stays for the next")
+  debug_assert(tfd_picker_open(t), "the picker stays for the next")
   debug_assert(m.settings.get() is None, "Settings not opened")
+  t.dispose()
+}
+
+// (the label picker: a dialog called Label over a menu called the same)
+fn tfd_picker_open(t : ui::Tester) -> Bool {
+  t.query(view::Role::Menu, label=msg("task_panel_label")) is Some(_) && t.query(view::Role::Dialog, label=msg("task_panel_label")) is Some(_)
+}
+
+// (the Task's page with the catalog Docs, Bug, Design, Backend, the Task labelled `on`)
+fn tfd_labelled_page(on : Array[String]) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let (m, fx) = tfd_model(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([tfd_label("l2", "Docs", "blue"), tfd_label("l1", "Bug", "error"), tfd_label("l3", "Design", "purple"), tfd_label("l4", "Backend", "gray")]) })))
+  tfd_labelled(m, on)
+  let t = page(m, w=1920.0)
+  t.run_for(400.0)
+  (m, fx, t)
+}
+
+fn tfd_labelled(m : comma_app_state::AppModel, on : Array[String]) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([comma_app_state::TaskMeta::{ ..tfd_meta("t-q4"), labels: on }]))))
+}
+
+// (how many times the Task's labels were written)
+fn tfd_writes(fx : Array[comma_app_state::Effect]) -> Int {
+  let mut n = 0
+  for e in fx {
+    if e is comma_app_state::Effect::More(comma_app_state::MoreCmd::SetTaskLabels(_, _)) { n += 1 }
+  }
+  n
+}
+
+fn tfd_open_picker(t : ui::Tester) -> Unit {
+  t.click(view::Role::Button, label=msg("task_panel_add_label"))
+  t.run_for(400.0)
+}
+
+// (the picker's rows from the top, each "+" before its name where checked)
+fn tfd_rows(t : ui::Tester) -> Array[String] {
+  let rows = t.all(view::Role::MenuItemCheckbox)
+  let mut i = 1
+  while i < rows.length() {
+    let cur = rows[i]
+    let mut j = i - 1
+    while j >= 0 && rows[j].rect.1 > cur.rect.1 {
+      rows[j + 1] = rows[j]
+      j -= 1
+    }
+    rows[j + 1] = cur
+    i += 1
+  }
+  let out : Array[String] = []
+  for r in rows {
+    let on = t.query(view::Role::MenuItemCheckbox, label=r.label, checked=view::Check::On) is Some(_)
+    out.push((if on { "+" } else { "" }) + r.label)
+  }
+  out
+}
+
+// (the hairlines among the rows, one right over the first or under the last with them)
+fn tfd_rules(t : ui::Tester) -> Int {
+  let rows = t.all(view::Role::MenuItemCheckbox)
+  let mut top = 1.0e9
+  let mut foot = 0.0
+  for r in rows {
+    if r.rect.1 < top { top = r.rect.1 }
+    if r.rect.1 > foot { foot = r.rect.1 }
+  }
+  let mut n = 0
+  for s in t.all(view::Role::Separator) {
+    if s.rect.1 > top - comma_ui::tw(5.0) && s.rect.1 < foot + comma_ui::tw(12.0) && s.rect.0 >= rows[0].rect.0 - 20.0 && s.rect.0 <= rows[0].rect.0 { n += 1 }
+  }
+  n
+}
+
+test "Task details P-577: the label picker lists the Task's labels first, a hairline, then the rest; its search has the keys, narrows them and is empty the next time" {
+  let (_m, fx, t) = tfd_labelled_page(["l3", "l1"])
+  tfd_open_picker(t)
+  let search = msg("task_panel_label_search_placeholder")
+  debug_assert(tfd_picker_open(t), "a dialog and its menu, called Label")
+  debug_assert(pp_focused(t) == search, "the search has the keys: \{pp_focused(t)}")
+  debug_assert(tfd_rows(t) == ["+Design", "+Bug", "Docs", "Backend"], "the Task's in its order, then the catalog's: \{joined(tfd_rows(t))}")
+  debug_assert(tfd_rules(t) == 1, "one hairline: \{tfd_rules(t)}")
+  t.type_text(" DE")
+  t.run_for(300.0)
+  debug_assert(tfd_rows(t) == ["+Design"] && t.query(view::Role::MenuItemCheckbox, label="Docs") is None, "narrowed: \{joined(tfd_rows(t))}")
+  t.type_text("zz")
+  t.run_for(300.0)
+  debug_assert(tfd_rows(t).length() == 0 && shows(t, msg("tasks_filter_no_options")), "none: said")
+  t.key(ui::key_escape)
+  t.run_for(500.0)
+  debug_assert(!tfd_picker_open(t) && t.query(view::Role::Dialog, label=msg("task_panel_label")) is None, "closed")
+  debug_assert(pp_focused(t) == msg("task_panel_add_label"), "the button has the keys again: \{pp_focused(t)}")
+  tfd_open_picker(t)
+  debug_assert(tfd_rows(t).length() == 4 && !shows(t, " DEzz"), "all of them, its words gone: \{joined(tfd_rows(t))}")
+  debug_assert(tfd_writes(fx) == 0, "nothing written")
+  t.dispose()
+}
+
+test "Task details P-577: the label picker with none on the Task, or all of them, draws no hairline; a chosen row has the checkbox before its dot, no tick after it" {
+  let (m, _fx, t) = tfd_labelled_page([])
+  tfd_open_picker(t)
+  debug_assert(tfd_rows(t) == ["Docs", "Bug", "Design", "Backend"] && tfd_rules(t) == 0, "none: \{joined(tfd_rows(t))}")
+  tfd_labelled(m, ["l1", "l2", "l3", "l4"])
+  t.run_for(300.0)
+  debug_assert(tfd_rows(t) == ["+Bug", "+Docs", "+Design", "+Backend"] && tfd_rules(t) == 0, "all: \{joined(tfd_rows(t))}")
+  match t.query(view::Role::MenuItemCheckbox, label="Backend") {
+    Some(r) => {
+      let marks = marks_glyphs(t, "Backend")
+      debug_assert(marks.length() > 0, "its mark")
+      for g in marks {
+        debug_assert(g.0 < comma_tokens::space_md + comma_ui::tw(4.0), "in the checkbox at its start: \{g.0}")
+      }
+      debug_assert((r.rect.3 - comma_ui::tw(8.0)).abs() < 0.5, "h-8: \{r.rect.3}")
+    }
+    None => debug_assert(false, "Backend")
+  }
+  t.dispose()
+}
+
+test "Task details P-577: Tab goes from the search to the labels; the arrows go as they stand after one moved up, letters to a name" {
+  let (m, fx, t) = tfd_labelled_page(["l1"])
+  tfd_open_picker(t)
+  t.key(ui::key_tab)
+  t.run_for(100.0)
+  debug_assert(pp_focused(t) == "Bug", "the first: \{pp_focused(t)}")
+  t.key(1000 + 'd'.to_int())
+  t.run_for(700.0)
+  debug_assert(pp_focused(t) == "Docs", "a letter: \{pp_focused(t)}")
+  t.key(ui::key_code_end)
+  t.run_for(100.0)
+  debug_assert(pp_focused(t) == "Backend", "the last: \{pp_focused(t)}")
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  debug_assert(tfd_did(fx, comma_app_state::MoreCmd::SetTaskLabels("t-q4", ["l1", "l4"])), "added after what it had")
+  tfd_labelled(m, ["l1", "l4"])
+  t.run_for(300.0)
+  debug_assert(tfd_rows(t) == ["+Bug", "+Backend", "Docs", "Design"], "moved up: \{joined(tfd_rows(t))}")
+  debug_assert(pp_focused(t) == "Backend", "with the keys: \{pp_focused(t)}")
+  t.key(ui::key_code_down)
+  t.run_for(100.0)
+  debug_assert(pp_focused(t) == "Docs", "the next as they stand: \{pp_focused(t)}")
+  t.dispose()
+}
+
+test "Task details P-577: while a write is under way the labels and the add button are unavailable; answered, they are back" {
+  let (m, fx, t) = tfd_labelled_page(["l1"])
+  tfd_open_picker(t)
+  tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), labels_busy: true })
+  t.run_for(300.0)
+  debug_assert(t.all(view::Role::MenuItemCheckbox, disabled=true).length() == 4, "all four")
+  debug_assert(t.query(view::Role::Button, label=msg("task_panel_add_label"), disabled=true) is Some(_), "the button too")
+  match t.query(view::Role::MenuItemCheckbox, label="Docs") {
+    Some(r) => t.press_at(r.rect.0 + r.rect.2 / 2.0, r.rect.1 + r.rect.3 / 2.0)
+    None => debug_assert(false, "Docs")
+  }
+  t.run_for(200.0)
+  let wrote = fn() { tfd_writes(fx) }
+  debug_assert(wrote() == 0 && tfd_picker_open(t), "nothing written, still open")
+  tfd_fed(m, tfd_detail("t-q4"))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItemCheckbox, label="Docs")
+  t.run_for(200.0)
+  debug_assert(wrote() == 1, "written")
+  t.dispose()
+}
+
+test "Task details P-577: a chip opens the picker under itself; its label taken off, the picker stands by the add button; closed, the chip still there has the keys" {
+  let (m, fx, t) = tfd_labelled_page(["l1", "l3"])
+  let left = fn(role : view::Role, label : String) {
+    match t.query(role, label~) { Some(n) => n.rect.0; None => -1.0 }
+  }
+  let chip = left(view::Role::Button, "Bug")
+  debug_assert(chip > 0.0 && left(view::Role::Button, "Design") > chip, "each chip a button")
+  t.click(view::Role::Button, label="Bug")
+  t.run_for(400.0)
+  let panel = fn() { left(view::Role::Dialog, msg("task_panel_label")) }
+  let room = fn(x : Double) { let most = 1920.0 - 8.0 - comma_ui::tw(56.0); if x < most { x } else { most } }
+  debug_assert((panel() - room(chip)).abs() < 1.0, "under the chip: \{panel()} for \{chip}")
+  t.click(view::Role::MenuItemCheckbox, label="Bug")
+  t.run_for(200.0)
+  debug_assert(tfd_did(fx, comma_app_state::MoreCmd::SetTaskLabels("t-q4", ["l3"])), "taken off")
+  tfd_labelled(m, ["l3"])
+  t.run_for(300.0)
+  let add = left(view::Role::Button, msg("task_panel_add_label"))
+  debug_assert(room(add) > chip + 1.0, "elsewhere than the chip was: \{add}")
+  debug_assert(tfd_picker_open(t) && (panel() - room(add)).abs() < 1.0, "by the button: \{panel()} for \{add}")
+  t.key(ui::key_escape)
+  t.run_for(500.0)
+  debug_assert(!tfd_picker_open(t), "closed")
+  t.click(view::Role::Button, label="Design")
+  t.run_for(400.0)
+  t.key_release(ui::key_escape)
+  t.key(ui::key_escape)
+  t.run_for(500.0)
+  debug_assert(!tfd_picker_open(t) && pp_focused(t) == "Design", "the keys to the chip: \{pp_focused(t)}")
   t.dispose()
 }
 
@@ -217,7 +418,7 @@ test "Task details P1-162, P2-366: where it came from, the client, Environment w
   }
   debug_assert(tfd_did(fx, comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::ReadFiles("t-q4"))), "its files read")
   // (the Loop's rule opens the Tasks with this rule)
-  t.click(view::Role::Button, label=msg("task_loop_daily", args=[("time", comma_app_state::wall_time(9, 0, false))]))
+  t.click(view::Role::Button, label=msg("task_loop_daily", args=[("time", comma_app_state::wall_time(9, 0, false))]) + " · GMT+8")
   t.run_for(300.0)
   debug_assert(m.task_facets.get() == comma_app_state::task_facets_only(comma_app_state::task_by_loop_rule, "cron:0 9 * * *@Asia/Shanghai") && m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), "the rule's Tasks")
   t.dispose()
@@ -253,6 +454,13 @@ test "Task details P2-247: the model opens Run on another model; a refusal is sa
   tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), run: Some(run), blocked: Some(("m3", "Claude is not signed in")) })
   t.run_for(300.0)
   debug_assert(shows(t, msg("task_run_blocked_title")) && shows(t, "Claude is not signed in") && shows(t, msg("task_run_confirm")), "the card: why, and Switch")
+  // (`.comma-task-run-blocked-controls { gap: var(--spacing-md) }`)
+  let go = t.get(view::Role::Button, label=msg("task_run_confirm")).rect
+  let mut foot = -1.0e9
+  for d in t.drawn() {
+    if d.edge.0 > 0.0 && d.x + d.w <= go.0 + 0.5 && d.y >= go.1 - 8.0 && d.y + d.h <= go.1 + go.3 + 8.0 && d.x + d.w > foot { foot = d.x + d.w }
+  }
+  debug_assert((go.0 - foot - comma_tokens::space_md).abs() < 0.1, "8 between the choice and Switch: \{go.0 - foot}")
   tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), run: Some(run) })
   t.run_for(300.0)
   debug_assert(!shows(t, msg("task_run_blocked_title")), "gone once it no longer stands")
@@ -340,8 +548,8 @@ test "Task details #22: over the conversation, its participants (the Router by i
   let run = comma_app_state::TaskRunView::{ place: "salix", device_id: "", place_name: "", sandbox_state: "", repo: "", model_kind: "platform", model_name: "", model_provider: "", vendor: "comma" }
   tfd_fed(m, comma_app_state::TaskDetail::{ ..tfd_detail("t-q4"), run: Some(run) })
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskParticipants([
-    comma_app_state::TaskParticipantRow::{ conversation: "t-q4", participant_id: "r-1", name: "Default workspace Router", actor_role: "router", state: "stopped" },
-    comma_app_state::TaskParticipantRow::{ conversation: "t-q4", participant_id: "w-1", name: "Kai", actor_role: "worker", state: "stopped" },
+    comma_app_state::TaskParticipantRow::{ conversation: "t-q4", participant_id: "r-1", name: "Default workspace Router", actor_role: "router", state: "stopped", vendor: "" },
+    comma_app_state::TaskParticipantRow::{ conversation: "t-q4", participant_id: "w-1", name: "Kai", actor_role: "worker", state: "stopped", vendor: "" },
   ]))))
   t.run_for(300.0)
   let router = comma_app_state::onboarding_assistant_name(m.assistant_name.get())

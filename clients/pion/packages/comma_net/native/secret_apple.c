@@ -104,3 +104,118 @@ void comma_keychain_free(void *p, int64_t n) {
     if (n > 0) memset_s(p, (rsize_t)n, 0, (rsize_t)n);
     free(p);
 }
+
+// ---- the system's run of a proxy script (PAC) ----
+#if TARGET_OS_IPHONE
+// The phone app goes direct: none.
+void *comma_pac_proxies(const char *target, const char *script, int32_t timeout_ms, int64_t *out_len) {
+    (void)target; (void)script; (void)timeout_ms;
+    *out_len = -1;
+    return NULL;
+}
+#else
+#include <CFNetwork/CFNetwork.h>
+#include <stdio.h>
+
+typedef struct {
+    CFArrayRef proxies;
+    int done;
+} pac_run;
+
+static void pac_answered(void *client, CFArrayRef proxies, CFErrorRef error) {
+    pac_run *run = (pac_run *)client;
+    if (proxies && !error) run->proxies = (CFArrayRef)CFRetain(proxies);
+    run->done = 1;
+    CFRunLoopStop(CFRunLoopGetCurrent());
+}
+
+static CFURLRef url_of(const char *s) {
+    return CFURLCreateWithBytes(NULL, (const UInt8 *)s, (CFIndex)strlen(s), kCFStringEncodingUTF8, NULL);
+}
+
+// The address of the script this network names (WPAD), as CFNetwork finds it; else the one WPAD gives by DNS.
+static CFURLRef pac_detected(CFURLRef target) {
+    CFURLRef found = NULL;
+    const void *k[] = { kCFNetworkProxiesProxyAutoDiscoveryEnable };
+    int one = 1;
+    CFNumberRef on = CFNumberCreate(NULL, kCFNumberIntType, &one);
+    const void *v[] = { on };
+    CFDictionaryRef settings = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFArrayRef list = CFNetworkCopyProxiesForURL(target, settings);
+    for (CFIndex i = 0; list && !found && i < CFArrayGetCount(list); i++) {
+        CFDictionaryRef p = (CFDictionaryRef)CFArrayGetValueAtIndex(list, i);
+        CFTypeRef type = CFDictionaryGetValue(p, kCFProxyTypeKey);
+        CFTypeRef url = CFDictionaryGetValue(p, kCFProxyAutoConfigurationURLKey);
+        if (type && CFEqual(type, kCFProxyTypeAutoConfigurationURL) && url && CFGetTypeID(url) == CFURLGetTypeID()) found = (CFURLRef)CFRetain(url);
+    }
+    if (list) CFRelease(list);
+    CFRelease(settings);
+    CFRelease(on);
+    return found ? found : url_of("http://wpad/wpad.dat");
+}
+
+// CFNetwork's answer as a proxy script writes it ("PROXY a:8080;SOCKS5 b:1080;DIRECT"), malloc'ed. Its HTTPS proxy is
+// the one HTTPS tunnels through with CONNECT, not one spoken to over TLS.
+static char *pac_text(CFArrayRef list, int64_t *out_len) {
+    CFIndex count = CFArrayGetCount(list);
+    size_t cap = 1 + (size_t)count * 1100, at = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) return NULL;
+    out[0] = 0;
+    for (CFIndex i = 0; i < count; i++) {
+        CFDictionaryRef p = (CFDictionaryRef)CFArrayGetValueAtIndex(list, i);
+        CFTypeRef type = CFDictionaryGetValue(p, kCFProxyTypeKey);
+        if (!type) continue;
+        if (CFEqual(type, kCFProxyTypeNone)) {
+            at += (size_t)snprintf(out + at, cap - at, "DIRECT;");
+            continue;
+        }
+        const char *kind = CFEqual(type, kCFProxyTypeSOCKS) ? "SOCKS5" : (CFEqual(type, kCFProxyTypeHTTP) || CFEqual(type, kCFProxyTypeHTTPS)) ? "PROXY" : NULL;
+        CFTypeRef host = CFDictionaryGetValue(p, kCFProxyHostNameKey);
+        CFTypeRef port = CFDictionaryGetValue(p, kCFProxyPortNumberKey);
+        char name[1024];
+        if (!kind || !host || CFGetTypeID(host) != CFStringGetTypeID() || !CFStringGetCString((CFStringRef)host, name, sizeof name, kCFStringEncodingUTF8)) continue;
+        int n = 0;
+        if (port && CFGetTypeID(port) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)port, kCFNumberIntType, &n);
+        int bare6 = strchr(name, ':') != NULL && name[0] != '[';
+        at += (size_t)snprintf(out + at, cap - at, "%s %s%s%s", kind, bare6 ? "[" : "", name, bare6 ? "]" : "");
+        at += (size_t)(n > 0 ? snprintf(out + at, cap - at, ":%d;", n) : snprintf(out + at, cap - at, ";"));
+    }
+    *out_len = (int64_t)at;
+    return out;
+}
+
+// Runs the proxy script at `script` ("" for the one the network names) for `target` on this thread's run loop, in a
+// mode of its own, within `timeout_ms`: its answer, or *out_len -1 when it cannot be had.
+void *comma_pac_proxies(const char *target, const char *script, int32_t timeout_ms, int64_t *out_len) {
+    *out_len = -1;
+    if (timeout_ms <= 0) return NULL;
+    CFAbsoluteTime until = CFAbsoluteTimeGetCurrent() + timeout_ms / 1000.0;
+    CFURLRef url = url_of(target);
+    CFURLRef at = url ? (script[0] ? url_of(script) : pac_detected(url)) : NULL;
+    char *out = NULL;
+    if (at) {
+        pac_run run = { NULL, 0 };
+        CFStreamClientContext context = { 0, &run, NULL, NULL, NULL };
+        CFRunLoopSourceRef source = CFNetworkExecuteProxyAutoConfigurationURL(at, url, pac_answered, &context);
+        if (source) {
+            CFStringRef mode = CFSTR("surf.comma.pac");
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), source, mode);
+            while (!run.done) {
+                double left = until - CFAbsoluteTimeGetCurrent();
+                if (left <= 0 || CFRunLoopRunInMode(mode, left, true) == kCFRunLoopRunFinished) break;
+            }
+            // (no answer comes once it is invalid: `run` may go)
+            CFRunLoopSourceInvalidate(source);
+            CFRelease(source);
+        }
+        if (run.proxies) {
+            out = pac_text(run.proxies, out_len);
+            CFRelease(run.proxies);
+        }
+        CFRelease(at);
+    }
+    if (url) CFRelease(url);
+    return out;
+}
+#endif

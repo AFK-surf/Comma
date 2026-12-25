@@ -35,7 +35,7 @@ test "Task review submits the visible conversation and version only" {
   let (m, fx, t) = tfd_task_page(1440.0, id="t-trip")
   let e = tlf_entry("t-trip", comma_app_state::TaskState::NeedsReview, 1L, version=7L)
   let review = fn(version : Int64) {
-    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskReview(Some(("t-trip", "g-1", version))))))
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskReviews([("t-trip", "g-1", version)]))))
   }
   review(7L)
   tlf_feed(m, [e])

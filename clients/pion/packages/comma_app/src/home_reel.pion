@@ -6,9 +6,14 @@ import "comma_i18n"
 import "comma_tokens"
 import "comma_ui"
 import "headless"
+import "motion"
+import "paint"
 import "signals"
 import "ui"
 import "view"
+
+// (homeDeckMotion.ts NOTE_OUT_MS)
+let reel_note_out_ms : Double = 150.0
 
 // Motion tokens (`home-reel.css`, `homeDeckMotion.ts`)
 let reel_ease_out : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.23, y1: 1.0, x2: 0.32, y2: 1.0 }
@@ -19,6 +24,7 @@ let reel_scrim_color : Int64 = 0x08080ADBL // rgb(8 8 10 / 0.86) (`home-reel.css
 let reel_scrim_ms : Double = 160.0
 let reel_open_ms : Double = 220.0
 let reel_close_ms : Double = 140.0
+let reel_backdrop_saturate : Double = 0.6
 let reel_peer_open_delay_ms : Double = 40.0
 let reel_peer_open_ms : Double = 200.0
 let reel_peer_close_ms : Double = 100.0
@@ -44,6 +50,14 @@ let reel_peer_reach : Int = 2
 let reel_card_radius : Double = 20.0
 let reel_wheel_threshold : Double = 24.0
 let reel_wheel_throttle_ms : Double = 600.0
+// (homeDeckMotion.ts useDeckSwipe: a drag moves the card once it is this far and clearly horizontal; past an end of the
+// deck it moves this much of the pointer; the card tilts this many radians per pixel (0.035deg); and it switches cards
+// from a quarter of the card's width on, never more than 140)
+let reel_drag_slop : Double = 8.0
+let reel_drag_resistance : Double = 0.25
+let reel_drag_tilt : Double = 0.035 * 3.141592653589793 / 180.0
+let reel_drag_commit_share : Double = 0.25
+let reel_drag_commit_most : Double = 140.0
 
 let reel_card_shadow : Array[comma_tokens::ShadowLayer] = [
   comma_tokens::ShadowLayer::{ x: 0.0, y: 32.0, blur: 80.0, spread: 0.0, color: 0x00000080L },
@@ -116,29 +130,35 @@ fn ReelItem::title(self : ReelItem) -> String {
   }
 }
 
-fn ReelItem::source_name(self : ReelItem) -> String {
+// (where it comes from, as its card's head says it (`cardSourceOf`))
+fn ReelItem::source(self : ReelItem) -> CardSource {
   match self {
-    ReelItem::ReelTask(_) => msg("home_review_task_source")
-    ReelItem::ReelRoutine(card_title, it) => {
-      let r = comma_app_state::routine_review(card_title, it)
-      if r.source_label != "" { r.source_label } else { card_title }
-    }
+    ReelItem::ReelTask(_) => task_card_source()
+    ReelItem::ReelRoutine(card_title, it) => review_card_source(comma_app_state::routine_review(card_title, it))
   }
 }
 
+// (when it last changed, said for a Task; 0 not said)
+fn ReelItem::at(self : ReelItem) -> Int64 {
+  match self {
+    ReelItem::ReelTask(t) => t.updated_ms
+    ReelItem::ReelRoutine(_, _) => 0L
+  }
+}
+
+// (what its glance says under the title (`peerSummary`): Comma's reading, else the words it comes from; "" none)
 fn ReelItem::summary(self : ReelItem) -> String {
   match self {
-    ReelItem::ReelTask(t) => t.report
+    ReelItem::ReelTask(t) => t.report.trim(" \t\r\n").to_string()
     ReelItem::ReelRoutine(card_title, it) => {
       let r = comma_app_state::routine_review(card_title, it)
       match r.brief {
         Some(b) if b.understanding != "" => b.understanding
-        _ => {
-          match r.body {
-            comma_app_state::ReviewBody::BodyTaskAction(s) => s
-            comma_app_state::ReviewBody::BodyDraftReply(dr) => dr.context_excerpt
-            _ => it.text
-          }
+        _ =>
+        match r.body {
+          comma_app_state::ReviewBody::BodyTaskAction(s) => s
+          comma_app_state::ReviewBody::BodyDraftReply(dr) => dr.context_excerpt
+          _ => ""
         }
       }
     }
@@ -272,13 +292,14 @@ fn home_card_ask_node(
 
 ///|
 /// A side peer card in the reel (`HomeReel.tsx:240-283`, `home-reel.css:489-588`):
-/// same white card at 40% opacity (55% hover) and 0.9 scale, clipped by the stage edge.
+/// the same card's own top (its head and Comma's reading, `renderDeckGlance`) at 40% opacity (55% hover) and 0.9 scale, clipped by the stage edge.
 /// `mode` 1: the glance of the card that just left the middle, coming out of the middle with it and fading in as it
 /// fades out (`playDeckGlanceArrive`); 2: the glance of the card coming to the middle, held where it stood and moving
 /// with that card under it, fading out as the card fades in over it, `delay` after a lift (`holdDeckGlance`,
 /// `playHeldGlance`). `row_delay` is how long the row waits before following a change (`--reel-row-delay`).
 fn reel_peer_card_node(
   parent : view::View,
+  m : comma_app_state::AppModel,
   item_fn : () -> Option[ReelItem],
   card_w : () -> Double,
   card_h : () -> Double,
@@ -295,7 +316,8 @@ fn reel_peer_card_node(
   let step_x = fn() { offset_fn().to_double() * reel_step_distance(card_w()) }
   let is_near = fn() { let o = offset_fn(); o == 1 || o == -1 }
   let title_of = fn() { match item_fn() { Some(it) => it.title(); None => "" } }
-  let source_of = fn() { match item_fn() { Some(it) => it.source_name(); None => "" } }
+  let source_of = fn() { match item_fn() { Some(it) => it.source(); None => CardSource::{ kind: CardKind::SourceCard, app_id: "", name: "", channel: "", opens: false } } }
+  let at_of = fn() { match item_fn() { Some(it) => it.at(); None => 0L } }
   let summary_of = fn() { match item_fn() { Some(it) => it.summary(); None => "" } }
   parent.box(fn(p : view::View) -> Unit {
     let moving = !signals::untracked(fn() { ui::reduced_motion() })
@@ -387,19 +409,12 @@ fn reel_peer_card_node(
       let r = (k - 0.3) / (reel_peer_opacity - 0.3)
       if r < 0.0 { 0.0 } else if r > 1.0 { 1.0 } else { r }
     }
-    let peer_ink_primary = fn() { comma_ui::colors().text_primary }
-    let peer_ink_secondary = fn() { comma_ui::colors().text_secondary }
-    let peer_badge_bg = fn() { comma_ui::colors().bg_quaternary }
     // Electron `HomeReel.tsx:263` sets `tabIndex={-1}` on side peer cards so keyboard Tab never lands on off-screen peers.
     let _ = headless::button(p, title_of, fn(_v : view::View) { on_press() }, focusable=false, fn(card : view::View, _h : headless::Button) -> Unit {
       let _ = card
       .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
       .width(view::Live::By(fn() { Some(card_w()) }))
       .height(view::Live::By(fn() { Some(card_h()) }))
-      .lines_up(view::Live::Is(Some(view::Along::Start)))
-      .lies_along(view::Live::Is(view::Lies::Start))
-      .padding(view::Live::Is((comma_tokens::space_2xl, comma_tokens::space_2xl, comma_tokens::space_2xl, comma_tokens::space_2xl)))
-      .gap(view::Live::Is(comma_tokens::space_md))
       .clips(view::Live::Is(true))
       .points(view::Live::By(fn() { mode != 2 && is_near() }))
       .offset(view::Live::By(fn() {
@@ -426,23 +441,11 @@ fn reel_peer_card_node(
         }
       }))
       .group_alpha(view::Live::By(peer_k))
-      comma_ui::face(card, fn() { reel_card_radius }, card_bg, shadow=fn() { reel_card_shadow })
-      // Provenance row (32x32 circle glyph + source name)
-      card.show(fn() { source_of() != "" }, at_once=true, fn(prov : view::View) -> Unit {
-        let _ = prov.alpha(view::Live::By(peer_words)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
-        let _ = prov.box(fn(g : view::View) -> Unit {
-          let _ = g.width(view::Live::Is(Some(32.0))).height(view::Live::Is(Some(32.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-          comma_ui::face(g, fn() { comma_tokens::radius_full }, peer_badge_bg)
-          let _ = comma_ui::icon_node(g, ic("BubbleAlertIcon"), 16.0, peer_ink_secondary)
-        })
-        let _ = words_node(prov, source_of, comma_tokens::type_scale_text_sm, peer_ink_primary, weight=comma_tokens::weight_semibold, max_lines=1)
-      })
-      // Title (text-md semibold, 3 lines)
-      let _ = words_node(card, title_of, comma_tokens::type_scale_text_md, peer_ink_primary, weight=comma_tokens::weight_semibold, wrap=true, max_lines=3).alpha(view::Live::By(peer_words))
-      // Summary (text-sm text-secondary)
+      reel_sheet(card)
+      let _ = card_head_node(card, m, title_of, source_of, at=at_of).alpha(view::Live::By(peer_words))
       card.show(fn() { summary_of() != "" }, at_once=true, fn(sum_v : view::View) -> Unit {
-        let _ = sum_v.alpha(view::Live::By(peer_words))
-        let _ = words_node(sum_v, summary_of, comma_tokens::type_scale_text_sm, peer_ink_secondary, wrap=true, max_lines=8)
+        let _ = sum_v.shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0))).alpha(view::Live::By(peer_words))
+        let _ = card_reading_node(sum_v, summary_of)
       })
     })
   })
@@ -739,7 +742,8 @@ pub fn home_reel_node(
           shut()
           return true
         }
-        if k.mods != 0 || is_editing() {
+        // (HomeFirstPrinciples.tsx: Ctrl, Alt or Meta leave the key to its shortcut; Shift does not)
+        if (k.mods | ui::mod_shift_key) != ui::mod_shift_key || is_editing() {
           return false
         }
         if k.code == ui::key_code_right || k.code == ui::key_code_down {
@@ -841,8 +845,14 @@ pub fn home_reel_node(
       .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("home_deck_decisions")))))
       let _ = s.focus_opens_first(takes=fn(_sd : view::Said) -> Bool { false })
 
-      // Full-window dark scrim (click closes; distinct accessible name so top-right Close button stays unique)
-      let _ = headless::button(s, fn() { msg("home_reel_dismiss_backdrop") }, fn(_v : view::View) { shut() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
+      // Full-window dark scrim (click closes; distinct accessible name so top-right Close button stays unique). A press on
+      // a corner control that is off is none on the scrim behind it.
+      let tools_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+      let _ = headless::button(s, fn() { msg("home_reel_dismiss_backdrop") }, fn(_v : view::View) {
+        if !(match tools_ref.v { Some(tl) => pointer_over(tl); None => false }) {
+          shut()
+        }
+      }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
         let _ = c
         .over(view::Live::Is(true))
         .points(view::Live::By(open)).presses(view::Live::By(open))
@@ -913,6 +923,7 @@ pub fn home_reel_node(
             }
             let _ = reel_peer_card_node(
               slot,
+              m,
               item_fn,
               card_w,
               card_h,
@@ -952,6 +963,7 @@ pub fn home_reel_node(
           .points(view::Live::Is(false))
           let _ = reel_peer_card_node(
             hv,
+            m,
             // (only while it is the card coming to the middle and still in the row)
             fn() -> Option[ReelItem] {
               if active_id.get() != hid {
@@ -1036,9 +1048,23 @@ pub fn home_reel_node(
                     let cur = pos_of()
                     if idx < cur { 0xFFFFFF99L } else { 0xFFFFFF38L }
                   }))
+                  // (`comma-ig-reel-bar`: the bar of the card in the middle fills from its start as the card arrives)
                   seg.show(fn() { pos_of() == idx }, at_once=true, fn(fill : view::View) -> Unit {
+                    let still = signals::untracked(fn() { ui::reduced_motion() })
+                    let come = comma_ui::Eased::new(if still { 1.0 } else { 0.0 })
+                    if !still {
+                      signals::untracked(fn() { come.go(fill, 1.0, if motion_kind.v == 0 { reel_open_ms } else { reel_step_ms }, reel_ease_drawer) })
+                    }
                     let _ = fill
                     .fill()
+                    .offset(view::Live::By(fn() {
+                      let k = come.shown(fill)
+                      if k >= 1.0 {
+                        (0.0, 0.0)
+                      } else {
+                        match seg.laid_size_told() { Some((w, _)) => ((k - 1.0) * w, 0.0); None => (0.0, 0.0) }
+                      }
+                    }))
                     .radius(view::Live::Is(comma_tokens::radius_full))
                     .ground(view::Live::Is(0xFFFFFFFFL))
                   })
@@ -1162,13 +1188,16 @@ pub fn home_reel_node(
                 primary_ref.v = None
                 let card_scroll = view::Scroll::new()
                 active_scroll_ref.v = Some(card_scroll)
-                let drag_x : signals::Ref[comma_ui::Eased] = signals::ref_new(comma_ui::Eased::new(0.0))
+                let drag_x = motion::Eased::new(0.0)
+                // (how far a drag shows it moved now)
+                let drag_dx : signals::Ref[Double] = signals::ref_new(0.0)
                 // (where, at what scale and how opaque it was last drawn while it stood: it leaves from there, never from
                 // the middle at full size and opacity, when an act overtakes its own coming in)
                 let shown_x : signals::Ref[Double] = signals::ref_new(0.0)
                 let shown_y : signals::Ref[Double] = signals::ref_new(0.0)
                 let shown_s : signals::Ref[Double] = signals::ref_new(1.0)
                 let shown_a : signals::Ref[Double] = signals::ref_new(1.0)
+                let shown_turn : signals::Ref[Double] = signals::ref_new(0.0)
                 let drag_start : signals::Ref[Option[(Double, Double)]] = signals::ref_new(None)
                 let dragging : signals::Ref[Bool] = signals::ref_new(false)
                 let drag_suppressed : signals::Ref[Bool] = signals::ref_new(false)
@@ -1186,11 +1215,15 @@ pub fn home_reel_node(
                   }
                   last_item.v
                 }, fn(a, b) { a == b })
+                // (`.comma-fp-stack:not([data-depth="0"])`: a head turns the deck where there is another card)
+                let turns = fn() { items_memo().length() > 1 }
                 let head_drag = fn(d : view::Drag) {
                   match d.kind {
                     view::DragIs::Down => {
                       drag_start.v = Some((d.wx, d.wy))
                       dragging.v = false
+                      // (a drag released off the card left no click to swallow)
+                      drag_suppressed.v = false
                     }
                     view::DragIs::Moved => {
                       match drag_start.v {
@@ -1198,11 +1231,11 @@ pub fn home_reel_node(
                           let dx = d.wx - sx
                           let dy = d.wy - sy
                           if !dragging.v {
-                            if dy.abs() > 6.0 && dy.abs() > dx.abs() {
+                            if dy.abs() > reel_drag_slop && dy.abs() > dx.abs() {
                               drag_start.v = None
                               return
                             }
-                            if dx.abs() < 6.0 {
+                            if dx.abs() < reel_drag_slop {
                               return
                             }
                             dragging.v = true
@@ -1212,18 +1245,26 @@ pub fn home_reel_node(
                           let cur = signals::untracked(pos_of)
                           let total = signals::untracked(items_memo).length()
                           let can_go = cur + dir >= 0 && cur + dir < total
-                          let shown = if can_go { dx } else { dx * 0.3 }
-                          drag_x.v = comma_ui::Eased::new(shown)
+                          let shown = if can_go { dx } else { dx * reel_drag_resistance }
+                          drag_dx.v = shown
+                          drag_x.put(shown)
                         }
                         None => ()
                       }
                     }
-                    view::DragIs::Up | view::DragIs::Off => {
+                    view::DragIs::Off => {
+                      // (taken away (pointercancel): back at once)
+                      drag_start.v = None
+                      dragging.v = false
+                      drag_suppressed.v = false
+                      drag_x.put(0.0)
+                    }
+                    view::DragIs::Up => {
                       if dragging.v {
-                        let dx = drag_x.v.shown(holder)
+                        let dx = drag_dx.v
                         let dir = if dx < 0.0 { 1 } else { -1 }
-                        let cw = signals::untracked(card_w)
-                        let thresh = if cw * 0.22 > 72.0 { cw * 0.22 } else { 72.0 }
+                        let share = signals::untracked(card_w) * reel_drag_commit_share
+                        let thresh = if share < reel_drag_commit_most { share } else { reel_drag_commit_most }
                         let cur = signals::untracked(pos_of)
                         let total = signals::untracked(items_memo).length()
                         let can_go = cur + dir >= 0 && cur + dir < total
@@ -1233,7 +1274,7 @@ pub fn home_reel_node(
                           // (the card leaves from where it was let go, `homeDeckMotion.ts:566-570`)
                           step_by(dir)
                         } else {
-                          drag_x.v.go(holder, 0.0, 220.0, reel_ease_out)
+                          drag_x.go_by(holder, 0.0, motion::tween_to(duration=if ui::reduced_motion() { 1.0 } else { comma_tokens::ms_spatial_move }, ease=comma_ui::curve(comma_tokens::ease_surface_smooth_out)))
                         }
                       } else {
                         drag_start.v = None
@@ -1303,7 +1344,7 @@ pub fn home_reel_node(
                 }))
                 .clips(view::Live::Is(true))
                 .offset(view::Live::By(fn() {
-                  let dx_drag = drag_x.v.shown(holder)
+                  let dx_drag = drag_x.shown(holder)
                   let g = holder.going()
                   if !has_item || ui::reduced_motion() {
                     (dx_drag, 0.0)
@@ -1347,6 +1388,21 @@ pub fn home_reel_node(
                     at
                   }
                 }))
+                // (tilted as it is dragged; a card let go past the switch straightens on its way to the side place)
+                .turn(view::Live::By(fn() {
+                  let tilt = drag_x.shown(holder) * reel_drag_tilt
+                  let g = holder.going()
+                  if g <= 0.0 {
+                    shown_turn.v = tilt
+                    tilt
+                  } else if !has_item || ui::reduced_motion() {
+                    0.0
+                  } else if exit_of().0 == 2 {
+                    shown_turn.v * (1.0 - reel_lift_k(g))
+                  } else {
+                    shown_turn.v * (1.0 - comma_ui::curve(reel_ease_drawer)(g))
+                  }
+                }))
                 .scale(view::Live::By(fn() {
                   let g = holder.going()
                   if !has_item || ui::reduced_motion() {
@@ -1377,7 +1433,7 @@ pub fn home_reel_node(
                     1.0
                   }
                 }))
-                comma_ui::face(holder, fn() { reel_card_radius }, card_bg, shadow=fn() { reel_card_shadow })
+                reel_sheet(holder)
                 if ident_kind == 0 {
                   let _ = holder.box(fn(em : view::View) -> Unit {
                     let _ = em.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
@@ -1399,7 +1455,7 @@ pub fn home_reel_node(
                         let _ = deck_task_card(cv, rf, t, open_task=fn(id : String) {
                           shut()
                           m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some(id))))
-                        }, in_reel=true, head_drag~, drag_suppressed~)
+                        }, local=signals::untracked(drafts), body_scroll=card_scroll, head_drag~, grabs=turns, drag_suppressed~)
                       }
                       _ => ()
                     }
@@ -1438,7 +1494,6 @@ pub fn home_reel_node(
                           let latest_title = if rit.title != "" { rit.title } else { ct }
                           let latest_url = rit.detail.link_href
                           let zh = signals::untracked(fn() { locale() == comma_i18n::Locale::ZhCn })
-                          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterInteract))
                           m.act(comma_app_state::AppAction::SendTo("home", ask_about_card(latest_title, latest_url, words, zh)))
                           true
                         },
@@ -1448,6 +1503,7 @@ pub fn home_reel_node(
                         body_scroll=card_scroll,
                         primary_ref~,
                         head_drag~,
+                        grabs=turns,
                         drag_suppressed~,
                         reel_card_w=card_w,
                       )
@@ -1502,34 +1558,62 @@ pub fn home_reel_node(
             let _ = words_node(rl, fn() { msg("recommendations_rate_limited") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_warning_primary }, max_lines=1)
           })
 
-          // Settled / Undo note under the card on the scrim (`home-reel.css:664-667`)
-          col.switch_by(fn() { m.ui.settled.get() }, fn(ns : view::View, rec : Option[comma_app_state::DeckSettled]) -> Unit {
-            match rec {
-              Some(r) => {
-                let _ = ns
-                .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(-(comma_tokens::space_xl + 40.0))))
-                .lines_up(view::Live::Is(Some(view::Along::Middle)))
-                .lies_along(view::Live::Is(view::Lies::Middle))
-                let _ = ns.box(fn(pill : view::View) -> Unit {
-                  let _ = pill
-                  .row(view::Live::Is(true))
-                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
-                  .gap(view::Live::Is(comma_tokens::space_md))
-                  .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, comma_tokens::space_lg, comma_tokens::space_sm)))
-                  comma_ui::face(pill, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().main_panel_bg }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
-                  let _ = comma_ui::icon_node(pill, ic("CircleCheckIcon"), 14.0, fn() { comma_ui::colors().fg_success_primary })
-                  let _ = words_node(pill, fn() { settled_summary(r) }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_primary }, max_lines=1)
-                  if r.undoable() {
-                    let _ = plain_button(pill, fn() { msg("home_review_undo") }, fn() {
-                      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::UndoSettled))
-                    }, fn(ub : view::View) {
-                      let _ = words_node(ub, fn() { msg("home_review_undo") }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_brand_secondary }, weight=comma_tokens::weight_medium)
-                    }, hover_ground=false)
-                  }
-                })
+          // What was just settled, with its Undo, on the scrim `xl` under the card (`.comma-fp-settled-banner`; it comes in
+          // from 8 lower and 98%, and fades in: `@starting-style`; it fades out 4 lower and at 98% as it goes, over what
+          // comes in its place: homeDeckMotion.ts `useLeavingNote`)
+          // (a list of the one, not a switch: a switch's `leave` fades both on its own, over this one's fade)
+          let noted = fn() -> Array[comma_app_state::DeckSettled] { match m.ui.settled.get() { Some(r) => [r]; None => [] } }
+          col.each(noted, fn(r : comma_app_state::DeckSettled) { r.serial }, leave=reel_note_out_ms, fn(ns : view::View, said : signals::Signal[comma_app_state::DeckSettled]) -> Unit {
+            let r = signals::untracked(fn() { said.get() })
+            let _ = ns
+            .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
+            .height(view::Live::Is(Some(0.0)))
+            .offset(view::Live::Is((0.0, comma_tokens::space_xl)))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = ns.box(fn(pill : view::View) -> Unit {
+              let red = signals::untracked(fn() { ui::reduced_motion() })
+              let fade = comma_ui::Fade::new(0.0)
+              let rise = comma_ui::Eased::new(if red { 1.0 } else { 0.0 })
+              signals::untracked(fn() {
+                fade.go(pill, 1.0, if red { comma_tokens::ms_state_change } else { comma_tokens::ms_feedback_out }, comma_tokens::ease_surface_smooth_out)
+                if !red {
+                  rise.go(pill, 1.0, comma_tokens::ms_spatial_move, comma_tokens::ease_surface_smooth_out)
+                }
+              })
+              let gone = comma_ui::Eased::new(0.0)
+              let _ = pill.on_leaving(fn() {
+                fade.go(pill, 0.0, reel_note_out_ms, comma_tokens::ease_surface_smooth_out)
+                if !ui::reduced_motion() {
+                  gone.go(pill, 1.0, reel_note_out_ms, comma_tokens::ease_surface_smooth_out)
+                }
+              })
+              let _ = pill
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .shrink(view::Live::Is(0.0))
+              .max_width(view::Live::By(fn() { Some(card_w()) }))
+              .gap(view::Live::Is(comma_tokens::space_sm))
+              .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, if r.undoable() { comma_tokens::space_xs } else { comma_tokens::space_lg }, comma_tokens::space_xs)))
+              .group_alpha(view::Live::By(fn() { fade.shown(pill) }))
+              .offset(view::Live::By(fn() { (0.0, comma_tokens::motion_distance_reveal_item * (1.0 - rise.shown(pill)) + 4.0 * gone.shown(pill)) }))
+              .scale(view::Live::By(fn() { comma_tokens::motion_scale_pressed + (1.0 - comma_tokens::motion_scale_pressed) * (rise.shown(pill) - gone.shown(pill)) }))
+              // (`--fp-card-sheen`: dark, light on its top edge, 12% text-primary)
+              comma_ui::face(pill, fn() { comma_tokens::radius_full }, card_bg, edge=fn() { (comma_tokens::border_width_0_5, card_ring(0.0)) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, insets=fn() {
+                if comma_ui::is_dark() { [paint::InsetShadow::{ dx: 0.0, dy: comma_tokens::border_width_0_5, blur: 0.0, spread: 0.0, color: comma_ui::alpha(comma_ui::colors().text_primary, 0.12) }] } else { [] }
+              })
+              let _ = comma_ui::icon_node(pill, ic("CircleCheckIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_success_primary })
+              let _ = pill.box(fn(w : view::View) -> Unit {
+                let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let _ = words_node(w, fn() { settled_summary(r) }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+              })
+              if r.undoable() {
+                // (`.comma-review-undo-button`: `padding xxs sm`, rounded sm, text-xs medium tertiary; bg-quaternary and
+                // primary under the pointer)
+                let _ = text_button(pill, fn() { msg("home_review_undo") }, fn() {
+                  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::UndoSettled))
+                }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, pad=(comma_tokens::space_sm, comma_tokens::space_xxs, comma_tokens::space_sm, comma_tokens::space_xxs), wash=fn() { comma_ui::colors().bg_quaternary })
               }
-              None => ()
-            }
+            })
           })
         })
       })
@@ -1570,12 +1654,21 @@ pub fn home_reel_node(
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .gap(view::Live::Is(comma_tokens::space_xs))
-        let refreshing = fn() {
+        tools_ref.v = Some(tools)
+        // (HomeFirstPrinciples.tsx `reelTools`: off while it refreshes, and with no source turned on, unless the briefing
+        // could not be read (then it tries again)). Kept in a signal of its own: a briefing coming wakes one reader here,
+        // not every part of the button.
+        let refresh_now = fn() -> (Bool, Bool) {
           let f0 = m.recommendations.get()
-          f0.refreshing || (f0.state == "refreshing" && f0.failure == "")
+          let turning = f0.refreshing || (f0.state == "refreshing" && f0.failure == "")
+          (turning, turning || (f0.sources.length() == 0 && f0.failure != "unavailable"))
         }
-        let _ = headless::button(tools, fn() { msg("home_review_refresh_briefing") }, fn(_v : view::View) {
-          if !signals::untracked(refreshing) {
+        let refresh_state = signals::signal(signals::untracked(refresh_now))
+        tools.reacts(refresh_now, fn(now : (Bool, Bool)) { refresh_state.set(now) }, at_start=false)
+        let refreshing = fn() { refresh_state.get().0 }
+        let refresh_off = fn() { refresh_state.get().1 }
+        let refresh = headless::button(tools, fn() { msg("home_review_refresh_briefing") }, fn(_v : view::View) {
+          if !signals::untracked(refresh_off) {
             m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RefreshHome))
             m.act(comma_app_state::AppAction::RefreshRecommendations)
           }
@@ -1585,14 +1678,14 @@ pub fn home_reel_node(
           .height(view::Live::Is(Some(40.0)))
           .lines_up(view::Live::Is(Some(view::Along::Middle)))
           .lies_along(view::Live::Is(view::Lies::Middle))
-          .cursor(view::Live::By(fn() { if refreshing() { None } else { comma_ui::interactive_cursor() } }))
-          .alpha(view::Live::By(fn() { if refreshing() { 0.4 } else { 1.0 } }))
+          .cursor(view::Live::By(fn() { if refresh_off() { None } else { comma_ui::interactive_cursor() } }))
+          .alpha(view::Live::By(fn() { if refresh_off() { 0.4 } else { 1.0 } }))
           .focus_ring(view::Live::Is(None))
           .ring(view::Live::By(fn() {
-            if !refreshing() && b.focus_shown() { (1.5, 0.0, 0xFFFFFF80L) } else { (0.0, 0.0, 0L) }
+            if !refresh_off() && b.focus_shown() { (1.5, 0.0, 0xFFFFFF80L) } else { (0.0, 0.0, 0L) }
           }))
           comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() {
-            if refreshing() {
+            if refresh_off() {
               0L
             } else if b.focus_shown() || comma_ui::lit(b, fn() { true }) {
               0xFFFFFF1AL
@@ -1600,8 +1693,14 @@ pub fn home_reel_node(
               0L
             }
           })
-          let _ = comma_ui::icon_node(b, ic("ReloadIcon"), 20.0, fn() { 0xFFFFFFE6L })
-        })
+          b.switch_by(refreshing, fn(g : view::View, turning : Bool) -> Unit {
+            let glyph = comma_ui::icon_node(g, ic(if turning { "LoadingCircleIcon" } else { "ReloadIcon" }), 20.0, fn() { 0xFFFFFFE6L })
+            if turning {
+              spins(glyph)
+            }
+          })
+        }, disabled=refresh_off)
+        comma_ui::tooltip_node(reel_layer, refresh, fn() { msg("home_review_refresh_briefing") }, side=view::Side::Bottom)
         let _ = headless::button(tools, fn() { msg("common_close") }, fn(_v : view::View) { shut() }, fn(b : view::View, _h : headless::Button) -> Unit {
           let _ = b
           .width(view::Live::Is(Some(40.0)))

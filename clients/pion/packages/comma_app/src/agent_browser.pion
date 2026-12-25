@@ -5,6 +5,7 @@
 import "comma_app_state"
 import "comma_tokens"
 import "comma_ui"
+import "hostapi"
 import "signals"
 import "ui"
 import "view"
@@ -154,6 +155,117 @@ fn ab_screen_coords(screen : view::View, st : comma_app_state::AgentBrowserState
   (rx, ry)
 }
 
+// (the protocol's modifier bits, Alt 1, Control 2, Meta 4, Shift 8 (`browserInput.ts` `modifiers`), of the host's)
+fn ab_modifiers(mods : Int) -> Int {
+  (if (mods & ui::mod_alt) != 0 { 1 } else { 0 }) |
+  (if (mods & ui::mod_ctrl) != 0 { 2 } else { 0 }) |
+  (if (mods & ui::mod_cmd) != 0 { 4 } else { 0 }) |
+  (if (mods & ui::mod_shift_key) != 0 { 8 } else { 0 })
+}
+
+// What the reader does on the remote screen, as `BrowserScreen.tsx` and `browserInput.ts` send it. The model lets it on
+// only while they control the browser.
+struct AbInput {
+  model : comma_app_state::AppModel
+  // (the modifiers last sent as held)
+  mods : signals::Ref[Int]
+  // (the buttons held, `event.buttons`: 1 the primary, 2 the secondary, 4 the middle)
+  buttons : signals::Ref[Int]
+  // (when a move was last sent)
+  moved_at : signals::Ref[Double]
+}
+
+fn AbInput::new(model : comma_app_state::AppModel) -> AbInput {
+  AbInput::{ model, mods: signals::ref_new(0), buttons: signals::ref_new(0), moved_at: signals::ref_new(-1.0e12) }
+}
+
+fn AbInput::ask(self : AbInput, act : comma_app_state::AgentBrowserAct) -> Unit {
+  self.model.act(comma_app_state::AppAction::AgentBrowser(act))
+}
+
+fn AbInput::key(self : AbInput, down : Bool, key : String, code : String, mods : Int) -> Unit {
+  let (code, key_code) = comma_app_state::agent_browser_key(key, code, (mods & 8) != 0)
+  self.ask(comma_app_state::AgentBrowserAct::Key(if down { "down" } else { "up" }, key, code, key_code, mods))
+}
+
+// The modifiers held are `now`: each that came or went a key of its own (the host says only which are held, never which
+// side's: the left one's `code`).
+fn AbInput::hold(self : AbInput, now : Int) -> Unit {
+  for k in [(2, "Control"), (8, "Shift"), (1, "Alt"), (4, "Meta")] {
+    let (bit, name) = k
+    if ((self.mods.v ^ now) & bit) != 0 {
+      self.mods.v = self.mods.v ^ bit
+      self.key((now & bit) != 0, name, name + "Left", self.mods.v)
+    }
+  }
+}
+
+// What the screen's keyboard typed: text as text; a key by its name (its modifiers are told of before it: Invar says
+// `key_modifiers` first, `hold`). A key of one character with none of Ctrl, Alt and Meta held is its text too
+// (`keyDownInput`): the space, which Invar says as a key.
+fn AbInput::typed(self : AbInput, k : ui::KeyIn) -> Unit {
+  match k {
+    ui::KeyIn::Text(s) =>
+      if s != "" {
+        self.ask(comma_app_state::AgentBrowserAct::SendText(s))
+        // (a key that typed is let go of too (`keyUpInput`); its letting go is not told of a typing key, so at once)
+        let shift = self.mods.v & 8
+        let (_, key_code) = comma_app_state::agent_browser_key(s, "", shift != 0)
+        if key_code != 0 {
+          self.key(false, s, "", shift)
+        }
+      }
+    ui::KeyIn::Key(down, key, code, mods) =>
+      if down && key.length() == 1 && (mods & 7) == 0 {
+        self.ask(comma_app_state::AgentBrowserAct::SendText(key))
+      } else {
+        self.key(down, key, code, mods)
+      }
+  }
+}
+
+// The keyboard left the screen (`modifierReleases`): no modifier stays held on the tab.
+fn AbInput::left(self : AbInput) -> Unit {
+  self.mods.v = 0
+  for name in ["Shift", "Control", "Alt", "Meta"] {
+    self.ask(comma_app_state::AgentBrowserAct::Key("up", name, name, 0, 0))
+  }
+}
+
+fn AbInput::mouse(self : AbInput, kind : String, at : (Double, Double), button : Int, clicks : Int) -> Unit {
+  let name = match button { 0 => "none"; 2 => "right"; 4 => "middle"; _ => "left" }
+  self.ask(comma_app_state::AgentBrowserAct::Mouse(kind, at.0, at.1, name, self.buttons.v, if clicks > 3 { 3 } else if clicks < 1 { 1 } else { clicks }, ab_modifiers(ui::mods_held())))
+}
+
+// A move, one each 100 ms at most, those between left out; `changed` the button that went down or up as it was told.
+fn AbInput::moved(self : AbInput, at : (Double, Double), changed~ : Int = 0) -> Unit {
+  let now = hostapi::now()
+  if now - self.moved_at.v < 100.0 {
+    return
+  }
+  self.moved_at.v = now
+  let b = self.buttons.v | changed
+  self.mouse("move", at, if (b & 2) != 0 { 2 } else if (b & 4) != 0 { 4 } else { b }, 1)
+}
+
+// `button` went down or up: a pointer's first down is the press and its last up the release; one more meanwhile is a
+// move (`pointerdown`, `pointerup`).
+fn AbInput::button(self : AbInput, down : Bool, at : (Double, Double), button : Int, clicks : Int) -> Unit {
+  let was = self.buttons.v
+  let now = if down { was | button } else { was & (7 - button) }
+  self.buttons.v = now
+  if now == was {
+    return
+  }
+  if was == 0 {
+    self.mouse("down", at, button, clicks)
+  } else if now == 0 {
+    self.mouse("up", at, button, clicks)
+  } else {
+    self.moved(at, changed=button)
+  }
+}
+
 let ab_frame_serial : signals::Ref[Int] = signals::ref_new(0)
 
 ///|
@@ -279,37 +391,24 @@ pub fn agent_browser_panel_in(
 
       // Tab picker (shown only when >= 2 tabs).
       bar.show(ab_multi_tabs, fn(tp : view::View) -> Unit {
-        let btn = comma_ui::button_node(
-          tp,
-          fn() {
-            let st = m.agent_browser.get()
-            match ab_active_tab(st) {
-              Some(t) => if t.title != "" { t.title } else if t.url != "" { t.url } else { msg("chat_browser_new_tab") }
-              None => msg("chat_browser_tab_picker")
-            }
-          },
-          fn() { comma_ui::cause(fn() { tab_menu_open.set(!signals::untracked(fn() { tab_menu_open.get() })) }) },
-          hierarchy=comma_ui::Hierarchy::SecondaryGray,
-          size=comma_ui::Size::Medium,
-        )
-        comma_ui::menu_node(layer, btn, tab_menu_open, fn() {
-          let st = m.agent_browser.get()
-          let rows : Array[comma_ui::MenuRow] = []
-          for item in st.tabs {
-            let tid = item.tab_id
-            let lbl = if item.title != "" { item.title } else if item.url != "" { item.url } else { msg("chat_browser_new_tab") }
-            rows.push(comma_ui::menu_item(lbl, fn() {
-              m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SelectTab(tid)))
-            }, checked=tid == st.tab))
+        // (`<Dropdown size="xs" className="w-auto max-w-40 shrink-0">`: each tab's name over its site)
+        let _ = tp.shrink(view::Live::Is(0.0))
+        let name = fn(t : comma_app_state::AgentBrowserTab) { if t.title != "" { t.title } else if t.url != "" { t.url } else { msg("chat_browser_new_tab") } }
+        let _ = comma_ui::select_node(tp, layer, fn() {
+          let out : Array[comma_ui::SelectItem] = []
+          for t in m.agent_browser.get().tabs {
+            out.push(comma_ui::select_item(t.tab_id, name(t), subtitle=if t.url == "" { "" } else { host_of(t.url) }))
           }
-          rows
-        }, label=msg("chat_browser_tab_picker"), side=view::Side::Bottom, along=view::Along::Start)
+          out
+        }, fn() { m.agent_browser.get().tab }, fn(id : String) {
+          m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SelectTab(id)))
+        }, label=fn() { msg("chat_browser_tab_picker") }, rows=comma_ui::SelectRows::RowsXs, open=tab_menu_open).max_width(view::Live::Is(Some(comma_ui::tw(40.0))))
       })
 
       // Address bar (read-only when not controlling, editable http(s) navigate when controlling).
       let _ = bar.box(fn(addr : view::View) -> Unit {
         let _ = addr.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        let _ = comma_ui::input_node(
+        let input = comma_ui::input_node(
           addr,
           address_field,
           placeholder_by=fn() {
@@ -347,6 +446,8 @@ pub fn agent_browser_panel_in(
             }
           },
         )
+        // (control taken of a browser on no page yet: the address takes typing, AgentBrowserPanel.tsx `focusAddress`)
+        addr.reacts(fn() { ab_controlling() && ab_tab_url(m.agent_browser.get()) == "" }, fn(on : Bool) -> Unit { if on { let _ = input.ask_focus() } })
       })
 
       // Take control / Return to agent button.
@@ -453,26 +554,26 @@ pub fn agent_browser_panel_in(
     // --- Screen viewport area (`bg-secondary`, aspect ratio follows remote frame) ---
     // Uses Invar's native `ui::key_catcher_node` (`ui::KeyIn`) so Insert, F1-F12, Ctrl+C/A/X, CapsLock, IME,
     // and full Unicode (Latin/Greek/Cyrillic/Polish/CJK) forward verbatim without hand-rolled key/case tables.
+    let input = AbInput::new(m)
     let _ = ui::key_catcher_node(
       sec,
       msg("chat_browser_screen"),
-      fn(k : ui::KeyIn) -> Unit {
-        let st = signals::untracked(fn() { m.agent_browser.get() })
-        if !st.controlling {
-          return
-        }
-        match k {
-          ui::KeyIn::Text(s) =>
-            if s != "" {
-              m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SendText(s)))
-            }
-          ui::KeyIn::Key(down, key, _code, mods) =>
-            if key != "" {
-              m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::Key(if down { "down" } else { "up" }, key, mods)))
-            }
-        }
-      },
+      fn(k : ui::KeyIn) -> Unit { input.typed(k) },
       fn(screen : view::View) -> Unit {
+      let place = fn(wx : Double, wy : Double) { ab_screen_coords(screen, signals::untracked(fn() { m.agent_browser.get() }), wx, wy) }
+      // (the modifiers while its keys are here; those held as they come here are told only as they go)
+      let had = signals::ref_new(false)
+      screen.reacts(fn() { (ui::key_catcher_focused(screen) && ui::this_window_focused(), ab_modifiers(ui::key_modifiers())) }, fn(now : (Bool, Int)) {
+        let (here, mods) = now
+        if here && had.v {
+          input.hold(mods)
+        } else if here {
+          input.mods.v = mods
+        } else if had.v {
+          input.left()
+        }
+        had.v = here
+      })
       let _ = screen
       .fills_across(view::Live::Is(true))
       .height(view::Live::By(fn() {
@@ -487,28 +588,49 @@ pub fn agent_browser_panel_in(
       .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
       .cursor(view::Live::By(fn() { if ab_controlling() { Some(view::Cursor::Hand) } else { None } }))
       .on_drag(fn(d : view::Drag) -> Unit {
-        let st = signals::untracked(fn() { m.agent_browser.get() })
-        if !st.controlling {
-          return
-        }
-        let (rx, ry) = ab_screen_coords(screen, st, d.wx, d.wy)
+        let at = place(d.wx, d.wy)
         match d.kind {
           view::DragIs::Down => {
-            ui::key_catcher_focus_set(screen, true)
-            m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::Mouse("down", rx, ry, "left")))
+            if signals::untracked(ab_controlling) {
+              ui::key_catcher_focus_set(screen, true)
+            }
+            input.button(true, at, 1, d.clicks)
           }
-          view::DragIs::Moved => m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::Mouse("move", rx, ry, "left")))
-          view::DragIs::Up => m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::Mouse("up", rx, ry, "left")))
-          _ => ()
+          view::DragIs::Moved => input.moved(at)
+          view::DragIs::Up => input.button(false, at, 1, d.clicks)
+          // (called off: let go of, the tab never left holding it)
+          view::DragIs::Off => input.button(false, at, 1, 1)
         }
       })
-      .on_wheel(fn(w : view::Wheel) -> Unit {
-        let st = signals::untracked(fn() { m.agent_browser.get() })
-        if !st.controlling {
-          return
+      // (the secondary button is the tab's, no menu here: `onContextMenu` prevented)
+      .on_buttons(fn(b : view::Buttons) -> Unit {
+        let at = place(b.wx, b.wy)
+        let bit = if b.button == 2 { 2 } else { 4 }
+        match b.went {
+          view::ButtonWent::ButtonDown => {
+            if signals::untracked(ab_controlling) {
+              ui::key_catcher_focus_set(screen, true)
+            }
+            input.button(true, at, bit, 1)
+          }
+          view::ButtonWent::ButtonMoved => input.moved(at)
+          view::ButtonWent::ButtonUp => input.button(false, at, bit, 1)
         }
-        let (rx, ry) = ab_screen_coords(screen, st, w.wx, w.wy)
-        m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::Wheel(rx, ry, w.dx, w.dy)))
+      })
+      .on_pointer_moved(fn() -> Unit {
+        match screen.pointer_here() {
+          Some((x, y)) => {
+            let (sx, sy, _, _) = screen.rect()
+            input.moved(place(sx + x, sy + y))
+          }
+          None => ()
+        }
+      })
+      // (a wheel over a screen the reader does not control scrolls what holds it, as ever)
+      .on_wheel_moves(fn(w : view::Wheel) -> Bool {
+        let (rx, ry) = place(w.wx, w.wy)
+        input.ask(comma_app_state::AgentBrowserAct::Wheel(rx, ry, ab_clamp(w.dx, -4000.0, 4000.0), ab_clamp(w.dy, -4000.0, 4000.0), ab_modifiers(w.mods)))
+        signals::untracked(ab_controlling)
       })
 
       // Live decoded JPEG frame drawn inside the viewport (`useBrowserStream.ts`), releasing each key on swap/unmount.

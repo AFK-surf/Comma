@@ -1,0 +1,114 @@
+// Drive held to Electron's (DriveFileList.tsx, DriveRoute.tsx, DriveSyncFoldersDialog.tsx, DriveSyncHistoryDialog.tsx,
+// useDriveFileReveal.ts): what a file's menu offers, Last modified's tooltip, the sync picker open until the node is
+// done, the history's times, and a file "Show in Drive" locates brought in view with the focus.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn dep_menu(t : ui::Tester, name : String) -> Array[String] {
+  let r = t.get(view::Role::Button, label=name).rect
+  t.right_click(r.0 + 60.0, r.1 + r.3 / 2.0)
+  t.run_for(400.0)
+  let out : Array[String] = []
+  for n in t.all(view::Role::MenuItem) {
+    out.push(n.label)
+  }
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  out
+}
+
+test "D-04 Drive: a file's menu is Electron's: Ask Comma Agent, Download, Keep offline and Delete, no Rename or Move" {
+  let deleted : Array[DriveDeletion] = []
+  dpp_writer(deleted)
+  let (_m, _fx, t) = drive_local_setup()
+  let shown = dep_menu(t, "greet.ts")
+  debug_assert(shown == [msg("drive_ask_comma_agent"), msg("drive_file_menu_download"), msg("drive_file_menu_keep_offline"), msg("drive_file_menu_delete")], "the menu: " + shown.join(","))
+  set_drive_writer(None)
+  t.dispose()
+}
+
+test "D-09 Drive: Last modified shows its whole date and time under the pointer" {
+  let (_m, _fx, t) = dg_drive([dg_file("f-1", "one.txt")])
+  let full = comma_app_state::drive_stamp(comma_app_state::fixture_now_ms, false)
+  let cell = t.get(view::Role::Text, label=full).rect
+  t.move_to(cell.0 + cell.2 / 2.0, cell.1 + cell.3 / 2.0)
+  t.run_for(1000.0)
+  debug_assert(t.query(view::Role::Tooltip, label=full) is Some(_), "the tooltip")
+  t.dispose()
+}
+
+test "D-08 Drive sync history: each line says when, date and time" {
+  let (m, _fx, t) = drive_local_setup()
+  t.click(view::Role::Button, label=msg("drive_sync_on"))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("drive_sync_history_view"))
+  t.run_for(400.0)
+  let at = m.ui.drive_local.get().sync_history[0].at_ms
+  debug_assert(dg_drawn(t, comma_app_state::drive_stamp_short_time(at, false)) is Some(_), "date and time: " + joined(drawn_words(t)))
+  t.dispose()
+}
+
+test "D-10 Drive sync picker: open and still while the node turns the folders on; refused, open for another try; done, closed" {
+  let (m, fx, t) = drive_local_setup(sync_on=false)
+  t.click(view::Role::Button, label=msg("drive_sync_off"))
+  t.run_for(400.0)
+  t.click(view::Role::Switch, label=msg("drive_sync_panel_title"))
+  t.run_for(400.0)
+  let asked = fn() {
+    let mut n = 0
+    for e in fx {
+      match e {
+        comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveSync(_, _)) => n += 1
+        _ => ()
+      }
+    }
+    n
+  }
+  t.click(view::Role::Button, label=msg("drive_sync_pick_confirm"))
+  t.run_for(500.0)
+  debug_assert(asked() == 1 && t.get(view::Role::Button, label=msg("drive_sync_pick_confirm")).disabled && t.get(view::Role::Button, label=msg("drive_sync_pick_cancel")).disabled, "asked once, open, neither button pressed meanwhile")
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalSpacesPicked(false)))
+  t.run_for(500.0)
+  debug_assert(!t.get(view::Role::Button, label=msg("drive_sync_pick_confirm")).disabled, "refused: open, to try again")
+  t.click(view::Role::Button, label=msg("drive_sync_pick_confirm"))
+  t.run_for(200.0)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalSpacesPicked(true)))
+  t.run_for(500.0)
+  debug_assert(asked() == 2 && t.query(view::Role::Button, label=msg("drive_sync_pick_confirm")) is None, "done: closed")
+  t.dispose()
+}
+
+test "P-565 Show in Drive: from another page Drive opens on the file's folder, its row in the middle with the focus, no preview; one the filter hides is said" {
+  let files : Array[comma_app_state::DriveFile] = []
+  for i in 0..<120 {
+    files.push(dg_file("f-\{i}", "file-\{1000 + i}.bin", path=["logs"]))
+  }
+  let (m, fx, t) = dg_drive(files)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ShowInDrive("s-smoke", "logs/file-1080.bin")))
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::FindInDrive("s-smoke", "logs/file-1080.bin"))), "the host finds it")
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveRevealed("s-smoke", ["logs"], "f-80")))
+  t.run_for(800.0)
+  let area = t.get(view::Role::ScrollArea, label=msg("drive_files")).rect
+  let middle = area.1 + area.3 / 2.0
+  let row = t.get(view::Role::Button, label="file-1080.bin").rect
+  debug_assert((row.1 + row.3 / 2.0 - middle).abs() < 2.0, "in the middle: \{row.1 + row.3 / 2.0} of \{middle}")
+  match t.focused() {
+    Some(n) => debug_assert(n.label == "file-1080.bin", "the focus on it: " + n.label)
+    None => debug_assert(false, "the focus on it")
+  }
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive) && m.drive.get().preview is None && m.ui.notice.get() is None, "Drive, no preview, nothing said")
+  // (not in the list the filter leaves)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SetDriveFilter(comma_app_state::DriveFilter::FilterImages)))
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveRevealed("s-smoke", ["logs"], "f-3")))
+  t.run_for(500.0)
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.said == "recording_reveal_failed" && n.tone == comma_app_state::NoticeTone::NoticeFailed, "said: " + n.said)
+    None => debug_assert(false, "a file not shown is said")
+  }
+  t.dispose()
+}

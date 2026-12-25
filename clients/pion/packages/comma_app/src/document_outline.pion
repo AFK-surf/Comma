@@ -1,0 +1,80 @@
+// A document's outline in its panel's toolbar (DocumentFilePreview.tsx's DocumentOutline): its headings, each indented by
+// its level, a way to that heading. A document of fewer than two headings has none.
+
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Where a document is drawn: the scroller it is in, that scroller's node (there once made) and its page as it is read
+/// or edited, told as another is drawn.
+pub struct DocPage {
+  scroll : view::Scroll
+  area : Array[view::View]
+  page : signals::Ref[Option[DocEditing]]
+  told : signals::Signal[Int]
+}
+
+fn doc_page(scroll : view::Scroll) -> DocPage {
+  DocPage::{ scroll, area: [], page: signals::ref_new(None), told: signals::signal(0) }
+}
+
+// (`e` is the page now, drawn in `owner`)
+fn DocPage::shows(self : DocPage, owner : view::View, e : DocEditing) -> Unit {
+  self.page.v = Some(e)
+  let told = fn() { self.told.set(signals::untracked(fn() { self.told.get() }) + 1) }
+  before_frame_once(owner, told)
+  let _ = owner.on_leaving(fn() {
+    match self.page.v { Some(p) if physical_equal(p, e) => { self.page.v = None; before_frame_once(owner, told) }; _ => () }
+  })
+}
+
+// (its headings, followed as it is edited)
+fn DocPage::headings(self : DocPage) -> Array[(Int, Int, String)] {
+  let _ = self.told.get()
+  match self.page.v {
+    Some(e) => {
+      let _ = e.changed.get()
+      e.headings()
+    }
+    None => []
+  }
+}
+
+// (the page scrolled so that `line` is `spacing-3xl` under its top (`scroll-margin-top`))
+fn DocPage::reveal(self : DocPage, line : view::View) -> Unit {
+  if self.area.length() == 0 || !line.alive() {
+    return
+  }
+  let area = self.area[0]
+  let to = self.scroll.at(area.tree) + line.rect().1 - area.rect().1 - comma_tokens::space_3xl
+  self.scroll.put(if to > 0.0 { to } else { 0.0 })
+}
+
+fn document_outline_node(parent : view::View, layer : comma_ui::Layer, page : DocPage) -> Unit {
+  parent.show(fn() { page.headings().length() >= 2 }, fn(slot : view::View) -> Unit {
+    let label = fn() { msg("file_preview_document_outline") }
+    let open = signals::signal(false)
+    let button = comma_ui::shell_icon_button_node(slot, ic("ListBulletsIcon"), label, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) })
+    comma_ui::menu_node(layer, button, open, fn() {
+      let heads = page.headings()
+      // (the shallowest heading sets the left edge)
+      let mut top = 6
+      for h in heads { if h.1 < top { top = h.1 } }
+      let rows : Array[comma_ui::MenuRow] = []
+      for h in heads {
+        let (at, level, words) = h
+        let inset = if level == top { 0.0 } else if level == top + 1 { comma_tokens::space_xl } else { comma_tokens::space_4xl }
+        rows.push(comma_ui::menu_item(words, fn() {
+          match page.page.v {
+            Some(e) => if e.reading { e.shows_heading(at, fn(line) { page.reveal(line) }) } else { e.go_to(at, reveal=fn(line) { page.reveal(line) }) }
+            None => ()
+          }
+        }, inset~, strong=level == top, key=at.to_string()))
+      }
+      rows
+    }, label=label(), width=comma_ui::tw(64.0))
+  }, at_once=true)
+}

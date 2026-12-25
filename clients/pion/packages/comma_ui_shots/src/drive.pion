@@ -1,0 +1,267 @@
+// Drive: its list, its previews, sync, spaces and this computer's node.
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_tokens"
+import "view"
+
+fn drive_preview_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    ("10-drive-markdown", 1440.0, 900.0, 17),
+    ("10-drive-code", 1440.0, 900.0, 18),
+    ("10-drive-image-grid", 1440.0, 900.0, 19),
+    ("10-drive-pdf", 1440.0, 900.0, 20),
+    ("10-drive-image", 1440.0, 900.0, 26),
+    ("10-drive-office-docx", 1440.0, 900.0, 27),
+    ("10-drive-office-xlsx", 1440.0, 900.0, 28),
+    ("10-drive-office-pptx", 1440.0, 900.0, 29),
+    ("10-drive-filter-transfers", 1440.0, 900.0, 30),
+    ("10-drive-tabs", 1440.0, 900.0, 233),
+    ("10-drive-text-cut", 1440.0, 900.0, 234),
+    ("10-drive-read-failed", 1440.0, 900.0, 235),
+  ]
+}
+
+fn html_preview_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // (P-37: a standalone HTML file in Drive's preview: its highlighted source where the host has no web view; the
+    // offline notice over the host's web view (a plain stand-in here: offscreen pictures have no system web view))
+    ("97-p37-html-preview-source", 1440.0, 900.0, 970),
+    ("97-p37-html-preview-offline-notice", 1440.0, 900.0, 971),
+  ]
+}
+
+fn drive_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // (Drive: the list sorted by size from the largest, an empty folder, System Files as a space with a file open, the
+    // Transfers panel's Download tab past 12 rows, and a narrow window's selection with the spaces rail folded)
+    ("31-drive-sorted-size", 1440.0, 900.0, 90),
+    ("31-drive-empty-folder", 1440.0, 900.0, 91),
+    ("31-drive-system-files", 1440.0, 900.0, 92),
+    ("31-drive-transfers", 1440.0, 900.0, 93),
+    ("50-drive-transfers-router", 1440.0, 900.0, 304),
+    ("31-drive-narrow-selection", 960.0, 800.0, 94),
+    ("41-drive-sync-panel", 1440.0, 900.0, 220),
+    ("41-drive-sync-folders", 1440.0, 900.0, 221),
+    ("41-drive-sync-history", 1440.0, 900.0, 222),
+    ("41-drive-versions", 1440.0, 900.0, 223),
+    ("50-drive-space-menu", 1440.0, 900.0, 300),
+    ("50-drive-filter-menu", 1440.0, 900.0, 301),
+    ("50-drive-stop-sharing", 1440.0, 900.0, 302),
+    ("51-drive-node-ready-files", 1440.0, 900.0, 330),
+    ("51-drive-node-ready-empty", 1440.0, 900.0, 331),
+    ("51-drive-node-starting-files", 1440.0, 900.0, 332),
+    ("51-drive-node-starting-empty", 1440.0, 900.0, 333),
+    ("51-drive-node-error-files", 1440.0, 900.0, 334),
+    ("51-drive-node-error-empty", 1440.0, 900.0, 335),
+    ("51-drive-node-unavailable-files", 1440.0, 900.0, 336),
+    ("51-drive-node-unavailable-empty", 1440.0, 900.0, 337),
+    ("50-drive-team-node-off", 1440.0, 900.0, 303),
+  ]
+}
+
+// (a picture of these drawn on a page of its own: whether `which` was one)
+fn drive_own_page(root : view::View, which : Int, w : Double, h : Double) -> Bool {
+  if which == 970 || which == 971 {
+    p37_html_shot_page(root, which, w, h)
+    return true
+  }
+  if which == 303 {
+    drive_team_node_shot(root, w, h)
+    return true
+  }
+  if which >= 330 && which <= 337 {
+    drive_node_state_shot(root, which, w, h)
+    return true
+  }
+  false
+}
+
+// (what the app holds in picture `which`, over the fixture and its `files`: app_page.pion)
+fn drive_state(m : comma_app_state::AppModel, which : Int, files : Array[comma_app_state::DriveFile]) -> Unit {
+  match which {
+    17 => { let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("f-brief"))) }
+    18 => { let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("f-greet"))) }
+    19 => {
+      let _ = m.dispatch(comma_app_state::AppAction::SetDriveView(comma_app_state::DriveView::DriveGrid))
+      let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("f-shot")))
+    }
+    20 => { let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("f-plan"))) }
+    26 => { let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("f-shot"))) }
+    // (two files previewed: each its tab in the Chat Sidebar, the picture's shown with Copy image)
+    233 => {
+      let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("f-brief")))
+      let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("f-shot")))
+    }
+    // (a 600 KB Markdown file, its start shown and said cut short; a file whose read failed, with Retry)
+    234 | 235 => {
+      let files = m.files.get().copy()
+      files.push(comma_app_state::DriveFile::{ id: "f-notes-big", space: "s-smoke", path: [], name: "meeting-notes-600kb.md", folder: false, size: 614400L, modified_ms: comma_app_state::fixture_now_ms - 60000L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "", mime: "" })
+      files.push(comma_app_state::DriveFile::{ id: "f-report-bad", space: "s-smoke", path: [], name: "weekly-report.md", folder: false, size: 4096L, modified_ms: comma_app_state::fixture_now_ms - 90000L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "", mime: "" })
+      let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), files))
+      let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some(if which == 234 { "f-notes-big" } else { "f-report-bad" })))
+    }
+    27 | 28 | 29 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenDrivePath(["reports"]))
+      let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some(if which == 27 { "f-q4" } else if which == 28 { "f-revenue" } else { "f-deck" })))
+    }
+    30 => {
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SetDriveFilter(comma_app_state::DriveFilter::FilterDocuments)))
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile("f-brief")))
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Picked(comma_app_state::PickFor::PickUpload, [comma_app_state::PickedFile::{ name: "roadmap.key", size: 2400000L }])))
+      let ids = { let out : Array[Int] = []; for t in m.ui.transfers.get() { out.push(t.id) }; out }
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(ids[0], comma_app_state::TransferStage::Moved("Saved to Downloads"))))
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(ids[1], comma_app_state::TransferStage::Refused("This Drive is read-only here: Agents publish files into it"))))
+    }
+    220 | 221 | 222 | 223 | 300 | 301 | 302 => {
+      let sync_on = which != 221
+      let local_spaces = [
+        comma_app_state::DriveSpace::{ id: "s-smoke", name: "Comma Drive", remote: false, synced: sync_on, writable: true },
+        comma_app_state::DriveSpace::{ id: "s-docs", name: "Documents", remote: false, synced: false, writable: true },
+      ]
+      let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(local_spaces, files))
+      let loc = comma_app_state::DriveLocalState::{ ..comma_app_state::fixture_drive_local(), local_sync_enabled: sync_on }
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(loc)))
+      if which == 223 {
+        let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("f-greet")))
+      }
+    }
+    91 => { let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(comma_app_state::fixture_spaces(), [])) }
+    92 => {
+      let files = m.files.get().copy()
+      for p in ["/memory/index.md", "/memory/scoped/lin.md", "/memory/episodes/2026-12-07.md", "/imports/slack/export.json", "/Comma/Notebook.md", "/Skills/Standup.md", "/Instructions.md"] {
+        files.push(comma_app_state::fixture_system_file(p))
+      }
+      let spaces = [comma_app_state::fixture_system_space()]
+      for s in m.drive_spaces.get() {
+        spaces.push(s)
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(spaces, files))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenDriveSpace(comma_app_state::drive_system_space))
+    }
+    93 | 304 => {
+      let ids : Array[String] = []
+      let more = m.files.get().copy()
+      for i in 0..<14 {
+        more.push(comma_app_state::DriveFile::{ id: "f-t\{i}", space: "s-smoke", path: [], name: "export-\{i + 1}.csv", folder: false, size: 20480L * (i + 1).to_int64(), modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "", mime: "" })
+        ids.push("f-t\{i}")
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), more))
+      // (downloads alone: the panel opens on their tab)
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFiles(ids)))
+      let ts = m.ui.transfers.get()
+      for i, t in ts {
+        let stage = if i % 5 == 3 { comma_app_state::TransferStage::Refused("too_large") } else if i % 4 == 0 { comma_app_state::TransferStage::Moving } else { comma_app_state::TransferStage::Moved("/home/lin/Downloads/" + t.name) }
+        if stage != comma_app_state::TransferStage::Moving {
+          let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(t.id, stage)))
+        }
+      }
+    }
+    94 => {
+      comma_app::set_drive_writer(Some(comma_app::DriveWriter::{ delete: fn(_d : comma_app::DriveDeletion, _done : (String) -> Unit) { () } }))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app::drive_rail_pref, "480"))))
+    }
+    _ => ()
+  }
+}
+
+// (what is done to picture `name` before it is taken, as a person would; "" nothing)
+fn drive_script(name : String) -> String {
+  let size_sort = comma_app::msg("drive_sort_by", args=[("column", comma_app::msg("drive_column_size"))])
+  match name {
+    "50-drive-transfers-router" => "tap Drive\nwait 900"
+    "31-drive-sorted-size" => "tap " + size_sort + "\nwait 400\ntap " + size_sort + "\nwait 600"
+    "31-drive-system-files" => "tap " + comma_app::msg("drive_system_files_space") + "\nwait 400\ntap " + comma_app::msg("drive_folder_row_open", args=[("name", "memory")]) + "\nwait 400\ntap index.md\nwait 800"
+    "31-drive-narrow-selection" => "tap " + comma_app::msg("drive_select_all") + "\nwait 800"
+    "41-drive-sync-panel" => "tap " + comma_app::msg("drive_sync_on") + "\nwait 600"
+    "41-drive-sync-folders" => "tap " + comma_app::msg("drive_sync_off") + "\nwait 400\ntap " + comma_app::msg("drive_sync_panel_title") + "\nwait 600"
+    "41-drive-sync-history" => "tap " + comma_app::msg("drive_sync_on") + "\nwait 400\ntap " + comma_app::msg("drive_sync_history_view") + "\nwait 600"
+    "50-drive-space-menu" => "move 228 146\nwait 300\ntap " + comma_app::msg("drive_space_more_actions", args=[("spaceName", "Documents")]) + "\nwait 600"
+    "50-drive-filter-menu" => "tap " + comma_app::msg("drive_filters") + "\nwait 400\ntap " + comma_app::msg("drive_device_filter_label") + "\nwait 600"
+    "50-drive-stop-sharing" => "move 228 146\nwait 300\ntap " + comma_app::msg("drive_space_more_actions", args=[("spaceName", "Documents")]) + "\nwait 400\ntap " + comma_app::msg("drive_space_menu_delete") + "\nwait 600"
+    _ => ""
+  }
+}
+
+// (a Markdown file past 600 KB: a heading, then the same paragraph again and again)
+fn shot_big_notes() -> Bytes {
+  let sb = StringBuilder::new()
+  sb.write_string("# Meeting notes\n\nThe whole quarter's notes, kept in one file.\n\n")
+  let mut n = 0
+  while n < 8000 {
+    sb.write_string("- Item \{n}: Lin and Kai went over the rollout and agreed on the next step.\n")
+    n += 1
+  }
+  sb.to_string().to_bytes()
+}
+
+// (a Team Workspace's Drive while this computer's node runs (drive/index.ts:278-281): no node there, so neither the
+// filter, the sync pill nor the node's own spaces; the workspace's space, System Files, then Task Files)
+fn drive_team_node_shot(root : view::View, w : Double, h : Double) -> Unit {
+  let m = comma_app_state::AppModel::new(clock=comma_app_state::fixture_now_ms, w~, h~)
+  let _ = m.dispatch(comma_app_state::AppAction::WorkspaceKind(true, false))
+  let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(
+    [
+      comma_app_state::fixture_system_space(),
+      comma_app_state::DriveSpace::{ id: "comma-drive", name: "Acme Engineering", remote: true, synced: true, writable: true },
+      comma_app_state::DriveSpace::{ id: "comma-task-files", name: "Task Files", remote: true, synced: true, writable: false },
+    ],
+    [
+      comma_app_state::DriveFile::{ id: "dir:comma-drive:runbooks", space: "comma-drive", path: [], name: "runbooks", folder: true, size: 0L, modified_ms: comma_app_state::fixture_now_ms - 3600000L, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "", mime: "" },
+      comma_app_state::DriveFile::{ id: "hosted:comma-drive:fox.png", space: "comma-drive", path: [], name: "Premium Gradient Fox Icon.png", folder: false, size: 412000L, modified_ms: comma_app_state::fixture_now_ms - 600000L, versions: 1, kind: comma_app_state::FileKind::KindImage, body: "", mime: "" },
+    ],
+  ))
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLocalSpacesLoaded([comma_app_state::DriveSpace::{ id: "s-mine", name: "Lin's Comma Drive", remote: false, synced: true, writable: true }], [], []))
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(comma_app_state::fixture_drive_local())))
+  let _ = m.dispatch(comma_app_state::AppAction::OpenDriveSpace("comma-drive"))
+  comma_app::app_root(root, m)
+}
+
+// (this device's node as Drive shows it, over a folder with files (even) and an empty one (odd): ready, starting, could
+// not start, missing (`DriveFileList.tsx` `DriveNodeState` and its bar; `DriveRoute.tsx` the sync pill only when ready)
+fn drive_node_state_shot(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let m = comma_app_state::AppModel::new(clock=comma_app_state::fixture_now_ms, w~, h~)
+  let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let spaces = [comma_app_state::DriveSpace::{ id: "s-smoke", name: "Comma Drive", remote: false, synced: true, writable: true }]
+  let files = if (which - 330) % 2 == 0 { comma_app_state::fixture_files() } else { [] }
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(spaces, files))
+  let node = match (which - 330) / 2 {
+    0 => comma_app_state::DriveNodeStatus::NodeReady
+    1 => comma_app_state::DriveNodeStatus::NodeStarting
+    2 => comma_app_state::DriveNodeStatus::NodeError("synch daemon start exited with 1: /home/lin/.comma/synch: permission denied")
+    _ => comma_app_state::DriveNodeStatus::NodeUnavailable("synch binary was not found at /opt/comma/resources/synch.")
+  }
+  let loc = comma_app_state::DriveLocalState::{ ..comma_app_state::fixture_drive_local(), local_sync_enabled: true, node }
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(loc)))
+  comma_app::app_root(root, m)
+}
+
+// (P-37: `report.html` (declared `text/html`) open in Drive's preview. 970: no host web view, its source highlighted.
+// 971: a host web view mounted in the HTML slot (a plain white stand-in: offscreen pictures have no system web view),
+// with the notice that the page's external script and stylesheet stay blocked offline)
+fn p37_html_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), w~, h~, platform=comma_app_state::Platform::MacOS, tasks=[])
+  let _ = m.dispatch(comma_app_state::AppAction::AccountSwitched("u-lin"))
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms))
+  let html = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>Q4 launch report</title>\n  <link rel=\"stylesheet\" href=\"https://cdn.example.com/report.css\">\n  <script src=\"https://cdn.example.com/chart.js\"></script>\n  <style>body { font-family: system-ui; margin: 32px; }</style>\n</head>\n<body>\n  <h1>Q4 launch report</h1>\n  <p>Desktop builds shipped to staging on Friday.</p>\n  <canvas id=\"chart\" width=\"640\" height=\"240\"></canvas>\n  <script>\n    document.getElementById('chart').dataset.ready = 'true'\n  </script>\n</body>\n</html>\n"
+  let files = comma_app_state::fixture_files()
+  files.push(comma_app_state::DriveFile::{ id: "f-report-html", space: "s-smoke", path: [], name: "q4-report", folder: false, size: html.length().to_int64(), modified_ms: comma_app_state::fixture_now_ms - 45000L, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "", mime: "text/html" })
+  let bytes = html.to_bytes()
+  comma_app::set_file_reader(Some(fn(id : String) -> Option[Result[Bytes, String]] { if id == "f-report-html" { Some(Ok(bytes)) } else { None } }))
+  if which == 971 {
+    comma_app::set_web_views(Some(fn(slot : view::View, what : comma_app::WebSlot) -> Bool {
+      match what {
+        comma_app::WebSlot::HtmlPreviewSlot(_, _, _) => {
+          let _ = slot.ground(view::Live::Is(comma_tokens::palette_base_white))
+          true
+        }
+        _ => false
+      }
+    }))
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(comma_app_state::fixture_spaces(), files))
+  let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("f-report-html")))
+  comma_app::app_root(root, m)
+}

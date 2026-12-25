@@ -1,0 +1,83 @@
+// Who the keys typed belong to, for the window's own shortcuts (render.pion): an open menu or list of choices takes a
+// letter to go to a row by its name (typeSelectPopover.ts `typeSelectPopoverSelector`), and a control showing a
+// shortcut's keys leaves the window none but Search (useAppShortcutListener.ts `shortcutControl`).
+
+import "headless"
+import "signals"
+import "view"
+
+let type_selects : signals::Ref[Array[view::View]] = signals::ref_new([])
+
+let shortcut_controls : signals::Ref[Array[view::View]] = signals::ref_new([])
+
+fn kept_in(list : signals::Ref[Array[view::View]], v : view::View) -> Unit {
+  list.v.push(v)
+  let _ = v.owns(fn() {
+    let rest : Array[view::View] = []
+    for x in list.v {
+      if x.id() != v.id() || !physical_equal(x.tree, v.tree) {
+        rest.push(x)
+      }
+    }
+    list.v = rest
+  })
+}
+
+fn holds_focus(x : view::View, root : view::View) -> Bool {
+  physical_equal(x.tree, root.tree) && x.alive() && x.has_focus_within()
+}
+
+///|
+/// `v`, an open menu or list, takes the letters typed while the focus is in it. `v`.
+pub fn takes_typed_keys(v : view::View) -> view::View {
+  kept_in(type_selects, v)
+  v
+}
+
+///|
+/// Whether a key with no modifier in `root`'s window is an open menu's or list's own: the focus is in it, or nowhere
+/// (a press on one of its rows leaves it so, the keys the menu's still).
+pub fn typed_keys_taken(root : view::View) -> Bool {
+  signals::untracked(fn() {
+    let nowhere = root.tree.focused_now().0 is None
+    for x in type_selects.v {
+      if holds_focus(x, root) || (nowhere && physical_equal(x.tree, root.tree) && x.alive() && !x.leaving()) {
+        return true
+      }
+    }
+    false
+  })
+}
+
+///|
+/// `v` shows a shortcut's keys (`[data-slot="settings-shortcut"]`, `[data-slot="settings-keybinding"]`). `v`.
+pub fn shows_shortcut_keys(v : view::View) -> view::View {
+  kept_in(shortcut_controls, v)
+  v
+}
+
+///|
+/// Whether the focus of `root`'s window is on a control that shows a shortcut's keys.
+pub fn on_shortcut_keys(root : view::View) -> Bool {
+  signals::untracked(fn() {
+    for x in shortcut_controls.v {
+      if holds_focus(x, root) {
+        return true
+      }
+    }
+    false
+  })
+}
+
+///|
+/// `v` a menu called `label` that has the keys while it is open, however it was opened (React Aria's popover takes the
+/// focus): itself, with no row lit, till an arrow or a letter goes to a row, or the row `first` says once its rows are
+/// made (one opened from the keys); what had the focus has it again as it closes. Escape is `close`.
+pub fn menu_with_keys(v : view::View, label : () -> String, close : () -> Unit, rows : (headless::Menu) -> Unit, first~ : () -> Option[view::View] = fn() { None }) -> Unit {
+  let _ = headless::menu(v, in_node=true, label~, on_close=close, fn(_n : view::View, menu : headless::Menu) -> Unit { rows(menu) })
+  let _ = takes_typed_keys(v).focusable(view::Live::Is(true), keys=0, tab=false)
+  let _ = match first() {
+    Some(r) => v.focus_opens(r)
+    None => v.focus_opens_first(takes=fn(_s : view::Said) -> Bool { false })
+  }
+}

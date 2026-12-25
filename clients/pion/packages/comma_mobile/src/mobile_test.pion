@@ -3,6 +3,7 @@
 // desktop chrome and no scroll faults; the tab bar floats where the iOS app's does; taps move between tabs, open and
 // close the router chat and a Task's sheet, and push and pop Settings' pages.
 
+import "comma_phone"
 import "comma_app"
 import "comma_app_state"
 import "comma_i18n"
@@ -27,7 +28,7 @@ let home_indicator : Double = 34.0
 
 fn carousel_words() -> Array[String] {
   let out : Array[String] = []
-  for p in fixture_platforms() {
+  for p in comma_phone::fixture_platforms() {
     out.push(p.name)
     out.push(p.account)
     out.push("\{p.count}")
@@ -149,7 +150,7 @@ test "Login: the address step, then the code step, on both phones, light and dar
   }
 }
 
-test "Home: greeting, connected apps, the status's Tasks and the switcher over the floating bar" {
+test "Home: comma_phone::greeting, connected apps, the status's Tasks and the switcher over the floating bar" {
   for ph in phones() {
     for dark in [false, true] {
       let m = mobile_model(w=ph.w, h=ph.h)
@@ -199,6 +200,9 @@ test "Chat: the router circle opens Comma's chat with its code highlighted; its 
       need(t, ["帮我整理本周的发布计划，并创建一个跟进任务。", "ts", "模块"], label)
       debug_assert(field_named(t, "Message Comma"), "\{label}: the composer")
       composer_in_place(t, ph, "Message Comma", label)
+      // (the chat opens at its newest message, longer than the shorter phone: its first one is read at its start)
+      t.wheel(ph.w / 2.0, ph.h / 2.0, -ph.h)
+      t.run_for(800.0)
       holds(t, ph, label)
       t.click(view::Role::Button, label="Close chat")
       t.run_shown(600.0)
@@ -474,7 +478,7 @@ test "Router: a task mention opens its sheet without closing the chat" {
   t.click(view::Role::Button, label="Comma")
   t.run_shown(600.0)
   debug_assert(t.query(view::Role::Button, label="冒烟任务").is_none(), "the mention is waiting for task data")
-  m.act(comma_app_state::AppAction::TasksLoaded(mobile_tasks()))
+  m.act(comma_app_state::AppAction::TasksLoaded(comma_phone::mobile_tasks()))
   t.run_shown(600.0)
   need(t, ["The task ", "冒烟任务", " is ready.", "Draft the launch deck for Smoke Workspace"], "late task data fills in the mention and card")
   t.click(view::Role::Button, label="冒烟任务")
@@ -532,7 +536,7 @@ test "Inbox: Mark all as read includes unread tasks outside the loaded page" {
   let m = mobile_model(w=ph.w, h=ph.h)
   let unread = ["t-smoke", "t-notes"]
   let page : Array[comma_app_state::TaskItem] = []
-  for row in mobile_tasks() {
+  for row in comma_phone::mobile_tasks() {
     if row.id == "t-smoke" { page.push(row) }
   }
   m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows: page, unread, has_more: true, loading_more: false, more_error: "", source: "", synced_at: 0L }))
@@ -599,7 +603,7 @@ test "Router: a long conversation opens at the latest message and follows new re
     }
   }
   let nav = MobileNav::new()
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=ph.w, h=ph.h, tasks=mobile_tasks(), chat=messages)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=ph.w, h=ph.h, tasks=comma_phone::mobile_tasks(), chat=messages)
   let t = on_phone(ph, false, m, nav)
   t.click(view::Role::Button, label="Comma")
   t.run_shown(800.0)
@@ -795,7 +799,7 @@ test "Router: secret request values stay masked and are removed after sending" {
 
 test "Task: Jump to latest returns from history to the last reply" {
   let ph = phones()[1]
-  let m = comma_app_state::AppModel::new(w=ph.w, h=ph.h, tasks=mobile_tasks(), threads=[("t-smoke", long_mobile_history())])
+  let m = comma_app_state::AppModel::new(w=ph.w, h=ph.h, tasks=comma_phone::mobile_tasks(), threads=[("t-smoke", long_mobile_history())])
   let nav = MobileNav::new()
   let t = on_phone(ph, false, m, nav)
   t.click(view::Role::Tab, label="Needs review")
@@ -819,8 +823,8 @@ test "Task: Jump to latest returns from history to the last reply" {
 
 test "Settings: Shared heading is localized, Router API keys opens InboundApi, Signed-in devices manages sessions, and Workspace switches" {
   let ph = phones()[0]
-  let m = comma_app_state::AppModel::new(w=ph.w, h=ph.h, tasks=mobile_tasks())
-  m.version = bundle_version_of("1.0", 1)
+  let m = comma_app_state::AppModel::new(w=ph.w, h=ph.h, tasks=comma_phone::mobile_tasks())
+  m.version = comma_phone::bundle_version_of("1.0", 1)
   let effects : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { effects.push(e) })
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
@@ -887,7 +891,7 @@ test "Settings: Shared heading is localized, Router API keys opens InboundApi, S
 
 test "Settings Team Workspace & host version: hides personal-only rows, keeps redirected category header in lockstep with m.settings, and shows host version" {
   let ph = phones()[0]
-  let m = comma_app_state::AppModel::new(w=ph.w, h=ph.h, tasks=mobile_tasks())
+  let m = comma_app_state::AppModel::new(w=ph.w, h=ph.h, tasks=comma_phone::mobile_tasks())
   m.version = "2.4.0 (42)"
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })))
   let nav = MobileNav::new(tab=Tab::Settings)
@@ -906,7 +910,7 @@ test "Settings Team Workspace & host version: hides personal-only rows, keeps re
 
 test "Settings mobile parity: Devices, Tailscale, Debug, Meetings & Condensed Debug gates, Task requests, and Team Organization" {
   let ph = phones()[0]
-  let m = comma_app_state::AppModel::new(w=ph.w, h=ph.h, tasks=mobile_tasks())
+  let m = comma_app_state::AppModel::new(w=ph.w, h=ph.h, tasks=comma_phone::mobile_tasks())
   let nav = MobileNav::new(tab=Tab::Settings)
   let t = on_phone(ph, false, m, nav)
   t.run_shown(400.0)
@@ -933,14 +937,14 @@ test "Settings mobile parity: Devices, Tailscale, Debug, Meetings & Condensed De
 
 test "Mobile Drive tab requests ListSystemFiles on entry and renders System Files reactively" {
   let ph = phones()[0]
-  let m = comma_app_state::AppModel::new(w=ph.w, h=ph.h, tasks=mobile_tasks())
+  let m = comma_app_state::AppModel::new(w=ph.w, h=ph.h, tasks=comma_phone::mobile_tasks())
   let fx : Array[comma_app_state::Effect] = []
   m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
   let nav = MobileNav::new(tab=Tab::Drive)
   let t = on_phone(ph, false, m, nav)
   t.run_shown(400.0)
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ListSystemFiles("/"))), "Opening Drive tab dispatches ListSystemFiles(\"/\")")
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path: "SOUL.md", size: 128L, hash: "h1" }] }))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SystemFiles(comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [comma_app_state::SystemFileRow::{ path: "SOUL.md", size: 128L, hash: "h1", modified_ms: 0L }] }))))
   t.run_shown(300.0)
   debug_assert(shows(t, "SOUL.md"), "System Files rendered reactively on mobile Drive tab")
   t.dispose()
@@ -948,7 +952,7 @@ test "Mobile Drive tab requests ListSystemFiles on entry and renders System File
 
 test "Mobile People tab shows honest loading/empty/error states (never fixture contacts) and formats blocked/auto/team roles" {
   let ph = phones()[0]
-  let m = comma_app_state::AppModel::new(w=ph.w, h=ph.h, tasks=mobile_tasks())
+  let m = comma_app_state::AppModel::new(w=ph.w, h=ph.h, tasks=comma_phone::mobile_tasks())
   let nav = MobileNav::new(tab=Tab::People)
   let t = on_phone(ph, false, m, nav)
   t.run_shown(400.0)

@@ -28,10 +28,14 @@
 
 ### 3.1 聊天内容排版
 
-聊天消息的 Markdown 排版沿用 Nothing Chat 在手机上调好的数值，不用 Mac 的字号档位。颜色仍然用 §2 的 token。数值在 `MessageLayoutPrecomputer.kt` 和 `SelectableText.kt`。主要取值：
+聊天消息的 Markdown 排版沿用 Nothing Chat 在手机上调好的数值，不用 Mac 的字号档位。颜色仍然用 §2 的 token。数值在 `MessageLayoutPrecomputer.kt`、`ChatHeadings.kt` 和 `SelectableText.kt`。主要取值：
 
 - 正文 16sp。助手行高 27sp，用户气泡行高 22sp。加粗字重 600。
-- 标题 h1 到 h6 按正文字号的倍率缩放。
+- 标题取字号档位：h1 是 title2（24sp），h2 是 title3（20sp），h3 是 large（18sp），h4 到 h6 和正文同为 16sp，只靠字重区分。标题不会比正文小。字距跟档位走。
+- 标题上方留 28dp，下方留 10dp，让标题贴着它领起的内容。
+- 列表相邻两项的间距比折行大，看得出是两项。
+- 汉字紧挨拉丁字母或数字时自动留八分之一字宽的空（`HanLatinGap`），与 iOS 和桌面端一致。只影响绘制，不改文字本身。
+- 气泡里的文字最宽 600dp（含内边距），宽屏上也不会一行太长。表格、代码和图片不受限。
 - 左右页边距 28dp。气泡边缘间距：同一方连续消息 6dp，用户到助手 12dp，助手到用户 20dp，与 iOS 一致。
 
 ## 4. 间距、圆角、描边

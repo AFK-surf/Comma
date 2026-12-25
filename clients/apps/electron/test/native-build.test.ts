@@ -29,6 +29,7 @@ import { computerUseAppName } from "../scripts/native-paths";
 import { buildNativeAddon } from "../scripts/native-addon-build";
 import { NativeInstallCache, snapshotPaths } from "../scripts/native-build-cache";
 import { fetchOpenDropKit } from "../scripts/opendropkit-release";
+import { fetchSkydiveHost } from "../scripts/skydive-release";
 import { describeMenuBarHost } from "./support/menu-bar-host-checks";
 
 const roots: string[] = [];
@@ -200,6 +201,7 @@ function helperFixture(root: string, binary: string) {
 }
 
 const skydive = "darwin/arm64/SkydiveHost";
+const skydiveNotices = "darwin/arm64/THIRD_PARTY_NOTICES";
 
 it.skipIf(
   process.platform === "win32" ||
@@ -253,11 +255,16 @@ it.skipIf(
         `helper-root=${stage}\nhelper-key=${plain.key}\n`
       );
       expect(() => installHelpers(stage, dist, full)).toThrow();
-      for (const file of [skydive, "darwin/arm64/unknown"]) {
+      for (const file of [skydive, skydiveNotices, "darwin/arm64/unknown"]) {
         copyFileSync(binary, join(native, file));
         expect(() => helperDigest(native, plain)).toThrow();
         rmSync(join(native, file));
       }
+      writeFileSync(join(cold, skydiveNotices), "stale notices\n");
+      expect(() =>
+        stageHelpers(cold, join(root, "stale-plain"), plain, output)
+      ).toThrow("THIRD_PARTY_NOTICES");
+      rmSync(join(cold, skydiveNotices));
       const host = join(native, "macos/NotchHost");
       chmodSync(host, 0o644);
       expect(() => installHelpers(stage, dist, plain)).toThrow();
@@ -270,17 +277,29 @@ it.skipIf(
       expect(existsSync(dist)).toBe(false);
       installHelpers(stage, dist, plain);
       expect(existsSync(join(dist, skydive))).toBe(false);
+      expect(existsSync(join(dist, skydiveNotices))).toBe(false);
       expect(existsSync(join(dist, menu))).toBe(true);
 
       const release = join(root, "release");
       expect(() => stageHelpers(cold, release, full, output)).toThrow("SkydiveHost");
       expect(existsSync(join(release, "digest"))).toBe(false);
       copyFileSync(binary, join(cold, skydive));
+      expect(() =>
+        stageHelpers(cold, join(root, "release-no-notices"), full, output)
+      ).toThrow("THIRD_PARTY_NOTICES");
+      writeFileSync(join(cold, skydiveNotices), "");
+      expect(() =>
+        stageHelpers(cold, join(root, "release-empty-notices"), full, output)
+      ).toThrow("THIRD_PARTY_NOTICES");
+      writeFileSync(join(cold, skydiveNotices), "skydive notices\n");
       stageHelpers(cold, release, full, output);
       const installed = join(root, "installed");
       expect(() => installHelpers(release, installed, plain)).toThrow();
       installHelpers(release, installed, full);
       expect(statSync(join(installed, skydive)).mode & 0o111).toBeTruthy();
+      expect(readFileSync(join(installed, skydiveNotices), "utf8")).toBe(
+        "skydive notices\n"
+      );
     } finally {
       vi.unstubAllEnvs();
     }
@@ -298,6 +317,7 @@ it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
     });
     const { cold, menu } = helperFixture(root, binary);
     copyFileSync(binary, join(cold, skydive));
+    writeFileSync(join(cold, skydiveNotices), "skydive notices\n");
     const snapshot = { key: "key", includeSkydive: true };
     const output = join(root, "output");
     const stage = join(root, "stage");
@@ -309,6 +329,7 @@ it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
     mkdirSync(restore);
     execFileSync("tar", ["-xf", tar, "-C", restore]);
     installHelpers(restore, dist, snapshot);
+    expect(readFileSync(join(dist, skydiveNotices), "utf8")).toBe("skydive notices\n");
     execFileSync(join(dist, menu, "Contents/MacOS/CommaMenuBarHost"));
     const native = join(stage, "native");
     rmSync(join(native, menu, "Contents/_CodeSignature"), { recursive: true });
@@ -354,6 +375,127 @@ it("reinstalls bundles after a resource change, missing output, or failed instal
   writeFileSync(output, "second");
   cache().save();
   expect(cache("staging").reuse()).toBe(false);
+});
+
+it("caches and restores SkydiveHost THIRD_PARTY_NOTICES across incremental installs and overrides", async () => {
+  const root = fixture();
+  const appDir = join(root, "app");
+  const repoRoot = resolve(import.meta.dirname, "../../../..");
+  const fetchScript = resolve(repoRoot, "clients/scripts/fetch-skydive-release.mjs");
+  const outDir = join(appDir, "dist/native/linux/x64");
+  const outHost = join(outDir, "SkydiveHost");
+  const outNotices = join(outDir, "THIRD_PARTY_NOTICES");
+
+  const runReal = vi.fn(async (command: string, args: string[], cwd: string) => {
+    execFileSync(command, args, { cwd, stdio: "pipe" });
+  });
+
+  // 1. Override with sibling THIRD_PARTY_NOTICES caches and restores both files.
+  const overrideDir = join(root, "override-with-notices");
+  mkdirSync(overrideDir, { recursive: true });
+  const overrideHost = join(overrideDir, "SkydiveHost");
+  const overrideNotices = join(overrideDir, "THIRD_PARTY_NOTICES");
+  writeFileSync(overrideHost, "host-v1", { mode: 0o755 });
+  writeFileSync(overrideNotices, "notices-v1");
+
+  const baseOptions = {
+    appDir,
+    repoRoot,
+    platform: "linux",
+    arch: "x64",
+    configuration: "release",
+    incremental: true,
+    required: true,
+    fetchScript,
+    say: () => {},
+  };
+
+  await fetchSkydiveHost({
+    ...baseOptions,
+    hostOverride: overrideHost,
+    runScript: runReal,
+  });
+  expect(runReal).toHaveBeenCalledTimes(1);
+  expect(readFileSync(outHost, "utf8")).toBe("host-v1");
+  expect(readFileSync(outNotices, "utf8")).toBe("notices-v1");
+
+  // Cache hit when both files are intact.
+  await fetchSkydiveHost({
+    ...baseOptions,
+    hostOverride: overrideHost,
+    runScript: runReal,
+  });
+  expect(runReal).toHaveBeenCalledTimes(1);
+
+  // Removing THIRD_PARTY_NOTICES invalidates the cache and restores it.
+  rmSync(outNotices);
+  await fetchSkydiveHost({
+    ...baseOptions,
+    hostOverride: overrideHost,
+    runScript: runReal,
+  });
+  expect(runReal).toHaveBeenCalledTimes(2);
+  expect(readFileSync(outNotices, "utf8")).toBe("notices-v1");
+
+  // Updating sibling THIRD_PARTY_NOTICES invalidates the cache.
+  writeFileSync(overrideNotices, "notices-v2");
+  await fetchSkydiveHost({
+    ...baseOptions,
+    hostOverride: overrideHost,
+    runScript: runReal,
+  });
+  expect(runReal).toHaveBeenCalledTimes(3);
+  expect(readFileSync(outNotices, "utf8")).toBe("notices-v2");
+
+  // 2. Override without sibling THIRD_PARTY_NOTICES does not fail on missing notices.
+  const bareDir = join(root, "override-bare");
+  mkdirSync(bareDir, { recursive: true });
+  const bareHost = join(bareDir, "SkydiveHost");
+  writeFileSync(bareHost, "bare-host", { mode: 0o755 });
+  rmSync(outDir, { recursive: true, force: true });
+  await fetchSkydiveHost({
+    ...baseOptions,
+    hostOverride: bareHost,
+    runScript: runReal,
+  });
+  expect(runReal).toHaveBeenCalledTimes(4);
+  expect(readFileSync(outHost, "utf8")).toBe("bare-host");
+  expect(existsSync(outNotices)).toBe(false);
+
+  // 3. Non-override release path requires THIRD_PARTY_NOTICES and caches it.
+  rmSync(outDir, { recursive: true, force: true });
+  await expect(
+    fetchSkydiveHost({
+      ...baseOptions,
+      runScript: async () => {
+        mkdirSync(outDir, { recursive: true });
+        writeFileSync(outHost, "release-host", { mode: 0o755 });
+      },
+    })
+  ).rejects.toThrow("THIRD_PARTY_NOTICES");
+
+  const runRelease = vi.fn(async () => {
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(outHost, "release-host", { mode: 0o755 });
+    writeFileSync(outNotices, "release-notices");
+  });
+  await fetchSkydiveHost({
+    ...baseOptions,
+    runScript: runRelease,
+  });
+  expect(runRelease).toHaveBeenCalledTimes(1);
+  await fetchSkydiveHost({
+    ...baseOptions,
+    runScript: runRelease,
+  });
+  expect(runRelease).toHaveBeenCalledTimes(1);
+  rmSync(outNotices);
+  await fetchSkydiveHost({
+    ...baseOptions,
+    runScript: runRelease,
+  });
+  expect(runRelease).toHaveBeenCalledTimes(2);
+  expect(readFileSync(outNotices, "utf8")).toBe("release-notices");
 });
 
 describe.skipIf(process.platform !== "darwin")("native build integration", () => {

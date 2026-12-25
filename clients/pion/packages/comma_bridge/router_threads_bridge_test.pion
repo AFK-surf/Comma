@@ -123,6 +123,7 @@ test "router threads e2e: off by default the chat is read as before; on, it is r
   r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "false"))))
   r.app.settle()
   debug_assert(r.app.host.core.chat_scope("r-demo") is None, "off again: as before")
+  r.b.assert_current()
 }
 
 test "router threads e2e (truth table 1/4): the first reply streaming is the thread's: not in the main chat, its root's bar says it, its pane shows it" {
@@ -140,6 +141,7 @@ test "router threads e2e (truth table 1/4): the first reply streaming is the thr
     Some(d) => debug_assert(d.id == "draft:d-1", "the pane shows the reply being written")
     None => debug_assert(false, "the pane shows the reply being written")
   }
+  r.b.assert_current()
 }
 
 test "router threads e2e (truth table 2/4): an Agent's request raised in a folded thread is not in the chat's turns, is in the dock, opens its thread, and sits in the thread's reply" {
@@ -164,6 +166,7 @@ test "router threads e2e (truth table 2/4): an Agent's request raised in a folde
   rtb_open(r, "u-1", root, [reply], sum)
   // (thread: in the reply that raised it)
   debug_assert(rp_ask(rtb_pane(r).replies, "rq:rq-gh") is Some(_), "the thread's reply holds the card")
+  r.b.assert_current()
 }
 
 test "router threads e2e (truth table 3/4): a question a folded reply asks is not in the main chat; its root's bar says it waits; the thread shows the card and takes the answer" {
@@ -207,6 +210,7 @@ test "router threads e2e (truth table 3/4): a question a folded reply asks is no
   debug_assert(bodies.length() == before + 1, "one answer sent")
   let body = bodies[bodies.length() - 1]
   debug_assert(body.contains("\"question_message_id\":\"a-2\"") && body.contains("\"w2\""), "the thread's question answered with the pick: " + body)
+  r.b.assert_current()
 }
 
 // (the bodies of the requests sent to a path, in order)
@@ -256,6 +260,7 @@ test "router threads e2e (truth table 4/4): a reply in a thread notifies, openin
     }
   }
   debug_assert(!said.contains("reply:a-4") && said.contains("reply:a-5"), "muted: nothing; unmuted: said again: " + said.join(","))
+  r.b.assert_current()
 }
 
 test "router threads e2e: cold, a thread's notification clicked before sign-in opens that thread as Home's chat comes, its messages read" {
@@ -279,6 +284,7 @@ test "router threads e2e: cold, a thread's notification clicked before sign-in o
     None => ()
   }
   debug_assert(app.host.has_request("GET", RTB_THREADS + "/u-1/messages"), "its messages read")
+  b.assert_current()
 }
 
 fn rtb_crids(r : Run) -> Array[String] {
@@ -344,6 +350,7 @@ test "router threads e2e: a reply refused after its thread closed and twenty oth
   r.app.settle()
   debug_assert(r.app.host.core.router_thread_messages(t).draft == "keep these words", "its words back in its draft: " + r.app.host.core.router_thread_messages(t).draft)
   debug_assert(!r.b.model.rt.sending.get().contains("u-1"), "its composer free")
+  r.b.assert_current()
 }
 
 test "router threads e2e: signed out and in again to the same workspace, Home's threads are told afresh and a link opens" {
@@ -367,6 +374,7 @@ test "router threads e2e: signed out and in again to the same workspace, Home's 
   r.b.act(comma_app_state::AppAction::NoticeOpened("/?thread=u-1&workspace=" + r.b.model.rt.workspace.get() + "&message=a-2"))
   r.app.settle()
   debug_assert(r.b.model.rt_open_root() == "u-1", "a link opens its thread")
+  r.b.assert_current()
 }
 
 test "router threads e2e: cold, a link to another workspace selects it once as soon as the shown one is known, Home's chat there or not" {
@@ -400,6 +408,7 @@ test "router threads e2e: cold, a link to another workspace selects it once as s
   app.settle()
   b.sync()
   debug_assert(selects() == 1, "once")
+  b.assert_current()
 }
 
 test "router threads e2e: the window's keys on an open thread: M, K and R taken, Escape left to its composer, the next one taken and closing it" {
@@ -433,6 +442,7 @@ test "router threads e2e: the window's keys on an open thread: M, K and R taken,
   debug_assert(handle_window_key(root, r.b, ui::key_escape, 0), "the next Escape taken")
   debug_assert(r.b.model.rt_open_root() == "", "and the thread closed")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "router threads e2e: a thread read ahead for its question, hovered and then another hovered, is read once and its question is in the dock" {
@@ -458,6 +468,7 @@ test "router threads e2e: a thread read ahead for its question, hovered and then
     }
   }
   debug_assert(docked == ["a-2"], "its question in the dock: " + docked.join(","))
+  r.b.assert_current()
 }
 
 test "router threads e2e: a folded thread's question answered in words, or replaced by another, leaves the dock" {
@@ -516,6 +527,7 @@ test "router threads e2e: a request on an older reply of a folded thread is that
   debug_assert(rp_ask(m.rt.folded_cards.get(), "rq:rq-gh") is Some(_) && m.rt_reveal_card("a-3") && m.rt_open_root() == "u-1", "still its thread's, and it opens it")
   r.app.settle()
   debug_assert(rp_ask(rtb_pane(r).replies, "rq:rq-gh") is Some(_), "the pane holds the card in the reply that raised it")
+  r.b.assert_current()
 }
 
 test "router threads e2e: a folded thread's open question is in the dock; answered in the thread, the card says so" {
@@ -540,6 +552,7 @@ test "router threads e2e: a folded thread's open question is in the dock; answer
   rtb_push(r, "message", "{\"type\":\"message\",\"message\":" + rtb_msg("u-3", 3, "user", "Week 1", root="u-1", more=",{\"type\":\"question_answer\",\"question_message_id\":\"a-2\",\"choice_ids\":[\"w1\"],\"summary\":\"Week 1\"}") + ",\"thread_summary\":" + rtb_sum("u-1", 2, "u-3", 3) + "}")
   let card = comma_app_state::Card::Question("a-2", "Which week?", [], comma_app_state::QuestionMeta::{ multi: false, allow_other: false, dismiss: false })
   debug_assert(m.card_state(card).answer != comma_app_state::CardAnswer::Open, "answered")
+  r.b.assert_current()
 }
 
 test "router threads e2e (#8327): a question the chat shows is marked as the chat decides it, never as its thread does" {
@@ -556,6 +569,7 @@ test "router threads e2e (#8327): a question the chat shows is marked as the cha
   let card = comma_app_state::Card::Question("q-1", "Which?", [], comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss: false })
   debug_assert(m.card_state(card).answer == comma_app_state::CardAnswer::Open, "the chat's card stays as the chat decides it")
   debug_assert(m.card_images("q-1").items.length() == 1, "its images kept")
+  r.b.assert_current()
 }
 
 test "P-478 R2: router thread pending reply decodes Slack HTTPS mention through user_parts_of_decoded" {
@@ -572,4 +586,5 @@ test "P-478 R2: router thread pending reply decodes Slack HTTPS mention through 
   let pending = replies[replies.length() - 1]
   debug_assert(pending.parts == [comma_app_state::Part::TaskMention("@Mia check ", "cnv_1", ""), comma_app_state::Part::CopyBody(raw)], "pending reply formatted with CopyBody")
   debug_assert(comma_app::message_copy_words(pending) == raw, "pending reply copy preserves raw wire")
+  r.b.assert_current()
 }

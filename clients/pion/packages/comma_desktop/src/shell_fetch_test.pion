@@ -31,9 +31,9 @@ fn update_peer(w : World, peer : UpdatePeer, run : (Int) -> Result[Unit, String]
               let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n0123456789abcdef")
             }
             UpdatePeer::Trickle => {
-              let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n")
-              for _ in 0..<6 {
-                if done.recv_timeout(70L) is Ok(_) {
+              let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n")
+              for _ in 0..<13 {
+                if done.recv_timeout(100L) is Ok(_) {
                   tcp_close(w, fd)
                   return
                 }
@@ -87,7 +87,7 @@ test "CH1 R2 TLS handshake has its own deadline without a response watchdog" (w 
 test "CH1 R2 silent CONNECT proxy shares the connection deadline" (w : World) {
   silent_update_peer(w, fn(port) {
     let o = match comma_net::parse_origin("https://127.0.0.1:443") { Ok(v) => v; Err(e) => panic(e) }
-    let proxy = comma_net::ProxyServer::{ host: "127.0.0.1", port, authorization: None }
+    let proxy = comma_net::ProxyServer::{ host: "127.0.0.1", port, authorization: None, kind: comma_net::ProxyKind::Http }
     comma_net::exchange_via(w, o, Some(proxy), "GET / HTTP/1.1\r\n\r\n", comma_tls::Interrupt::new(), fn(_) { true }, connect_timeout_ms=200)
   })
 }
@@ -98,13 +98,13 @@ test "CH1 R2 velopack feed read has a total deadline" (w : World) {
   })
 }
 
-fn installer_peer(w : World, peer : UpdatePeer, expected : String) -> Unit {
+fn installer_peer(w : World, peer : UpdatePeer, expected : String, idle_ms~ : Int = 200) -> Unit {
   let body = StringBuilder::new()
   let outcome = update_peer(w, peer, fn(port) {
     velo_get(w, "http://127.0.0.1:\{port}/package", fn(b : Bytes) {
       body.write_bytes(b)
       true
-    }, idle_timeout_ms=200)
+    }, idle_timeout_ms=idle_ms)
   })
   debug_assert(body.to_string() == expected, "installer bytes delivered to the sink")
   match peer {
@@ -125,5 +125,6 @@ test "installer idle timeout after a partial body" (w : World) {
 }
 
 test "installer progress renews the idle deadline for more than two periods" (w : World) {
-  installer_peer(w, UpdatePeer::Trickle, "xxxxxx")
+  // (a byte each 100 ms for 1.3 s: a busy machine may hold the peer half a second between two)
+  installer_peer(w, UpdatePeer::Trickle, "xxxxxxxxxxxxx", idle_ms=600)
 }

@@ -31,6 +31,8 @@ pub struct NetApp {
   mut after_step : () -> Unit
   // A sign-in's browser came back (received, denied): the app's window to the front (`desktop.returnToApp`).
   mut return_to_app : () -> Unit
+  // The Electron databases the core has taken (`Core::take_legacy_core_settled`), for the host to read no more.
+  mut legacy_core_settled : (Array[String]) -> Unit
   // A Comma device's Bluetooth setup, where this app has a port for it on the render thread (the desktop's: comma_desktop
   // device_setup_host.pion): true when it took the call. Else the call goes to the worker, which refuses it.
   mut device_setup : (Int, String, String) -> Bool
@@ -61,6 +63,7 @@ pub fn NetApp::from_core(core : comma_core::Core, calls : Channel[comma_net::Net
     seen_settings: -1,
     after_step: fn() { () },
     return_to_app: fn() { () },
+    legacy_core_settled: fn(_dbs : Array[String]) { () },
     device_setup: fn(_id : Int, _op : String, _input : String) { false },
     start_extra: [],
   }
@@ -71,6 +74,12 @@ pub fn NetApp::from_core(core : comma_core::Core, calls : Channel[comma_net::Net
 /// import, `comma_core::LEGACY_SETTINGS_ENTRY`); given before the worker's kept entries come.
 pub fn NetApp::add_start_entry(self : NetApp, key : String, value : String) -> Unit {
   self.start_extra.push((key, value))
+}
+
+///|
+/// Told each time the core has taken Electron databases handed over (`comma_core::LEGACY_CORE_ENTRY`), kept on the device.
+pub fn NetApp::on_legacy_core_settled(self : NetApp, f : (Array[String]) -> Unit) -> Unit {
+  self.legacy_core_settled = f
 }
 
 pub fn NetApp::on_return_to_app(self : NetApp, f : () -> Unit) -> Unit {
@@ -145,6 +154,8 @@ fn NetApp::step(self : NetApp, input : comma_core::Input) -> Unit {
   // edits on the worker before returning control to the native event loop.
   if self.applying_update { let _ = self.flush_drafts() }
   let _ = self.signals.apply(self.core)
+  let taken = self.core.take_legacy_core_settled()
+  if taken.length() > 0 { (self.legacy_core_settled)(taken) }
   if self.core.version_settings() != self.seen_settings {
     self.seen_settings = self.core.version_settings()
     (self.on_settings)(self.core.settings())

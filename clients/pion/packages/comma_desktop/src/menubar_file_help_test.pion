@@ -38,7 +38,11 @@ test "File: New Task, the recorder's, Drive's and the browser tabs' commands, gr
   let cmd = fn(title : String, id : String, on : Bool) {
     "{\"title\":\"" + title + "\",\"action\":\"" + app_menu_action(id) + "\"" + (if on { "}" } else { ",\"enabled\":false}" })
   }
-  debug_assert(json.contains(cmd(comma_app::msg("settings_new_task"), "new-task", true)), "New Task: \{json}")
+  debug_assert(json.contains(cmd("New Task", "new-task", true)), "New Task, no keys given: \{json}")
+  let keyed = fn(saved : String) { menus_json(true, false, enabled=["new-task"], shortcuts=comma_app_state::shortcut_bindings(saved, comma_app_state::Platform::MacOS)) }
+  debug_assert(keyed("").contains("{\"title\":\"New Task\",\"action\":\"" + app_menu_action("new-task") + "\",\"keys\":\"Mod+N\"}"), "its keys")
+  debug_assert(keyed("new-task=chord:cmd+shift:KeyN").contains("\"action\":\"" + app_menu_action("new-task") + "\",\"keys\":\"Mod+Shift+N\"}"), "as this device changed them")
+  debug_assert(keyed("new-task=seq:KeyG KeyN").contains("\"title\":\"New Task    G → N\""), "a sequence after its title")
   debug_assert(json.contains(cmd(comma_app::msg("search_palette_record_start"), "record-start", true)), "Start Recording")
   debug_assert(json.contains(cmd(comma_app::msg("search_palette_record_pause"), "record-pause", false)) && !json.contains(app_menu_action("record-resume")), "Pause greyed, Resume only while paused")
   debug_assert(json.contains(cmd(comma_app::msg("search_palette_drive_upload"), "drive-upload", false)), "Upload Files greyed off Drive")
@@ -53,6 +57,7 @@ test "File: New Task, the recorder's, Drive's and the browser tabs' commands, gr
 
 test "a menu command chosen: New Task opens the new Task panel, Keyboard Shortcuts its Settings; one not enabled does nothing" {
   let m = comma_app_state::AppModel::new(tasks=[])
+  m.ui.workspace_id.set("ws")
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::app_menu]))))
   let enabled = signals::untracked(fn() { app_menu_enabled(m) })
   debug_assert(enabled.contains("new-task") && enabled.contains("go-shortcuts") && !enabled.contains("drive-upload"), "enabled now: \{enabled.join(",")}")
@@ -143,7 +148,7 @@ test "P-59 the app's menu: About, Check for Updates, Settings… on ⌘, (Mod+,)
   // (every item the menus send back is a command the model runs as its keys or the palette do, or a window's: none
   // reaches the desk's reset)
   for a in mb_actions(menus_json(true, true, shortcuts=table)) {
-    debug_assert(a.starts_with("menu:") || ["document_window", "quick_chat", "more_tasks", "settings", "check_updates"].contains(a), "an action the shell runs: \{a}")
+    debug_assert(a.starts_with("menu:") || window_view_act_of(a) is Some(_) || ["document_window", "quick_chat", "more_tasks", "settings", "check_updates"].contains(a), "an action the shell runs: \{a}")
   }
 }
 
@@ -159,16 +164,24 @@ test "P-59 View: application-menu.ts's commands in its order; a chord as Mod+…
   for i in ids {
     want.push(app_menu_action(i))
   }
+  for act in [WindowViewAct::ZoomIn, WindowViewAct::ZoomOut, WindowViewAct::ZoomReset] {
+    want.push(act.menu_action())
+  }
   debug_assert(mb_actions(view) == want, "View's commands: " + mb_actions(view).join(","))
   debug_assert(mb_item(view, app_menu_action("toggle-comma-chat")) == "{\"title\":\"Open Comma\",\"action\":\"menu:toggle-comma-chat\",\"keys\":\"Mod+J\"}", "Open Comma ⌘J: " + mb_item(view, app_menu_action("toggle-comma-chat")))
   debug_assert(mb_item(view, app_menu_action("go-comma-assistant")) == "{\"title\":\"Home    G → C\",\"action\":\"menu:go-comma-assistant\",\"enabled\":false}", "Home G → C, greyed: " + mb_item(view, app_menu_action("go-comma-assistant")))
   debug_assert(mb_item(view, app_menu_action("go-inbox")) == "{\"title\":\"Inbox    G → I\",\"action\":\"menu:go-inbox\"}", "Inbox enabled")
   debug_assert(mb_item(view, app_menu_action("toggle-right-sidebar")).contains("\"keys\":\"Mod+Alt+B\"") && mb_item(view, app_menu_action("history-back")).contains("\"keys\":\"Mod+[\"") && mb_item(view, app_menu_action("go-search")).contains("\"title\":\"Search Tasks…\",") && mb_item(view, app_menu_action("go-search")).contains("\"keys\":\"Mod+K\""), "the sidebars', Back's and Search's keys")
+  // (the zoom's and full screen's last, as application-menu.ts's roles)
+  debug_assert(view.contains("{\"title\":\"Zoom In\",\"action\":\"window:zoom-in\",\"keys\":\"Mod+Plus\"},{\"title\":\"Zoom Out\",\"action\":\"window:zoom-out\",\"keys\":\"Mod+-\"},{\"title\":\"Actual Size\",\"action\":\"window:actual-size\",\"keys\":\"Mod+0\"},{\"separator\":true},{\"title\":\"Toggle Full Screen\",\"role\":\"fullScreen\"}]"), "the zoom, then full screen: \{view}")
   debug_assert(!json.contains("Cmd+"), "no key the host cannot read")
   // (in Chinese, application-menu.ts's own words)
   comma_app::set_locale(comma_i18n::Locale::ZhCn)
   let zh = menus_json(true, false, shortcuts=table)
   debug_assert(zh.contains("\"title\":\"显示\",\"role\":\"actions\"") && zh.contains("\"title\":\"打开 Comma\"") && zh.contains("\"title\":\"设置…\""), "zh words")
+  for w in ["放大", "缩小", "实际大小", "切换全屏幕"] {
+    debug_assert(zh.contains("\"title\":\"" + w + "\""), "zh: " + w)
+  }
   comma_app::set_locale(comma_i18n::Locale::En)
 }
 

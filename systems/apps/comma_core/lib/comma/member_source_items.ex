@@ -786,13 +786,67 @@ defmodule Comma.MemberSourceItems do
 
   def quiet_withdrawn_item?(_), do: false
 
+  @doc "Source items grouped by the requested source and current or prior thread URL."
+  def open_thread_items(profile_id, pairs) do
+    fields = ~w(source_id url item_key toolkit provider_ids facts changed_at first_seen_at)a
+    {sources, urls} = Enum.unzip(pairs)
+
+    from(i in MemberSourceItem,
+      join:
+        candidate in fragment(
+          "SELECT * FROM unnest(?::text[], ?::text[]) AS k(source_id, url)",
+          ^sources,
+          ^urls
+        ),
+      on:
+        i.source_id == candidate.source_id and
+          (i.url == candidate.url or
+             fragment("?->'_prior_urls' @> jsonb_build_array(?)", i.provider_ids, candidate.url) or
+             fragment("?->'_prior_urls' @> jsonb_build_array(?)", i.facts, candidate.url)),
+      where: i.profile_id == ^profile_id and i.source_id in ^sources,
+      order_by: [desc: i.url == candidate.url, desc: i.changed_at, desc: i.id],
+      limit: ^(length(pairs) * @per_source_limit),
+      select: {candidate.url, struct(i, ^fields)}
+    )
+    |> Repo.all()
+    |> Enum.group_by(fn {url, row} -> {row.source_id, url} end, &elem(&1, 1))
+  end
+
+  @doc "Current quiet actions and verified updates for one daily review."
+  def daily_review_items(profile_id, enabled_ids, since_ms, now_ms, limit) do
+    from(i in MemberSourceItem,
+      join: s in MemberSourceState,
+      on: s.profile_id == i.profile_id and s.source_id == i.source_id,
+      where:
+        i.profile_id == ^profile_id and i.source_id in ^enabled_ids and not i.baseline and
+          not is_nil(s.collected_at) and (is_nil(s.failure) or s.attempted_at <= s.collected_at) and
+          fragment("? = ANY(?)", i.item_key, s.current_keys) and
+          fragment("?->>'outcome'", i.attention) == "quiet" and
+          json_int(i.attention, "at") <= ^now_ms and
+          ((fragment("?->>'decision'", i.attention) == "signal" and
+              json_int(i.attention, "at") >= ^since_ms) or
+             (fragment("?->>'decision'", i.attention) == "briefing" and
+                fragment("?->>'role'", i.attention) == "act")),
+      order_by: [
+        asc_nulls_last: json_int(i.attention, "due_at"),
+        desc: json_int(i.attention, "at"),
+        desc: i.id
+      ],
+      select: {i, json_int(i.attention, "at")},
+      limit: ^limit
+    )
+    |> Repo.all()
+    |> Enum.map(fn {row, at} -> put_in(row.attention["at"], at) end)
+  end
+
   @doc """
   At most `limit` current items downgraded by an owner `brief_only` scope rule
   (`attention.assessment.scope_brief_only == true`) settled on or after
-  `since_ms`, excluding terminal `resolved`/`dismissed`/`duplicate` outcomes.
+  `since_ms`, through `now_ms`, with a quiet outcome.
   """
-  def recent_brief_only_items(profile_id, since_ms, limit \\ 8)
-      when is_binary(profile_id) and is_integer(since_ms) and is_integer(limit) and limit > 0 do
+  def recent_brief_only_items(profile_id, since_ms, now_ms, limit)
+      when is_binary(profile_id) and is_integer(since_ms) and is_integer(now_ms) and
+             is_integer(limit) and limit > 0 do
     from(i in MemberSourceItem,
       join: s in MemberSourceState,
       on: s.profile_id == i.profile_id and s.source_id == i.source_id,
@@ -806,11 +860,8 @@ defmodule Comma.MemberSourceItems do
             "coalesce(?->'assessment'->>'scope_brief_only', 'false') = 'true'",
             i.attention
           ) and
-          fragment(
-            "coalesce(?->>'outcome', '') NOT IN ('resolved', 'dismissed', 'duplicate')",
-            i.attention
-          ) and
-          json_int(i.attention, "at") >= ^since_ms,
+          fragment("?->>'outcome'", i.attention) == "quiet" and
+          json_int(i.attention, "at") >= ^since_ms and json_int(i.attention, "at") <= ^now_ms,
       order_by: [desc: json_int(i.attention, "at"), desc: i.id],
       limit: ^limit
     )

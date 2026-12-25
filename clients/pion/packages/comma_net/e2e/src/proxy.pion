@@ -189,12 +189,12 @@ pub fn proxy_checks(world : World, failures : Array[String]) -> Unit {
   let none2 : Array[String] = []
   let pfd = tcp_listen(world, "127.0.0.1", 0)
   let ofd = tcp_listen(world, "127.0.0.1", 0)
-  let px = MockProxy::{ fd: pfd, port: tcp_local_port(world, pfd), log: Mutex::new(none), stop: AtomicInt::new(0), close_port: AtomicInt::new(0) }
-  let og = MockOrigin::{ fd: ofd, port: tcp_local_port(world, ofd), log: Mutex::new(none2), stop: AtomicInt::new(0) }
+  let px = MockProxy::{ fd: pfd, port: tcp_local_port(world, pfd), log: Mutex::new(move none), stop: AtomicInt::new(0), close_port: AtomicInt::new(0) }
+  let og = MockOrigin::{ fd: ofd, port: tcp_local_port(world, ofd), log: Mutex::new(move none2), stop: AtomicInt::new(0) }
   let tls_port = free_port(world)
   px.close_port.store(tls_port)
-  let good = comma_net::ProxyServer::{ host: "127.0.0.1", port: px.port, authorization: Some(PROXY_AUTH) }
-  let anonymous = comma_net::ProxyServer::{ host: "127.0.0.1", port: px.port, authorization: None }
+  let good = comma_net::ProxyServer::{ host: "127.0.0.1", port: px.port, authorization: Some(PROXY_AUTH), kind: comma_net::ProxyKind::Http }
+  let anonymous = comma_net::ProxyServer::{ host: "127.0.0.1", port: px.port, authorization: None, kind: comma_net::ProxyKind::Http }
   let o = comma_net::Origin::{ scheme: "http", host: "127.0.0.1", port: og.port }
   scope(world, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
@@ -260,14 +260,14 @@ pub fn proxy_checks(world : World, failures : Array[String]) -> Unit {
 
     // 5. Direct: NO_PROXY, no proxy at all, and a proxy that does not answer.
     let before = logged(px.log).length()
-    let settings = comma_net::ProxySettings::{ https: Some(good), http: Some(good), secure: None, bypass: ["127.0.0.1", "internal.example"] }
+    let settings = comma_net::ProxySettings::{ https: Some(good), http: Some(good), secure: None, bypass: ["127.0.0.1", "internal.example"], auto: None }
     let routed = settings.for_origin(o)
     let (st_np, body_np, _) = run_exchange(world, o, routed, "/v1/no-proxy")
     check(world, routed is None && st_np == 200 && body_np.contains("/v1/no-proxy"), "a NO_PROXY host went direct", failures)
     check(world, settings.for_origin(comma_net::Origin::{ scheme: "https", host: "api.internal.example", port: 443 }) is None && settings.for_origin(comma_net::Origin::{ scheme: "https", host: "salix.comma.surf", port: 443 }) == Some(good), "NO_PROXY's domain is direct, any other host goes through the proxy", failures)
     let (st_d, body_d, _) = run_exchange(world, o, None, "/v1/direct")
     check(world, st_d == 200 && body_d.contains("/v1/direct"), "with no proxy the request went direct", failures)
-    let gone = comma_net::ProxyServer::{ host: "127.0.0.1", port: free_port(world), authorization: Some(PROXY_AUTH) }
+    let gone = comma_net::ProxyServer::{ host: "127.0.0.1", port: free_port(world), authorization: Some(PROXY_AUTH), kind: comma_net::ProxyKind::Http }
     let (st_g, body_g, _) = run_exchange(world, o, Some(gone), "/v1/proxy-gone")
     check(world, st_g == 200 && body_g.contains("/v1/proxy-gone"), "a proxy that does not answer left the request direct", failures)
     check(world, logged(px.log).length() == before, "none of the direct requests reached the proxy", failures)

@@ -1,0 +1,366 @@
+// Documents saved as the other clients save them: each a source, and what `documentEditorModel.ts` (`documentToEditor`,
+// then `editorToDocument`) and `documentExport.ts` write of it once its last paragraph is edited, byte for byte. The
+// expected text is those sources' own output, run on the same documents.
+
+let saved_alike : Array[(String, String, String)] = [
+  ("setext heading", "方案标题\n===\n\n副标题\n---\n\n尾段\n", "# 方案标题\n\n## 副标题\n\n尾段改\n"),
+  ("hard break spaces", "第一行  \n第二行\n\n尾段\n", "第一行  \n第二行\n\n尾段改\n"),
+  ("hard break backslash", "第一行\\\n第二行\n\n尾段\n", "第一行  \n第二行\n\n尾段改\n"),
+  ("soft break", "第一行\n第二行\n\n尾段\n", "第一行 第二行\n\n尾段改\n"),
+  ("hard break in item", "- 第一行  \n  第二行\n- 另一项\n\n尾段\n", "- 第一行  \n  第二行\n- 另一项\n\n尾段改\n"),
+  ("item second paragraph", "- 一\n\n  一的第二段\n\n- 二\n\n尾段\n", "- 一\n\n  一的第二段\n\n- 二\n\n尾段改\n"),
+  ("numbered item second paragraph", "1. 一\n\n   一的第二段\n\n2. 二\n\n尾段\n", "1. 一\n\n   一的第二段\n\n2. 二\n\n尾段改\n"),
+  ("item with code", "- 看代码：\n\n  ```js\n  let a = 1;\n  ```\n\n- 二\n\n尾段\n", "- 看代码：\n\n  ```js\n  let a = 1;\n  ```\n\n- 二\n\n尾段改\n"),
+  ("item with quote", "- 看引用：\n\n  > 引用\n\n- 二\n\n尾段\n", "- 看引用：\n\n  > 引用\n\n- 二\n\n尾段改\n"),
+  ("quote with list", "> 说明\n>\n> - 一\n> - 二\n\n尾段\n", "> 说明\n>\n> - 一\n> - 二\n\n尾段改\n"),
+  ("quote with heading and code", "> ## 小标题\n>\n> ```sh\n> ls -l\n> ```\n\n尾段\n", "> ## 小标题\n>\n> ```sh\n> ls -l\n> ```\n\n尾段改\n"),
+  ("quote two paragraphs", "> 甲\n>\n> 乙\n\n尾段\n", "> 甲\n>\n> 乙\n\n尾段改\n"),
+  ("nested quote", "> 外\n>\n> > 内\n\n尾段\n", "> 外\n>\n> > 内\n\n尾段改\n"),
+  ("quote lazy line", "> 甲\n乙\n\n尾段\n", "> 甲 乙\n\n尾段改\n"),
+  ("quote softbreak", "> 甲\n> 乙\n\n尾段\n", "> 甲 乙\n\n尾段改\n"),
+  ("nested bullets 2", "- a\n  - b\n    - c\n- d\n\n尾段\n", "- a\n  - b\n    - c\n- d\n\n尾段改\n"),
+  ("nested bullets 4", "- a\n    - b\n        - c\n- d\n\n尾段\n", "- a\n  - b\n    - c\n- d\n\n尾段改\n"),
+  ("bullets in numbered", "1. a\n   - b\n   - c\n2. d\n\n尾段\n", "1. a\n   - b\n   - c\n2. d\n\n尾段改\n"),
+  ("numbered in bullets", "- a\n  1. b\n  2. c\n- d\n\n尾段\n", "- a\n  1. b\n  2. c\n- d\n\n尾段改\n"),
+  ("numbered starts at 3", "3. a\n4. b\n\n尾段\n", "3. a\n4. b\n\n尾段改\n"),
+  ("numbered all ones", "1. a\n1. b\n1. c\n\n尾段\n", "1. a\n2. b\n3. c\n\n尾段改\n"),
+  ("numbered ten plus", "9. a\n10. b\n    - c\n11. d\n\n尾段\n", "9. a\n10. b\n    - c\n11. d\n\n尾段改\n"),
+  ("paren numbers", "1) a\n2) b\n\n尾段\n", "1. a\n2. b\n\n尾段改\n"),
+  ("star and plus bullets", "* a\n* b\n\n+ c\n+ d\n\n尾段\n", "- a\n- b\n\n- c\n- d\n\n尾段改\n"),
+  ("loose list", "- a\n\n- b\n\n- c\n\n尾段\n", "- a\n- b\n- c\n\n尾段改\n"),
+  ("tasks nested", "- [ ] a\n  - [x] b\n- [X] c\n\n尾段\n", "- [ ] a\n  - [x] b\n- [x] c\n\n尾段改\n"),
+  ("mixed tasks", "- [ ] a\n- b\n\n尾段\n", "- [ ] a\n- b\n\n尾段改\n"),
+  ("task with bold", "- [ ] **粗** 后\n\n尾段\n", "- [ ] **粗** 后\n\n尾段改\n"),
+  ("list right after paragraph", "段落\n- a\n- b\n\n尾段\n", "段落\n\n- a\n- b\n\n尾段改\n"),
+  ("table", "| 名 | 数 |\n| :-- | --: |\n| 甲 | 1 |\n| 乙 \\| 丙 | `a\\|b` |\n\n尾段\n", "| 名 | 数 |\n| --- | --: |\n| 甲 | 1 |\n| 乙 \\| 丙 | `a\\|b` |\n\n尾段改\n"),
+  ("table no outer pipes", "a | b\n--- | ---\n1 | 2\n\n尾段\n", "| a | b |\n| --- | --- |\n| 1 | 2 |\n\n尾段改\n"),
+  ("table with break and bold", "| a | b |\n| --- | --- |\n| 一<br>二 | **粗** [x](https://x.co) |\n\n尾段\n", "| a | b |\n| --- | --- |\n| 一<br>二 | **粗** [x](https://x.co) |\n\n尾段改\n"),
+  ("table empty cells", "| a |  |\n| --- | --- |\n|  | b |\n\n尾段\n", "| a |  |\n| --- | --- |\n|  | b |\n\n尾段改\n"),
+  ("html block", "<details>\n<summary>更多</summary>\n\n正文 **粗**\n\n</details>\n\n尾段\n", "<details>\n<summary>更多</summary>\n\n正文 **粗**\n\n</details>\n\n尾段改\n"),
+  ("html one line", "<div align=\"center\">居中</div>\n\n尾段\n", "<div align=\"center\">居中</div>\n\n尾段改\n"),
+  ("html comment", "<!-- 注释\n第二行 -->\n\n尾段\n", "<!-- 注释\n第二行 -->\n\n尾段改\n"),
+  ("html inline", "按 <kbd>Ctrl</kbd> 和 H<sub>2</sub>O\n\n尾段\n", "按 <kbd>Ctrl</kbd> 和 H<sub>2</sub>O\n\n尾段改\n"),
+  ("html in middle of paragraph lines", "前文\n<b>粗</b> 后文\n\n尾段\n", "前文 <b>粗</b> 后文\n\n尾段改\n"),
+  ("math block", "$$\nE = mc^2\n$$\n\n尾段\n", "$$\nE = mc^2\n$$\n\n尾段改\n"),
+  ("math block blank inside", "$$\na\n\nb\n$$\n\n尾段\n", "$$\na\n\nb\n$$\n\n尾段改\n"),
+  ("math one line", "$$E = mc^2$$\n\n尾段\n", "$$\nE = mc^2\n$$\n\n尾段改\n"),
+  ("math inline", "质能 $E = mc^2$ 公式，价格 $5 和 $6\n\n尾段\n", "质能 $E = mc^2$ 公式，价格 \\$5 和 \\$6\n\n尾段改\n"),
+  ("footnote", "正文[^1]。\n\n[^1]: 脚注内容 **粗**\n\n\n尾段\n", "正文[^1]。\n\n尾段改\n\n[^1]: 脚注内容 **粗**\n"),
+  ("footnote two paragraphs", "正文[^a]。\n\n[^a]: 第一段\n\n    第二段\n\n\n尾段\n", "正文[^a]。\n\n尾段改\n\n[^a]: 第一段\n\n    第二段\n"),
+  ("front matter", "---\ntitle: 计划\ntags: [a, b]\n---\n# 标题\n\n尾段\n", "---\ntitle: 计划\ntags: [a, b]\n---\n# 标题\n\n尾段改\n"),
+  ("front matter crlf", "---\r\ntitle: a\r\n---\r\n# 标题\r\n\r\n段\n\n尾段\n", "---\r\ntitle: a\r\n---\r\n# 标题\n\n段\n\n尾段改\n"),
+  ("emoji", "## 👩‍👩‍👧 家庭 🎉\n\n- 👍🏽 好\n- 🇨🇳 中文 **粗👍体**\n\n尾段\n", "## 👩‍👩‍👧 家庭 🎉\n\n- 👍🏽 好\n- 🇨🇳 中文 **粗👍体**\n\n尾段改\n"),
+  ("bold next to chinese", "中文**粗体。**后文 与 **标签：**正文\n\n尾段\n", "中文**粗体。**后文 与 **标签：**正文\n\n尾段改\n"),
+  ("nested marks", "**粗 *粗斜* 粗** 与 *斜 **粗斜*** 与 ~~删 **粗**~~\n\n尾段\n", "**粗 *粗斜* 粗** 与 *斜* ***粗斜*** 与 ~~删~~ **~~粗~~**\n\n尾段改\n"),
+  ("underscore marks", "__粗__ 和 _斜_ 与 snake_case_name 与 a_b\n\n尾段\n", "**粗** 和 *斜* 与 snake_case_name 与 a_b\n\n尾段改\n"),
+  ("code span ticks", "`` a`b `` 与 ` x ` 与 `普通`\n\n尾段\n", "``a`b`` 与 `x` 与 `普通`\n\n尾段改\n"),
+  ("links", "[a](https://x.co \"标题\") <https://y.co> https://z.co a@b.co www.w.co\n\n尾段\n", "[a](https://x.co \"标题\") <https://y.co> <https://z.co> [a@b.co](mailto:a@b.co) [www.w.co](http://www.w.co)\n\n尾段改\n"),
+  ("link with parens and spaces", "[a](<https://x.co/a b>) [b](https://x.co/a_(b))\n\n尾段\n", "[a](https://x.co/a%20b) [b](<https://x.co/a_(b)>)\n\n尾段改\n"),
+  ("link reference", "见 [文档][d] 与 [d]。\n\n[d]: https://x.co \"标题\"\n\n\n尾段\n", "见 [文档](https://x.co \"标题\") 与 [d](https://x.co \"标题\")。\n\n尾段改\n"),
+  ("escapes", "\\* 不是列表 \\# 与 \\_ 1\\. 与 5 * 3 = 15 [x] <notag 2 < 3 a|b\n\n尾段\n", "\\* 不是列表 # 与 \\_ 1. 与 5 \\* 3 = 15 \\[x\\] \\<notag 2 < 3 a|b\n\n尾段改\n"),
+  ("text like markers", "1986\\. 年份\n\n\\- 减号\n\n\\+ 加\n\n\\> 大于\n\n尾段\n", "1986\\. 年份\n\n\\- 减号\n\n\\+ 加\n\n\\> 大于\n\n尾段改\n"),
+  ("entities", "&copy; &nbsp; &amp;lt; &lt;b&gt;\n\n尾段\n", "©   &amp;lt; \\<b>\n\n尾段改\n"),
+  ("picture own", "![图\\[1\\]](chart.png)\n\n尾段\n", "![图\\[1\\]](chart.png)\n\n尾段改\n"),
+  ("picture chinese name", "![图](%E5%9B%BE.png)\n\n尾段\n", "![图](图.png)\n\n尾段改\n"),
+  ("picture web", "![图](https://x.co/a.png \"t\")\n\n尾段\n", "![图](https://x.co/a.png \"t\")\n\n尾段改\n"),
+  ("picture inline", "看 ![图](https://x.co/a.png) 这里\n\n尾段\n", "看 ![图](https://x.co/a.png) 这里\n\n尾段改\n"),
+  ("pictures two", "![a](a.png) ![b](b.png)\n\n尾段\n", "![a](a.png) ![b](b.png)\n\n尾段改\n"),
+  ("picture sized", "<p align=\"center\"><img src=\"chart.png\" alt=\"A &amp; B\" width=\"320\"></p>\n\n尾段\n", "<p align=\"center\"><img src=\"chart.png\" alt=\"A &amp; B\" width=\"320\"></p>\n\n尾段改\n"),
+  ("video", "<p align=\"right\"><video src=\"a.mp4\" width=\"300\" controls></video></p>\n\n尾段\n", "<p align=\"right\"><video src=\"a.mp4\" width=\"300\" controls></video></p>\n\n尾段改\n"),
+  ("colour whole", "<span data-color=\"red\">红</span>\n\n尾段\n", "<span data-color=\"red\">红</span>\n\n尾段改\n"),
+  ("colour part", "前 <span data-color=\"red\">红 **粗**</span> 中 <mark data-color=\"yellow\">底</mark> 后\n\n尾段\n", "前 <span data-color=\"red\">红 **粗**</span> 中 <mark data-color=\"yellow\">底</mark> 后\n\n尾段改\n"),
+  ("colour unknown", "<span data-color=\"teal\">x</span> 后\n\n尾段\n", "<span data-color=\"teal\">x</span> 后\n\n尾段改\n"),
+  ("plain mark and u", "<mark>亮</mark> <u>线</u>\n\n尾段\n", "<mark>亮</mark> <u>线</u>\n\n尾段改\n"),
+  ("highlight syntax", "==亮== H~2~O x^2^\n\n尾段\n", "<mark>亮</mark> H<sub>2</sub>O x<sup>2</sup>\n\n尾段改\n"),
+  ("fence holds fence", "````md\n```js\nx\n```\n````\n\n尾段\n", "````md\n```js\nx\n```\n````\n\n尾段改\n"),
+  ("fence empty", "```\n```\n\n尾段\n", "```\n\n```\n\n尾段改\n"),
+  ("fence indented", "  ```js\n  a\n    b\n  ```\n\n尾段\n", "```js\na\n  b\n```\n\n尾段改\n"),
+  ("fence unclosed", "尾段\n\n```js\nlet a;", "尾段改\n\n```js\nlet a;\n```\n"),
+  ("indented code", "段\n\n    let a = 1;\n    let b;\n\n尾段\n", "段\n\n```\nlet a = 1;\nlet b;\n```\n\n尾段改\n"),
+  ("heading closing hashes", "## 标题 ##\n\n### C#\n\n#\n\n尾段\n", "## 标题\n\n### C#\n\n# \n\n尾段改\n"),
+  ("heading inline", "## **粗** `码` [链](https://x.co)\n\n尾段\n", "## **粗** `码` [链](https://x.co)\n\n尾段改\n"),
+  ("heading then text", "# 标题\n正文紧跟\n\n尾段\n", "# 标题\n\n正文紧跟\n\n尾段改\n"),
+  ("blank lines many", "一\n\n\n\n二\n\n尾段\n", "一\n\n二\n\n尾段改\n"),
+  ("trailing spaces", "一  \n\n二\t\n\n尾段\n", "一\n\n二\n\n尾段改\n"),
+  ("no newline at end", "一\n\n尾段", "一\n\n尾段改\n"),
+  ("crlf", "一\r\n\r\n- a\r\n- b\r\n\n\n尾段\n", "一\n\n- a\n- b\n\n尾段改\n"),
+  ("tabs in list", "-\ta\n\t- b\n\n尾段\n", "- a\n  - b\n\n尾段改\n"),
+  ("empty items", "- \n- a\n- \n\n尾段\n", "- \n- a\n- \n\n尾段改\n"),
+  ("two lists by comment", "- a\n\n<!-- -->\n\n- b\n\n尾段\n", "- a\n\n<!-- -->\n\n- b\n\n尾段改\n"),
+  ("list then indented paragraph", "- a\n\n段\n\n尾段\n", "- a\n\n段\n\n尾段改\n"),
+  ("long nested mix", "1. 一\n   > 引\n   \n   段\n   - [ ] 甲\n   - [x] 乙\n2. 二\n\n尾段\n", "1. 一\n\n   > 引\n\n   段\n\n   - [ ] 甲\n   - [x] 乙\n\n2. 二\n\n尾段改\n"),
+  ("line starts with number in para", "段落\n2024. 年\n\n尾段\n", "段落 2024. 年\n\n尾段改\n"),
+  ("wide space after a list", "- a\n\n　\n\nb\n\n尾段\n", "- a\n\n　\n\nb\n\n尾段改\n"),
+  ("task lists of two marks", "* [ ] 甲\n* [ ] 乙\n  + 丙\n\n    丁\n\n+ [x] 戊\n\n  己\n\n尾段\n", "- [ ] 甲\n- [ ] 乙\n  - 丙\n\n    丁\n\n- [x] 戊\n\n  己\n\n尾段改\n"),
+  ("emoji beside marks", "*😀*好 **😀**。`😀` ~~😀~~\n\n尾段\n", "\\*😀\\*好 **😀**。`😀` ~~😀~~\n\n尾段改\n"),
+  ("empty document", "", ""),
+]
+
+test "Document save: one paragraph edited, the whole document as every other client saves it" {
+  for row in saved_alike {
+    let (name, source, saved) = row
+    let (front, blocks) = document_blocks(source)
+    let edited = blocks.copy()
+    for i, b in blocks {
+      if b.text == "尾段" {
+        edited[i] = DocBlock::{ ..b, text: "尾段改" }
+      }
+    }
+    let got = document_markdown(front, edited)
+    debug_assert(got == saved, "\{name}:\n\{got}")
+  }
+}
+
+test "Document save: what is written after an edit is what a whole write gives, footnotes and lists too" {
+  let source = "---\n\n甲[^1]\n\n- 一\n- 二\n\n丙\n\n1. 三\n2. 四\n\n[^1]: 注\n"
+  let (front, blocks) = document_blocks(source)
+  let last = doc_writing()
+  debug_assert(document_markdown(front, blocks, last~) == document_markdown(front, blocks), "first")
+  let mut now = blocks
+  for at in 0..<blocks.length() {
+    for words in ["改", "- 新", ""] {
+      let next = now.copy()
+      next[at] = DocBlock::{ ..now[at], text: words }
+      debug_assert(document_markdown(front, next, last~) == document_markdown(front, next), "block \{at} as \{words}")
+      now = next
+    }
+  }
+  while now.length() > 1 {
+    let fewer : Array[DocBlock] = []
+    for i, b in now {
+      if i != now.length() / 2 {
+        fewer.push(b)
+      }
+    }
+    now = fewer
+    debug_assert(document_markdown(front, now, last~) == document_markdown(front, now), "\{now.length()} left")
+  }
+  debug_assert(document_markdown(front, blocks, last~) == document_markdown(front, blocks), "all back")
+}
+
+test "Document save: a block of a text and a ground colour keeps both however often it is saved" {
+  let mut md = "<mark data-color=\"red\"><span data-color=\"blue\">双</span></mark>\n\n尾段\n"
+  for _k in 0..<3 {
+    let (front, blocks) = document_blocks(md)
+    debug_assert(blocks[0].text == "双" && blocks[0].color == "blue" && blocks[0].ground == "red", "read")
+    let again = document_markdown(front, blocks)
+    debug_assert(again == md, again)
+    md = again
+  }
+}
+
+// What the other clients drop from a file as they save it, kept here: each a source and what it is after an edit.
+let saved_whole : Array[(String, String, String)] = [
+  ("container with code", "::: note\n甲\n\n```js\nlet a = 1;\n```\n\n- 一\n- 二\n\n| A | B |\n|---|---|\n| 1 | 2 |\n:::\n\n尾段\n", "::: note\n甲\n\n```js\nlet a = 1;\n```\n\n- 一\n- 二\n\n| A | B |\n|---|---|\n| 1 | 2 |\n:::\n\n尾段改\n"),
+  ("container with a footnote and what follows it", ":::tip\n甲[^1]\n\n[^1]: 注\n\n:::\n后文\n\n尾段\n", ":::tip\n甲[^1]\n\n[^1]: 注\n\n:::\n\n后文\n\n尾段改\n"),
+  ("containers in one another", ":::a\n甲\n\n:::b\n乙\n:::\n\n:::\n\n尾段\n", ":::a\n甲\n\n:::b\n乙\n:::\n\n:::\n\n尾段改\n"),
+  ("abbreviation", "用 HTML 写\n\n*[HTML]: Hyper Text\n*[CSS]: Style Sheets\n\n尾段\n", "用 HTML 写\n\n*[HTML]: Hyper Text\n\n*[CSS]: Style Sheets\n\n尾段改\n"),
+  ("definition nothing refers to", "甲\n\n[a]: https://x.co \"题\"\n\n尾段\n", "甲\n\n[a]: https://x.co \"题\"\n\n尾段改\n"),
+  ("two definitions of one name", "[a]\n\n[a]: https://x.co\n[a]: https://y.co\n\n尾段\n", "[a](https://x.co)\n\n[a]: https://y.co\n\n尾段改\n"),
+  ("words that read as a definition", "[注意]: 先备份 再升级\n\n尾段\n", "[注意]: 先备份 再升级\n\n尾段改\n"),
+  ("words after a definition a link is read by", "见 [注意]\n\n[注意]: 先备份 再升级\n\n尾段\n", "见 [注意](%E5%85%88%E5%A4%87%E4%BB%BD)\n\n[注意]: 先备份 再升级\n\n尾段改\n"),
+  ("definition in an item", "- [注意]: 先备份\n- 乙\n\n尾段\n", "- [注意]: 先备份\n- 乙\n\n尾段改\n"),
+  ("link titles", "[甲](https://x.co \"a \\\"b\\\" \\\\\") <https://y.co> [https://y.co](https://y.co 't')\n\n| A |\n|---|\n| [甲](https://x.co \"a\\|b\") |\n\n尾段\n", "[甲](https://x.co \"a \\\"b\\\" \\\\\") <https://y.co> [https://y.co](https://y.co \"t\")\n\n| A |\n| --- |\n| [甲](https://x.co \"a\\|b\") |\n\n尾段改\n"),
+  ("references as words", "&amp;copy; `&lt;` &amp;x; &amp;#169; a&b;\n\n尾段\n", "&amp;copy; `&lt;` &x; &amp;#169; a&b;\n\n尾段改\n"),
+  ("empty first item", "1. \n2. 乙\n\n尾段\n", "1. \n2. 乙\n\n尾段改\n"),
+  ("private letters", "甲\u{E000}乙\u{E001}丙 **\u{E001}粗**\n\n尾段\n", "甲\u{E000}乙\u{E001}丙 **\u{E001}粗**\n\n尾段改\n"),
+  ("table short row and long row", "| a | b |\n|---|:-:|\n| 1 |\n| 1 | 2 | 3 |\n\n尾段\n", "| a | b |\n| --- | :-: |\n| 1 |  |\n| 1 | 2 | 3 |\n\n尾段改\n"),
+  ("cells past the columns", "| a | b |\n|---|---|\n| 1 | 2 | 多出来 | [链](https://x.co \"题\") **粗** |\n| 1 | 2 | | 隔一格 |\n| 1 | 2 | | |\n\n尾段\n", "| a | b |\n| --- | --- |\n| 1 | 2 | 多出来 | [链](https://x.co \"题\") **粗** |\n| 1 | 2 |  | 隔一格 |\n| 1 | 2 |\n\n尾段改\n"),
+  ("code with a pipe in a row", "| a | b |\n|---|---|\n| `c|d` | **e** |\n\n尾段\n", "| a | b |\n| --- | --- |\n| \\`c | d\\` | **e** |\n\n尾段改\n"),
+  ("fence tilde with a title", "~~~js title=\"x\"\nlet a;\n~~~\n\n尾段\n", "```js title=\"x\"\nlet a;\n```\n\n尾段改\n"),
+  ("fence title and lines", "```ts  title=\"a.ts\" {1,3}  \nlet a;\n```\n\n尾段\n", "```ts  title=\"a.ts\" {1,3}\nlet a;\n```\n\n尾段改\n"),
+  ("fence of backticks after its language", "~~~js `a` ~~~\n```\n~~~~x\n~~~\n\n尾段\n", "~~~~~js `a` ~~~\n```\n~~~~x\n~~~~~\n\n尾段改\n"),
+  ("fence title in an item", "- 甲\n\n  ```js title=\"a\\_b\"\n  x\n  ```\n\n尾段\n", "- 甲\n\n  ```js title=\"a\\_b\"\n  x\n  ```\n\n尾段改\n"),
+  ("picture title", "![图](a.png \"图 \\\"题\\\"\")\n\n![图](%E5%9B%BE.png '题')\n\n尾段\n", "![图](a.png \"图 \\\"题\\\"\")\n\n![图](图.png \"题\")\n\n尾段改\n"),
+  ("picture title in words and a cell", "看 ![图](a.png \"题\") 后\n\n| A |\n|---|\n| ![a\\|b](a.png \"c\\|d\") |\n\n尾段\n", "看 ![图](a.png \"题\") 后\n\n| A |\n| --- |\n| ![a\\|b](a.png \"c\\|d\") |\n\n尾段改\n"),
+  // (saved again and again, no more `\\` than it had)
+  ("picture words escaped", "![a\\*b \\\\ \\]](a.png)\n\n看 ![a\\*b](a.png) ![c\\*d][p]\n\n[p]: b.png\n\n尾段\n", "![a*b \\\\ \\]](a.png)\n\n看 ![a\\*b](a.png) ![c\\*d](b.png)\n\n尾段改\n"),
+  ("video words", "<p align=\"right\"><video src=\"a.mp4\" alt=\"演示\" controls></video></p>\n\n尾段\n", "<p align=\"right\"><video src=\"a.mp4\" alt=\"演示\" controls></video></p>\n\n尾段改\n"),
+  ("picture in a link", "[![徽章](b.svg)](https://x.co \"链题\")\n\n前 [图 ![徽章](https://x.co/b.svg \"图题\") **后**](https://y.co) 后\n\n尾段\n", "[![徽章](b.svg)](https://x.co \"链题\")\n\n前 [图 ![徽章](https://x.co/b.svg \"图题\") **后**](https://y.co) 后\n\n尾段改\n"),
+  ("picture in a link by definitions", "[![徽章][b]][l]\n\n[b]: b.svg \"图题\"\n[l]: https://x.co \"链题\"\n\n尾段\n", "[![徽章](b.svg \"图题\")](https://x.co \"链题\")\n\n尾段改\n"),
+  ("equation and key in a link", "[$x^2$ <kbd>K</kbd>](https://x.co)\n\n尾段\n", "[$x^2$ <kbd>K</kbd>](https://x.co)\n\n尾段改\n"),
+  ("link without words", "甲 [](https://x.co \"题\") 乙\n\n尾段\n", "甲 [](https://x.co \"题\") 乙\n\n尾段改\n"),
+  ("link whose words begin as a footnote", "[^上](https://x.co \"题\") 与 [^1]\n\n[^1]: 注\n\n\n尾段\n", "[^上](https://x.co \"题\") 与 [^1]\n\n尾段改\n\n[^1]: 注\n"),
+  ("link in a link", "[甲 [乙](https://y.co) 丙](https://x.co)\n\n尾段\n", "[甲 [乙](https://y.co) 丙](https://x.co)\n\n尾段改\n"),
+  ("link in an element", "<u>[链](https://x.co \"题\")</u> <kbd>![图](a.png \"题\")</kbd> <u>**粗** `码` a\\*b</u>\n\n尾段\n", "<u>[链](https://x.co \"题\")</u> <kbd>![图](a.png \"题\")</kbd> <u>**粗** `码` a\\*b</u>\n\n尾段改\n"),
+  ("link in an element by a definition", "<u>[链][d]</u>\n\n[d]: https://x.co \"题\"\n\n尾段\n", "<u>[链](https://x.co \"题\")</u>\n\n尾段改\n"),
+  ("element and equation in a cell", "| A | B |\n|---|---|\n| <u>a\\|b<br>[c](https://x.co)</u> | $a\\|b$ |\n\n尾段\n", "| A | B |\n| --- | --- |\n| <u>a\\|b<br>[c](https://x.co)</u> | $a\\|b$ |\n\n尾段改\n"),
+  ("pipe in a tag in a cell", "| A |\n|---|\n| <a title=\"x\\|y\">甲</a> <br class=\"c\\|d\"> |\n\n尾段\n", "| A |\n| --- |\n| <a title=\"x\\|y\">甲</a> <br class=\"c\\|d\"> |\n\n尾段改\n"),
+  ("definition of words and of a container", "[甲][d]\n\n:::note\n[文档][d]\n:::\n\n[d]: https://x.co/doc\n\n尾段\n", "[甲](https://x.co/doc)\n\n:::note\n[文档][d]\n:::\n\n[d]: https://x.co/doc\n\n尾段改\n"),
+  ("definition of a container alone", "::: note\n[ D ] ![图][e]\n:::\n\n[d]: https://x.co/doc\n[e]: a.png\n[f]: https://x.co/f\n\n[f]\n\n尾段\n", "::: note\n[ D ] ![图][e]\n:::\n\n[d]: https://x.co/doc\n\n[e]: a.png\n\n[f](https://x.co/f)\n\n尾段改\n"),
+  ("definition of words and of HTML", "[甲][d]\n\n<details>\n\n[文档][d]\n\n</details>\n\n<div>\n[d][]\n</div>\n\n[d]: https://x.co/doc\n\n尾段\n", "[甲](https://x.co/doc)\n\n<details>\n\n[文档](https://x.co/doc)\n\n</details>\n\n<div>\n[d][]\n</div>\n\n[d]: https://x.co/doc\n\n尾段改\n"),
+  ("definition of words and of blocks too deep", "[甲][d]\n\n* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * [文档][d]\n\n[d]: https://x.co/doc\n\n尾段\n", "[甲](https://x.co/doc)\n\n* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * [文档][d]\n\n[d]: https://x.co/doc\n\n尾段改\n"),
+  ("definition of words and of what follows another", "[甲][d]\n\n[注意]: 先看 [文档][d] 再改\n\n[d]: https://x.co/doc\n\n尾段\n", "[甲](https://x.co/doc)\n\n[注意]: 先看 [文档][d] 再改\n\n[d]: https://x.co/doc\n\n尾段改\n"),
+  ("a footnote's element by a definition", "正文 [甲][d][^1]\n\n[^1]: 注 <div>[乙][d]</div>\n\n[d]: https://x.co/doc\n\n尾段\n", "正文 [甲](https://x.co/doc)[^1]\n\n尾段改\n\n[^1]: 注 <div>[乙](https://x.co/doc)</div>\n"),
+  ("a footnote by a definition", "[d]: https://x.co/doc\n\n正文[^1]\n\n[^1]: 注 [乙][d]、[D][]、![图][d]、**[d]**\n\n    - 项 <kbd>[丙][d]</kbd>\n\n尾段\n", "正文[^1]\n\n尾段改\n\n[^1]: 注 [乙](https://x.co/doc)、[D](https://x.co/doc)、![图](https://x.co/doc)、**[d](https://x.co/doc)**\n\n    - 项 <kbd>[丙](https://x.co/doc)</kbd>\n"),
+  ("definition of words and of a footnote's HTML", "[甲][d][^1]\n\n[^1]: 注\n\n    <div>\n    [乙][d]\n    </div>\n\n[d]: https://x.co/doc\n\n尾段\n", "[甲](https://x.co/doc)[^1]\n\n[d]: https://x.co/doc\n\n尾段改\n\n[^1]: 注\n\n    <div>\n    [乙][d]\n    </div>\n"),
+  ("a definition in a footnote", "正文 [甲][e][^1]\n\n[^1]: 注 [乙][e]\n\n    [e]: https://x.co/e\n\n尾段\n", "正文 [甲](https://x.co/e)[^1]\n\n尾段改\n\n[^1]: 注 [乙](https://x.co/e)\n\n    [e]: https://x.co/e\n"),
+  ("a definition in a quote", "[甲][e]\n\n> [e]: https://x.co/e\n\n尾段\n", "[甲](https://x.co/e)\n\n> [e]: https://x.co/e\n\n尾段改\n"),
+  ("a definition with more spaces in its name", "[甲][A b] 注[^1]\n\n[^1]: [乙][a  B]\n\n[a  b]: https://x.co/doc\n\n尾段\n", "[甲](https://x.co/doc) 注[^1]\n\n尾段改\n\n[^1]: [乙](https://x.co/doc)\n"),
+  ("words in brackets by a definition", "[看 [乙][d]] 与 [甲][d]\n\n[d]: https://x.co/doc\n\n尾段\n", "\\[看 [乙](https://x.co/doc)&#93; 与 [甲](https://x.co/doc)\n\n尾段改\n"),
+  ("a bracket after a link", "[参见 https://x.co]，[联系 me@x.co]，[一] **[二 www.w.co]**\n\n| A |\n|---|\n| [三 a@b.co] |\n\n尾段\n", "\\[参见 <https://x.co>\\]，\\[联系 [me@x.co](mailto:me@x.co)&#93;，\\[一\\] **\\[二** [**www.w.co**](http://www.w.co)**&#93;**\n\n| A |\n| --- |\n| \\[三 [a@b.co](mailto:a@b.co)&#93; |\n\n尾段改\n"),
+  ("brackets in a name nothing defines, by a definition", "[甲][看 [乙][d] <kbd>K</kbd>] 与 [丙][d]\n\n[d]: https://x.co/doc\n\n尾段\n", "\\[甲\\]\\[看 [乙](https://x.co/doc) <kbd>K</kbd>&#93; 与 [丙](https://x.co/doc)\n\n尾段改\n"),
+  ("an address as code in a footnote and an element", "<u>`https://x.co`</u>[^1]\n\n[^1]: `https://x.co` https://y.co\n\n尾段\n", "<u>[`https://x.co`](https://x.co)</u>[^1]\n\n尾段改\n\n[^1]: [`https://x.co`](https://x.co) <https://y.co>\n"),
+  ("a footnote of two lines", "甲[^1]\n\n[^1]: 一\n    二\n    三\n\n尾段\n", "甲[^1]\n\n尾段改\n\n[^1]: 一\n\n    二  \n    三\n"),
+  ("a footnote of another name by a definition", "[甲][d]\n\n[^注]: [乙][d]\n\n[d]: https://x.co/doc\n\n尾段\n", "[甲](https://x.co/doc)\n\n尾段改\n\n[^注]: [乙](https://x.co/doc)\n"),
+  ("a definition given twice", "[甲][d] 注[^1]\n\n[^1]: [乙][d]\n\n[d]: https://x.co/doc\n[d]: https://x.co/2\n\n尾段\n", "[甲](https://x.co/doc) 注[^1]\n\n[d]: https://x.co/2\n\n尾段改\n\n[^1]: [乙](https://x.co/doc)\n"),
+  ("brackets at the start of a line and at the end of another", "[重要] 先看\\\n[甲]\n\n- [乙]\n- 见 [丙]\n\n## 看 [丁]\n\n尾段\n", "\\[重要\\] 先看  \n\\[甲]\n\n- \\[乙]\n- 见 \\[丙]\n\n## 看 \\[丁]\n\n尾段改\n"),
+  ("definitions of words alone", "见 [x]、[甲][d]、[e][]、![图][p]\n\n[x]: https://x.co/x\n[d]: https://x.co/d\n[e]: https://x.co/e\n[p]: https://x.co/p.png\n\n尾段\n", "见 [x](https://x.co/x)、[甲](https://x.co/d)、[e](https://x.co/e)、![图](https://x.co/p.png)\n\n尾段改\n"),
+  // (a title with a bracket: a link or a picture whose own title has one is none to the parser, and stays words)
+  ("bracket in a definition's title", "见 [d]。![图][d]\n\n[d]: https://x.co \"标]题\"\n\n尾段\n", "见 [d](https://x.co \"标&#93;题\")。![图](https://x.co \"标&#93;题\")\n\n尾段改\n"),
+  ("bracket in a link's title in an element", "<u>[链](https://x.co \"标]题\")</u> <u>[链][d]</u>\n\n[d]: https://x.co \"标]题\"\n\n尾段\n", "<u>\\[链\\](<https://x.co> \"标\\]题\")</u> <u>[链](https://x.co \"标&#93;题\")</u>\n\n尾段改\n"),
+  ("bracket in a picture's title in a link", "[![图](a.png \"标]题\")](https://x.co)\n\n[![图][p]](https://x.co)\n\n[p]: a.png \"标]题\"\n\n尾段\n", "\\[![图](a.png \"标&#93;题\")&#93;(<https://x.co>)\n\n[![图](a.png \"标&#93;题\")](https://x.co)\n\n尾段改\n"),
+  ("an opening bracket in a title", "[![图][p]](https://y.co) [d]\n\n[p]: a.png \"标[题]\"\n\n[d]: https://x.co \"标[题\"\n\n尾段\n", "[![图](a.png \"标&#91;题&#93;\")](https://y.co) [d](https://x.co \"标&#91;题\")\n\n尾段改\n"),
+  // (a definition's title keeps its `\`, as the parser reads it)
+  ("title that names a letter as words", "[d] [e](https://x.co \"\\\\ \\\" &amp;lt;\")\n\n[d]: https://x.co \"a &amp;#93; & b \\\\]\"\n\n尾段\n", "[d](https://x.co \"a &amp;#93; & b \\\\\\\\&#93;\") [e](https://x.co \"\\\\ \\\" &amp;lt;\")\n\n尾段改\n"),
+  // (each a symbol, as the parser reads it: stars between a letter and one open nothing)
+  ("private letter after stars", "甲**\u{E001}粗**\n\n尾段\n", "甲\\*\\*\u{E001}粗\\*\\*\n\n尾段改\n"),
+]
+
+fn saved_after_edit(source : String) -> String {
+  let (front, blocks) = document_blocks(source)
+  for i, b in blocks {
+    if b.text == "尾段" {
+      blocks[i] = DocBlock::{ ..b, text: "尾段改" }
+    }
+  }
+  document_markdown(front, blocks)
+}
+
+test "Document save: what the other clients drop is kept, saved once or twice" {
+  for row in saved_whole {
+    let (name, source, saved) = row
+    let got = saved_after_edit(source)
+    debug_assert(got == saved, "\{name}:\n\{got}")
+    debug_assert(saved_after_edit(got) == saved, "\{name}, again:\n\{saved_after_edit(got)}")
+  }
+}
+
+// (an element in brackets that are no link: what is written, and what a save writes of it, a `\\]` at a line's end but for
+// its backslash)
+let in_brackets : Array[(String, String)] = [
+  ("[<kbd>K</kbd>]", "\\[<kbd>K</kbd>\\]"),
+  ("按 [<kbd>Ctrl</kbd>+<kbd>C</kbd>] 复制", "按 \\[<kbd>Ctrl</kbd>+<kbd>C</kbd>\\] 复制"),
+  ("[a <span data-color=\"red\">红</span> b]", "\\[a <span data-color=\"red\">红</span> b\\]"),
+  ("[<mark data-color=\"red\"><span data-color=\"blue\">双</span></mark>]", "\\[<mark data-color=\"red\"><span data-color=\"blue\">双</span></mark>\\]"),
+  ("[<u>下划</u>]", "\\[<u>下划</u>\\]"),
+  ("H[<sub>2</sub>]O", "H\\[<sub>2</sub>\\]O"),
+  ("[<b>粗 <kbd>K</kbd></b>]", "\\[<b>粗 <kbd>K</kbd></b>\\]"),
+  ("[<a href=\"https://x.co\">链</a>][无]", "\\[<a href=\"https://x.co\">链</a>\\]\\[无\\]"),
+  ("[[<kbd>K</kbd>]]", "\\[\\[<kbd>K</kbd>\\]\\]"),
+  // (a closing tag after it is not its own)
+  ("[<kbd>K</kbd>] 和 <kbd>L</kbd>", "\\[<kbd>K</kbd>\\] 和 <kbd>L</kbd>"),
+  ("[<kbd>K</kbd>] 和 L</kbd>", "\\[<kbd>K</kbd>\\] 和 L\\</kbd>"),
+]
+
+test "Document save: an element in brackets keeps its tags and its words, wherever it is, saved once or twice" {
+  for row in in_brackets {
+    let (source, saved) = row
+    for place in ["@", "## @", "> @", "- @\n- 二", "| A |\n| --- |\n| @ |", "正文[^1]"] {
+      let page = fn(words : String) -> String {
+        place.replace("@", words) + "\n\n尾段" + (if place == "正文[^1]" { "\n\n[^1]: " + words } else { "" }) + "\n"
+      }
+      let ends = !place.starts_with("|") && saved.ends_with("\\]")
+      let want = page(if ends { part(saved, 0, saved.length() - 2) + "]" } else { saved }).replace("尾段", "尾段改")
+      let got = saved_after_edit(page(source))
+      debug_assert(got == want, "\{source} in \{place}:\n\{got}")
+      debug_assert(saved_after_edit(got) == want, "\{source} in \{place}, again")
+    }
+  }
+}
+
+test "Document copy: what is in a container goes with it, block by block" {
+  let got = tree_markdown(document_tree(":::note\n甲\n\n```js\nlet a;\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n:::\n"))
+  debug_assert(got == "甲\n\n```js\nlet a;\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n", got)
+  let noted = tree_markdown(document_tree(":::note\n甲[^1]\n\n[^1]: 注\n\n:::\n"))
+  debug_assert(noted.contains("[^1]: 注"), "its footnote: \{noted}")
+}
+
+test "Document read: a byte order mark is no part of a file's text, before a heading or front matter" {
+  let page = file_text("\u{FEFF}# 标题\n\n尾段\n".to_bytes())
+  debug_assert(saved_after_edit(page) == "# 标题\n\n尾段改\n", saved_after_edit(page))
+  let facts = file_text("\u{FEFF}---\ntitle: a\n---\n# 标题\n\n尾段\n".to_bytes())
+  debug_assert(document_parts(facts).0 == "---\ntitle: a\n---\n", "its front matter")
+  debug_assert(saved_after_edit(facts) == "---\ntitle: a\n---\n# 标题\n\n尾段改\n", saved_after_edit(facts))
+  debug_assert(file_text("甲\u{FEFF}乙".to_bytes()) == "甲\u{FEFF}乙", "one inside is a letter of it")
+}
+
+fn many(piece : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _k in 0..<n {
+    sb.write_string(piece)
+  }
+  sb.to_string()
+}
+
+// (documents of a mark written over and over, each growing with the square of its length, or taking the stack, where a
+// reader follows every one to its end)
+fn over_and_over() -> Array[(String, String)] {
+  let out = [
+    ("items in items", many("- ", 12000) + "x"),
+    ("fewer items in items", many("- ", 6000) + "x"),
+    ("links in links", many("[a](", 40000)),
+    ("one footnote over and over", many("text[^n]\n\n[^n]: note\n\n", 8000)),
+    ("quotes in quotes", many("> ", 12000) + "x"),
+    ("containers in containers", many(":::a\n\n", 12000) + many(":::\n\n", 12000)),
+    ("containers never closed", many(":::a\n\n", 12000)),
+    ("spans in spans", many("*a **b ", 8000) + many("** c*", 8000)),
+    ("tags never closed", many("<b>", 20000)),
+    ("escapes", many("\\*", 60000)),
+    ("lines of one item", "- a\n" + many("  b\n", 20000)),
+    ("equations never closed", many("$$a\n\n", 12000)),
+    ("brackets never closed", many("[a\n\n", 12000)),
+  ]
+  // (each line one quote shallower than the one before it)
+  let stairs = StringBuilder::new()
+  for k in 0..<40 {
+    stairs.write_string(many("> ", 40 - k) + "a\n")
+  }
+  out.push(("quotes one shallower a line", stairs.to_string()))
+  out
+}
+
+// (its letters and digits, in order: what no change of its marks may take away)
+fn letters_of(t : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<t.length() {
+    if is_alnum_byte(t.code_unit_at(i)) {
+      sb.write_byte(t.code_unit_at(i).to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+test "Document read: marks over and over neither stop the app nor grow with the square, their words kept" {
+  let mut dear = ""
+  for row in over_and_over() {
+    let (name, source) = row
+    let (front, blocks) = document_blocks(source)
+    let saved = document_markdown(front, blocks)
+    debug_assert(name == "one footnote over and over" || letters_of(saved) == letters_of(source), "\{name}: its words")
+    let (toks, reading) = page_tokens(source)
+    let _ = reading.page(toks)
+    let looks = reading.lex.spent[0] / source.length().to_int64()
+    if looks > 40L {
+      dear += "\{name}: \{looks} looks at each letter\n"
+    }
+  }
+  debug_assert(dear == "", dear)
+}
+
+test "Document read: blocks nested past what is read stay as they were written, those before and after them read" {
+  let deep = many("* ", 200) + "**x**"
+  let got = saved_after_edit("甲\n===\n\n" + deep + "\n\n尾段\n")
+  debug_assert(got == "# 甲\n\n" + deep + "\n\n尾段改\n", got)
+  // (however long its neighbour is)
+  let beside = deep + "\n* " + many("words ", 20000) + "x"
+  // (as is a text too costly to read, with the definition it refers to)
+  let costly = many("[a](", 20000) + " [文档][d]"
+  let whole = saved_after_edit("[甲][d]\n\n" + costly + "\n\n[d]: https://x.co/doc\n\n尾段\n")
+  debug_assert(whole == "[甲](https://x.co/doc)\n\n" + costly + "\n\n[d]: https://x.co/doc\n\n尾段改\n", "a costly text's definition: " + part(whole, whole.length() - 80, whole.length()))
+  let closed = costly + "\\]\n\n"
+  debug_assert(saved_after_edit(closed + "尾段\n") == closed + "尾段改\n", "a text too costly to read, a bracket at its end")
+  let table = "| A |\n| --- |\n| " + many("[a](", 20000) + " 甲\\|乙 |\n\n"
+  debug_assert(saved_after_edit(table + "尾段\n") == table + "尾段改\n", "a cell too costly to read, its pipe no column's")
+  debug_assert(saved_after_edit(beside + "\n\n尾段\n") == beside + "\n\n尾段改\n", "kept beside a long item")
+}

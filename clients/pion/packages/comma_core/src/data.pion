@@ -1,6 +1,7 @@
 // The signed-in account's data: profile, workspaces (with the onboarding bootstrap), the Home desk and Task list,
 // kept on the device per account so it shows at once at a cold start (`clients/packages/core/src/workspaces.ts`,
-// `profile.ts`, `tasks.ts`). Store keys: `acct:<user>:<what>`; a signed-out account's keys are deleted.
+// `profile.ts`, `tasks.ts`). Store keys: `acct:<user>:<what>`; a signed-out account's keys are deleted, one kept signed in
+// beside the one in use keeps its own.
 
 import "comma_protocol"
 import "json"
@@ -67,6 +68,7 @@ fn Core::on_lease_changed(self : Core, before : Option[comma_protocol::SessionLe
       if after_user != self.account_key {
         self.forget_account_state()
         self.account_key = after_user
+        self.legacy_core_take()
         self.open_account_from_cache()
         self.panel_open_account()
         self.ui_state_reconcile()
@@ -210,16 +212,22 @@ fn Core::forget_account_state(self : Core) -> Unit {
   self.ver_tasks = self.ver_tasks + 1
 }
 
-// Signed out: what this device kept of the account goes (`Host.deleteDb`).
-fn Core::forget_account(self : Core) -> Unit {
-  if self.account_key != "" {
-    let prefix = "acct:" + self.account_key + ":"
-    self.emit(Effect::StoreDeletePrefix(prefix))
-    for k in self.kept.keys() {
-      if k.starts_with(prefix) {
-        self.kept.remove(k)
-      }
+// What this device kept of the account `user_id` goes, from memory and the store (`Host.deleteDb`).
+fn Core::delete_account_data(self : Core, user_id : String) -> Unit {
+  let prefix = "acct:" + user_id + ":"
+  self.emit(Effect::StoreDeletePrefix(prefix))
+  for k in self.kept.keys() {
+    if k.starts_with(prefix) {
+      self.kept.remove(k)
     }
+  }
+}
+
+// Signed out: the account is closed, and what this device kept of it goes unless it stays signed in here, set aside
+// (session.ts `#close`: another account added, the one in use kept).
+fn Core::forget_account(self : Core) -> Unit {
+  if self.account_key != "" && !self.keeps_account(self.account_key) {
+    self.delete_account_data(self.account_key)
   }
   self.account_key = ""
   self.ui_state_moved()
@@ -246,6 +254,11 @@ fn Core::open_account_from_cache(self : Core) -> Unit {
   }
   match self.kept.get(self.acct_key("current_ws")) {
     Some(ws) => self.current_workspace = Some(ws)
+    None => ()
+  }
+  // (`#startBootstrap`'s saved workspace: ready before the server answers, a launch with no network included)
+  match self.kept.get(self.acct_key("onboarding_ws")) {
+    Some(ws) => self.bootstrap = BootstrapStatus::Ready(ws)
     None => ()
   }
   match self.kept_json("workspaces") {
@@ -424,6 +437,11 @@ fn Core::on_bootstrap(self : Core, v : json::Json) -> Unit {
   match comma_protocol::decode_bootstrap(v, "$") {
     Ok(comma_protocol::WorkspaceBootstrap::Ready(ws)) => {
       self.bootstrap = BootstrapStatus::Ready(ws.id)
+      let k = self.acct_key("onboarding_ws")
+      if self.kept.get(k) != Some(ws.id) {
+        self.kept.set(k, ws.id)
+        self.emit(Effect::StorePut(k, ws.id))
+      }
       self.ver_account = self.ver_account + 1
       if !self.has_workspace(ws.id) {
         self.request_workspaces()

@@ -1,7 +1,7 @@
 // A document as other products take it (documentExport.ts). An Agent writes Markdown the way Comma reads it; Notion,
 // Google Docs and other strict readers take less: a list or a table needs a blank line before it, and `**标签：**正文`
-// is not bold to them. So a document leaves Comma written again from its blocks (`comma_app_state::document_blocks`)
-// and their inline Markdown read here, not as its source:
+// is not bold to them. So a document leaves Comma written again from its tree (`comma_app_state::document_tree`), not
+// as its source:
 //
 //   document_portable_markdown  portable Markdown (CommonMark with GitHub's tables, task lists and strikethrough)
 //   document_html               the same document as HTML, which a rich editor pastes as headings, lists and tables
@@ -9,741 +9,16 @@
 // Both leave out the front matter (the facts about the file between two `---` lines at its top). The HTML holds
 // structure alone: every word escaped, no script, no style sheet, no element copied from the document (a colour's
 // `<span>`/`<mark>` written anew from the palette's names), a link or a picture only to the web, mail or a place in
-// the document. Bounds: each walks the blocks once; a line's inline Markdown is read in one pass a nesting, nested at
-// most `inline_depth_max` deep.
+// the document.
 
 import "comma_app_state"
 import "ui"
 
 ///|
-/// A line's inline Markdown as read.
-pub enum InlineNode {
-  IText(String)
-  IStrong(Array[InlineNode])
-  IEm(Array[InlineNode])
-  IDel(Array[InlineNode])
-  ICode(String)
-  // A link: its address and its words.
-  ILink(String, Array[InlineNode])
-  // A picture: its address and its words.
-  IImg(String, String)
-  IBreak
-  // Inline HTML as written (a tag).
-  IHtml(String)
-}
-
-let inline_depth_max : Int = 16
-
-fn is_ascii_punct(c : Int) -> Bool {
-  (c >= 0x21 && c <= 0x2F) || (c >= 0x3A && c <= 0x40) || (c >= 0x5B && c <= 0x60) || (c >= 0x7B && c <= 0x7E)
-}
-
-fn is_space_unit(c : Int) -> Bool {
-  c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x3000
-}
-
-fn is_word_unit(c : Int) -> Bool {
-  (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c >= 0x80 && !is_wide_punct(c)
-}
-
-// (punctuation outside ASCII a delimiter may stand beside: CJK and full-width marks, general punctuation)
-fn is_wide_punct(c : Int) -> Bool {
-  (c >= 0x2000 && c <= 0x206F) || (c >= 0x3000 && c <= 0x303F) || (c >= 0xFF00 && c <= 0xFF0F) || (c >= 0xFF1A && c <= 0xFF20) || (c >= 0xFF3B && c <= 0xFF40) || (c >= 0xFF5B && c <= 0xFF65)
-}
-
-fn is_punct_unit(c : Int) -> Bool {
-  is_ascii_punct(c) || is_wide_punct(c)
-}
-
-// (the code point whose UTF-8 starts at byte `i`, and how many bytes it takes; a broken byte as itself, one long)
-fn cp_at(s : String, i : Int) -> (Int, Int) {
-  if i < 0 || i >= s.length() {
-    return (-1, 0)
-  }
-  let b0 = s.code_unit_at(i)
-  let n = if b0 < 0x80 { 1 } else if b0 >= 0xF0 { 4 } else if b0 >= 0xE0 { 3 } else if b0 >= 0xC0 { 2 } else { 1 }
-  if n == 1 || i + n > s.length() {
-    return (b0, 1)
-  }
-  let mut cp = if n == 2 { b0 & 0x1F } else if n == 3 { b0 & 0x0F } else { b0 & 0x07 }
-  for k in 1..<n {
-    let c = s.code_unit_at(i + k)
-    if (c & 0xC0) != 0x80 {
-      return (b0, 1)
-    }
-    cp = (cp << 6) | (c & 0x3F)
-  }
-  (cp, n)
-}
-
-// (the code point ending at byte `i` (before it), and its length)
-fn cp_before(s : String, i : Int) -> (Int, Int) {
-  if i <= 0 || i > s.length() {
-    return (-1, 0)
-  }
-  let mut j = i - 1
-  while j > 0 && i - j < 4 && (s.code_unit_at(j) & 0xC0) == 0x80 {
-    j -= 1
-  }
-  let (cp, n) = cp_at(s, j)
-  if j + n == i { (cp, n) } else { (s.code_unit_at(i - 1), 1) }
-}
-
-// (the end of a run of `n` of `c` closing what opened at `from`, on the same nesting, its words not starting or ending
-// in space; -1 none)
-fn closer_of(s : String, from : Int, to : Int, c : Int, n : Int) -> Int {
-  let mut i = from
-  while i + n <= to {
-    let u = s.code_unit_at(i)
-    if u == 0x5C {
-      i += 2
-      continue
-    }
-    if u == 0x60 {
-      // (a code span holds no delimiter)
-      let run = run_of(s, i, to, 0x60)
-      let end = code_close(s, i + run, to, run)
-      i = if end < 0 { i + run } else { end + run }
-      continue
-    }
-    if u == c {
-      let run = run_of(s, i, to, c)
-      if run == n && i > from && !is_space_unit(s.code_unit_at(i - 1)) && (c != 0x5F || i + n >= to || !is_word_unit(s.code_unit_at(i + n))) {
-        return i
-      }
-      i += run
-      continue
-    }
-    i += 1
-  }
-  -1
-}
-
-fn run_of(s : String, at : Int, to : Int, c : Int) -> Int {
-  let mut j = at
-  while j < to && s.code_unit_at(j) == c {
-    j += 1
-  }
-  j - at
-}
-
-// (where a code span opened by `n` backticks closes: the next run of exactly `n`; -1 none)
-fn code_close(s : String, from : Int, to : Int, n : Int) -> Int {
-  let mut i = from
-  while i < to {
-    if s.code_unit_at(i) == 0x60 {
-      let run = run_of(s, i, to, 0x60)
-      if run == n {
-        return i
-      }
-      i += run
-    } else {
-      i += 1
-    }
-  }
-  -1
-}
-
-// Index nested pairs once: an unmatched outer bracket may still contain links.
-fn bracket_pairs(s : String, from : Int, to : Int) -> Map[Int, Int] {
-  let pairs : Map[Int, Int] = Map::new()
-  let stack : Array[Int] = []
-  let mut i = from
-  while i < to {
-    let u = s.code_unit_at(i)
-    if u == 0x5C {
-      i += 2
-      continue
-    }
-    if u == 0x5B {
-      stack.push(i)
-    } else if u == 0x5D && stack.length() > 0 {
-      pairs.set(stack[stack.length() - 1], i)
-      let _ = stack.pop()
-    }
-    i += 1
-  }
-  pairs
-}
-
-// (the closing parenthesis of a link destination, or -1)
-fn paren_close(s : String, at : Int, to : Int) -> Int {
-  let mut depth = 0
-  let mut i = at
-  while i < to {
-    let u = s.code_unit_at(i)
-    if u == 0x5C {
-      i += 2
-      continue
-    }
-    if u == 0x0A {
-      return -1
-    }
-    if u == 0x28 {
-      depth += 1
-    } else if u == 0x29 {
-      depth -= 1
-      if depth == 0 {
-        return i
-      }
-    }
-    i += 1
-  }
-  -1
-}
-
-// (a link's destination as written: its `<…>` taken off, a title after a space left out)
-fn link_destination(raw : String) -> String {
-  let t = raw.trim(" \t").to_string()
-  if t.starts_with("<") {
-    let close = t.index_of(">")
-    return if close > 0 { t.slice(1, close) } else { t }
-  }
-  let sp = t.index_of(" ")
-  if sp > 0 { t.slice(0, sp) } else { t }
-}
-
-// (the words of nodes, marks dropped: a picture's alternative words)
-fn plain_words(nodes : Array[InlineNode]) -> String {
-  let sb = StringBuilder::new()
-  for n in nodes {
-    match n {
-      InlineNode::IText(t) | InlineNode::ICode(t) => sb.write_string(t)
-      InlineNode::IStrong(c) | InlineNode::IEm(c) | InlineNode::IDel(c) | InlineNode::ILink(_, c) => sb.write_string(plain_words(c))
-      InlineNode::IImg(_, alt) => sb.write_string(alt)
-      InlineNode::IBreak => sb.write_string(" ")
-      InlineNode::IHtml(_) => ()
-    }
-  }
-  sb.to_string()
-}
-
-///|
-/// A line's inline Markdown read (as Comma reads it: emphasis closes beside punctuation too).
-pub fn inline_nodes(s : String) -> Array[InlineNode] {
-  inline_read(s, 0, s.length(), 0)
-}
-
-fn inline_read(s : String, from : Int, to : Int, depth : Int) -> Array[InlineNode] {
-  let out : Array[InlineNode] = []
-  let text = StringBuilder::new()
-  let flush = fn() {
-    let t = text.to_string()
-    if t != "" {
-      out.push(InlineNode::IText(t))
-      text.reset()
-    }
-  }
-  let push = fn(n : InlineNode) {
-    flush()
-    out.push(n)
-  }
-  let mut pairs : Option[Map[Int, Int]] = None
-  // A failed scan rules out all later openers of this mark and width.
-  let mut exhausted = 0
-  let mut i = from
-  while i < to {
-    let u = s.code_unit_at(i)
-    // (an escaped mark: the mark itself)
-    if u == 0x5C && i + 1 < to && is_ascii_punct(s.code_unit_at(i + 1)) {
-      text.write_string(s.slice(i + 1, i + 2))
-      i += 2
-      continue
-    }
-    // (a hard break: a backslash or two spaces before a line's end)
-    if u == 0x0A {
-      let t = text.to_string()
-      if t.ends_with("  ") || (i > from && s.code_unit_at(i - 1) == 0x5C) {
-        let mut e = t.length()
-        while e > 0 && (t.code_unit_at(e - 1) == 0x20 || t.code_unit_at(e - 1) == 0x5C) {
-          e -= 1
-        }
-        let kept = t.slice(0, e).to_string()
-        text.reset()
-        text.write_string(kept)
-        push(InlineNode::IBreak)
-      } else {
-        text.write_string("\n")
-      }
-      i += 1
-      continue
-    }
-    if u == 0x60 {
-      let run = run_of(s, i, to, 0x60)
-      let end = code_close(s, i + run, to, run)
-      if end >= 0 {
-        let mut code = s.slice(i + run, end)
-        if code.length() >= 2 && code.starts_with(" ") && code.ends_with(" ") && code.trim(" ").to_string() != "" {
-          code = code.slice(1, code.length() - 1)
-        }
-        push(InlineNode::ICode(code.replace("\n", " ")))
-        i = end + run
-      } else {
-        text.write_string(s.slice(i, i + run))
-        i += run
-      }
-      continue
-    }
-    let picture = u == 0x21 && i + 1 < to && s.code_unit_at(i + 1) == 0x5B
-    if (u == 0x5B || picture) && depth < inline_depth_max {
-      let open = if picture { i + 1 } else { i }
-      let index = match pairs {
-        Some(m) => m
-        None => {
-          let m = bracket_pairs(s, open, to)
-          pairs = Some(m)
-          m
-        }
-      }
-      let close = index.get(open).unwrap_or(-1)
-      if close > open && close + 1 < to && s.code_unit_at(close + 1) == 0x28 {
-        let end = paren_close(s, close + 1, to)
-        if end > close {
-          let dest = link_destination(s.slice(close + 2, end))
-          let label = inline_read(s, open + 1, close, depth + 1)
-          push(if picture { InlineNode::IImg(dest, plain_words(label)) } else { InlineNode::ILink(dest, label) })
-          i = end + 1
-          continue
-        }
-      }
-    }
-    if u == 0x3C {
-      let close = {
-        let mut j = i + 1
-        while j < to && s.code_unit_at(j) != 0x3E && s.code_unit_at(j) != 0x3C && s.code_unit_at(j) != 0x0A {
-          j += 1
-        }
-        if j < to && s.code_unit_at(j) == 0x3E { j } else { -1 }
-      }
-      if close > i + 1 {
-        let inner = s.slice(i + 1, close)
-        let first = inner.code_unit_at(0)
-        if inner.index_of(":") > 0 && inner.index_of(" ") < 0 && ((first >= 0x41 && first <= 0x5A) || (first >= 0x61 && first <= 0x7A)) {
-          // (an autolink)
-          push(InlineNode::ILink(inner, [InlineNode::IText(inner)]))
-          i = close + 1
-          continue
-        }
-        if (first >= 0x41 && first <= 0x5A) || (first >= 0x61 && first <= 0x7A) || first == 0x2F || first == 0x21 {
-          push(InlineNode::IHtml(s.slice(i, close + 1)))
-          i = close + 1
-          continue
-        }
-      }
-    }
-    if (u == 0x2A || u == 0x5F || u == 0x7E) && depth < inline_depth_max {
-      let run = run_of(s, i, to, u)
-      let n = if u == 0x7E { if run >= 2 { 2 } else { 0 } } else if run >= 2 { 2 } else { 1 }
-      let opens = n > 0 && i + n < to && !is_space_unit(s.code_unit_at(i + n)) && (u != 0x5F || i == from || !is_word_unit(s.code_unit_at(i - 1)))
-      let bit = 1 << (n + (if u == 0x2A { 0 } else if u == 0x5F { 2 } else { 4 }))
-      if opens && run == n && (exhausted & bit) == 0 {
-        let close = closer_of(s, i + n, to, u, n)
-        if close < 0 {
-          exhausted = exhausted | bit
-        }
-        if close > i + n {
-          let inner = inline_read(s, i + n, close, depth + 1)
-          push(if u == 0x7E { InlineNode::IDel(inner) } else if n == 2 { InlineNode::IStrong(inner) } else { InlineNode::IEm(inner) })
-          i = close + n
-          continue
-        }
-      }
-      text.write_string(s.slice(i, i + run))
-      i += run
-      continue
-    }
-    // (a code point as it is: its whole UTF-8)
-    let (_cp, w) = cp_at(s, i)
-    let step = if w < 1 { 1 } else { w }
-    text.write_string(s.slice(i, if i + step > to { to } else { i + step }))
-    i += step
-  }
-  flush()
-  out
-}
-
-// ---- Markdown --------------------------------------------------------------------------------------------------
-
-// (text as Markdown that reads back as the same text: what would start a span, a link or HTML escaped; in a cell, a
-// `|` too and a line break a space)
-fn escape_md(t : String, cell : Bool) -> String {
-  let sb = StringBuilder::new()
-  let n = t.length()
-  let mut i = 0
-  while i < n {
-    let c = t.code_unit_at(i)
-    let (_bcp, _bw) = cp_before(t, i)
-    let before = _bcp
-    let after = if i + 1 < n { cp_at(t, i + 1).0 } else { -1 }
-    if c < 0x80 {
-      if c == 0x5C || c == 0x60 || c == 0x2A || c == 0x5B || c == 0x5D || c == 0x24 {
-        sb.write_string("\\" + t.slice(i, i + 1))
-      } else if c == 0x5F && !(before >= 0 && is_word_unit(before) && after >= 0 && is_word_unit(after)) {
-        sb.write_string("\\_")
-      } else if c == 0x7E && after == 0x7E {
-        sb.write_string("\\~")
-      } else if c == 0x3C && after >= 0 && ((after >= 0x41 && after <= 0x5A) || (after >= 0x61 && after <= 0x7A) || after == 0x2F || after == 0x21 || after == 0x3F) {
-        sb.write_string("\\<")
-      } else if cell && c == 0x7C {
-        sb.write_string("\\|")
-      } else if cell && c == 0x0A {
-        sb.write_string(" ")
-      } else {
-        sb.write_string(t.slice(i, i + 1))
-      }
-      i += 1
-    } else {
-      let (_cp, w) = cp_at(t, i)
-      let step = if w < 1 { 1 } else { w }
-      sb.write_string(t.slice(i, if i + step > n { n } else { i + step }))
-      i += step
-    }
-  }
-  sb.to_string()
-}
-
-// (what would turn a line of text into a heading, a quote, a list item or a rule, escaped at each line's start:
-// documentExport.ts `escapeText`'s line rules)
-fn escape_line_starts(t : String) -> String {
-  let lines : Array[String] = []
-  for l0 in t.split("\n") {
-    let l = l0.to_string()
-    let mut k = 0
-    while k < l.length() && (l.code_unit_at(k) == 0x20 || l.code_unit_at(k) == 0x09) {
-      k += 1
-    }
-    let lead = l.slice(0, k).to_string()
-    let rest = l.slice(k, l.length()).to_string()
-    let n = rest.length()
-    let at = fn(i : Int) -> Int { if i < n { rest.code_unit_at(i) } else { -1 } }
-    let mut hashes = 0
-    while hashes < n && at(hashes) == 0x23 {
-      hashes += 1
-    }
-    let ruled = {
-      let c = at(0)
-      let mut j = 0
-      while j < n && at(j) == c {
-        j += 1
-      }
-      let mut r = j
-      while r < n && (at(r) == 0x20 || at(r) == 0x09) {
-        r += 1
-      }
-      (c == 0x2D || c == 0x3D) && j >= 3 && r == n
-    }
-    let mut digits = 0
-    while digits < n && at(digits) >= 0x30 && at(digits) <= 0x39 {
-      digits += 1
-    }
-    if (hashes >= 1 && hashes <= 6 && (at(hashes) == 0x20 || at(hashes) == 0x09)) || at(0) == 0x3E || ((at(0) == 0x2D || at(0) == 0x2B) && (at(1) == 0x20 || at(1) == 0x09)) || ruled {
-      lines.push(lead + "\\" + rest)
-    } else if digits > 0 && (at(digits) == 0x2E || at(digits) == 0x29) && (at(digits + 1) == 0x20 || at(digits + 1) == 0x09) {
-      lines.push(lead + rest.slice(0, digits) + "\\" + rest.slice(digits, n))
-    } else {
-      lines.push(l)
-    }
-  }
-  lines.join("\n")
-}
-
-fn code_span_md(code : String) -> String {
-  let mut longest = 0
-  let mut run = 0
-  for i in 0..<code.length() {
-    if code.code_unit_at(i) == 0x60 {
-      run += 1
-      if run > longest {
-        longest = run
-      }
-    } else {
-      run = 0
-    }
-  }
-  let fence = StringBuilder::new()
-  for _k in 0..<(longest + 1) {
-    fence.write_char('`')
-  }
-  let padded = if code.starts_with("`") || code.ends_with("`") || (code.starts_with(" ") && code.ends_with(" ") && code.length() > 1) { " " + code + " " } else { code }
-  fence.to_string() + padded + fence.to_string()
-}
-
-fn link_target_md(href : String) -> String {
-  let mut odd = false
-  for i in 0..<href.length() {
-    let c = href.code_unit_at(i)
-    if is_space_unit(c) || c == 0x28 || c == 0x29 || c == 0x3C || c == 0x3E {
-      odd = true
-    }
-  }
-  if odd { "<" + href.replace("<", "").replace(">", "") + ">" } else { href }
-}
-
-// (a delimiter may stand beside it and still open or close: none, a space or punctuation)
-fn free_unit(c : Int) -> Bool {
-  c < 0 || is_space_unit(c) || is_punct_unit(c)
-}
-
-// (the first unit a node writes: markup starts with punctuation)
-fn first_unit(n : Option[InlineNode]) -> Int {
-  match n {
-    None => -1
-    Some(InlineNode::IText(t)) => if t.length() > 0 { cp_at(t, 0).0 } else { -1 }
-    Some(InlineNode::IBreak) => 0x20
-    Some(_) => 0x2A
-  }
-}
-
-// (an emphasis' children with what cannot stand inside its marks taken out: spaces at its edges, and punctuation at
-// an edge where a letter is beside it outside, go outside the marks, where they read the same)
-fn emphasis_parts(children : Array[InlineNode], before : Int, after : Int) -> (String, Array[InlineNode], String) {
-  let inner = children.copy()
-  let mut lead = ""
-  let mut trail = ""
-  if inner.length() > 0 {
-    match inner[0] {
-      InlineNode::IText(t) => {
-        let mut k = 0
-        while k < t.length() && is_space_unit(cp_at(t, k).0) {
-          k += cp_at(t, k).1
-        }
-        if !free_unit(if k > 0 { 0x20 } else { before }) {
-          while k < t.length() && is_punct_unit(cp_at(t, k).0) {
-            k += cp_at(t, k).1
-          }
-        }
-        lead = t.slice(0, k)
-        inner[0] = InlineNode::IText(t.slice(k, t.length()))
-      }
-      _ => ()
-    }
-  }
-  if inner.length() > 0 {
-    let li = inner.length() - 1
-    match inner[li] {
-      InlineNode::IText(t) => {
-        let mut k = t.length()
-        while k > 0 && is_space_unit(cp_before(t, k).0) {
-          k -= cp_before(t, k).1
-        }
-        let spaced = k < t.length()
-        if !free_unit(if spaced { 0x20 } else { after }) {
-          while k > 0 && is_punct_unit(cp_before(t, k).0) {
-            k -= cp_before(t, k).1
-          }
-        }
-        trail = t.slice(k, t.length())
-        inner[li] = InlineNode::IText(t.slice(0, k))
-      }
-      _ => ()
-    }
-  }
-  let kept : Array[InlineNode] = []
-  for n in inner {
-    match n {
-      InlineNode::IText(w) if w == "" => ()
-      _ => kept.push(n)
-    }
-  }
-  (lead, kept, trail)
-}
-
-fn inline_md(nodes : Array[InlineNode], cell : Bool) -> String {
-  let sb = StringBuilder::new()
-  for i, n in nodes {
-    match n {
-      InlineNode::IText(t) => {
-        let plain = escape_line_starts(escape_md(t, false))
-        sb.write_string(if cell { plain.replace("|", "\\|").replace("\n", " ") } else { plain })
-      }
-      InlineNode::IStrong(c) | InlineNode::IEm(c) | InlineNode::IDel(c) => {
-        let mark = match n { InlineNode::IStrong(_) => "**"; InlineNode::IEm(_) => "*"; _ => "~~" }
-        let so_far = sb.to_string()
-        let before = cp_before(so_far, so_far.length()).0
-        let (lead, inner, trail) = emphasis_parts(c, before, first_unit(if i + 1 < nodes.length() { Some(nodes[i + 1]) } else { None }))
-        let body = inline_md(inner, cell)
-        sb.write_string(escape_md(lead, cell))
-        if body != "" {
-          sb.write_string(mark + body + mark)
-        }
-        sb.write_string(escape_md(trail, cell))
-      }
-      InlineNode::ICode(code) => {
-        let span = code_span_md(code)
-        sb.write_string(if cell { span.replace("|", "\\|") } else { span })
-      }
-      InlineNode::ILink(href, label) => {
-        let words = inline_md(label, cell)
-        let scheme = {
-          let colon = href.index_of(":")
-          colon > 0 && (href.code_unit_at(0) >= 0x41 && href.code_unit_at(0) <= 0x7A)
-        }
-        let bare = label.length() == 1 && (match label[0] { InlineNode::IText(w) => w == href; _ => false })
-        if bare && scheme {
-          sb.write_string("<" + href + ">")
-        } else {
-          sb.write_string("[" + words + "](" + link_target_md(href) + ")")
-        }
-      }
-      InlineNode::IImg(src, alt) => sb.write_string("![" + escape_md(alt, cell) + "](" + link_target_md(src) + ")")
-      InlineNode::IBreak => sb.write_string(if cell { "<br>" } else { "  \n" })
-      InlineNode::IHtml(raw) => sb.write_string(raw)
-    }
-  }
-  sb.to_string()
-}
-
-// (a block's words as portable Markdown, its colour kept as the document writes it)
-fn block_md(b : comma_app_state::DocBlock, cell~ : Bool = false) -> String {
-  comma_app_state::doc_colored(inline_md(inline_nodes(b.text), cell), b.color, b.ground)
-}
-
-fn fence_md(code : String, lang : String) -> String {
-  let mut longest = 2
-  let mut run = 0
-  for i in 0..<code.length() {
-    if code.code_unit_at(i) == 0x60 {
-      run += 1
-      if run > longest {
-        longest = run
-      }
-    } else {
-      run = 0
-    }
-  }
-  let fence = StringBuilder::new()
-  for _k in 0..<(longest + 1) {
-    fence.write_char('`')
-  }
-  let name = {
-    let t = lang.trim(" \t").to_string()
-    let sp = t.index_of(" ")
-    if sp > 0 { t.slice(0, sp) } else { t }
-  }
-  let body = if code.ends_with("\n") { code.slice(0, code.length() - 1) } else { code }
-  fence.to_string() + name + "\n" + body + "\n" + fence.to_string()
-}
-
-fn spaces(n : Int) -> String {
-  let sb = StringBuilder::new()
-  for _k in 0..<n {
-    sb.write_char(' ')
-  }
-  sb.to_string()
-}
-
-fn is_list(k : comma_app_state::DocKind) -> Bool {
-  match k {
-    comma_app_state::DocKind::DocBullet | comma_app_state::DocKind::DocNumbered | comma_app_state::DocKind::DocTodo(_) => true
-    _ => false
-  }
-}
-
-///|
 /// A document as Markdown other products take (`documentMarkdown` over `documentParts`' page): its front matter left
-/// out, each block written anew, a blank line between blocks (so a list or a table always has one before it), an
-/// item's children indented under its words, a table's every row as many cells as its header, emphasis whose edges a
-/// strict reader would not take moved inward; one line break at its end ("" for an empty page).
+/// out, each block written anew, one line break at its end ("" for an empty page).
 pub fn document_portable_markdown(markdown : String) -> String {
-  // (its blocks, its front matter set aside once (document_blocks))
-  let (_front, blocks) = comma_app_state::document_blocks(markdown)
-  let parts : Array[String] = []
-  let mut prev_list = false
-  // (each depth's content indent)
-  let indents : Array[Int] = [0]
-  // (each numbered item's number, as the page and its save count them)
-  let numbers = comma_app_state::doc_list_numbers(blocks)
-  for bi, b in blocks {
-    let list = is_list(b.kind)
-    let piece = match b.kind {
-      comma_app_state::DocKind::DocParagraph => if b.text.trim(" \t").to_string() == "" { "" } else { block_md(b) }
-      comma_app_state::DocKind::DocHeading(l) => {
-        let level = if l < 1 { 1 } else if l > 6 { 6 } else { l }
-        let hashes = StringBuilder::new()
-        for _k in 0..<level {
-          hashes.write_char('#')
-        }
-        hashes.to_string() + " " + block_md(b).replace("\n", " ")
-      }
-      comma_app_state::DocKind::DocBullet | comma_app_state::DocKind::DocNumbered | comma_app_state::DocKind::DocTodo(_) => {
-        let d = if b.depth < 0 { 0 } else if b.depth > indents.length() - 1 { indents.length() - 1 } else { b.depth }
-        let marker = match b.kind {
-          // (its number as the page counts it: comma_app_state::doc_list_numbers)
-          comma_app_state::DocKind::DocNumbered => "\{numbers[bi]}. "
-          _ => "- "
-        }
-        let box = match b.kind { comma_app_state::DocKind::DocTodo(done) => if done { "[x] " } else { "[ ] " }; _ => "" }
-        // (an item's children under its words: past its marker)
-        while indents.length() > d + 1 {
-          let _ = indents.pop()
-        }
-        indents.push(indents[d] + marker.length())
-        let pad = spaces(indents[d])
-        let words = block_md(b)
-        let lines = words.split("\n")
-        let sb = StringBuilder::new()
-        for li, line in lines {
-          if li == 0 {
-            sb.write_string(pad + marker + box + line.to_string())
-          } else {
-            sb.write_string("\n" + spaces(indents[d + 1]) + line.to_string())
-          }
-        }
-        sb.to_string()
-      }
-      comma_app_state::DocKind::DocQuote => {
-        let lines : Array[String] = []
-        for l in block_md(b).split("\n") {
-          lines.push(if l.to_string() == "" { ">" } else { "> " + l.to_string() })
-        }
-        lines.join("\n")
-      }
-      comma_app_state::DocKind::DocCode(lang) => fence_md(b.text, lang)
-      comma_app_state::DocKind::DocDivider => "---"
-      comma_app_state::DocKind::DocTable => {
-        if b.cells.length() == 0 {
-          ""
-        } else {
-          let cols = b.cells[0].length()
-          let lines : Array[String] = []
-          for r, row in b.cells {
-            let cs : Array[String] = []
-            for c in 0..<cols {
-              let w = if c < row.length() { row[c] } else { "" }
-              cs.push(inline_md(inline_nodes(w), true).trim(" ").to_string())
-            }
-            lines.push("| " + cs.join(" | ") + " |")
-            if r == 0 {
-              let ds : Array[String] = []
-              for c in 0..<cols {
-                let a = if c < b.aligns.length() { b.aligns[c] } else { "" }
-                // (left is every reader's own alignment)
-                ds.push(if a == "center" { ":-:" } else if a == "right" { "--:" } else { "---" })
-              }
-              lines.push("| " + ds.join(" | ") + " |")
-            }
-          }
-          lines.join("\n")
-        }
-      }
-      comma_app_state::DocKind::DocRaw => b.text.trim("\n").to_string()
-    }
-    if !list {
-      indents.clear()
-      indents.push(0)
-    }
-    if piece == "" {
-      prev_list = false
-      continue
-    }
-    if parts.length() > 0 {
-      parts.push(if list && prev_list { "\n" } else { "\n\n" })
-    }
-    parts.push(piece)
-    prev_list = list
-  }
-  let out = parts.join("")
-  if out == "" { "" } else { out + "\n" }
+  comma_app_state::tree_markdown(comma_app_state::document_tree(comma_app_state::document_parts(markdown).1))
 }
 
 // ---- HTML ------------------------------------------------------------------------------------------------------
@@ -764,174 +39,144 @@ pub fn safe_href(href : String) -> String {
   if l.starts_with("https:") || l.starts_with("http:") || l.starts_with("mailto:") || l.starts_with("#") { href.trim(" \t").to_string() } else { "" }
 }
 
-// (a colour's element of the document (documentColorElement): written anew from the palette's name, never copied;
-// None for a name the palette has not)
-fn color_tag(raw : String) -> Option[String] {
-  let l = ascii_lower(raw)
-  if l == "</span>" || l == "</mark>" {
-    return Some(l)
-  }
-  for tag in ["span", "mark"] {
-    let head = "<" + tag + " data-color=\""
-    if l.starts_with(head) && l.ends_with("\">") {
-      let name = l.slice(head.length(), l.length() - 2)
-      if comma_app_state::document_colors.contains(name) {
-        return Some(head + name + "\">")
-      }
-    }
-  }
-  None
+fn tagged(tag : String, inner : String) -> String {
+  "<" + tag + ">" + inner + "</" + tag + ">"
 }
 
-fn inline_html(nodes : Array[InlineNode]) -> String {
+fn colored_html(ground : Bool, name : String, inner : String) -> String {
+  if inner == "" {
+    return ""
+  }
+  comma_app_state::doc_colored(inner, if ground { "" } else { name }, if ground { name } else { "" })
+}
+
+fn inline_html(nodes : Array[comma_app_state::MdNode]) -> String {
   let sb = StringBuilder::new()
   for n in nodes {
-    match n {
-      InlineNode::IText(t) => sb.write_string(escape_html(t))
-      InlineNode::IStrong(c) => sb.write_string("<strong>" + inline_html(c) + "</strong>")
-      InlineNode::IEm(c) => sb.write_string("<em>" + inline_html(c) + "</em>")
-      InlineNode::IDel(c) => sb.write_string("<del>" + inline_html(c) + "</del>")
-      InlineNode::ICode(code) => sb.write_string("<code>" + escape_html(code) + "</code>")
-      InlineNode::ILink(href, label) => {
+    sb.write_string(match n {
+      comma_app_state::MdNode::MdText(t) | comma_app_state::MdNode::MdKept(t) => escape_html(t)
+      // (text marked as put in is only its words, as the page shows it)
+      comma_app_state::MdNode::MdSpan(comma_app_state::MdMark::MarkInsert, c) => inline_html(c)
+      comma_app_state::MdNode::MdSpan(mark, c) => tagged(match mark {
+        comma_app_state::MdMark::MarkBold => "strong"
+        comma_app_state::MdMark::MarkItalic => "em"
+        comma_app_state::MdMark::MarkStrike => "del"
+        comma_app_state::MdMark::MarkHighlight => "mark"
+        comma_app_state::MdMark::MarkSubscript => "sub"
+        _ => "sup"
+      }, inline_html(c))
+      comma_app_state::MdNode::MdCode(code) | comma_app_state::MdNode::MdMath(code) => tagged("code", escape_html(code))
+      comma_app_state::MdNode::MdLink(href, _, label) => {
         let safe = safe_href(href)
-        sb.write_string(if safe != "" { "<a href=\"" + attribute_html(safe) + "\">" + inline_html(label) + "</a>" } else { inline_html(label) })
+        if safe != "" { "<a href=\"" + attribute_html(safe) + "\">" + inline_html(label) + "</a>" } else { inline_html(label) }
       }
-      InlineNode::IImg(src, alt) => {
+      comma_app_state::MdNode::MdImage(src, alt, _) => {
         let safe = safe_href(src)
-        sb.write_string(if safe != "" { "<img src=\"" + attribute_html(safe) + "\" alt=\"" + attribute_html(alt) + "\">" } else { escape_html(alt) })
+        if safe != "" { "<img src=\"" + attribute_html(safe) + "\" alt=\"" + attribute_html(alt) + "\">" } else { escape_html(alt) }
       }
-      InlineNode::IBreak => sb.write_string("<br>")
+      comma_app_state::MdNode::MdBreak => "<br>"
+      comma_app_state::MdNode::MdNote(id) => "<sup>[" + escape_html(id) + "]</sup>"
+      // (a rich editor has no task box in pasted HTML: the box is a character)
+      comma_app_state::MdNode::MdBox(done) => if done { "☑" } else { "☐" }
       // (HTML the document wrote is shown as its text, never run; a colour the one element kept, written anew)
-      InlineNode::IHtml(raw) =>
-        match color_tag(raw) {
-          Some(tag) => sb.write_string(tag)
-          None => sb.write_string(escape_html(raw))
+      comma_app_state::MdNode::MdTag(tag) => escape_html(tag)
+      comma_app_state::MdNode::MdElement(open, c, close) =>
+        match comma_app_state::color_of_tag(open) {
+          Some((ground, name)) => colored_html(ground, name, inline_html(c))
+          None => {
+            let inner = inline_html(c)
+            if inner != "" { inner } else { escape_html(open + close) }
+          }
         }
-    }
+      comma_app_state::MdNode::MdColored(ground, name, c) => colored_html(ground, name, inline_html(c))
+      _ => ""
+    })
   }
   sb.to_string()
 }
 
-fn block_html_words(b : comma_app_state::DocBlock) -> String {
-  let mut inner = inline_html(inline_nodes(b.text))
-  if comma_app_state::document_colors.contains(b.color) {
-    inner = "<span data-color=\"" + b.color + "\">" + inner + "</span>"
+// (a block's words where it is a paragraph, else the block)
+fn lead_html(node : comma_app_state::MdNode) -> String {
+  match node {
+    comma_app_state::MdNode::MdWords(words) => inline_html(words)
+    _ => block_html(node)
   }
-  if comma_app_state::document_colors.contains(b.ground) {
-    inner = "<mark data-color=\"" + b.ground + "\">" + inner + "</mark>"
-  }
-  inner
 }
 
-// (a code block's language as a class name: its first word, letters, digits and `+#._-` only)
-fn language_class(lang : String) -> String {
-  let t = lang.trim(" \t").to_string()
+fn blocks_html(nodes : Array[comma_app_state::MdNode]) -> String {
   let sb = StringBuilder::new()
-  for i in 0..<t.length() {
-    let c = t.code_unit_at(i)
-    if c == 0x20 || c == 0x09 {
-      break
-    }
-    if (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2B || c == 0x23 || c == 0x2E || c == 0x5F || c == 0x2D {
-      sb.write_char(c.unsafe_to_char())
-    }
+  for n in nodes {
+    sb.write_string(block_html(n))
   }
   sb.to_string()
+}
+
+fn block_html(node : comma_app_state::MdNode) -> String {
+  match node {
+    comma_app_state::MdNode::MdHeading(level, words) => tagged("h\{level}", inline_html(words))
+    comma_app_state::MdNode::MdWords(words) => tagged("p", inline_html(words))
+    comma_app_state::MdNode::MdList(start, items) => {
+      let tag = if start >= 0 { "ol" } else { "ul" }
+      let sb = StringBuilder::new()
+      sb.write_string("<" + tag + (if start >= 0 && start != 1 { " start=\"\{start}\"" } else { "" }) + ">")
+      for item in items {
+        sb.write_string("<li>")
+        for i, n in item {
+          // (an item's one paragraph is the item's own text, as editors write a tight list)
+          sb.write_string(if i == 0 { lead_html(n) } else { block_html(n) })
+        }
+        sb.write_string("</li>")
+      }
+      sb.write_string("</" + tag + ">")
+      sb.to_string()
+    }
+    comma_app_state::MdNode::MdQuote(kids) => tagged("blockquote", blocks_html(kids))
+    comma_app_state::MdNode::MdFence(info, code) => {
+      let word = comma_app_state::code_language(info)
+      "<pre><code" + (if word != "" { " class=\"language-" + attribute_html(word) + "\"" } else { "" }) + ">" + escape_html(code) + "</code></pre>"
+    }
+    comma_app_state::MdNode::MdRule => "<hr>"
+    comma_app_state::MdNode::MdTable(rows) => {
+      let sb = StringBuilder::new()
+      sb.write_string("<table><thead>")
+      for r, row in rows {
+        sb.write_string("<tr>")
+        let tag = if r == 0 { "th" } else { "td" }
+        for c, cell in row {
+          // (what a row holds past its table's columns is not drawn)
+          if c >= rows[0].length() {
+            break
+          }
+          let align = if cell.align == "" { "left" } else { cell.align }
+          sb.write_string("<" + tag + " style=\"text-align: " + align + "\">" + inline_html(cell.words) + "</" + tag + ">")
+        }
+        sb.write_string("</tr>")
+        if r == 0 {
+          sb.write_string("</thead><tbody>")
+        }
+      }
+      sb.write_string("</tbody></table>")
+      sb.to_string()
+    }
+    comma_app_state::MdNode::MdMathBlock(tex) => "<pre><code>" + escape_html(tex.trim(" \t\n").to_string()) + "</code></pre>"
+    comma_app_state::MdNode::MdHtml(source) | comma_app_state::MdNode::MdKeptBlock(source) => "<pre><code>" + escape_html(source) + "</code></pre>"
+    comma_app_state::MdNode::MdFootnote(id, kids) => {
+      let parts : Array[String] = []
+      for k in kids {
+        parts.push(lead_html(k))
+      }
+      "<p><sup>[" + escape_html(id) + "]</sup> " + parts.join(" ") + "</p>"
+    }
+    comma_app_state::MdNode::MdGroup(_, kids) => blocks_html(kids)
+    _ => inline_html([node])
+  }
 }
 
 ///|
-/// A document as HTML for a rich editor's paste (`documentHtml`): its front matter left out, headings, paragraphs,
-/// lists (nested as their items are), quotes, code, rules and tables in their tags alone, a task's box a character.
+/// A document as HTML for a rich editor's paste (`documentHtml`): its front matter left out, structure in the tags
+/// alone, a task's box a character.
 pub fn document_html(markdown : String) -> String {
-  // (its blocks, its front matter set aside once (document_blocks))
-  let (_front, blocks) = comma_app_state::document_blocks(markdown)
-  let sb = StringBuilder::new()
-  sb.write_string("<meta charset=\"utf-8\">")
-  // (the lists open: each its tag and whether an item of it is open)
-  let open : Array[(String, Bool)] = []
-  let close_to = fn(n : Int) {
-    while open.length() > n {
-      match open.pop() {
-        Some((tag, item)) => {
-          if item {
-            sb.write_string("</li>")
-          }
-          sb.write_string("</" + tag + ">")
-        }
-        None => ()
-      }
-    }
-  }
-  // (each numbered item's number: an ordered list says its first where that is not 1)
-  let numbers = comma_app_state::doc_list_numbers(blocks)
-  for bi, b in blocks {
-    match b.kind {
-      comma_app_state::DocKind::DocBullet | comma_app_state::DocKind::DocNumbered | comma_app_state::DocKind::DocTodo(_) => {
-        let tag = if b.kind == comma_app_state::DocKind::DocNumbered { "ol" } else { "ul" }
-        let d = if b.depth < 0 { 0 } else if b.depth > open.length() { open.length() } else { b.depth }
-        close_to(d + 1)
-        if open.length() == d + 1 && open[d].0 != tag {
-          close_to(d)
-        }
-        while open.length() < d + 1 {
-          if open.length() > 0 && !open[open.length() - 1].1 {
-            sb.write_string("<li>")
-            open[open.length() - 1] = (open[open.length() - 1].0, true)
-          }
-          // (an ordered list starting at another than 1 says so)
-          sb.write_string("<" + tag + (if tag == "ol" && open.length() == d && numbers[bi] != 1 { " start=\"\{numbers[bi]}\"" } else { "" }) + ">")
-          open.push((tag, false))
-        }
-        if open[d].1 {
-          sb.write_string("</li>")
-        }
-        let box = match b.kind { comma_app_state::DocKind::DocTodo(done) => if done { "☑ " } else { "☐ " }; _ => "" }
-        sb.write_string("<li>" + box + block_html_words(b))
-        open[d] = (tag, true)
-        continue
-      }
-      _ => close_to(0)
-    }
-    match b.kind {
-      comma_app_state::DocKind::DocParagraph => if b.text.trim(" \t").to_string() != "" { sb.write_string("<p>" + block_html_words(b) + "</p>") }
-      comma_app_state::DocKind::DocHeading(l) => {
-        let level = if l < 1 { 1 } else if l > 6 { 6 } else { l }
-        sb.write_string("<h\{level}>" + block_html_words(b) + "</h\{level}>")
-      }
-      comma_app_state::DocKind::DocQuote => sb.write_string("<blockquote><p>" + block_html_words(b).replace("\n", "<br>") + "</p></blockquote>")
-      comma_app_state::DocKind::DocCode(lang) => {
-        let name = language_class(lang)
-        sb.write_string("<pre><code" + (if name != "" { " class=\"language-" + name + "\"" } else { "" }) + ">" + escape_html(b.text) + "</code></pre>")
-      }
-      comma_app_state::DocKind::DocDivider => sb.write_string("<hr>")
-      comma_app_state::DocKind::DocTable =>
-        if b.cells.length() > 0 {
-          let cols = b.cells[0].length()
-          let row_html = fn(row : Array[String], head : Bool) -> String {
-            let r = StringBuilder::new()
-            r.write_string("<tr>")
-            let t = if head { "th" } else { "td" }
-            for c in 0..<cols {
-              let a = if c < b.aligns.length() { b.aligns[c] } else { "" }
-              let align = if a == "left" || a == "center" || a == "right" { " style=\"text-align: " + a + "\"" } else { "" }
-              let w = if c < row.length() { row[c] } else { "" }
-              r.write_string("<" + t + align + ">" + inline_html(inline_nodes(w)) + "</" + t + ">")
-            }
-            r.write_string("</tr>")
-            r.to_string()
-          }
-          sb.write_string("<table><thead>" + row_html(b.cells[0], true) + "</thead><tbody>")
-          for r in 1..<b.cells.length() {
-            sb.write_string(row_html(b.cells[r], false))
-          }
-          sb.write_string("</tbody></table>")
-        }
-      comma_app_state::DocKind::DocRaw => sb.write_string("<pre><code>" + escape_html(b.text) + "</code></pre>")
-      _ => ()
-    }
-  }
-  close_to(0)
-  sb.to_string()
+  "<meta charset=\"utf-8\">" + blocks_html(comma_app_state::document_tree(comma_app_state::document_parts(markdown).1))
 }
 
 ///|

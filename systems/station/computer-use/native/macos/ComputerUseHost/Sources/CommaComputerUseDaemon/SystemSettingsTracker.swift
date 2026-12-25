@@ -47,6 +47,8 @@ final class SystemSettingsWindowTracker {
 
     var onFrameChange: ((CGRect) -> Void)?
     var onTrackingEnded: (() -> Void)?
+    /// At every look: the windows that show the step of the guide, front to back.
+    var onWindows: (([GuideWindow]) -> Void)?
     private(set) var currentFrame: CGRect?
     /// System Settings keeps its page while one of its dialogs is open, whatever page it is asked for.
     private(set) var hasDialog = false
@@ -54,6 +56,11 @@ final class SystemSettingsWindowTracker {
     private var pollTimer: Timer?
     private var hasActiveTrackingTarget = false
     private var missingAppPollCount = 0
+    private var owners = SystemSettingsWindowTracker.noOwners
+
+    private static var noOwners: WindowOwners {
+        WindowOwners { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+    }
 
     func startTracking() {
         stopTracking()
@@ -76,9 +83,12 @@ final class SystemSettingsWindowTracker {
         hasDialog = false
         hasActiveTrackingTarget = false
         missingAppPollCount = 0
+        owners = Self.noOwners
     }
 
     private func pollWindowFrame() {
+        let windows = windowsOnScreen()
+        if let onWindows { onWindows(guideWindows(windows)) }
         guard let app = runningSettingsApplication() else {
             finishTrackingIfNeededBecauseAppExited()
             return
@@ -87,7 +97,7 @@ final class SystemSettingsWindowTracker {
         hasActiveTrackingTarget = true
         missingAppPollCount = 0
 
-        guard let frame = windowServerFrame(for: app.processIdentifier) else { return }
+        guard let frame = windowServerFrame(for: app.processIdentifier, in: windows) else { return }
         if currentFrame != frame {
             currentFrame = frame
             onFrameChange?(frame)
@@ -99,12 +109,25 @@ final class SystemSettingsWindowTracker {
             .max(by: { ($0.activationPolicy == .prohibited ? 0 : 1) < ($1.activationPolicy == .prohibited ? 0 : 1) })
     }
 
-    private func windowServerFrame(for pid: pid_t) -> CGRect? {
-        guard
-            let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-                as? [[String: Any]]
-        else { return nil }
+    private func windowsOnScreen() -> [[String: Any]] {
+        CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    }
 
+    /// A window that has almost faded out is not there.
+    private func guideWindows(_ windows: [[String: Any]]) -> [GuideWindow] {
+        windows.compactMap { window in
+            guard
+                let pid = window[kCGWindowOwnerPID as String] as? pid_t,
+                window[kCGWindowAlpha as String] as? Double ?? 1 > 0.1,
+                let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                let frame = CGRect(dictionaryRepresentation: bounds),
+                let owner = owners.owner(of: pid), PermissionGuideProgress.owners.contains(owner)
+            else { return nil }
+            return GuideWindow(owner: owner, layer: window[kCGWindowLayer as String] as? Int ?? 0, size: frame.size)
+        }
+    }
+
+    private func windowServerFrame(for pid: pid_t, in windows: [[String: Any]]) -> CGRect? {
         let frames = windows
             .filter { window in
                 guard let ownerPID = window[kCGWindowOwnerPID as String] as? pid_t else { return false }

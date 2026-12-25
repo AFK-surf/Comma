@@ -120,6 +120,7 @@ test "Tasks P1-275: the board's order read from …/task-order, a drop written t
   let (c2, q2, tr2) = (tbb_y(t, "Gamma task"), tbb_y(t, "整理 Q4 季度报告"), tbb_y(t, "预订下周上海出差行程"))
   debug_assert(q2 < tr2 && tr2 < c2, "the cards stay where they were dropped: \{q2}, \{tr2}, \{c2}")
   t.dispose()
+  b.assert_current()
 }
 
 let TBB_LIST : String = "/v1/comma/groups/g_p/conversations?archive=include&limit=50"
@@ -160,6 +161,7 @@ test "Tasks P1-166: the list's first read loading; failed: Try again reads the c
   }
   debug_assert(t.query(view::Role::Button, label="Task A") is Some(_), "and the board stays")
   t.dispose()
+  b.assert_current()
 }
 
 test "Tasks P1-064: short columns read the next page by its cursor; a failed page offers Retry, which reads it again; the list ended, nothing more" {
@@ -189,6 +191,7 @@ test "Tasks P1-064: short columns read the next page by its cursor; a failed pag
   debug_assert(t.query(view::Role::Button, label="Task B") is Some(_) && t.query(view::Role::Button, label=comma_app::msg("common_retry")) is None, "its Tasks come, Retry goes")
   debug_assert(tbb_gets(host, "GET", next) == 2 && tbb_gets(host, "GET", TBB_LIST) == 1, "the list ended: nothing more asked")
   t.dispose()
+  b.assert_current()
 }
 
 test "Tasks P1-023, P1-024, P1-025: a card's chips and Loop off the list's fields, its Worker's step off its Session history live; a label's chip leaves only its Tasks" {
@@ -263,6 +266,7 @@ test "Tasks P1-023, P1-024, P1-025: a card's chips and Loop off the list's field
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   app.settle()
   debug_assert(app.host.stream_open(feed), "the desktop keeps the feed")
+  b.assert_current()
 }
 
 test "Tasks P2-363: the Tasks view last chosen is kept on the device and is the one after a restart" {
@@ -275,6 +279,8 @@ test "Tasks P2-363: the Tasks view last chosen is kept on the device and is the 
   debug_assert(signals::untracked(fn() { m2.tasks_view.get() }) == comma_app_state::TasksView::List, "List again after the restart")
   r2.b.act(comma_app_state::AppAction::Navigate(comma_app_state::route_of_nav(comma_app_state::Nav::Tasks, view=signals::untracked(fn() { m2.tasks_view.get() }))))
   debug_assert(signals::untracked(fn() { m2.route.get() }) == comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None), "Tasks opens as the list")
+  r.b.assert_current()
+  r2.b.assert_current()
 }
 
 test "Tasks P1-276: Ask Comma's Tasks are in the message Home sends, after the draft it held" {
@@ -307,6 +313,7 @@ test "Tasks P1-276: Ask Comma's Tasks are in the message Home sends, after the d
   }
   debug_assert(sent_it, "the message sent carries [Fix login](comma:task/t1)")
   t.dispose()
+  b.assert_current()
 }
 
 test "Tasks P1-023b: in the browser the running Tasks' Workers are followed only while the Tasks page shows" {
@@ -326,6 +333,7 @@ test "Tasks P1-023b: in the browser the running Tasks' Workers are followed only
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   app.settle()
   debug_assert(!app.host.stream_open(feed), "the feed closed as the board goes")
+  b.assert_current()
 }
 
 test "Home activity focus follows announced in-progress Tasks and only activates when the bound Worker is active" {
@@ -375,6 +383,7 @@ test "Home activity focus follows announced in-progress Tasks and only activates
   debug_assert(!signals::untracked(fn() { m.worker_active("t-collab") }), "worker idle again")
   debug_assert(t.query(view::Role::Button, label~) is None, "Home slot clears once worker goes idle")
   t.dispose()
+  b.assert_current()
 }
 
 test "Home activity focus picks the last 2 announced Tasks by transcript order (even when updated_at is reversed) and never steals desktop Notch slots" {
@@ -418,4 +427,29 @@ test "Home activity focus picks the last 2 announced Tasks by transcript order (
   let label_c = comma_app::msg("chat_activity_worker_task", args=[("title", "Home Gamma")])
   debug_assert(t.query(view::Role::Button, label=label_c) is Some(_), "Home slot displays Home Gamma despite reversed updated_at")
   t.dispose()
+  b.assert_current()
+}
+
+test "Home's status card: a followed Task's Worker's model maker, its step's start and whether it works now reach the app; let go with the step" {
+  let (app, b) = tbb_demo([tbb_task("t-a", "Write the brief", "active", 1720000900)])
+  app.settle()
+  let m = b.model
+  let feed = "/v1/comma/groups/g_demo/conversations/events?wait=30000&conversation_id=t-a"
+  let listed = "[{\"conversation_id\":\"t-a\",\"participant_id\":\"w-a\",\"name\":\"Kai\",\"actor_role\":\"worker\",\"state\":\"active\",\"status\":\"working\",\"updated_at\":1720000202}]"
+  debug_assert(app.host.stream_push(feed, tbb_worker("t-a", "w-a", listed).replace("\"type\":", "\"run\":{\"place\":{\"kind\":\"salix\"},\"model\":{\"kind\":\"catalog\",\"name\":\"Opus\",\"vendor\":\"anthropic\"}},\"type\":")), "the snapshot")
+  app.settle()
+  let vendors : Array[String] = []
+  for p in m.more.task_participants.get() {
+    if p.conversation == "t-a" { vendors.push(p.name + ":" + p.vendor) }
+  }
+  debug_assert(vendors == ["Kai:anthropic"], "its maker: \{vendors.join(",")}")
+  let events = "/v1/comma/groups/g_demo/conversations/t-a/participants/w-a/history/events"
+  debug_assert(app.host.stream_push(events, tbb_frame("[]", "[" + tbb_tool("live-1", "call_1", "env.exec", "running", "{\"description\":\"Run the tests\"}", true) + "]")), "a live command")
+  app.settle()
+  debug_assert(m.more.task_step_marks.get() == [("t-a", 1720000001000L, true)], "started then, at work: \{m.more.task_step_marks.get().length()}")
+  debug_assert(app.host.stream_push(events, tbb_frame("[" + tbb_tool("12", "call_1", "env.exec", "completed", "{\"description\":\"Run the tests\"}", false) + "]", "[]")), "it ends")
+  app.settle()
+  let marks = m.more.task_step_marks.get()
+  debug_assert(marks.length() == 1 && marks[0].0 == "t-a" && marks[0].1 == 1720000001000L, "the same step's start")
+  b.assert_current()
 }

@@ -1,0 +1,265 @@
+// What the phone's pages say and list, the same on both phones: read from comma_app_state's model, no look here.
+
+import "comma_app"
+import "comma_app_state"
+import "signals"
+import "ui"
+
+///|
+/// The greeting for `hour` (0–23) and `name` (HomeHeader.greeting: morning until noon, afternoon until six).
+pub fn greeting(hour : Int, name : String) -> String {
+  let key = if hour < 12 { "recommendations_greeting_morning" } else if hour < 18 { "recommendations_greeting_afternoon" } else { "recommendations_greeting_evening" }
+  comma_app::msg(key, args=[("name", name)])
+}
+
+///|
+/// The hour (0–23) of the local time of day (the host's clock and zone, `ui::wall_ms` / `ui::utc_offset_min`): a
+/// Tester's or a scripted shot's is the one it sets, so a picture or a test reads the same hour each run.
+pub fn local_hour() -> Int {
+  let wall = ui::wall_ms()
+  let local = wall + ui::utc_offset_min(wall).to_double() * 60000.0
+  let day = 86400000.0
+  let into = local - (local / day).floor() * day
+  (into / 3600000.0).to_int()
+}
+
+///|
+/// The rows Home shows for status `s` (HomeTaskQuery.rows), newest change first.
+pub fn home_rows(tasks : Array[comma_app_state::TaskItem], s : comma_app_state::TaskState) -> Array[comma_app_state::TaskItem] {
+  comma_app_state::filter_tasks(tasks, Some(s))
+}
+
+///|
+/// A status's name as the switcher and the section's title say it (TaskBucket.label).
+pub fn bucket_label(s : comma_app_state::TaskState) -> String {
+  match s {
+    comma_app_state::TaskState::InProgress => comma_app::msg("tasks_in_progress")
+    comma_app_state::TaskState::NeedsReview => comma_app::msg("task_feed_status_needs_review")
+    comma_app_state::TaskState::Done => comma_app::msg("tasks_done")
+    comma_app_state::TaskState::Cancelled => comma_app::msg("tasks_cancelled")
+    comma_app_state::TaskState::Loops => comma_app::msg("phone_automated")
+  }
+}
+
+///|
+/// The statuses Home's switcher holds, in order (HomeTaskQuery.homeStatuses = TaskListFilter.statusBuckets: In
+/// progress, Needs review, Done, Cancelled and the Loops).
+pub fn home_statuses() -> Array[comma_app_state::TaskState] {
+  [
+    comma_app_state::TaskState::InProgress,
+    comma_app_state::TaskState::NeedsReview,
+    comma_app_state::TaskState::Done,
+    comma_app_state::TaskState::Cancelled,
+    comma_app_state::TaskState::Loops,
+  ]
+}
+
+///|
+/// Whether a row the Inbox shows is unread (the Inbox tab's dot).
+pub fn inbox_has_unread(m : comma_app_state::AppModel) -> Bool {
+  for t in comma_app_state::inbox_rows(m.inbox_tasks(), None) {
+    if m.unread(t.id) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// The words under an app's name: what the host says of it (starting, or why it stopped), else its state.
+pub fn app_state_line(a : comma_app_state::MiniApp) -> String {
+  match comma_app::app_host_status(a.id) {
+    Some(w) => w
+    None => a.state
+  }
+}
+
+///|
+/// Who wrote an agent's message in a Task, as the sheet says it (`conversationChannel.ts` actorRole: the Router for its
+/// `delegator` role label, else the Worker).
+pub fn actor_name(role_label : String) -> String {
+  if role_label == "delegator" { "Comma" } else { comma_app::msg("chat_actor_worker") }
+}
+
+///|
+/// What an attachment's chip says under its name: uploading, ready, or why it was refused.
+pub fn attach_stage_words(s : comma_app_state::AttachStage) -> String {
+  match s {
+    comma_app_state::AttachStage::Attaching => comma_app::msg("chat_uploading")
+    comma_app_state::AttachStage::Attached(_) => comma_app::msg("plugins_personal_source_ready")
+    comma_app_state::AttachStage::AttachRefused(why) => why
+  }
+}
+
+///|
+/// Sign in with Apple pressed: Comma's server takes no Apple sign-in from this app (the core signs in by email or
+/// Google only), so it says so in a notice and the email field takes the keyboard instead.
+pub fn apple_sign_in(m : comma_app_state::AppModel) -> Unit {
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
+    comma_app::msg("phone_apple_unavailable"),
+    comma_app::msg("phone_apple_unavailable_body"),
+    comma_app_state::NoticeTone::NoticeInfo,
+  )))
+}
+
+// Label for the currently selected New Task runtime environment (#6737: aligned with desktop NewStationTaskDialog).
+pub fn mobile_env_label(m : comma_app_state::AppModel) -> String {
+  let target = match m.new_task.get() {
+    Some(d) => d.target
+    None => comma_app_state::NewTaskTarget::TargetCloud
+  }
+  match target {
+    comma_app_state::NewTaskTarget::TargetCloud => comma_app::msg("station_task_cloud")
+    comma_app_state::NewTaskTarget::TargetComputer(id) => {
+      let (_, stations, _) = comma_app::new_task_machines()
+      for s in stations {
+        if s.id == id {
+          return s.name
+        }
+      }
+      id
+    }
+    comma_app_state::NewTaskTarget::TargetStation(dev_id, st_id) => {
+      for dv in m.new_task_devices.get() {
+        if dv.id == dev_id {
+          if dv.stations.length() > 1 {
+            for st in dv.stations {
+              if st.0 == st_id {
+                return dv.name + " · " + st.1
+              }
+            }
+          }
+          return dv.name
+        }
+      }
+      comma_app::msg("station_task_cloud")
+    }
+    comma_app_state::NewTaskTarget::TargetRepo(owner, name, _) =>
+      if owner != "" && name != "" { owner + "/" + name } else { comma_app::msg("phone_write_code") }
+  }
+}
+
+// Label for the currently selected New Task model (`cloudTaskModels`, #6737).
+pub fn mobile_model_label(m : comma_app_state::AppModel) -> String {
+  let target = match m.new_task.get() {
+    Some(d) => d.target
+    None => comma_app_state::NewTaskTarget::TargetCloud
+  }
+  match target {
+    comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => {
+      let runs = comma_app::new_task_runs()
+      let chosen_run = comma_app::new_task_run_chosen()
+      let draft_model = match m.new_task.get() { Some(d) => d.model.unwrap_or(""); None => "" }
+      let pick = if chosen_run != "" { chosen_run } else { draft_model }
+      for r in runs {
+        if r.0 == pick {
+          return r.1
+        }
+      }
+      if runs.length() > 0 {
+        return runs[0].1
+      }
+    }
+    _ => ()
+  }
+  let models = m.new_task_models.get()
+  let chosen = match m.new_task.get() {
+    Some(d) => d.model
+    None => None
+  }
+  match chosen {
+    Some(id) => {
+      for md in models {
+        if md.id == id {
+          return md.name
+        }
+      }
+    }
+    None => {
+      for md in models {
+        if md.default {
+          return md.name
+        }
+      }
+    }
+  }
+  if models.length() > 0 {
+    models[0].name
+  } else {
+    comma_app::msg("station_task_model")
+  }
+}
+
+///|
+/// Environment choices offered in the mobile New Task sheet (#6737, PhoneCodingModel.swift:479):
+/// Cloud computer and Write code (always, including Team workspaces), plus (in personal workspaces)
+/// ready enrolled/own computers with duplicate-name short-ID disambiguation and connected Monoid stations.
+pub fn mobile_env_choices(m : comma_app_state::AppModel) -> Array[(String, comma_app_state::NewTaskTarget)] {
+  let repo_target = match comma_app::new_task_default_repo() {
+    Some((owner, name, branch)) => comma_app_state::NewTaskTarget::TargetRepo(owner, name, branch)
+    None => comma_app_state::NewTaskTarget::TargetRepo("", "", "")
+  }
+  let out : Array[(String, comma_app_state::NewTaskTarget)] = [
+    (comma_app::msg("station_task_cloud"), comma_app_state::NewTaskTarget::TargetCloud),
+    (comma_app::msg("phone_write_code"), repo_target),
+  ]
+  if m.workspace_team.get() {
+    return out
+  }
+  let (_, stations, _) = comma_app::new_task_machines()
+  for s in stations {
+    if !s.online {
+      continue
+    }
+    let mut dup = 0
+    for o in stations {
+      if o.name == s.name {
+        dup += 1
+      }
+    }
+    let label = if dup > 1 { s.name + " · " + comma_app::short_device_id(s.id) } else { s.name }
+    out.push((label, comma_app_state::NewTaskTarget::TargetComputer(s.id)))
+  }
+  for dv in m.new_task_devices.get() {
+    if dv.stations.length() > 1 {
+      for st in dv.stations {
+        out.push((dv.name + " · " + st.1, comma_app_state::NewTaskTarget::TargetStation(dv.id, st.0)))
+      }
+    } else {
+      let st = signals::untracked(fn() { m.station_for(dv) })
+      out.push((dv.name, comma_app_state::NewTaskTarget::TargetStation(dv.id, st)))
+    }
+  }
+  out
+}
+
+///|
+/// The tasks whose title holds `q` (any case; "" none), every status, newest change first.
+pub fn search_rows(tasks : Array[comma_app_state::TaskItem], q : String) -> Array[comma_app_state::TaskItem] {
+  let needle = fold_case(q.trim(" ").to_string())
+  if needle == "" {
+    return []
+  }
+  let out : Array[comma_app_state::TaskItem] = []
+  for t in comma_app_state::filter_tasks(tasks, None) {
+    if fold_case(t.title).contains(needle) {
+      out.push(t)
+    }
+  }
+  out
+}
+
+///|
+/// `s` with its ASCII letters small, as the phone's searches compare words.
+pub fn fold_case(s : String) -> String {
+  let sb = StringBuilder()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 0x41 && c <= 0x5A {
+      sb.write_string("abcdefghijklmnopqrstuvwxyz".slice(c - 0x41, c - 0x40))
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}

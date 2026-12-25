@@ -1,0 +1,187 @@
+///| The Inbox: the tasks that changed, by day, each with how long ago and a dot while unread; opened, it is read. Its bar
+///| holds the filters (a sheet: unread alone, one state) and its actions (all read, those read cleared).
+
+import "comma_app"
+import "comma_app_state"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn inbox_day(d : comma_app_state::InboxDay) -> String {
+  match d {
+    comma_app_state::InboxDay::Today => comma_app::msg("inbox_today")
+    comma_app_state::InboxDay::Yesterday => comma_app::msg("inbox_yesterday")
+    comma_app_state::InboxDay::On(s) => s
+  }
+}
+
+///| The Inbox's bar.
+fn inbox_bar(layer : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let sc = phone.scrolls[tab_inbox]
+  let more = anchor()
+  let _ = mobile_ui::NavBar(layer, title=said("nav_inbox"), mode=mobile_ui::TitleMode::Large, scrolled=fn() { sc.scrolled() }, scroll=fn() { sc.scroll() }, trailing=fn(tr) {
+    let _ = mobile_ui::IconGroup(tr, label=said("phone_inbox_tools"), children=fn(g) {
+      let _ = mobile_ui::IconButton(g, icon="filter", label=said("phone_filters"), kind=mobile_ui::IconButtonKind::Plain, badge=fn() { m.inbox_narrowed() }, on_press=fn() { phone.filters.open() })
+      more.v = Some(mobile_ui::IconButton(g, icon="more-horizontal", label=said("inbox_actions"), kind=mobile_ui::IconButtonKind::Plain, on_press=fn() {
+        menu_from(phone, more, fn() {
+          let items = [
+            mobile_ui::MenuItem::new(comma_app::msg("inbox_mark_all_read"), icon="mail-open", on_press=fn() { inbox_mark_all_read(m) }),
+            mobile_ui::MenuItem::new(comma_app::msg("phone_clear_read"), icon="trash", on_press=fn() { inbox_clear_read(m) }),
+          ]
+          if m.inbox_narrowed() {
+            items.push(mobile_ui::MenuItem::new(comma_app::msg("phone_clear_filters"), icon="x-circle", section=true, on_press=fn() { inbox_clear_filters(m) }))
+          }
+          items
+        })
+      }))
+    })
+  })
+}
+
+// Every task shown read: at once while nothing is filtered out, each one shown while something is.
+fn inbox_mark_all_read(m : comma_app_state::AppModel) -> Unit {
+  if !signals::untracked(fn() { m.inbox_narrowed() }) {
+    m.act(comma_app_state::AppAction::MarkAllRead)
+    return
+  }
+  for id in inbox_ids(m, true) {
+    m.act(comma_app_state::AppAction::MarkRead(id))
+  }
+}
+
+fn inbox_clear_read(m : comma_app_state::AppModel) -> Unit {
+  let ids = inbox_ids(m, false)
+  if ids.length() > 0 {
+    m.act(comma_app_state::AppAction::DeleteInbox(ids))
+  }
+}
+
+fn inbox_clear_filters(m : comma_app_state::AppModel) -> Unit {
+  m.act(comma_app_state::AppAction::SetInboxFilter(None))
+  m.act(comma_app_state::AppAction::SetInboxUnreadOnly(false))
+}
+
+// The tasks shown that are unread (or that are read).
+fn inbox_ids(m : comma_app_state::AppModel, unread : Bool) -> Array[String] {
+  let out : Array[String] = []
+  signals::untracked(fn() {
+    for t in m.inbox_shown() {
+      if m.unread(t.id) == unread {
+        out.push(t.id)
+      }
+    }
+  })
+  out
+}
+
+///| One line of the list: a day's name, or a task.
+#derive(Eq)
+enum InboxLine {
+  Day(String)
+  Item(comma_app_state::TaskItem)
+}
+
+fn inbox_lines(m : comma_app_state::AppModel) -> Array[(String, InboxLine)] {
+  let out : Array[(String, InboxLine)] = []
+  for g in comma_app_state::inbox_groups(m.inbox_shown(), m.clock.get()) {
+    let (day, tasks) = g
+    let name = inbox_day(day)
+    out.push(("day:" + name, InboxLine::Day(name)))
+    for t in tasks {
+      out.push((t.id, InboxLine::Item(t)))
+    }
+  }
+  out
+}
+
+///| The Inbox's page down `col`.
+fn inbox_page(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  // (what the filters let through is a list of its own: put there at once, its pages counted afresh)
+  col.switch_by(fn() { (m.inbox_filters.get(), m.inbox_unread_only.get()) }, fn(list : view::View, _f : (comma_app_state::InboxFilters, Bool)) -> Unit { inbox_list(list, phone) })
+}
+
+fn inbox_list(list : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let lines = list.memo(fn() { inbox_lines(m) })
+  let paging = Paging::new()
+  paging.follow(list, fn() { phone.scrolls[tab_inbox].scroll() }, fn() { lines().length() })
+  list.each(fn() { paging.cut(lines()) }, fn(l : (String, InboxLine)) -> String { l.0 }, fn(row : view::View, l : signals::Signal[(String, InboxLine)]) -> Unit {
+    match signals::untracked(fn() { l.get().1 }) {
+      InboxLine::Day(_) => {
+        let _ = mobile_ui::GroupHeader(row, title=fn() { match l.get().1 { InboxLine::Day(n) => n; _ => "" } })
+      }
+      InboxLine::Item(first) => {
+        let id = first.id
+        let task = fn() { match l.get().1 { InboxLine::Item(t) => t; _ => first } }
+        let _ = TaskRow(row, task~, when=fn() { ago(m, task().updated_ms) }, unread=fn() { m.unread(id) }, on_press=fn() {
+          m.act(comma_app_state::AppAction::MarkRead(id))
+          phone.open_task(id)
+        })
+      }
+    }
+  })
+  list.show(fn() { lines().length() == 0 }, fn(e : view::View) -> Unit {
+    empty_page(e, "inbox", fn() { if m.inbox_narrowed() { comma_app::msg("phone_nothing_matches_these_filters") } else { comma_app::msg("inbox_empty") } })
+  }, at_once=true)
+}
+
+///| The states whose name holds `q`.
+fn inbox_states(q : String) -> Array[comma_app_state::TaskState] {
+  let out : Array[comma_app_state::TaskState] = []
+  for s in comma_app_state::task_states() {
+    if mobile_ui::filter_matches(q, state_name(s), [], []) {
+      out.push(s)
+    }
+  }
+  out
+}
+
+///| The filters' sheet.
+fn inbox_filters(root : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let host = phone.filters
+  let query = ui::Field::new()
+  let words = fn() { query.text().trim(" ").to_string() }
+  // (as tall as its filters, so none is cut at its foot; searched, it stays at its full height while the rows change)
+  let _ = mobile_ui::Sheet(root, host~, presence=phone.presence, detents=[mobile_ui::Detent::Large], fit=fn() { words() == "" }, on_closed=fn() { query.set("") }, head=fn(hd) {
+    let _ = mobile_ui::SheetHead(hd, title=said("phone_filters"), on_close=fn() { host.close() }, confirm=(said("remote_screen_phones_done"), fn() { host.close() }))
+  }, content=fn(c) {
+    let states = fn() { inbox_states(words()) }
+    let _ = mobile_ui::PageInset(c, side=mobile_ui::InsetSide::SheetSide, below=mobile_tokens::sp_16, children=fn(f : view::View) -> Unit {
+      let _ = mobile_ui::SearchField(f, field=query, placeholder=said("phone_search_all_filters"), label=said("phone_search_all_filters"))
+    })
+    let _ = mobile_ui::SheetGroups(c, children=fn(gs : view::View) -> Unit {
+      gs.show(fn() { words() == "" }, fn(g : view::View) -> Unit {
+        let _ = mobile_ui::WellGroup(g, label=said("router_thread_unread"), children=fn(w) {
+          let _ = mobile_ui::ToggleRow(w, title=said("inbox_threads_unread_only"), icon="mail-dot", on=fn() { m.inbox_unread_only.get() }, on_change=fn(on) { m.act(comma_app_state::AppAction::SetInboxUnreadOnly(on)) })
+        })
+      }, at_once=true)
+      gs.show(fn() { states().length() > 0 }, fn(g : view::View) -> Unit {
+        let _ = mobile_ui::SectionHeader(g, title=said("tasks_filter_status"), style=mobile_ui::SectionStyle::Inset)
+        let _ = mobile_ui::WellGroup(g, label=said("tasks_filter_status"), children=fn(w) {
+          w.each(states, fn(s : comma_app_state::TaskState) -> String { s.id() }, fn(row : view::View, s : signals::Signal[comma_app_state::TaskState]) -> Unit {
+            let st = signals::untracked(fn() { s.get() })
+            let _ = mobile_ui::RadioRow(row, title=fn() { state_name(st) }, lead_by=fn(l) { let _ = TaskMark(l, state=fn() { st }) }, selected=fn() { m.inbox_status() == Some(st) }, on_select=fn() {
+              let now = signals::untracked(fn() { m.inbox_status() })
+              m.act(comma_app_state::AppAction::SetInboxFilter(if now == Some(st) { None } else { Some(st) }))
+            })
+          })
+        })
+      }, at_once=true)
+      gs.show(fn() { m.inbox_narrowed() }, fn(g : view::View) -> Unit {
+        let _ = mobile_ui::WellGroup(g, label=said("phone_applied_filters"), children=fn(w) {
+          let _ = mobile_ui::DestructiveRow(w, title=said("phone_clear_filters"), icon="x-circle", on_press=fn() { inbox_clear_filters(m) })
+        })
+      })
+      gs.show(fn() { words() != "" && states().length() == 0 }, fn(g : view::View) -> Unit {
+        let _ = mobile_ui::PageInset(g, side=mobile_ui::InsetSide::WellInset, children=fn(e : view::View) -> Unit {
+          let _ = mobile_ui::InlineEmpty(e, text=said("tasks_filter_no_options"))
+        })
+      }, at_once=true)
+    })
+  })
+}

@@ -22,7 +22,8 @@ Code never waits for highlighting; completed lines keep their tokens. Each code 
 ## Mixed blocks and media
 
 - `blockPresentation="bubbles"` groups consecutive prose into `.markdown-stream-bubble[data-kind="prose"]` and gives each code, table, diagram, math, media, or custom root its own bubble; the last one has `data-last-slot` (do not use `:has()` over siblings: Chromium rechecks it per streamed node). Root thematic breaks end a bubble. Markdown never infers tool calls.
-- Tables use `table-auto` up to container width and scroll horizontally; `onTablePresenceChange` reports table slots. Scrollable blocks use `ScrollArea` with `edgeEffect="none"`.
+- A heading keeps `spacing-2xl` over it and `spacing-sm` under it, in bubbles, documents, list items and quotes. Text blocks keep `spacing-lg`.
+- Tables use `table-auto` up to container width and scroll horizontally; `onTablePresenceChange` reports table slots. Columns keep the side their Markdown names, and digits have one width. Scrollable blocks use `ScrollArea` with `edgeEffect="none"`.
 - Images use a fixed frame and a partial URL starts no request. Incomplete Mermaid stays source. Raw HTML follows the HTML policy; no audio/video players are created.
 
 ## File document resources

@@ -49,6 +49,7 @@ test "apps P2-002: an entry's line is its description, else who made it, led by 
   debug_assert(apps[2].state == comma_app::msg("mini_apps_installed_badge"), "added from elsewhere: Added first")
   debug_assert(ag_shows(t, "Trip costs") && ag_shows(t, comma_app::msg("mini_apps_installed_badge") + " · Shared"), "as the cards show them")
   t.dispose()
+  r.b.assert_current()
 }
 
 // (where the gallery's title is drawn, up the window; None: not drawn)
@@ -91,6 +92,7 @@ test "apps P2-088: the gallery scrolled stays where it was as an app opens besid
   let closed = cg_title_y(t)
   debug_assert(closed is None || closed.unwrap_or(0.0) < top - 300.0, "still scrolled after it closed")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "apps P2-088, P2-289: the gallery is kept as apps open beside it; two apps are two tabs; a fourth stops the first, which resumes" {
@@ -141,6 +143,7 @@ test "apps P2-088, P2-289: the gallery is kept as apps open beside it; two apps 
   debug_assert(cg_opens(r, "a_2") == opens + 1 && r.b.mini.order.length() == 3, "resumed, another stopped for it")
   comma_app::set_web_views(None)
   t.dispose()
+  r.b.assert_current()
 }
 
 test "apps P2-293, P2-294: a grant names the app and the ask, lists what it may use and where data goes; two asks in turn" {
@@ -186,6 +189,7 @@ test "apps P2-293, P2-294: a grant names the app and the ask, lists what it may 
   }
   comma_app::set_web_views(None)
   t.dispose()
+  r.b.assert_current()
 }
 
 test "apps P1-088: a linked app offers Remix and Add to a registered viewer; Add adds it, Remix opens its Task; a guest sees neither" {
@@ -239,6 +243,9 @@ test "apps P1-088: a linked app offers Remix and Add to a registered viewer; Add
   t3.run_shown(300.0)
   debug_assert(t3.query(view::Role::Group, label="mini-app-link-actions:a_s") is None && r3.b.mini_app_key("a_s") is Some(_), "the guest's app runs, without Remix or Add")
   t3.dispose()
+  r.b.assert_current()
+  r2.b.assert_current()
+  r3.b.assert_current()
 }
 
 test "apps P1-192: a link resolving says so; one that does not resolve says the app is unavailable and why" {
@@ -253,6 +260,7 @@ test "apps P1-192: a link resolving says so; one that does not resolve says the 
   debug_assert(t.query(view::Role::Group, label="app-link-invalid") is Some(_), "the invalid page")
   debug_assert(ag_shows(t, comma_app::msg("mini_app_unavailable_title")) && ag_shows(t, comma_app::msg("mini_app_link_invalid")), "unavailable, and why")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "apps P1-183: a collaboration's app opens through that collaboration; gone, it says the viewer cannot open it" {
@@ -267,6 +275,7 @@ test "apps P1-183: a collaboration's app opens through that collaboration; gone,
   t.run_shown(300.0)
   debug_assert(ag_shows(t, comma_app::msg("mini_app_unavailable_title")) && ag_shows(t, comma_app::msg("collab_mini_app_unavailable")), "unavailable to this viewer")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "apps P1-191: an App's run address in a chat opens the app here, not in the browser; one that is gone says so" {
@@ -286,4 +295,5 @@ test "apps P1-191: an App's run address in a chat opens the app here, not in the
   debug_assert(cg_said(r) == "mini_app_unavailable_title" && r.opened.length() == 0, "unavailable, said")
   debug_assert(r.b.model.app_running.get() != Some("a_gone"), "its tab let go")
   t.dispose()
+  r.b.assert_current()
 }

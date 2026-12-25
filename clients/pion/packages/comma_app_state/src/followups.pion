@@ -225,12 +225,14 @@ pub struct RoutineBrief {
 ///|
 /// What a row's first link says beyond its words: the app it comes from (`appId`: its brand colour and mark; "" none)
 /// and that app's name ("" none: the card's title names it), the exact connection it names ("" none), its address and
-/// label, the words it quotes as plain text (the quote's lines), where those words came from, and its brief.
+/// label, the words it quotes as plain text (the quote's lines), where those words came from, and its brief;
+/// `action_connection_id`: the connection the page its action opens is read with ("" none).
 #derive(Eq)
 pub struct RoutineDetail {
   app_id : String
   source_name : String
   connection_id : String
+  action_connection_id : String
   link_href : String
   link_label : String
   quote : String
@@ -244,6 +246,7 @@ pub let routine_detail_none : RoutineDetail = RoutineDetail::{
   app_id: "",
   source_name: "",
   connection_id: "",
+  action_connection_id: "",
   link_href: "",
   link_label: "",
   quote: "",
@@ -282,7 +285,7 @@ pub struct RoutineCard {
 /// summary and cards, why it cannot be shown (`unavailable`, `rate_limited`, "" none), whether the sources are
 /// still being found or a refresh is under way, and the sources the briefing reads (the envelope's
 /// `settings.sources` turned on, by their app's name, in the settings' order: HomeDailyReminders.tsx
-/// `connectedSources`).
+/// `connectedSources`); every source of the envelope, on or off (`known_sources`), and the summary's links.
 #derive(Eq)
 pub struct RoutinesFeed {
   workspace : String
@@ -295,6 +298,26 @@ pub struct RoutinesFeed {
   discovering : Bool
   refreshing : Bool
   sources : Array[RoutineSource]
+  known_sources : Array[RoutineSource]
+  summary_links : Array[SummaryLink]
+}
+
+///|
+/// An inline link in the briefing's summary: its place among the summary's parts, its label, address, objective ("" none),
+/// the source it names (its connection as the server wrote it, its app's id and name, "" not known), its origin, and the
+/// words of the markdown right before and after it.
+#derive(Eq)
+pub struct SummaryLink {
+  index : Int
+  label : String
+  href : String
+  objective : String
+  source_id : String
+  app_id : String
+  app_name : String
+  origin : RoutineOrigin
+  before : String
+  after : String
 }
 
 ///|
@@ -325,6 +348,8 @@ pub let routines_none : RoutinesFeed = RoutinesFeed::{
   discovering: false,
   refreshing: false,
   sources: [],
+  known_sources: [],
+  summary_links: [],
 }
 
 ///|
@@ -1797,6 +1822,10 @@ pub struct RoutineReview {
   source_label : String
   // Its first link's address ("" none): the header's source link.
   source_url : String
+  // The connection it was found through ("" not known): the link is read with it first.
+  connection_id : String
+  // The connection the page its main action opens is read with ("" not known).
+  action_connection_id : String
   // The app it comes from ("" none): the header's brand colour and the badge's mark.
   app_id : String
   origin : RoutineOrigin
@@ -1809,6 +1838,13 @@ pub struct RoutineReview {
   discuss_prompt : String
   // Where a snooze is kept (`snoozeKey`: the link's address, else the row's id).
   snooze_key : String
+}
+
+///|
+/// The connection an address of the card is read with: the card's own for its source's address (or where the card names
+/// none), else "" (not known).
+pub fn RoutineReview::connection_for(self : RoutineReview, url : String) -> String {
+  if self.source_url == "" || url == self.source_url { self.connection_id } else { "" }
 }
 
 ///|
@@ -1867,6 +1903,8 @@ pub fn routine_review(card_title : String, it : RoutineItem) -> RoutineReview {
     title,
     source_label,
     source_url: d.link_href,
+    connection_id: d.connection_id,
+    action_connection_id: d.action_connection_id,
     app_id: d.app_id,
     origin: d.origin,
     brief: d.brief,

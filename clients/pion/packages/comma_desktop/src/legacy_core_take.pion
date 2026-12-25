@@ -1,0 +1,431 @@
+// What the Electron app's core kept in its databases (`<its data folder>/core/*.sqlite`), read for this app beside
+// legacy_config_take.pion's files, by the same rules and in the same record (`electron-config-import.json`), on each
+// launch of an inheriting build's main instance before any window:
+// - `paired-devices`: the Comma devices it set up (`paired-devices.sqlite`, secure-device-store.ts: each record sealed as
+//   `safeStorage` seals) into this app's (`DeviceRecordStore`), one by one, each this app has none of, at most the 200
+//   an owner keeps, those still to be confirmed or revoked first. A record that does not open is passed over; where the
+//   key cannot be read now, all of it waits for the next launch. The key is asked for on two launches at most, as the
+//   sign-ins' is (electron_handoff.pion), each counted before it is asked: a person who refuses the keychain's
+//   question, or leaves it unanswered, is not asked on every start;
+// - `core:<database>`: an account's rows (`account-<host>-<user>.sqlite`, account.ts), handed to the core as a start
+//   entry (`comma_core::LEGACY_CORE_ENTRY`), which takes those of the account signed in and says so
+//   (`Core::take_legacy_core_settled`, written down with `legacy_core_settled`). One of an account not signed in here is
+//   read again each launch until it is; one with nothing to take is written down at once.
+// A database is never opened where the Electron app left it: SQLite would make files beside it, or write its log into
+// it. It and its log are copied into a private folder of this app's, read there, and the copy removed. What that costs
+// a start is bounded:
+// - one larger than `LEGACY_DB_MOST` with its logs is not read: only its size is looked at, on each launch. It is not
+//   written down, so one that gets smaller is still taken;
+// - one whose copy does not read is tried again next launch, as it may have been copied while it was written, and
+//   written down as settled after `LEGACY_DB_TRIES` launches in a row. Only one that surely has none of the tables
+//   looked for (`sqlite_master` read) is settled at once: any other error is one of these. One that reads starts the count again, so an
+//   account that waits for its first sign-in is never given up, however many launches it waits;
+// - a copy this app could not write (a full disk) says nothing of the database: not counted, tried again next launch.
+// Logs name parts and counts, never a value or an account.
+
+import "comma_core"
+import "comma_net"
+import "comma_protocol"
+import "hostapi"
+import "json"
+import "sqlite"
+
+let LEGACY_CORE_COPY : String = "comma-legacy-core-"
+
+// (the most bytes of a database and its logs read into memory, before any window)
+let LEGACY_DB_MOST : Int64 = 268435456L
+
+// (the launches one after another a database that does not read is tried on)
+let LEGACY_DB_TRIES : Int64 = 3L
+
+// (the launches the paired devices' key is asked for on: as `handoff_login_runs`)
+let LEGACY_KEY_TRIES : Int64 = 2L
+
+// (why a database gave nothing now)
+enum LegacyMiss {
+  TooLarge
+  // (it does not read)
+  Unread
+  // (this app's copy of it was not written)
+  NoRoom
+}
+
+// (what the core takes: comma_core legacy_core.pion; the names Electron's core gives its docs and metas)
+let LEGACY_DOCS : Array[String] = ["chatDraft:", "chatPending:", "chat:", "stations.draft.", "stations.outbox.", "miniAppDevice:", "dynamicUiState:"]
+let LEGACY_DOC_INDEXES : Array[String] = ["miniAppDevice", "dynamicUiState"]
+let LEGACY_METAS : Array[String] = ["marks:taskReviewSeen", "marks:inboxUnread", "marks:inboxDeleted", "activeWorkspace", "screens:quality"]
+
+// (one file copied, its bytes, where it is there (`must`: it has to be) and stayed as it was)
+fn legacy_copy(from : String, to : String, put : (String, Bytes) -> Bool, must~ : Bool = false) -> Result[Unit, LegacyMiss] {
+  let k = ls_fs_kind(from)
+  if k == "none" && !must {
+    return Ok(())
+  }
+  if !k.starts_with("file:") {
+    return Err(LegacyMiss::Unread)
+  }
+  let b = match ls_fs_read_bytes(from) {
+    Some(b) => b
+    None => return Err(LegacyMiss::Unread)
+  }
+  if !put(to, b) {
+    return Err(LegacyMiss::NoRoom)
+  }
+  if ls_fs_size(from) == b.length().to_int64() && ls_fs_kind(from) == k { Ok(()) } else { Err(LegacyMiss::Unread) }
+}
+
+// (the copies an earlier launch was stopped over)
+fn legacy_copies_gone(dir : String) -> Unit {
+  for name in ls_fs_list_dir(dir) {
+    if name.starts_with(LEGACY_CORE_COPY) && ls_fs_kind(dir + "/" + name) == "dir" {
+      let _ = cleanup_snapshot_temp(dir + "/" + name, dir + "/" + name + "/db")
+    }
+  }
+}
+
+// (whether the database has a table by one of `names`, as its own list of them says)
+fn legacy_has(db : sqlite::Db, names : Array[String]) -> Result[Bool, sqlite::SqliteError] {
+  let mut there = false
+  legacy_each(db, "SELECT name FROM sqlite_master WHERE type = 'table'", None, fn(st) {
+    if names.contains(st.column_text(0)?) { there = true }
+    Ok(())
+  })?
+  Ok(there)
+}
+
+// What `read` makes of the database at `from`, on a copy of it in `dir`: Ok(None) it has none of `tables`, Err it gave
+// nothing now. `most` the bytes it may have with its logs; `put` writes the copy.
+fn legacy_db[T](w : World, from : String, dir : String, most : Int64, put : (String, Bytes) -> Bool, tables : Array[String], read : (sqlite::Db) -> Result[T, sqlite::SqliteError]) -> Result[Option[T], LegacyMiss] {
+  let mut size = 0L
+  for end in ["", "-wal", "-journal"] {
+    let n = ls_fs_size(from + end)
+    if n > 0L { size = size + n }
+  }
+  if size > most {
+    return Err(LegacyMiss::TooLarge)
+  }
+  let folder = match create_exclusive_temp_dir(dir, prefix=LEGACY_CORE_COPY) {
+    Some(f) => f
+    None => return Err(LegacyMiss::NoRoom)
+  }
+  let copy = folder + "/db"
+  // (the log first: a commit the database took in since is in it too, never the other way about)
+  let copied = fn() -> Result[Unit, LegacyMiss] {
+    legacy_copy(from + "-wal", copy + "-wal", put)?
+    legacy_copy(from + "-journal", copy + "-journal", put)?
+    legacy_copy(from, copy, put, must=true)
+  }
+  let got = match copied() {
+    Err(why) => Err(why)
+    Ok(_) => {
+      let r = match sqlite::Db::open_with_flags(w, copy, sqlite::OPEN_READWRITE | sqlite::OPEN_FULLMUTEX) {
+        Ok(db) => {
+          let r = match legacy_has(db, tables) {
+            Ok(true) => match read(db) { Ok(x) => Ok(Some(x)); Err(e) => Err(e) }
+            Ok(false) => Ok(None)
+            Err(e) => Err(e)
+          }
+          let _ = db.close()
+          r
+        }
+        Err(e) => Err(e)
+      }
+      match r {
+        Ok(x) => Ok(x)
+        Err(e) => Err(if (e.code & 0xFF) == sqlite::SQLITE_FULL { LegacyMiss::NoRoom } else { LegacyMiss::Unread })
+      }
+    }
+  }
+  let _ = cleanup_snapshot_temp(folder, copy)
+  got
+}
+
+// (each row of `sql`, its `?1` bound to `arg` where one is given)
+fn legacy_each(db : sqlite::Db, sql : String, arg : Option[String], row : (sqlite::Stmt) -> Result[Unit, sqlite::SqliteError]) -> Result[Unit, sqlite::SqliteError] {
+  let st = db.prepare(sql)?
+  let run = fn() -> Result[Unit, sqlite::SqliteError] {
+    match arg {
+      Some(a) => st.bind_text(1, a)?
+      None => ()
+    }
+    while st.step()? is sqlite::StepResult::Row {
+      row(st)?
+    }
+    Ok(())
+  }
+  let r = run()
+  let _ = st.finalize()
+  r
+}
+
+// (an older core's conversation: only what the person wrote and did not send)
+fn legacy_chat_doc(v : json::Json) -> Option[json::Json] {
+  let out : Array[(String, json::Json)] = []
+  match v.get("draft") {
+    Some(json::Json::Str(s)) if s != "" => out.push(("draft", json::Json::Str(s)))
+    _ => ()
+  }
+  match v.get("pending") {
+    Some(json::Json::Array(xs)) if xs.length() > 0 => out.push(("pending", json::Json::Array(xs)))
+    _ => ()
+  }
+  if out.length() > 0 { Some(json::Json::obj(out)) } else { None }
+}
+
+// (an account's rows as the core is handed them; None: nothing to take)
+fn legacy_account_rows(db : sqlite::Db, name : String) -> Result[Option[json::Json], sqlite::SqliteError] {
+  let docs : Array[(String, json::Json)] = []
+  let metas : Array[(String, json::Json)] = []
+  let stations : Array[(String, json::Json)] = []
+  let mut useful = false
+  let names : Array[String] = []
+  legacy_each(db, "SELECT name FROM doc", None, fn(st) {
+    let n = st.column_text(0)?
+    let mut want = LEGACY_DOC_INDEXES.contains(n)
+    for p in LEGACY_DOCS {
+      if n.starts_with(p) {
+        want = true
+      }
+    }
+    if want { names.push(n) }
+    Ok(())
+  })?
+  for n in names {
+    legacy_each(db, "SELECT json FROM doc WHERE name = ?1", Some(n), fn(st) {
+      match json::parse(st.column_text(0)?) {
+        Ok(v) =>
+          match if n.starts_with("chat:") { legacy_chat_doc(v) } else { Some(v) } {
+            Some(v) => {
+              docs.push((n, v))
+              useful = true
+            }
+            None => ()
+          }
+        Err(_) => ()
+      }
+      Ok(())
+    })?
+  }
+  legacy_each(db, "SELECT key, json FROM meta", None, fn(st) {
+    let k = st.column_text(0)?
+    let home = k == "workspaceChat" || k.starts_with("workspaceChat:")
+    if home || LEGACY_METAS.contains(k) || k.starts_with("location:share:") {
+      match json::parse(st.column_text(1)?) {
+        Ok(v) => {
+          metas.push((k, v))
+          if !home { useful = true }
+        }
+        Err(_) => ()
+      }
+    }
+    Ok(())
+  })?
+  if !useful {
+    return Ok(None)
+  }
+  // (an earlier schema has no stations)
+  if legacy_has(db, ["station"])? {
+    legacy_each(db, "SELECT id, workspace FROM station", None, fn(st) {
+      stations.push((st.column_text(0)?, json::Json::Str(st.column_text(1)?)))
+      Ok(())
+    })?
+  }
+  Ok(Some(json::Json::obj([
+    ("db", json::Json::Str(name)), ("docs", json::Json::obj(docs)), ("metas", json::Json::obj(metas)), ("stations", json::Json::obj(stations)),
+  ])))
+}
+
+// (one sealed device record: its owner, as Electron names it, and its bytes)
+struct LegacyDevice {
+  owner : String
+  sealed : Bytes
+}
+
+// (a database that did not read, `name` its count: whether it is given up now)
+fn legacy_given_up(dir : String, name : String) -> Bool {
+  match legacy_tried(dir, name) {
+    Some(n) => n >= LEGACY_DB_TRIES
+    None => false
+  }
+}
+
+fn legacy_devices(w : World, from : String, dir : String, most : Int64, put : (String, Bytes) -> Bool, secrets : dyn comma_net::SecretStore, open : (Bytes) -> Result[Option[String], String]) -> LegacyPart {
+  match ls_fs_kind(from) {
+    "none" => return LegacyPart::Settled("nothing to take")
+    _ => ()
+  }
+  if legacy_tries(dir, "paired-devices:key") >= LEGACY_KEY_TRIES {
+    return LegacyPart::Settled("the key was asked for " + LEGACY_KEY_TRIES.to_string() + " times: given up")
+  }
+  let rows = match legacy_db(w, from, dir, most, put, ["paired"], fn(db) {
+    let out : Array[LegacyDevice] = []
+    // (those the app still has to confirm or revoke first: they are asked for by themselves)
+    legacy_each(db, "SELECT scope, value FROM paired ORDER BY scope, pending DESC, id", None, fn(st) {
+      out.push(LegacyDevice::{ owner: st.column_text(0)?, sealed: st.column_blob(1)? })
+      Ok(())
+    })?
+    Ok(out)
+  }) {
+    Ok(Some(rows)) => rows
+    Ok(None) => return LegacyPart::Settled("nothing to take")
+    Err(LegacyMiss::TooLarge) => return LegacyPart::Later("too large to read")
+    Err(LegacyMiss::NoRoom) => return LegacyPart::Later("no room for a copy")
+    Err(LegacyMiss::Unread) =>
+      return if legacy_given_up(dir, "paired-devices:file") { LegacyPart::Settled("never readable: given up") } else { LegacyPart::Later("not readable") }
+  }
+  // (counted before the key is asked for: an app ended while the question stands counts too)
+  if rows.length() > 0 && legacy_tried(dir, "paired-devices:key") is None {
+    return LegacyPart::Later("not written down")
+  }
+  // (every record opened before any is kept: a key that does not answer leaves them all)
+  let owners : Array[(String, Array[json::Json])] = []
+  let mut passed = 0
+  for r in rows {
+    let record = match open(r.sealed) {
+      Ok(Some(t)) => match json::parse(t) { Ok(v) if dstore_valid(v) => Some(dstore_clean(v)); _ => None }
+      Ok(None) => None
+      Err(_) => return LegacyPart::Later("the key is not readable")
+    }
+    let key = match json::parse(r.owner) {
+      Ok(json::Json::Array(p)) if p.length() == 3 =>
+        match (p[0], p[1], p[2]) {
+          (json::Json::Str(audience), json::Json::Str(account), json::Json::Str(workspace)) if audience != "" && account != "" && workspace != "" =>
+            dstore_key(json::Json::obj([("audience", json::Json::Str(audience)), ("account", json::Json::Str(account)), ("workspace", json::Json::Str(workspace))]))
+          _ => ""
+        }
+      _ => ""
+    }
+    match record {
+      Some(v) if key != "" =>
+        if owners.length() > 0 && owners[owners.length() - 1].0 == key {
+          owners[owners.length() - 1].1.push(v)
+        } else {
+          owners.push((key, [v]))
+        }
+      _ => passed = passed + 1
+    }
+  }
+  let store = DeviceRecordStore::new(secrets)
+  let mut taken = 0
+  let mut waits = false
+  for o in owners {
+    let (key, records) = o
+    let own = match store.read(key) {
+      Ok(xs) => xs
+      Err(_) => {
+        waits = true
+        continue
+      }
+    }
+    let ids : Array[String] = []
+    for x in own {
+      ids.push(dstore_str(x, "deviceId"))
+    }
+    let had = own.length()
+    for v in records {
+      let id = dstore_str(v, "deviceId")
+      if ids.contains(id) {
+        continue
+      }
+      if own.length() >= DEVICE_STORE_MAX {
+        passed = passed + 1
+        continue
+      }
+      ids.push(id)
+      own.push(v)
+    }
+    if own.length() > had {
+      if store.write(key, own) is Ok(_) {
+        taken = taken + own.length() - had
+      } else {
+        waits = true
+      }
+    }
+  }
+  let said = taken.to_string() + " taken, " + passed.to_string() + " passed over"
+  if waits { LegacyPart::Later(said) } else { LegacyPart::Settled(said) }
+}
+
+///|
+/// Reads what is still to take from the Electron app's databases in `electron` into this app's `secrets` and the start
+/// entry returned (None: nothing for the core). `dir` this app's data directory; `open` opens what `safeStorage` sealed;
+/// `most` the bytes a database with its logs may have to be read; `put` writes a copy's file (false: not written).
+pub fn legacy_core_take(
+  w : World,
+  profile : LegacyProfile,
+  sep : String,
+  dir : String,
+  secrets : dyn comma_net::SecretStore,
+  open : (Bytes) -> Result[Option[String], String],
+  log~ : (String) -> Unit = fn(l : String) { hostapi::log(l) },
+  most~ : Int64 = LEGACY_DB_MOST,
+  put~ : (String, Bytes) -> Bool = native_write_private,
+) -> Option[String] {
+  let core = match profile {
+    LegacyProfile::ProfileThere(d) => d + sep + "core"
+    _ => return None
+  }
+  // (a record that does not read: said by legacy_config_take)
+  let done = legacy_config_done(dir)?
+  legacy_copies_gone(dir)
+  legacy_part(dir, done, "paired-devices", log, fn() { legacy_devices(w, core + sep + "paired-devices.sqlite", dir, most, put, secrets, open) })
+  let names = match ls_fs_kind(core) {
+    "dir" =>
+      match ls_fs_list_dir_whole(core) {
+        Some(ns) => ns
+        None => {
+          log("config import: core: not readable: tried again next launch")
+          return None
+        }
+      }
+    _ => return None
+  }
+  names.sort()
+  let accounts : Array[json::Json] = []
+  let mut waits = 0
+  let mut large = 0
+  let mut dropped = 0
+  let mut unwritten = 0
+  for n in names {
+    if !n.starts_with("account-") || !n.ends_with(".sqlite") {
+      continue
+    }
+    let db = n.slice(0, n.length() - 7).to_string()
+    if done.contains("core:" + db) {
+      continue
+    }
+    match legacy_db(w, core + sep + n, dir, most, put, ["doc", "meta"], fn(d) { legacy_account_rows(d, db) }) {
+      Ok(Some(Some(v))) => {
+        accounts.push(v)
+        legacy_tries_gone(dir, "core:" + db)
+      }
+      Ok(_) => {
+        let _ = legacy_config_settle(dir, "core:" + db)
+      }
+      Err(LegacyMiss::TooLarge) => large = large + 1
+      Err(LegacyMiss::NoRoom) => unwritten = unwritten + 1
+      Err(LegacyMiss::Unread) =>
+        if legacy_given_up(dir, "core:" + db) && legacy_config_settle(dir, "core:" + db) {
+          dropped = dropped + 1
+        } else {
+          waits = waits + 1
+        }
+    }
+  }
+  if accounts.length() + waits + large + dropped + unwritten > 0 {
+    log("config import: core: " + accounts.length().to_string() + " accounts handed over, " + waits.to_string() + " not readable: tried again next launch, " +
+      dropped.to_string() + " never readable: given up, " + large.to_string() + " too large to read, " + unwritten.to_string() + " no room for a copy")
+  }
+  if accounts.length() == 0 {
+    return None
+  }
+  Some(comma_protocol::encode(json::Json::obj([("accounts", json::Json::Array(accounts))])))
+}
+
+///|
+/// Writes down the databases the core has taken (`Core::take_legacy_core_settled`), to read them no more.
+pub fn legacy_core_settled(dir : String, dbs : Array[String]) -> Unit {
+  for db in dbs {
+    let _ = legacy_config_settle(dir, "core:" + db)
+  }
+}

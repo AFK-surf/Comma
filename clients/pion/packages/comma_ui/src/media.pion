@@ -780,7 +780,8 @@ fn film_button(parent : view::View, icon : comma_icons::Icon, label : () -> Stri
 /// Close closes it. Opened from a card of an image group with the pointer, the card's picture flies from the card to its
 /// place on the strip (280 ms) as the overlay and the actions fade in, and back to the card as it closes (260 ms); opened
 /// otherwise, it comes in over `icon-swap` from 94%, at once from the keys. Read out a dialog named `title`, the picture
-/// shown as "Image n of N: its words". Modal.
+/// shown as "Image n of N: its words". Modal. `menu` told where the picture shown is asked for its menu, with its `src`:
+/// it then takes the focus too, for the menu key.
 pub fn lightbox_node(
   layer : Layer,
   images : () -> Array[GroupImage],
@@ -789,6 +790,7 @@ pub fn lightbox_node(
   title~ : String = "Image preview",
   copy? : ImageCopy,
   download? : (Int) -> Unit,
+  menu? : (view::View, view::Menu, String) -> Unit,
   owner? : view::View,
 ) -> Unit {
   let count = fn() { images().length() }
@@ -831,7 +833,7 @@ pub fn lightbox_node(
       front.v = if at >= 0 && at < srcs.length() { srcs[at] } else { "" }
     })
     h.show(fn() { open.get() }, leave=comma_tokens::ms_state_change, fn(s : view::View) -> Unit {
-      lightbox_body(s, layer, images, open, index, title, copy, download)
+      lightbox_body(s, layer, images, open, index, title, copy, download, menu)
     })
   })
 }
@@ -845,6 +847,7 @@ fn lightbox_body(
   title : String,
   copy : Option[ImageCopy],
   download : Option[(Int) -> Unit],
+  menu : Option[(view::View, view::Menu, String) -> Unit],
 ) -> Unit {
   let count = fn() { images().length() }
   let at = fn() { let n = count(); let i = index.get(); if i < 0 { 0 } else if i > n - 1 { n - 1 } else { i } }
@@ -1119,6 +1122,10 @@ fn lightbox_body(
               .presses(view::Live::By(fn() { at() == i }))
               .on_press(fn() { () })
               .says(view::Live::By(fn() { if at() == i { Some(view::said(view::Role::Image, label=im.alt)) } else { None } }))
+              match menu {
+                Some(f) => { let _ = p.focusable(view::Live::By(fn() { at() == i })).on_menu(fn(ev : view::Menu) { f(p, ev, im.src) }) }
+                None => ()
+              }
             })
           }
         })
@@ -1584,7 +1591,8 @@ fn own_pip(root : view::View, pip : signals::Signal[Bool], close : () -> Unit) -
 /// does as well), Close), "Playing in picture in picture" and Play here in its frame. Space plays or pauses, ← → seek 5 s.
 /// Each control's tooltip says its shortcut. Read out a group named `label`. `inline`: a video played in a message
 /// (`.comma-chat-inline-video`): its frame by `inline_video_frame_size`, `rounded-md` with a `border-0-5`
-/// `border-primary` ring, its stage `rounded-[md-0.5]`. The node.
+/// `border-primary` ring, its stage `rounded-[md-0.5]`. `menu` told where its picture is asked for its menu, with what
+/// shows it (the player, its own window or the full one), never its controls. The node.
 pub fn media_player_node(
   parent : view::View,
   layer : Layer,
@@ -1599,6 +1607,7 @@ pub fn media_player_node(
   seen~ : () -> Bool = fn() { true },
   attached~ : () -> Bool = fn() { true },
   returning~ : signals::Signal[Bool] = signals::signal(false),
+  menu? : (view::View, view::Menu) -> Unit,
   labels~ : () -> PipLabels = fn() { PipLabels::{ title: "Picture in picture", expand: "Full window", back: "Back to video", close: "Close", playing: "Playing in picture in picture", here: "Play here" } },
   inline~ : Bool = false,
 ) -> view::View {
@@ -1828,7 +1837,7 @@ pub fn media_player_node(
           rows.push(menu_item(media_speed_label(r), fn() {
             media.set_speed(r)
             run_way(rate_in, speed, comma_tokens::ms_state_change)
-          }, checked=(r - now).abs() < 0.001))
+          }, checked=(r - now).abs() < 0.001, mark=menu_mark_end(tw(5.0))))
         }
         rows
       }, label="Playback speed", width=comma_tokens::space_10xl, side=view::Side::Top, live=true)
@@ -1874,6 +1883,10 @@ pub fn media_player_node(
   // contain`): `video_contain_size` in the middle of the stage as the stage and the video's size go, the stage's ground
   // in the bars; its corners by `video_contain_corner`)
   let picture = fn(at : view::View, here : () -> Bool, corner : Double) {
+    match menu {
+      Some(f) => { let _ = at.on_menu(fn(ev : view::Menu) { if signals::untracked(here) { f(at, ev) } }) }
+      None => ()
+    }
     at.pick(fn() { let _ = status(); here() && media.native() is Some(_) }, fn(slot : view::View, there : Bool) {
       let _ = slot.over(view::Live::Is(true)).points(view::Live::Is(false))
       if there {
@@ -1936,6 +1949,19 @@ pub fn media_player_node(
         false
       }
     })
+    // (the main window closed with the app going on (in the tray, the menu bar): paused, as Electron's page and its player
+    // go with that window; its picture in picture is in that window too. Minimized, hidden or covered it plays on, and
+    // one in a window of its own is left alone. Under the layer, as a parked page's own effects are at rest)
+    if ui::current_window_id() == 0 {
+      let _ = layer.node().box(fn(h : view::View) -> Unit {
+        let _ = h.over(view::Live::Is(true)).points(view::Live::Is(false))
+        h.reacts(fn() { ui::window_put_away_of(0) }, fn(away : Bool) {
+          if away {
+            media.pause()
+          }
+        })
+      }).lives_with(root)
+    }
     match kind {
       MediaKind::Audio => {
         let _ = root.says(said).fills_across(view::Live::Is(true)).max_width(view::Live::Is(Some(tw(186.0))), within=true)
@@ -1960,12 +1986,15 @@ pub fn media_player_node(
           } else {
             face(r, fn() { corner }, fn() { 0L }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
           }
+          if inline {
+            // (the ring's thickness as this screen lays it out, so the stage never covers it)
+            let _ = r.padding(view::Live::By(fn() { let w = line_width(r, comma_tokens::border_width_0_5); (w, w, w, w) }))
+          }
           let _ = r.box(fn(stage : view::View) -> Unit {
             // (`.chat-panel-video-stage`: the player's dark backdrop (`markdown-sound-video-bg-preview`), behind the bars
             // round a picture not at the frame's ratio and behind the words it leaves in picture in picture)
             if inline {
-              let b = Some(comma_tokens::border_width_0_5)
-              let _ = stage.over(view::Live::Is(true), edges=(b, b, b, b))
+              let _ = stage.fill()
             } else {
               let _ = stage.over(view::Live::Is(true))
             }

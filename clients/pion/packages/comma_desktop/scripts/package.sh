@@ -166,6 +166,8 @@ for n in InterVariable GeistMono-Variable; do
   fi
 done
 cp "$clients/packages/ui/src/fonts/LICENSE.txt" "$fonts/LICENSE.txt"
+# (KaTeX's faces are in the program itself, comma_ui/src/equation.pion)
+cp "$clients/pion/packages/comma_ui/assets/KaTeX-LICENSE.txt" "$fonts/KaTeX-LICENSE.txt"
 # Blender's bridge script and render job (the Electron app's own), installed into Blender by src/blender_serve.pion.
 blender="$out/blender"
 mkdir -p "$blender"
@@ -697,7 +699,9 @@ NODEENT
       exit 0
     fi
     # ULMO: UDIF with LZMA, read natively by macOS 10.15+ (every Apple Silicon Mac); ~31% smaller than UDZO.
-    hdiutil create -quiet -volname "$app_name" -srcfolder "$app" -format ULMO -ov "$dmg"
+    # (the Electron app's window: the app beside the Applications folder, to drag it there)
+    bash "$clients/apps/electron/native/macos/Installer/build-dmg.sh" \
+      --app "$app" --channel "$channel" --format ULMO --out "$dmg"
     if [ -n "$ident" ]; then
       codesign --force --timestamp --sign "$ident" ${COMMA_MACOS_KEYCHAIN:+--keychain "$COMMA_MACOS_KEYCHAIN"} "$dmg"
     fi

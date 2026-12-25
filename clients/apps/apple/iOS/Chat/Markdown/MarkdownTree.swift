@@ -235,7 +235,7 @@ enum MarkdownTree {
             let rows = children(node).map { children($0) }
             let head = rows.first ?? []
             return [.table(MarkdownTable(
-                head: head.map { trimmed(text(children($0), style: style, inline: inline)) },
+                head: head.map { trimmed(text(children($0), style: style.cells, inline: inline)) },
                 alignments: head.map { cell in
                     switch self.attributes(cell)?.string("align") {
                     case "center": .center
@@ -243,7 +243,7 @@ enum MarkdownTree {
                     default: .leading
                     }
                 },
-                rows: rows.dropFirst().map { row in row.map { trimmed(text(children($0), style: style, inline: inline)) } }))]
+                rows: rows.dropFirst().map { row in row.map { trimmed(text(children($0), style: style.cells, inline: inline)) } }))]
         case "hr":
             return [.divider]
         case "html_block":

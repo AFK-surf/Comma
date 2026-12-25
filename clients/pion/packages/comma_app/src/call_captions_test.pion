@@ -1,0 +1,153 @@
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (the captions alone in a box as wide as the card's inside, their words a signal)
+struct CaptionsUnderTest {
+  t : ui::Tester
+  turns : signals::Signal[Array[comma_app_state::DesktopCallTranscript]]
+}
+
+fn cc_turn(id : Int, role : String, text : String, is_final~ : Bool = true) -> comma_app_state::DesktopCallTranscript {
+  comma_app_state::DesktopCallTranscript::{ id, role, text, is_final }
+}
+
+fn cc_captions(first : Array[comma_app_state::DesktopCallTranscript]) -> CaptionsUnderTest {
+  let turns = signals::signal(first)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.width(view::Live::Is(Some(comma_tokens::meeting_recorder_width - 2.0 * comma_tokens::space_xl)))
+      call_captions_node(b, fn() { "Comma" }, fn() { turns.get() })
+    })
+  }, w=480.0, h=320.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(600.0)
+  CaptionsUnderTest::{ t, turns }
+}
+
+// (what is drawn: its words, its top, its foot, and each unit's opacity)
+fn cc_words(t : ui::Tester, has : String) -> Option[(String, Double, Double, Array[Int64])] {
+  for d in t.drawn() {
+    let mut said = d.words
+    let inks : Array[Int64] = []
+    if d.runs.length() > 0 {
+      said = ""
+      for r in d.runs {
+        said = said + r.text
+        inks.push(r.color & 0xFFL)
+      }
+    }
+    if said.contains(has) {
+      return Some((said, d.y, d.y + d.h, inks))
+    }
+  }
+  None
+}
+
+fn cc_foot(t : ui::Tester, has : String) -> Double {
+  match cc_words(t, has) { Some(x) => x.2; None => abort("not drawn: " + has) }
+}
+
+fn cc_top(t : ui::Tester, has : String) -> Double {
+  match cc_words(t, has) { Some(x) => x.1; None => abort("not drawn: " + has) }
+}
+
+fn cc_inks(t : ui::Tester, has : String) -> Array[Int64] {
+  match cc_words(t, has) { Some(x) => x.3; None => abort("not drawn: " + has) }
+}
+
+fn cc_long(more : Array[comma_app_state::DesktopCallTranscript]) -> Array[comma_app_state::DesktopCallTranscript] {
+  let out : Array[comma_app_state::DesktopCallTranscript] = []
+  for i in 0..<12 {
+    out.push(cc_turn(i + 1, if i % 2 == 0 { "caller" } else { "agent" }, "Turn number \{i + 1} of this call."))
+  }
+  for t in more {
+    out.push(t)
+  }
+  out
+}
+
+fn cc_close(a : Double, b : Double) -> Bool { (a - b).abs() < 1.0 }
+
+let cc_rest : Double = 148.0 - 8.0
+
+test "call captions: opened on the newest words, and a new turn is followed: its last line rests at the foot" {
+  let c = cc_captions(cc_long([]))
+  debug_assert(cc_close(cc_foot(c.t, "Turn number 12 "), cc_rest), "opened at the newest: \{cc_foot(c.t, "Turn number 12 ")}")
+  c.turns.set(cc_long([cc_turn(13, "agent", "And one more thing.")]))
+  c.t.run_shown(1500.0)
+  debug_assert(cc_close(cc_foot(c.t, "And one more thing."), cc_rest), "a new turn is followed: \{cc_foot(c.t, "And one more thing.")}")
+  c.t.dispose()
+}
+
+test "call captions: the turn being spoken grows in place, the lines above glide up, and the foot is kept" {
+  let c = cc_captions(cc_long([]))
+  c.turns.set(cc_long([cc_turn(13, "agent", "I will look", is_final=false)]))
+  c.t.run_shown(1500.0)
+  let above = cc_top(c.t, "Turn number 12 ")
+  c.turns.set(cc_long([cc_turn(13, "agent", "I will look at your calendar for tomorrow and then write to everyone who said they would come", is_final=false)]))
+  c.t.run_shown(0.0)
+  debug_assert(cc_close(cc_top(c.t, "Turn number 12 "), above), "as they come nothing jumps: \{cc_top(c.t, "Turn number 12 ")} from \{above}")
+  c.t.run_shown(comma_tokens::ms_dialog_enter / 2.0)
+  let mid = cc_top(c.t, "Turn number 12 ")
+  c.t.run_shown(2500.0)
+  let there = cc_top(c.t, "Turn number 12 ")
+  debug_assert(there < above - 15.0 && mid < above - 1.0 && mid > there + 1.0, "glided up: \{above}, \{mid}, \{there}")
+  debug_assert(cc_close(cc_foot(c.t, "I will look at your calendar"), cc_rest), "its last line at the foot")
+  c.t.dispose()
+}
+
+test "call captions: scrolled back they stay where they are; back near the foot they follow again" {
+  let c = cc_captions(cc_long([]))
+  c.t.wheel(100.0, 70.0, -120.0)
+  c.t.run_shown(1000.0)
+  let read = cc_top(c.t, "Turn number 9 ")
+  c.turns.set(cc_long([cc_turn(13, "agent", "Words while reading back.")]))
+  c.t.run_shown(1500.0)
+  c.turns.set(cc_long([cc_turn(13, "agent", "Words while reading back, and a good many more of them so that it takes another line.")]))
+  c.t.run_shown(1500.0)
+  debug_assert(cc_close(cc_top(c.t, "Turn number 9 "), read), "reading back, nothing moves: \{cc_top(c.t, "Turn number 9 ")} from \{read}")
+  c.t.wheel(100.0, 70.0, 2000.0)
+  c.t.run_shown(1000.0)
+  c.t.wheel(100.0, 70.0, -10.0)
+  c.t.run_shown(1000.0)
+  c.turns.set(cc_long([cc_turn(13, "agent", "Words while reading back."), cc_turn(14, "caller", "Followed again.")]))
+  c.t.run_shown(1500.0)
+  // (the words' foot is their bubble's padding above the captions')
+  debug_assert(cc_close(cc_foot(c.t, "Followed again."), cc_rest - comma_tokens::space_xs), "within 24 px of the foot they follow again: \{cc_foot(c.t, "Followed again.")}")
+  c.t.dispose()
+}
+
+test "call captions: what was there shows at once, new words surface a unit at a time, the person's all together" {
+  let c = cc_captions([cc_turn(1, "agent", "Hello there")])
+  debug_assert(cc_inks(c.t, "Hello there") == [255L], "there when opened: whole")
+  c.turns.set([cc_turn(1, "agent", "Hello there"), cc_turn(2, "agent", "一二三 four five")])
+  c.t.run_shown(200.0)
+  let a = cc_inks(c.t, "一二三")
+  debug_assert(a.length() == 7 && a[0] > a[3] && a[3] > a[6] && a[6] < 60L, "one after another: \{a[0]}, \{a[3]}, \{a[6]}")
+  c.t.run_shown(1500.0)
+  debug_assert(cc_inks(c.t, "一二三") == [255L, 255L, 255L, 255L, 255L, 255L, 255L], "all there")
+  c.turns.set([cc_turn(1, "agent", "Hello there"), cc_turn(2, "agent", "一二三 four five"), cc_turn(3, "caller", "thank you both")])
+  c.t.run_shown(200.0)
+  let b = cc_inks(c.t, "thank you both")
+  debug_assert(b.length() == 5 && b[0] == b[4] && b[0] > 1L && b[0] < 255L, "the person's words together")
+  c.t.dispose()
+}
+
+test "call captions: with motion reduced nothing glides or fades, and at rest no frame is asked for" {
+  let c = cc_captions(cc_long([]))
+  debug_assert(c.t.at_rest(), "opened, at rest: " + c.t.rest_why())
+  c.turns.set(cc_long([cc_turn(13, "agent", "One more, with words enough to take a second line in the captions of this card.")]))
+  c.t.run_shown(2500.0)
+  debug_assert(c.t.at_rest(), "written out, at rest: " + c.t.rest_why())
+  c.t.set_reduce_motion(true)
+  c.turns.set(cc_long([cc_turn(13, "agent", "One more."), cc_turn(14, "agent", "At once, all of it, with words enough to take a second line in the captions of this card.")]))
+  c.t.run_shown(20.0)
+  debug_assert(cc_close(cc_foot(c.t, "At once"), cc_rest) && cc_inks(c.t, "At once") == [255L], "there at once, whole: \{cc_foot(c.t, "At once")}")
+  c.t.run_shown(20.0)
+  debug_assert(c.t.at_rest(), "at rest at once: " + c.t.rest_why())
+  c.t.set_reduce_motion(false)
+  c.t.dispose()
+}

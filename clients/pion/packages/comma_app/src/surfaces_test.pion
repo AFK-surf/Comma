@@ -197,7 +197,7 @@ test "Chat: attachments go with the message once uploaded; voice asks the host; 
   t2.dispose()
 }
 
-test "Home: a decision marked done is accepted on the server and leaves, a snoozed one sleeps, Show more unfolds, Refresh asks" {
+test "Home: a decision marked done is accepted on the server and leaves, a snoozed one sleeps, Refresh asks" {
   let m = comma_app_state::AppModel::new()
   let fx = effects_of(m)
   let t = task_cards_page(m)
@@ -205,9 +205,6 @@ test "Home: a decision marked done is accepted on the server and leaves, a snooz
   let before = m.review_tasks().length()
   debug_assert(before > 0, "a decision to make")
   let first = m.review_tasks()[0]
-  t.tap_text(msg("home_review_show_more"))
-  t.run_for(300.0)
-  debug_assert(seen(t, msg("home_review_show_less")), "unfolded")
   t.tap_text(msg("home_review_action_approve_task"))
   t.run_for(400.0)
   // (its review accepted on the server: done once the server took it, said in its settled note)

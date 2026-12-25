@@ -8,16 +8,16 @@ import "signals"
 import "ui"
 import "view"
 
-fn qcu_tester(o : comma_app_state::QuickCuaOverlay, action~ : (String) -> Unit = fn(_id : String) { () }, copy_text~ : (String) -> Unit = fn(_s : String) { () }) -> ui::Tester {
+fn qcu_tester(o : comma_app_state::QuickCuaOverlay, action~ : (String) -> Unit = fn(_id : String) { () }, copy_text~ : (String) -> Unit = fn(_s : String) { () }, escape~ : () -> Unit = fn() { () }, focused~ : () -> Bool = fn() { false }) -> ui::Tester {
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   ui::set_pointing(None)
   let s = signals::signal(o)
   let (w, h) = quick_cua_size()
-  let actions = comma_app_state::QuickCuaUi::{ ..comma_app_state::quick_cua_ui_noop(), action, copy_text }
+  let actions = comma_app_state::QuickCuaUi::{ ..comma_app_state::quick_cua_ui_noop(), action, copy_text, escape }
   let t = ui::Tester::tree(fn(root : view::View) {
     let _ = root.over(view::Live::Is(true))
-    quick_cua_node(root, fn() { s.get() }, actions)
+    quick_cua_node(root, fn() { s.get() }, actions, focused~)
   }, w~, h~, theme=comma_ui::ui_theme, platform=0)
   t.run_for(800.0)
   t
@@ -300,4 +300,26 @@ test "Skydive recovery buttons dispatch their own actions without copying" {
   t.click(view::Role::Button, label=msg("quick_control_computer_switch_live_control"))
   debug_assert(events == ["open_debug_settings", "switch_live_control"], "dispatch by button")
   t.dispose()
+}
+
+test "quick cua: Escape puts an overlay offering its actions away, focused alone; one with none keeps running" {
+  // (skydive-overlay-win.ts:481-485 `dismiss`)
+  let ends = signals::ref_new(0)
+  let offering = comma_app_state::QuickCuaOverlay::{
+    ..comma_app_state::quick_cua_closed, phase: .CuaRunning,
+    steps: [comma_app_state::QuickCuaStep::{ text: "", said: "quick_control_computer_skydive_signed_out", state: .CuaFailed, task_id: "", workspace_id: "" }],
+    actions: [comma_app_state::QuickCuaAction::{ id: "open_debug_settings", label: "quick_control_computer_open_debug_settings", primary: true }],
+  }
+  let pressed = fn(o : comma_app_state::QuickCuaOverlay, focused : Bool, code : Int) -> Int {
+    ends.v = 0
+    let t = qcu_tester(o, escape=fn() { ends.v = ends.v + 1 }, focused=fn() { focused })
+    t.key(code)
+    t.run_for(50.0)
+    t.dispose()
+    ends.v
+  }
+  debug_assert(pressed(offering, true, ui::key_escape) == 1, "Escape dismisses it once")
+  debug_assert(pressed(offering, true, ui::key_enter) == 0, "another key does not")
+  debug_assert(pressed(offering, false, ui::key_escape) == 0, "the keyboard elsewhere: not its Escape")
+  debug_assert(pressed(comma_app_state::QuickCuaOverlay::{ ..offering, actions: [] }, true, ui::key_escape) == 0, "nothing offered: the run is not ended by Escape")
 }

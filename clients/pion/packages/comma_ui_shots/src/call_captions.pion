@@ -1,0 +1,114 @@
+// The live captions of a desktop voice call as it goes on (comma_app call_captions_node, DesktopCall.tsx Captions):
+// the call open over a Task with its captions shown, pictured with a short exchange and with a longer one. With
+// COMMA_SHOTS_FILM=1 a stretch of the call is filmed at 60 fps: the person's words come, then the answer's a few at a
+// time, the lines making room for them.
+//
+//   call-captions-{short,long}-<mode>.png     call-captions-<mode>.mp4
+
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "film"
+import "ui"
+import "view"
+
+fn call_captions_turn(id : Int, role : String, text : String, is_final~ : Bool = true) -> comma_app_state::DesktopCallTranscript {
+  comma_app_state::DesktopCallTranscript::{ id, role, text, is_final }
+}
+
+fn call_captions_said(long : Bool) -> Array[comma_app_state::DesktopCallTranscript] {
+  let out = [
+    call_captions_turn(1, "caller", "Is staging ready for verification?"),
+    call_captions_turn(2, "agent", "Yes. Staging 0.1.106 passed its smoke run, and the release notes are linked in the Task."),
+  ]
+  if long {
+    out.push(call_captions_turn(3, "caller", "And the changelog?"))
+    out.push(call_captions_turn(4, "agent", "The changelog is written and waits for your review. It has eleven entries, four of them fixes."))
+  }
+  out
+}
+
+fn call_captions_page(long : Bool, goes_on : Bool) -> (view::View) -> Unit {
+  fn(root : view::View) -> Unit {
+    comma_app::set_web_views(None)
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")))
+    let said = call_captions_said(long)
+    let show = fn(state : String) {
+      m.more.desktop_call.set(comma_app_state::DesktopCallState::{
+        ..comma_app_state::desktop_call_idle,
+        available: true,
+        call_ready: true,
+        phase: comma_app_state::DesktopCallPhase::CallConnected,
+        agent_name: "Comma",
+        call_state: state,
+        expanded: true,
+        captions: true,
+        transcripts: said.copy(),
+      })
+    }
+    show("listening")
+    comma_app::app_root(root, m)
+    if !goes_on {
+      return
+    }
+    // (what is said, a few words at a time as the speech is heard: when, by whom, the words so far, whether they are all)
+    // Told as the call's service tells it: from outside, before the frame that shows it.
+    let told : Array[() -> Unit] = []
+    let _ = ui::on_before_frame(fn() {
+      while told.length() > 0 {
+        ui::answered_from_outside(told.remove(0))
+      }
+    })
+    let at = fn(ms : Double, id : Int, role : String, words : String, is_final : Bool) {
+      let _ = root.at_moment(ms, fn() { told.push(fn() {
+        let turn = call_captions_turn(id, role, words, is_final~)
+        if said[said.length() - 1].id == id {
+          said[said.length() - 1] = turn
+        } else {
+          said.push(turn)
+        }
+        show(if role == "caller" { "listening" } else { "speaking" })
+      }) })
+    }
+    at(2400.0, 5, "caller", "Good. Ship", false)
+    at(2800.0, 5, "caller", "Good. Ship it tonight and", false)
+    at(3200.0, 5, "caller", "Good. Ship it tonight and tell the team.", true)
+    at(4100.0, 6, "agent", "Shipping it now.", false)
+    at(4600.0, 6, "agent", "Shipping it now. The build takes about ten minutes,", false)
+    at(5300.0, 6, "agent", "Shipping it now. The build takes about ten minutes, then I will post the notes", false)
+    at(6000.0, 6, "agent", "Shipping it now. The build takes about ten minutes, then I will post the notes in the release channel and tell you here.", true)
+  }
+}
+
+fn call_captions_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    for long in [false, true] {
+      let name = "call-captions-\{if long { "long" } else { "short" }}-\{mode}"
+      if wanted(name) {
+        let path = "\{dir}/\{name}.png"
+        let ok = film::picture(call_captions_page(long, false), path=path, w=960.0, h=640.0, scale=2.0, dark=dark, at=1500.0, theme=comma_ui::ui_theme)
+        film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+        if !ok {
+          failed += 1
+        }
+      }
+    }
+    let film_name = "call-captions-\{mode}"
+    if comma_ui_shots_film() && wanted(film_name) {
+      let out = "\{dir}/\{film_name}.mp4"
+      // (new words take the captions' foot further down and hold the lines back by as much, to glide from where they
+      // were: still on the screen, a step in what scrolls)
+      ui::sizes_steady_known([("", 6)])
+      let ok = film::film(call_captions_page(true, true), script="wait 6600", out=out, w=960.0, h=640.0, scale=2.0, dark=dark, prepare="wait 900", theme=comma_ui::ui_theme)
+      ui::sizes_steady_known([("", 0)])
+      film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+  }
+  failed
+}

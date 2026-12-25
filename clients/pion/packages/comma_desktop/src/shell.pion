@@ -506,7 +506,7 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_
     let settings = shortcut("Settings…", comma_app_state::Shortcut::GoSettings)
     menus.push("{\"title\":\"Comma\",\"items\":[" + role("About Comma", "about") + "," + command(app_menu_words("Check for Updates…"), comma_app_state::MenuCommand::CheckUpdates.id()) + "," + sep + "," + settings + "," + sep + "," + role("Services", "services") + "," + sep + "," + role("Hide Comma", "hide") + "," + role("Hide Others", "hideOthers") + "," + role("Show All", "showAll") + "," + sep + "," + role(comma_app::msg("electron_tray_quit", args=name), "quit") + "]}")
     // (File, application-menu.ts :175-197: New Task; the recorder's; Drive's; the Chat Sidebar's browser tabs; Close)
-    let file : Array[String] = [command(comma_app::msg("settings_new_task"), "new-task"), sep]
+    let file : Array[String] = [shortcut("New Task", comma_app_state::Shortcut::NewTask), sep]
     for c in [comma_app_state::MenuCommand::RecordStart, comma_app_state::MenuCommand::RecordPause, comma_app_state::MenuCommand::RecordResume, comma_app_state::MenuCommand::RecordStop, comma_app_state::MenuCommand::GoRecordingSettings] {
       // (Pause and Resume each only where it can be used: Resume while paused, Pause otherwise)
       if c == comma_app_state::MenuCommand::RecordResume && !enabled.contains(c.id()) {
@@ -543,6 +543,14 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_
     view_items.push(sep)
     view_items.push(shortcut("Show Right Sidebar", comma_app_state::Shortcut::ToggleRightSidebar))
     view_items.push(shortcut("Open Comma", comma_app_state::Shortcut::ToggleCommaChat))
+    // (the window's zoom and full screen, application-menu.ts's zoomIn, zoomOut, resetZoom and togglefullscreen roles.
+    // Its Toggle Developer Tools, before them, is Chromium's own)
+    view_items.push(sep)
+    for e in [("Zoom In", WindowViewAct::ZoomIn, "Mod+Plus"), ("Zoom Out", WindowViewAct::ZoomOut, "Mod+-"), ("Actual Size", WindowViewAct::ZoomReset, "Mod+0")] {
+      view_items.push("{\"title\":" + quoted(app_menu_words(e.0)) + ",\"action\":" + quoted(e.1.menu_action()) + ",\"keys\":" + quoted(e.2) + "}")
+    }
+    view_items.push(sep)
+    view_items.push(role(app_menu_words("Toggle Full Screen"), "fullScreen"))
     menus.push("{\"title\":" + quoted(app_menu_words("View")) + ",\"role\":\"actions\",\"items\":[" + view_items.join(",") + "]}")
     menus.push("{\"title\":\"Window\",\"role\":\"window\",\"items\":[" + role("Minimize", "minimize") + "," + role("Zoom", "zoom") + "," + sep + "," + item(comma_app::msg("desktop_menu_open_preview_window"), "document_window") + "," + sep + "," + role("Bring All to Front", "front") + "]}")
     // (Help, application-menu.ts :242: Keyboard Shortcuts)
@@ -613,12 +621,17 @@ pub fn app_menu_words(label : String) -> String {
     "Tasks" => "任务"
     "Plugins" => "插件"
     "Search Tasks…" => "搜索任务…"
+    "New Task" => "新建 Task"
     "Back" => "后退"
     "Forward" => "前进"
     "Show Right Sidebar" => "显示右侧栏"
     "Open Comma" => "打开 Comma"
     "Show Comma" => "显示 Comma"
     "Check for Updates…" => "检查更新…"
+    "Zoom In" => "放大"
+    "Zoom Out" => "缩小"
+    "Actual Size" => "实际大小"
+    "Toggle Full Screen" => "切换全屏幕"
     _ => label
   }
 }
@@ -1297,6 +1310,11 @@ pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
   root.reacts(fn() { (m.desktop.get().in_menu_bar, comma_app::locale(), m.pref_on("quickChatEnabled", true)) }, fn(_x : (Bool, comma_i18n::Locale, Bool)) { self.say_menus() }, at_start=false)
   // (the shortcuts as this device changed them: the menu bar's keys with them)
   root.reacts(fn() { m.pref(comma_app_state::shortcuts_pref, "") }, fn(_s : String) { self.say_menus() }, at_start=false)
+  match self.voice_sample {
+    Some(v) => v.stops_once_closed(root)
+    None => ()
+  }
+  browsers_silent_once_closed(root)
   root.reacts(fn() { m.settings.get() is Some(_) }, fn(open : Bool) {
     if open {
       self.auto_launch_said()
@@ -1358,19 +1376,11 @@ pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
       }
       root.reacts(fn() { recording() }, fn(on : Bool) { d.follow_work(on) })
       // macOS General settings (P1-148): drive real persistence, SleepGuard daemon, AirDrop name, Notch prefs & helpers.
-      root.reacts(fn() {
-        (
-          m.pref_on("keepAwakeWhenLidClosed", false),
-          m.pref_on("showInAirDrop", true),
-          m.pref("airDropName", ""),
-          m.pref_on("showInNotch", false),
-        )
-      }, fn(x : (Bool, Bool, String, Bool)) {
-        d.set_keep_awake_when_lid_closed(x.0)
-        d.set_show_in_airdrop(x.1)
-        d.set_airdrop_name(x.2)
-        d.set_show_in_notch(x.3)
-      }, at_start=false)
+      // (each on its own: a reset changes them one after another, and the desk is never handed one not changed yet)
+      root.reacts(fn() { m.pref_on("keepAwakeWhenLidClosed", false) }, fn(on : Bool) { d.set_keep_awake_when_lid_closed(on) }, at_start=false)
+      root.reacts(fn() { m.pref_on("showInAirDrop", true) }, fn(on : Bool) { d.set_show_in_airdrop(on) }, at_start=false)
+      root.reacts(fn() { m.pref("airDropName", "") }, fn(name : String) { d.set_airdrop_name(name) }, at_start=false)
+      root.reacts(fn() { m.pref_on("showInNotch", false) }, fn(on : Bool) { d.set_show_in_notch(on) }, at_start=false)
       // (the Notch's width kept where no Notch helper runs too (the Notch's own follower keeps it only beside its host):
       // on its own, so a width changed asks nothing again of the keep-awake guard, the Notch or AirDrop)
       root.reacts(fn() { comma_app_state::notch_side_width_of(m.pref("notchSideWidth", "")) }, fn(w : Int) { d.set_notch_side_width(w) }, at_start=false)
@@ -1430,6 +1440,11 @@ fn Shell::say_menus(self : Shell) -> Unit {
 
 fn Shell::menu(self : Shell, action : String) -> Unit {
   if self.quitting {
+    return
+  }
+  // (the zoom, in whichever window is in front: none brought forward)
+  if window_view_act_of(action) is Some(act) {
+    let _ = run_window_view_act(self.bridge, act)
     return
   }
   let task = task_of_action(action)

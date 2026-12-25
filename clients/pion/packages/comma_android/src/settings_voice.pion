@@ -1,0 +1,310 @@
+///| Settings' voice: the voice Comma speaks in, the phone numbers that may call it, and the keys other apps speak with it
+///| by; and the workspace's shared facts.
+
+import "comma_app"
+import "comma_app_state"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+///| What the workspace's voice is now; None while it has not been read.
+fn voice_now(phone : Phone) -> Option[comma_app_state::VoiceView] {
+  phone.model.settings_feed.get().voice
+}
+
+///| What the change under `key` was refused for, `""` where it was not (`"failed"`: without a reason).
+fn refusal(m : comma_app_state::AppModel, key : String) -> String {
+  match m.settings_feed.get().failed {
+    Some((k, code)) => if k != key { "" } else if code == "" { "failed" } else { code }
+    None => ""
+  }
+}
+
+///| A row about one thing, the menu of what may be done with it opened from its end.
+fn manage_row(col : view::View, phone : Phone, title : () -> String, about : () -> String, label : () -> String, items : () -> Array[mobile_ui::MenuItem], icon? : String, disabled~ : () -> Bool = fn() { false }) -> Unit {
+  let at = anchor()
+  let _ = mobile_ui::SettingRow(col, title~, subtitle=about, icon?=icon, control=fn(e) {
+    at.v = Some(mobile_ui::IconButton(e, icon="more-horizontal", label=fn() { label() + ": " + title() }, kind=mobile_ui::IconButtonKind::Plain, disabled~, on_press=fn() { menu_from(phone, at, items) }))
+  })
+}
+
+///| Asks before `go` is done, which cannot be taken back.
+fn ask_first(phone : Phone, title : () -> String, message : () -> String, confirm : () -> String, go : () -> Unit) -> Unit {
+  phone.dialog.show(title~, message~, actions=fn() { [mobile_ui::DialogAction::new(confirm(), on_press=go, destructive=true)] })
+}
+
+// The voice, the numbers and whether calls are taken come with the line; the keys apart from it: each is read, fails and
+// is tried again alone, and what was read stays.
+fn voice_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let again = fn() { set_do(m, comma_app_state::SettingsCmd::OpenArea("voice")) }
+  // (read, could not be)
+  let line = fn() { match voice_now(phone) { Some(v) => (v.line_read, v.line_failed); None => (false, false) } }
+  let keys = fn() { match voice_now(phone) { Some(v) => (v.keys_read, v.keys_failed); None => (false, false) } }
+  let waiting = fn(s : view::View, failed : Bool) { reading(s, if failed { comma_app::msg("settings_voice_error") } else { "" }, again) }
+  col.switch_by(line, fn(s : view::View, k : (Bool, Bool)) -> Unit {
+    if k.0 {
+      voice_calls(s, phone)
+    }
+    let _ = mobile_ui::GroupHeader(s, title=said("settings_voice_numbers"))
+    if k.0 && !k.1 { voice_numbers(s, phone) } else { waiting(s, k.1) }
+  })
+  col.switch_by(keys, fn(s : view::View, k : (Bool, Bool)) -> Unit {
+    if k.0 && !k.1 {
+      let _ = mobile_ui::GroupHeader(s, title=said("settings_voice_keys"), on_add=fn() { phone.push("voicekey:") })
+      voice_keys(s, phone)
+    } else {
+      let _ = mobile_ui::GroupHeader(s, title=said("settings_voice_keys"))
+      waiting(s, k.1)
+    }
+  })
+  let _ = mobile_ui::GroupHeader(col, title=said("settings_voice_readiness_title"))
+  about(col, fn() {
+    match voice_now(phone) {
+      Some(v) if v.line_read => comma_app::msg(if v.ready { "settings_voice_ready" } else {
+        match v.readiness_reason {
+          "disabled" => "settings_voice_not_ready_disabled"
+          "not_configured" | "twilio_not_configured" | "no_platform_lines" => "settings_voice_not_ready_not_configured"
+          _ => "settings_voice_not_ready_other"
+        }
+      })
+      _ => comma_app::msg("settings_voice_loading")
+    }
+  })
+}
+
+// The voice the calls are in.
+fn voice_calls(s : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let brand = fn() { comma_app_state::onboarding_assistant_name(m.assistant_name.get()) }
+  let _ = mobile_ui::GroupHeader(s, title=fn() { comma_app::msg("settings_voice_calls", args=[("name", brand())]) })
+  trouble(s, fn() { if refusal(m, "voice:prefs") != "" { comma_app::msg("settings_voice_save_failed") } else { "" } })
+  let saving = fn() { m.settings_busy("voice:prefs") }
+  choice_row(s, phone, said("settings_voice_voice"), fn() { voice_choices(phone) }, fn() {
+    match voice_now(phone) {
+      Some(v) => if v.voice_kind == "custom" { "custom" } else if v.voice_kind == "preset" && v.voice_name != "" { "preset:" + v.voice_name } else { "" }
+      None => ""
+    }
+  }, fn(id) {
+    let voice = if id == "custom" { ("custom", "") } else if id.starts_with("preset:") { ("preset", id.slice(7, id.length()).to_string()) } else { ("", "") }
+    set_do(m, comma_app_state::SettingsCmd::VoiceSetPreferences(Some(voice), None))
+  }, disabled=saving)
+  let _ = mobile_ui::PushRow(s, title=said("settings_voice_custom"), on_push=fn() { phone.push("voice:") })
+  about(s, fn() { if has_own_voice(phone) { "" } else { comma_app::msg("settings_voice_custom_none") } })
+  told_toggle(s, fn() { comma_app::msg("settings_voice_router_calls", args=[("name", brand())]) }, fn() { comma_app::msg("settings_voice_router_calls_description", args=[("name", brand())]) }, fn() { match voice_now(phone) { Some(v) => v.router_calls; None => true } }, fn(on) { set_do(m, comma_app_state::SettingsCmd::VoiceSetPreferences(None, Some(on))) }, disabled=saving)
+}
+
+// Whether the person has made a voice of their own.
+fn has_own_voice(phone : Phone) -> Bool {
+  match voice_now(phone) {
+    Some(v) => v.custom_voice_name != "" || v.custom_voice_desc != ""
+    None => false
+  }
+}
+
+fn voice_choices(phone : Phone) -> Array[(String, String)] {
+  let out = [("", comma_app::msg("settings_voice_voice_default"))]
+  match voice_now(phone) {
+    Some(v) => {
+      if has_own_voice(phone) {
+        out.push(("custom", if v.custom_voice_name != "" { v.custom_voice_name } else { comma_app::msg("settings_voice_voice_custom") }))
+      }
+      for name in v.voices {
+        out.push(("preset:" + name, comma_app::voice_preset_label(name)))
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+// The lines a person may call, and the numbers they have shown to be theirs.
+fn voice_numbers(s : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let lines = fn() { match voice_now(phone) { Some(v) => v.lines; None => [] } }
+  let numbers = fn() { match voice_now(phone) { Some(v) => v.numbers; None => [] } }
+  s.each(lines, fn(line : String) -> String { line }, fn(row : view::View, line : signals::Signal[String]) -> Unit {
+    let to = signals::untracked(fn() { line.get() })
+    let _ = mobile_ui::SettingRow(row, title=fn() { comma_app::msg("settings_voice_line", args=[("line", to)]) }, icon="phone", control=fn(e) {
+      let _ = mobile_ui::Button(e, label=said("settings_voice_add_number"), said_by=fn() { comma_app::msg("settings_voice_add_number") + ": " + to }, kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, on_press=fn() { phone.push("voicenumber:" + to) })
+    })
+  }, at_once=true)
+  about(s, fn() { comma_app::msg(if lines().length() == 0 { "settings_voice_no_line_description" } else { "settings_voice_line_description" }) })
+  trouble(s, fn() { let key = match m.settings_feed.get().failed { Some((k, _)) => k; None => "" }; if key.starts_with("voice:+") || key.starts_with("voice:pin:") { comma_app::msg("settings_voice_save_failed") } else { "" } })
+  s.each(numbers, fn(n : comma_app_state::VoiceNumberRow) -> String { n.e164 }, fn(row : view::View, n : signals::Signal[comma_app_state::VoiceNumberRow]) -> Unit {
+    let number = signals::untracked(fn() { n.get().e164 })
+    manage_row(row, phone, fn() { number }, fn() { comma_app::msg(if n.get().locked_until_ms > 0L { "settings_voice_status_locked" } else if n.get().pin_set { "settings_voice_pin_set" } else { "settings_voice_pin_not_set" }) }, said("settings_voice_number_actions"), fn() {
+      let pin = signals::untracked(fn() { n.get().pin_set })
+      let out = [mobile_ui::MenuItem::new(comma_app::msg(if pin { "settings_voice_change_pin" } else { "settings_voice_set_pin" }), icon="lock", on_press=fn() { phone.push("voicepin:" + number) })]
+      if pin {
+        out.push(mobile_ui::MenuItem::new(comma_app::msg("settings_voice_clear_pin"), icon="close", on_press=fn() { set_do(m, comma_app_state::SettingsCmd::VoiceSetPin(number, "")) }))
+      }
+      out.push(mobile_ui::MenuItem::new(comma_app::msg("settings_voice_remove_number"), icon="trash", destructive=true, on_press=fn() {
+        ask_first(phone, said("settings_voice_remove_number_title"), fn() { comma_app::msg("settings_voice_remove_number_description", args=[("e164", number)]) }, said("settings_voice_remove_number"), fn() { set_do(m, comma_app_state::SettingsCmd::RemoveVoiceNumber(number)) })
+      }))
+      out
+    }, disabled=fn() { m.settings_busy("voice:pin:" + number) || m.settings_busy("voice:" + number) })
+  }, at_once=true)
+}
+
+fn voice_keys(s : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let keys = fn() { match voice_now(phone) { Some(v) => v.keys; None => [] } }
+  trouble(s, fn() { let key = match m.settings_feed.get().failed { Some((k, _)) => k; None => "" }; if key.starts_with("voicekey:") && key != "voicekey:new" { comma_app::msg("settings_voice_save_failed") } else { "" } })
+  s.each(keys, fn(k : comma_app_state::VoiceKeyRow) -> String { k.id }, fn(row : view::View, k : signals::Signal[comma_app_state::VoiceKeyRow]) -> Unit {
+    let id = signals::untracked(fn() { k.get().id })
+    manage_row(row, phone, fn() { k.get().name }, fn() { key_words(k.get().prefix, k.get().active) }, said("settings_inbound_api_actions"), fn() {
+      let (name, active) = signals::untracked(fn() { (k.get().name, k.get().active) })
+      [
+        mobile_ui::MenuItem::new(comma_app::msg(if active { "settings_inbound_api_disable" } else { "settings_inbound_api_enable" }), icon=if active { "pause" } else { "play" }, on_press=fn() { set_do(m, comma_app_state::SettingsCmd::VoiceSetKeyActive(id, !active)) }),
+        mobile_ui::MenuItem::new(comma_app::msg("settings_inbound_api_delete"), icon="trash", destructive=true, on_press=fn() {
+          ask_first(phone, said("settings_voice_key_delete_title"), fn() { comma_app::msg("settings_voice_key_delete_description", args=[("name", name)]) }, said("settings_inbound_api_delete"), fn() { set_do(m, comma_app_state::SettingsCmd::DeleteVoiceKey(id)) })
+        }),
+      ]
+    }, icon="key", disabled=fn() { m.settings_busy("voicekey:" + id) })
+  }, at_once=true)
+  about(s, said("settings_voice_keys_description"))
+}
+
+///| A key by its first characters, and whether it works.
+fn key_words(prefix : String, active : Bool) -> String {
+  comma_app::msg("phone_key_state", args=[("key", if prefix.ends_with("...") || prefix.ends_with("…") { prefix } else { prefix + "…" }), ("status", comma_app::msg(if active { "settings_inbound_api_status_active" } else { "settings_inbound_api_status_disabled" }))])
+}
+
+///| A voice of the person's own, made from their words about it.
+fn own_voice_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let words = ui::Field::new(text=signals::untracked(fn() { match voice_now(phone) { Some(x) => x.custom_voice_desc; None => "" } }))
+  form_page(v, phone, said("settings_voice_custom_title"), said("settings_voice_custom_dialog_description"), fn(p : view::View) {
+    let _ = mobile_ui::TextArea(p, field=words, label=said("settings_voice_custom_label"), placeholder=said("settings_voice_custom_placeholder"))
+    send_button(p, phone, said("settings_voice_custom_create"), "voice:custom", fn() { let code = refusal(m, "voice:custom"); if code == "" { "" } else { comma_app::voice_custom_error_msg(code) } }, fn() { let n = trimmed(words).length(); n > 0 && n <= 1000 }, fn() { set_do(m, comma_app_state::SettingsCmd::VoiceCreateCustom(trimmed(words), "")) })
+  })
+  focus_on(v, words)
+}
+
+///| A phone number that may call `line`: written first, then shown to be the person's by the code sent to it.
+fn voice_number_page(v : view::View, phone : Phone, line : String) -> Unit {
+  let m = phone.model
+  let number = ui::Field::new()
+  let code = ui::Field::new()
+  let sent = fn() { match voice_now(phone) { Some(x) => x.verify_sent_e164; None => "" } }
+  set_do(m, comma_app_state::SettingsCmd::ClearVoiceVerify)
+  let _ = v.on_leaving(fn() { set_do(m, comma_app_state::SettingsCmd::ClearVoiceVerify) })
+  form_page(v, phone, fn() { comma_app::msg(if sent() != "" { "settings_voice_code_title" } else { "settings_voice_add_number_title" }) }, fn() { if sent() != "" { comma_app::msg("settings_voice_code_description", args=[("e164", sent())]) } else { comma_app::msg("settings_voice_add_number_description") } }, fn(p : view::View) {
+    let refused = fn(key : String) { let c = refusal(m, key); if c == "" { "" } else { comma_app::voice_number_error_msg(c) } }
+    let asking = fn() { m.settings_busy("voice:verify_start") }
+    p.switch_by(fn() { sent() != "" }, fn(s : view::View, coded : Bool) -> Unit {
+      if !coded {
+        named_field(s, field=number, label=said("settings_voice_number_label"), placeholder=fn() { "+14155550199" }, error=fn() { let words = refused("voice:verify_start"); if words == "" || asking() { None } else { Some(words) } })
+        gap(s, mobile_tokens::Spacing::Xl)
+        let _ = mobile_ui::Button(s, label=said("settings_voice_send_code"), fill=true, loading=asking, disabled=fn() { !comma_app::voice_is_e164(trimmed(number)) }, on_press=fn() { set_do(m, comma_app_state::SettingsCmd::VoiceVerifyStart(trimmed(number), line)) })
+        return
+      }
+      named_field(s, field=code, label=said("settings_voice_code_label"), placeholder=fn() { "123456" })
+      send_button(s, phone, said("settings_voice_verify"), "voice:verify_check", fn() { refused("voice:verify_check") }, fn() { comma_app::voice_is_digits(trimmed(code), 4, 10) }, fn() { set_do(m, comma_app_state::SettingsCmd::VoiceVerifyCheck(signals::untracked(sent), trimmed(code), line)) })
+      gap(s, mobile_tokens::Spacing::Md)
+      let _ = mobile_ui::Button(s, label=said("settings_voice_resend"), kind=mobile_ui::ButtonKind::Secondary, fill=true, loading=asking, disabled=fn() { m.settings_busy("voice:verify_check") }, on_press=fn() { set_do(m, comma_app_state::SettingsCmd::VoiceVerifyStart(signals::untracked(sent), line)) })
+    })
+  })
+  focus_on(v, number)
+}
+
+///| The digits asked of whoever calls from `number`.
+fn voice_pin_page(v : view::View, phone : Phone, number : String) -> Unit {
+  let m = phone.model
+  let pin = ui::Field::new()
+  let key = "voice:pin:" + number
+  form_page(v, phone, said("settings_voice_pin_title"), fn() { comma_app::msg("settings_voice_pin_description", args=[("e164", number)]) }, fn(p : view::View) {
+    named_field(p, field=pin, label=said("settings_voice_pin_label"), placeholder=fn() { "1234" })
+    send_button(p, phone, said("settings_voice_save_pin"), key, fn() { let c = refusal(m, key); if c == "" { "" } else { comma_app::voice_number_error_msg(c) } }, fn() { comma_app::voice_is_digits(trimmed(pin), 4, 8) }, fn() { set_do(m, comma_app_state::SettingsCmd::VoiceSetPin(number, trimmed(pin))) })
+  })
+  focus_on(v, pin)
+}
+
+///| A key for another app to speak with Comma by: named, then shown this once with the commands that try it.
+fn voice_key_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let name = ui::Field::new()
+  let made = fn() { match voice_now(phone) { Some(x) => (x.created_key_secret, x.created_key_readiness_url); None => ("", "") } }
+  set_do(m, comma_app_state::SettingsCmd::ClearVoiceCreatedKey)
+  let _ = v.on_leaving(fn() { set_do(m, comma_app_state::SettingsCmd::ClearVoiceCreatedKey) })
+  form_page(v, phone, fn() { comma_app::msg(if made().0 != "" { "settings_voice_key_created_title" } else { "settings_voice_new_key" }) }, fn() { comma_app::msg(if made().0 != "" { "settings_voice_key_created_description" } else { "settings_voice_new_key_description" }) }, fn(p : view::View) {
+    p.switch_by(made, fn(s : view::View, k : (String, String)) -> Unit {
+      if k.0 != "" {
+        shown_once(s, phone, k.0, comma_app::voice_key_example(k.0, k.1))
+        gap(s, mobile_tokens::Spacing::Xl)
+        let _ = mobile_ui::Button(s, label=said("settings_inbound_api_done"), fill=true, on_press=fn() { let _ = phone.back() })
+        return
+      }
+      let busy = fn() { m.settings_busy("voicekey:new") }
+      named_field(s, field=name, label=said("settings_inbound_api_name_label"), placeholder=said("settings_voice_key_name_placeholder"), error=fn() { if refusal(m, "voicekey:new") == "" || busy() { None } else { Some(comma_app::msg("settings_voice_save_failed")) } })
+      gap(s, mobile_tokens::Spacing::Xl)
+      let _ = mobile_ui::Button(s, label=said("settings_inbound_api_create"), fill=true, loading=busy, disabled=fn() { trimmed(name) == "" }, on_press=fn() { set_do(m, comma_app_state::SettingsCmd::VoiceCreateKey(trimmed(name))) })
+    })
+  })
+  focus_on(v, name)
+}
+
+///| A secret that is shown this once, over the commands that try it; each may be copied whole.
+fn shown_once(p : view::View, phone : Phone, secret : String, example : String) -> Unit {
+  let _ = mobile_ui::CodeBox(p, text=fn() { secret }, on_copy=fn() { copy_words(phone, secret) })
+  gap(p, mobile_tokens::Spacing::Lg)
+  let _ = mobile_ui::CodeBox(p, text=fn() { example }, max_lines=12, on_copy=fn() { copy_words(phone, example) })
+}
+
+// --- The workspace's shared facts --------------------------------------------------------------------------------------
+
+fn condensed_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let feed = fn() { m.settings_feed.get() }
+  let busy = fn() { any_busy(m, "condensed:") }
+  col.switch_by(fn() { let f = feed(); (f.condensed is Some(_), f.condensed_failed) }, fn(s : view::View, k : (Bool, Bool)) -> Unit {
+    if !k.0 {
+      reading(s, if k.1 { comma_app::msg("settings_condensed_workspace_failed") } else { "" }, fn() { set_do(m, comma_app_state::SettingsCmd::OpenArea("condensed")) })
+      return
+    }
+    trouble(s, fn() { if m.settings_failed_prefix("condensed:") { comma_app::msg("settings_condensed_workspace_failed") } else { "" } })
+    told_toggle(s, said("settings_condensed_workspace_enabled"), said("settings_condensed_workspace_description"), fn() { match feed().condensed { Some(c) => c.enabled; None => false } }, fn(on) { set_do(m, comma_app_state::SettingsCmd::SetCondensedEnabled(on)) }, disabled=busy)
+    let facts = fn() { match feed().condensed { Some(c) => c.statements; None => [] } }
+    let _ = mobile_ui::GroupHeader(s, title=said("settings_condensed_workspace_statements"), on_add=fn() { phone.push("fact:") })
+    s.each(facts, fn(f : comma_app_state::CondensedStatementRow) -> String { f.id }, fn(row : view::View, f : signals::Signal[comma_app_state::CondensedStatementRow]) -> Unit {
+      let id = signals::untracked(fn() { f.get().id })
+      let _ = mobile_ui::ListRow(row, title=fn() { f.get().text }, on_press=fn() { phone.push("fact:" + id) })
+    }, at_once=true)
+    s.show(fn() { facts().length() == 0 }, fn(e : view::View) -> Unit { nothing_yet(e, said("settings_condensed_workspace_empty")) }, at_once=true)
+    about(s, fn() { match feed().condensed { Some(c) => comma_app::msg("settings_condensed_workspace_size", args=[("bytes", c.bytes.to_string()), ("recommended", c.recommended_max_bytes.to_string())]); None => "" } })
+  })
+}
+
+///| A shared fact written: a new one (`id` is `""`), or the one there changed or taken away.
+fn fact_page(v : view::View, phone : Phone, id : String) -> Unit {
+  let m = phone.model
+  let was = signals::untracked(fn() {
+    let mut words = ""
+    match m.settings_feed.get().condensed {
+      Some(c) => { for f in c.statements { if f.id == id { words = f.text } } }
+      None => ()
+    }
+    words
+  })
+  let words = ui::Field::new(text=was)
+  let key = if id == "" { "condensed:add" } else { "condensed:" + id }
+  form_page(v, phone, said(if id == "" { "settings_condensed_workspace_add" } else { "settings_condensed_workspace_edit" }), said("settings_condensed_workspace_editor_hint"), fn(p : view::View) {
+    let _ = mobile_ui::TextArea(p, field=words, label=said("settings_condensed_workspace_statement"), placeholder=said("settings_condensed_workspace_statement"))
+    send_button(p, phone, said("settings_condensed_workspace_save"), key, fn() { if refusal(m, key) != "" { comma_app::msg("settings_condensed_workspace_failed") } else { "" } }, fn() { trimmed(words) != "" && trimmed(words) != was }, fn() {
+      set_do(m, if id == "" { comma_app_state::SettingsCmd::AddCondensed(trimmed(words)) } else { comma_app_state::SettingsCmd::ReplaceCondensed(id, trimmed(words)) })
+    })
+    if id != "" {
+      gap(p, mobile_tokens::Spacing::Md)
+      let _ = mobile_ui::Button(p, label=said("settings_condensed_workspace_remove"), kind=mobile_ui::ButtonKind::Destructive, fill=true, disabled=fn() { m.settings_busy(key) }, on_press=fn() {
+        set_do(m, comma_app_state::SettingsCmd::RemoveCondensed(id))
+        let _ = phone.back()
+      })
+    }
+  })
+  if id == "" {
+    focus_on(v, words)
+  }
+}

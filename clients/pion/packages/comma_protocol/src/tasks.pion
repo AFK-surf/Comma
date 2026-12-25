@@ -97,12 +97,12 @@ pub fn workspace_collaborations_path(workspace : String) -> String {
   "/v1/comma/workspaces/" + enc(workspace) + "/collaborations"
 }
 
-pub fn start_collaboration_body(key : String, people : Array[String], text : String, emails~ : Array[String] = []) -> json::Json {
+pub fn start_collaboration_body(key : String, people : Array[String], text : String, emails~ : Array[String] = [], title~ : String = "") -> json::Json {
   let ids : Array[json::Json] = []
   for p in people {
     ids.push(jstr(p))
   }
-  let pairs = [("client_request_id", jstr(key)), ("people", json::Json::Array(ids)), ("content", jstr(text.trim()))]
+  let pairs = [("client_request_id", jstr(key)), ("people", json::Json::Array(ids)), ("content", jstr(trim_es_whitespace(text)))]
   // (people not yet on Comma, by the address they will sign in with: `emails` only when there are some,
   // task-requests.ts:1018; collaborations.ex:73)
   if emails.length() > 0 {
@@ -111,6 +111,11 @@ pub fn start_collaboration_body(key : String, people : Array[String], text : Str
       es.push(jstr(e))
     }
     pairs.push(("emails", json::Json::Array(es)))
+  }
+  // (task-requests.ts:1043: the title only where there is one)
+  let said = trim_es_whitespace(title)
+  if said != "" {
+    pairs.push(("title", jstr(said)))
   }
   jobj(pairs)
 }

@@ -1,0 +1,1079 @@
+// The document editor's tree, and the positions in it: the parts of ProseMirror (prosemirror-model) and of its schema
+// as DocumentEditor.tsx sets it up that the editor's keys stand on. Every key of the page does what it does in the
+// other desktop client because it runs the same steps over the same tree: this file and prose_change, prose_state and
+// prose_keys follow their sources function by function, under the same names where they are heard outside.
+//
+// A position counts as ProseMirror's do: a letter is one (UTF-16), a block's open and close one each, a leaf one.
+// A node never changes once made; an edit makes new ones along its way and keeps the rest.
+//
+// ProseMirror: Copyright (C) 2015-2017 by Marijn Haverbeke <marijn@haverbeke.berlin> and others, MIT license.
+// Tiptap: Copyright (c) 2025, Tiptap GmbH, MIT license.
+
+import "utf16"
+
+///|
+/// What a node of the page is.
+#derive(Eq)
+pub enum PmKind {
+  PmDoc
+  PmParagraph
+  PmHeading
+  PmCode
+  PmQuote
+  PmBullets
+  PmNumbers
+  PmItem
+  PmTasks
+  PmTask
+  PmRule
+  PmTable
+  PmRow
+  PmHead
+  PmCell
+  // (Markdown kept as written: an equation, HTML, a picture)
+  PmRaw
+  PmText
+  PmBreak
+  PmKept
+}
+
+///|
+/// A mark words wear, in the order the editor keeps them.
+#derive(Eq)
+pub enum PmMarkKind {
+  PmLink
+  PmBold
+  PmCodeWords
+  PmItalic
+  PmStrike
+  PmColor
+  PmGround
+}
+
+///|
+/// A mark: `value` is a link's address or a colour's name, `title` a link's title.
+#derive(Eq)
+pub struct PmMark {
+  kind : PmMarkKind
+  value : String
+  title : String
+}
+
+///|
+/// A node. `num`: a heading's level, a numbered list's first number, 1 for a ticked task. `word`: a text's letters, a
+/// code block's language and what else its fence says after it, a cell's alignment, kept Markdown, a row's cells past
+/// its table's columns. `size`: what is in it (a text's letters). `held`: what is kept as it was read, `word` its Markdown.
+pub struct PmNode {
+  kind : PmKind
+  num : Int
+  word : String
+  marks : Array[PmMark]
+  kids : Array[PmNode]
+  size : Int
+  held : Array[MdNode]
+}
+
+// --- What a kind is (the schema) ---------------------------------------------------------------------------------
+
+let pm_no_marks : Array[PmMark] = []
+let pm_no_nodes : Array[PmNode] = []
+let pm_none_held : Array[MdNode] = []
+
+///|
+/// Whether nothing is in a block of the kind: a picture, a dividing line, a kept block.
+pub fn PmKind::is_leaf(self : PmKind) -> Bool {
+  match self {
+    PmKind::PmRule | PmKind::PmRaw | PmKind::PmText | PmKind::PmBreak | PmKind::PmKept => true
+    _ => false
+  }
+}
+
+fn PmKind::is_inline(self : PmKind) -> Bool {
+  match self {
+    PmKind::PmText | PmKind::PmBreak | PmKind::PmKept => true
+    _ => false
+  }
+}
+
+///|
+/// Whether words go straight into it.
+pub fn PmKind::is_textblock(self : PmKind) -> Bool {
+  match self {
+    PmKind::PmParagraph | PmKind::PmHeading | PmKind::PmCode => true
+    _ => false
+  }
+}
+
+fn PmKind::is_isolating(self : PmKind) -> Bool {
+  match self {
+    PmKind::PmTable | PmKind::PmHead | PmKind::PmCell => true
+    _ => false
+  }
+}
+
+fn PmKind::is_defining(self : PmKind) -> Bool {
+  match self {
+    PmKind::PmQuote | PmKind::PmCode | PmKind::PmHeading | PmKind::PmItem | PmKind::PmTask => true
+    _ => false
+  }
+}
+
+fn PmKind::is_selectable(self : PmKind) -> Bool {
+  self != PmKind::PmText && self != PmKind::PmBreak
+}
+
+///|
+/// Whether it is a list.
+pub fn PmKind::is_list(self : PmKind) -> Bool {
+  match self {
+    PmKind::PmBullets | PmKind::PmNumbers | PmKind::PmTasks => true
+    _ => false
+  }
+}
+
+fn PmKind::takes_marks(self : PmKind) -> Bool {
+  self == PmKind::PmParagraph || self == PmKind::PmHeading
+}
+
+fn PmKind::default_num(self : PmKind) -> Int {
+  if self == PmKind::PmHeading || self == PmKind::PmNumbers { 1 } else { 0 }
+}
+
+// (what may come next in a node (`ContentMatch`): at its start, or after what it must open with)
+#derive(Eq)
+struct PmMatch {
+  kind : PmKind
+  on : Bool
+}
+
+let pm_blocks : Array[PmKind] = [PmKind::PmParagraph, PmKind::PmQuote, PmKind::PmBullets, PmKind::PmCode, PmKind::PmHeading, PmKind::PmRule, PmKind::PmNumbers, PmKind::PmTasks, PmKind::PmTable, PmKind::PmRaw]
+let pm_words : Array[PmKind] = [PmKind::PmBreak, PmKind::PmText, PmKind::PmKept]
+let pm_only_text : Array[PmKind] = [PmKind::PmText]
+let pm_only_paragraph : Array[PmKind] = [PmKind::PmParagraph]
+let pm_only_item : Array[PmKind] = [PmKind::PmItem]
+let pm_only_task : Array[PmKind] = [PmKind::PmTask]
+let pm_only_row : Array[PmKind] = [PmKind::PmRow]
+let pm_cells : Array[PmKind] = [PmKind::PmCell, PmKind::PmHead]
+let pm_nothing : Array[PmKind] = []
+
+fn PmKind::start(self : PmKind) -> PmMatch {
+  PmMatch::{ kind: self, on: false }
+}
+
+fn PmMatch::edges(self : PmMatch) -> Array[PmKind] {
+  match self.kind {
+    PmKind::PmDoc | PmKind::PmQuote => pm_blocks
+    PmKind::PmParagraph | PmKind::PmHeading => pm_words
+    PmKind::PmCode => pm_only_text
+    PmKind::PmBullets | PmKind::PmNumbers => pm_only_item
+    PmKind::PmTasks => pm_only_task
+    PmKind::PmItem | PmKind::PmTask => if self.on { pm_blocks } else { pm_only_paragraph }
+    PmKind::PmTable => pm_only_row
+    PmKind::PmRow => pm_cells
+    PmKind::PmHead | PmKind::PmCell => pm_only_paragraph
+    _ => pm_nothing
+  }
+}
+
+fn PmMatch::may_end(self : PmMatch) -> Bool {
+  match self.kind {
+    PmKind::PmDoc | PmKind::PmQuote | PmKind::PmBullets | PmKind::PmNumbers | PmKind::PmTasks | PmKind::PmItem | PmKind::PmTask | PmKind::PmTable | PmKind::PmHead | PmKind::PmCell => self.on
+    _ => true
+  }
+}
+
+fn PmMatch::step(self : PmMatch, kind : PmKind) -> Option[PmMatch] {
+  if self.edges().contains(kind) { Some(PmMatch::{ kind: self.kind, on: true }) } else { None }
+}
+
+fn PmMatch::over(self : PmMatch, kids : Array[PmNode], from~ : Int = 0, to~ : Int = -1) -> Option[PmMatch] {
+  let end = if to < 0 { kids.length() } else { to }
+  let mut m = self
+  for i in from..<end {
+    m = m.step(kids[i].kind)?
+  }
+  Some(m)
+}
+
+// (what a break or a line is made as where nothing says: the first kind that may stand here)
+fn PmMatch::default_kind(self : PmMatch) -> Option[PmKind] {
+  for k in self.edges() {
+    if k != PmKind::PmText {
+      return Some(k)
+    }
+  }
+  None
+}
+
+fn PmMatch::default_block(self : PmMatch) -> Option[PmKind] {
+  for k in self.edges() {
+    if k.is_textblock() {
+      return Some(k)
+    }
+  }
+  None
+}
+
+// (what must be put before `after` for it to stand here (`fillBefore`))
+fn PmMatch::fill_before(self : PmMatch, after : Array[PmNode], to_end : Bool, from~ : Int = 0) -> Option[Array[PmNode]] {
+  let seen = [self]
+  fill_search(self, [], after, to_end, from, seen)
+}
+
+fn fill_search(m : PmMatch, made : Array[PmKind], after : Array[PmNode], to_end : Bool, from : Int, seen : Array[PmMatch]) -> Option[Array[PmNode]] {
+  match m.over(after, from=from) {
+    Some(done) if !to_end || done.may_end() => {
+      let out : Array[PmNode] = []
+      for k in made {
+        out.push(pm_filled(k))
+      }
+      return Some(out)
+    }
+    _ => ()
+  }
+  for k in m.edges() {
+    if k == PmKind::PmText {
+      continue
+    }
+    match m.step(k) {
+      Some(next) if !seen.contains(next) => {
+        seen.push(next)
+        let more = made.copy()
+        more.push(k)
+        let found = fill_search(next, more, after, to_end, from, seen)
+        if found is Some(_) {
+          return found
+        }
+      }
+      _ => ()
+    }
+  }
+  None
+}
+
+// (the kinds to put around `target` for it to stand here (`findWrapping`))
+fn PmMatch::wrapping(self : PmMatch, target : PmKind) -> Option[Array[PmKind]] {
+  let seen : Array[PmKind] = []
+  let active : Array[(PmMatch, Array[PmKind])] = [(self, [])]
+  let mut at = 0
+  while at < active.length() {
+    let (m, via) = active[at]
+    at += 1
+    if m.step(target) is Some(_) {
+      return Some(via)
+    }
+    for k in m.edges() {
+      if k.is_leaf() || seen.contains(k) {
+        continue
+      }
+      let ends = match m.step(k) { Some(n) => n.may_end(); None => false }
+      if via.length() == 0 || ends {
+        let more = via.copy()
+        more.push(k)
+        active.push((k.start(), more))
+        seen.push(k)
+      }
+    }
+  }
+  None
+}
+
+fn PmKind::joins(self : PmKind, other : PmKind) -> Bool {
+  if self == other {
+    return true
+  }
+  let b = other.start().edges()
+  for k in self.start().edges() {
+    if b.contains(k) {
+      return true
+    }
+  }
+  false
+}
+
+fn PmKind::holds(self : PmKind, kids : Array[PmNode]) -> Bool {
+  match self.start().over(kids) {
+    Some(m) if m.may_end() => {
+      if !self.takes_marks() {
+        for k in kids {
+          if k.marks.length() > 0 {
+            return false
+          }
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+// --- Marks -------------------------------------------------------------------------------------------------------
+
+fn PmMarkKind::rank(self : PmMarkKind) -> Int {
+  match self {
+    PmMarkKind::PmLink => 0
+    PmMarkKind::PmBold => 1
+    PmMarkKind::PmCodeWords => 2
+    PmMarkKind::PmItalic => 3
+    PmMarkKind::PmStrike => 4
+    PmMarkKind::PmColor => 5
+    PmMarkKind::PmGround => 6
+  }
+}
+
+fn PmMarkKind::shuts_out(self : PmMarkKind, other : PmMarkKind) -> Bool {
+  self == other || self == PmMarkKind::PmCodeWords
+}
+
+///|
+/// A mark of `kind`.
+pub fn pm_mark(kind : PmMarkKind, value~ : String = "", title~ : String = "") -> PmMark {
+  PmMark::{ kind, value, title }
+}
+
+///|
+/// The mark of `kind` among `marks`.
+pub fn pm_mark_in(marks : Array[PmMark], kind : PmMarkKind) -> Option[PmMark] {
+  for m in marks {
+    if m.kind == kind {
+      return Some(m)
+    }
+  }
+  None
+}
+
+fn PmMark::added(self : PmMark, set : Array[PmMark]) -> Array[PmMark] {
+  if set.contains(self) {
+    return set
+  }
+  let out : Array[PmMark] = []
+  let mut placed = false
+  for other in set {
+    if self.kind.shuts_out(other.kind) {
+      continue
+    }
+    if other.kind.shuts_out(self.kind) {
+      return set
+    }
+    if !placed && other.kind.rank() > self.kind.rank() {
+      out.push(self)
+      placed = true
+    }
+    out.push(other)
+  }
+  if !placed {
+    out.push(self)
+  }
+  out
+}
+
+fn PmMark::removed(self : PmMark, set : Array[PmMark]) -> Array[PmMark] {
+  if !set.contains(self) {
+    return set
+  }
+  let out : Array[PmMark] = []
+  for m in set {
+    if m != self {
+      out.push(m)
+    }
+  }
+  out
+}
+
+fn without_mark_kind(set : Array[PmMark], kind : PmMarkKind) -> Array[PmMark] {
+  let out : Array[PmMark] = []
+  for m in set {
+    if m.kind != kind {
+      out.push(m)
+    }
+  }
+  out
+}
+
+// --- Nodes -------------------------------------------------------------------------------------------------------
+
+///|
+/// How many positions `kids` take.
+pub fn pm_size(kids : Array[PmNode]) -> Int {
+  let mut n = 0
+  for k in kids {
+    n += k.node_size()
+  }
+  n
+}
+
+///|
+/// A node of `kind` around `kids`.
+pub fn pm_node(kind : PmKind, kids : Array[PmNode], num~ : Int = -1, word~ : String = "", marks~ : Array[PmMark] = pm_no_marks, held~ : Array[MdNode] = pm_none_held) -> PmNode {
+  PmNode::{ kind, num: if num < 0 { kind.default_num() } else { num }, word, marks, kids, size: pm_size(kids), held }
+}
+
+///|
+/// Words, with the marks they wear.
+pub fn pm_text(words : String, marks~ : Array[PmMark] = pm_no_marks) -> PmNode {
+  PmNode::{ kind: PmKind::PmText, num: 0, word: words, marks, kids: pm_no_nodes, size: utf16::len(words), held: pm_none_held }
+}
+
+// (a node of `kind` with what it cannot be without (`createAndFill`))
+fn pm_filled(kind : PmKind) -> PmNode {
+  pm_node(kind, match kind.start().fill_before([], true) { Some(kids) => kids; None => [] })
+}
+
+///|
+/// How many positions the node takes, its own open and close among them.
+pub fn PmNode::node_size(self : PmNode) -> Int {
+  if self.kind == PmKind::PmText {
+    self.size
+  } else if self.kind.is_leaf() {
+    1
+  } else {
+    self.size + 2
+  }
+}
+
+fn PmNode::with_kids(self : PmNode, kids : Array[PmNode]) -> PmNode {
+  PmNode::{ ..self, kids, size: pm_size(kids) }
+}
+
+fn PmNode::with_marks(self : PmNode, marks : Array[PmMark]) -> PmNode {
+  PmNode::{ ..self, marks }
+}
+
+// (whether two blocks are of one kind and say the same of themselves)
+fn PmNode::same_block(self : PmNode, other : PmNode) -> Bool {
+  self.kind == other.kind && self.num == other.num && self.word == other.word
+}
+
+fn PmNode::same_markup(self : PmNode, other : PmNode) -> Bool {
+  self.kind == other.kind && self.num == other.num && (self.kind == PmKind::PmText || self.word == other.word) && self.marks == other.marks
+}
+
+///|
+/// Whether two nodes say the same.
+pub fn PmNode::same(self : PmNode, other : PmNode) -> Bool {
+  if physical_equal(self, other) {
+    return true
+  }
+  if !self.same_markup(other) || self.word != other.word || self.size != other.size || self.kids.length() != other.kids.length() {
+    return false
+  }
+  for i, k in self.kids {
+    if !k.same(other.kids[i]) {
+      return false
+    }
+  }
+  true
+}
+
+// (a part of a node: letters of a text, what is between two places in any other)
+fn PmNode::cut(self : PmNode, from : Int, to : Int) -> PmNode {
+  if from <= 0 && to >= self.size {
+    self
+  } else if self.kind == PmKind::PmText {
+    pm_text(utf16::slice(self.word, from, to), marks=self.marks)
+  } else {
+    self.with_kids(pm_cut(self.kids, from, to))
+  }
+}
+
+fn pm_cut(kids : Array[PmNode], from : Int, to : Int) -> Array[PmNode] {
+  let out : Array[PmNode] = []
+  let mut pos = 0
+  for k in kids {
+    if pos >= to {
+      break
+    }
+    let end = pos + k.node_size()
+    if end > from {
+      if pos < from || end > to {
+        if k.kind == PmKind::PmText {
+          out.push(k.cut(if from > pos { from - pos } else { 0 }, if to < end { to - pos } else { k.size }))
+        } else {
+          out.push(k.cut(if from > pos + 1 { from - pos - 1 } else { 0 }, if to - pos - 1 < k.size { to - pos - 1 } else { k.size }))
+        }
+      } else {
+        out.push(k)
+      }
+    }
+    pos = end
+  }
+  out
+}
+
+// (two runs of nodes as one, words that meet under the same marks one text)
+fn pm_joined(a : Array[PmNode], b : Array[PmNode]) -> Array[PmNode] {
+  if b.length() == 0 {
+    return a
+  }
+  if a.length() == 0 {
+    return b
+  }
+  let out = a.copy()
+  for k in b {
+    pm_push(out, k)
+  }
+  out
+}
+
+fn pm_push(out : Array[PmNode], node : PmNode) -> Unit {
+  if node.kind == PmKind::PmText {
+    if node.size == 0 {
+      return
+    }
+    match last_of(out) {
+      Some(last) if last.kind == PmKind::PmText && last.marks == node.marks => {
+        out[out.length() - 1] = pm_text(last.word + node.word, marks=node.marks)
+        return
+      }
+      _ => ()
+    }
+  }
+  out.push(node)
+}
+
+fn pm_replaced(kids : Array[PmNode], at : Int, node : PmNode) -> Array[PmNode] {
+  let out = kids.copy()
+  out[at] = node
+  out
+}
+
+fn pm_some(kids : Array[PmNode], from : Int, to : Int) -> Array[PmNode] {
+  let out : Array[PmNode] = []
+  for i in from..<to {
+    out.push(kids[i])
+  }
+  out
+}
+
+// (the child a place is in or before, and where that child starts (`findIndex`))
+fn pm_find(kids : Array[PmNode], size : Int, pos : Int) -> (Int, Int) {
+  if pos == 0 {
+    return (0, 0)
+  }
+  if pos >= size {
+    return (kids.length(), size)
+  }
+  let mut at = 0
+  for i, k in kids {
+    let end = at + k.node_size()
+    if end == pos {
+      return (i + 1, end)
+    }
+    if end > pos {
+      return (i, at)
+    }
+    at = end
+  }
+  (kids.length(), at)
+}
+
+fn PmNode::match_at(self : PmNode, index : Int) -> PmMatch {
+  match self.kind.start().over(self.kids, to=index) { Some(m) => m; None => self.kind.start() }
+}
+
+fn PmNode::can_replace(self : PmNode, from : Int, to : Int, kids : Array[PmNode]) -> Bool {
+  match self.match_at(from).over(kids) {
+    Some(one) =>
+      match one.over(self.kids, from=to) {
+        Some(two) if two.may_end() => {
+          if !self.kind.takes_marks() {
+            for k in kids {
+              if k.marks.length() > 0 {
+                return false
+              }
+            }
+          }
+          true
+        }
+        _ => false
+      }
+    None => false
+  }
+}
+
+fn PmNode::can_put(self : PmNode, from : Int, to : Int, kind : PmKind, marks~ : Array[PmMark] = pm_no_marks) -> Bool {
+  if marks.length() > 0 && !self.kind.takes_marks() {
+    return false
+  }
+  match self.match_at(from).step(kind) {
+    Some(one) => match one.over(self.kids, from=to) { Some(two) => two.may_end(); None => false }
+    None => false
+  }
+}
+
+fn PmNode::first(self : PmNode) -> Option[PmNode] {
+  if self.kids.length() > 0 { Some(self.kids[0]) } else { None }
+}
+
+fn PmNode::last(self : PmNode) -> Option[PmNode] {
+  last_of(self.kids)
+}
+
+// (the first place at which two documents say different things; None where they say the same (`findDiffStart`))
+fn diff_start(a : Array[PmNode], b : Array[PmNode], from : Int) -> Option[Int] {
+  let mut pos = from
+  let mut i = 0
+  while i < a.length() && i < b.length() {
+    let x = a[i]
+    let y = b[i]
+    if !physical_equal(x, y) {
+      if !x.same_markup(y) {
+        return Some(pos)
+      }
+      if x.kind == PmKind::PmText {
+        if x.word != y.word {
+          let p = utf16::utf16_units(x.word)
+          let q = utf16::utf16_units(y.word)
+          let mut j = 0
+          while j < p.length() && j < q.length() && p[j] == q[j] {
+            j += 1
+          }
+          if j > 0 && j < p.length() && j < q.length() && is_high(p[j - 1]) && is_low(p[j]) {
+            j -= 1
+          }
+          return Some(pos + j)
+        }
+      } else if x.size > 0 || y.size > 0 {
+        let inner = diff_start(x.kids, y.kids, pos + 1)
+        if inner is Some(_) {
+          return inner
+        }
+      }
+    }
+    pos += x.node_size()
+    i += 1
+  }
+  if a.length() == b.length() { None } else { Some(pos) }
+}
+
+// (the last such place, in each of them (`findDiffEnd`))
+fn diff_end(a : Array[PmNode], b : Array[PmNode], from_a : Int, from_b : Int) -> Option[(Int, Int)] {
+  let mut at = from_a
+  let mut bt = from_b
+  let mut i = a.length()
+  let mut k = b.length()
+  while i > 0 && k > 0 {
+    i -= 1
+    k -= 1
+    let x = a[i]
+    let y = b[k]
+    if !physical_equal(x, y) {
+      if !x.same_markup(y) {
+        return Some((at, bt))
+      }
+      if x.kind == PmKind::PmText {
+        if x.word != y.word {
+          let p = utf16::utf16_units(x.word)
+          let q = utf16::utf16_units(y.word)
+          let mut j = 0
+          while j < p.length() && j < q.length() && p[p.length() - 1 - j] == q[q.length() - 1 - j] {
+            j += 1
+          }
+          if j > 0 && j < p.length() && j < q.length() && is_high(p[p.length() - 1 - j]) && is_low(p[p.length() - j]) {
+            j -= 1
+          }
+          return Some((at - j, bt - j))
+        }
+      } else if x.size > 0 || y.size > 0 {
+        let inner = diff_end(x.kids, y.kids, at - 1, bt - 1)
+        if inner is Some(_) {
+          return inner
+        }
+      }
+    }
+    at -= x.node_size()
+    bt -= x.node_size()
+  }
+  if i == k { None } else { Some((at, bt)) }
+}
+
+fn is_high(unit : Int) -> Bool { unit >= 0xD800 && unit < 0xDC00 }
+fn is_low(unit : Int) -> Bool { unit >= 0xDC00 && unit < 0xE000 }
+
+///|
+/// Every node that touches `from`..`to`, with its place, its parent and its index, the outer first; `each` says
+/// whether to go into it.
+pub fn PmNode::between(self : PmNode, from : Int, to : Int, each : (PmNode, Int, PmNode, Int) -> Bool, start~ : Int = 0) -> Unit {
+  let mut pos = 0
+  for i, k in self.kids {
+    if pos >= to {
+      break
+    }
+    let end = pos + k.node_size()
+    if end > from && each(k, start + pos, self, i) && k.size > 0 && !k.kind.is_leaf() {
+      let at = pos + 1
+      k.between(if from > at { from - at } else { 0 }, if k.size < to - at { k.size } else { to - at }, each, start=start + at)
+    }
+    pos = end
+  }
+}
+
+///|
+/// The words between two places of it; `gap` between two blocks, `leaf` for what is no text.
+pub fn PmNode::text_between(self : PmNode, from : Int, to : Int, gap~ : String = "", leaf~ : String = "") -> String {
+  let sb = StringBuilder::new()
+  let mut first = true
+  self.between(from, to, fn(n, pos, _parent, _index) {
+    let words = if n.kind == PmKind::PmText {
+      utf16::slice(n.word, if from > pos { from - pos } else { 0 }, if to - pos < n.size { to - pos } else { n.size })
+    } else if n.kind.is_leaf() { leaf } else { "" }
+    if !n.kind.is_inline() && ((n.kind.is_leaf() && words != "") || n.kind.is_textblock()) && gap != "" {
+      if first { first = false } else { sb.write_string(gap) }
+    }
+    sb.write_string(words)
+    true
+  })
+  sb.to_string()
+}
+
+// --- Places ------------------------------------------------------------------------------------------------------
+
+///|
+/// A place in a document with the nodes around it, the document first (`ResolvedPos`).
+pub struct PmPos {
+  pos : Int
+  nodes : Array[PmNode]
+  // (at each depth: the child it is in or before, and where that child starts in the document)
+  indexes : Array[Int]
+  starts : Array[Int]
+  offset : Int
+}
+
+///|
+/// The place `pos` of a document; one outside it is its nearest end.
+pub fn PmNode::resolve(self : PmNode, pos : Int) -> PmPos {
+  let at = if pos < 0 { 0 } else if pos > self.size { self.size } else { pos }
+  let nodes : Array[PmNode] = []
+  let indexes : Array[Int] = []
+  let starts : Array[Int] = []
+  let mut node = self
+  let mut start = 0
+  let mut offset = at
+  while true {
+    let (index, off) = pm_find(node.kids, node.size, offset)
+    let rem = offset - off
+    nodes.push(node)
+    indexes.push(index)
+    starts.push(start + off)
+    if rem == 0 {
+      break
+    }
+    node = node.kids[index]
+    if node.kind == PmKind::PmText {
+      break
+    }
+    offset = rem - 1
+    start += off + 1
+  }
+  PmPos::{ pos: at, nodes, indexes, starts, offset }
+}
+
+///|
+/// How many nodes are around the place, the document not counted.
+pub fn PmPos::depth(self : PmPos) -> Int {
+  self.nodes.length() - 1
+}
+
+///|
+/// The node the place is in.
+pub fn PmPos::parent(self : PmPos) -> PmNode {
+  self.nodes[self.nodes.length() - 1]
+}
+
+fn PmPos::doc(self : PmPos) -> PmNode {
+  self.nodes[0]
+}
+
+fn PmPos::index(self : PmPos, d : Int) -> Int {
+  self.indexes[d]
+}
+
+fn PmPos::text_offset(self : PmPos) -> Int {
+  self.pos - self.starts[self.starts.length() - 1]
+}
+
+fn PmPos::index_after(self : PmPos, d : Int) -> Int {
+  self.indexes[d] + (if d == self.depth() && self.text_offset() == 0 { 0 } else { 1 })
+}
+
+///|
+/// Where what is in the node at depth `d` starts.
+pub fn PmPos::start(self : PmPos, d : Int) -> Int {
+  if d == 0 { 0 } else { self.starts[d - 1] + 1 }
+}
+
+///|
+/// Where what is in the node at depth `d` ends.
+pub fn PmPos::end(self : PmPos, d : Int) -> Int {
+  self.start(d) + self.nodes[d].size
+}
+
+///|
+/// The place right before the node at depth `d`.
+pub fn PmPos::before(self : PmPos, d : Int) -> Int {
+  if d == self.depth() + 1 { self.pos } else if d <= 0 { 0 } else { self.starts[d - 1] }
+}
+
+///|
+/// The place right after the node at depth `d`.
+pub fn PmPos::after(self : PmPos, d : Int) -> Int {
+  if d == self.depth() + 1 { self.pos } else if d <= 0 { self.nodes[0].size } else { self.starts[d - 1] + self.nodes[d].node_size() }
+}
+
+fn PmPos::node_after(self : PmPos) -> Option[PmNode] {
+  let parent = self.parent()
+  let index = self.indexes[self.depth()]
+  if index >= parent.kids.length() {
+    return None
+  }
+  let off = self.text_offset()
+  Some(if off > 0 { parent.kids[index].cut(off, parent.kids[index].size) } else { parent.kids[index] })
+}
+
+fn PmPos::node_before(self : PmPos) -> Option[PmNode] {
+  let parent = self.parent()
+  let index = self.indexes[self.depth()]
+  let off = self.text_offset()
+  if off > 0 {
+    return Some(parent.kids[index].cut(0, off))
+  }
+  if index == 0 { None } else { Some(parent.kids[index - 1]) }
+}
+
+///|
+/// The marks words put here would wear.
+pub fn PmPos::marks(self : PmPos) -> Array[PmMark] {
+  let parent = self.parent()
+  let index = self.indexes[self.depth()]
+  if parent.size == 0 || parent.kids.length() == 0 {
+    pm_no_marks
+  } else if self.text_offset() > 0 {
+    parent.kids[index].marks
+  } else if index > 0 {
+    parent.kids[index - 1].marks
+  } else {
+    parent.kids[index].marks
+  }
+}
+
+fn PmPos::marks_across(self : PmPos) -> Option[Array[PmMark]] {
+  let parent = self.parent()
+  let index = self.indexes[self.depth()]
+  if index < parent.kids.length() && parent.kids[index].kind.is_inline() { Some(parent.kids[index].marks) } else { None }
+}
+
+fn PmPos::shared_depth(self : PmPos, pos : Int) -> Int {
+  let mut d = self.depth()
+  while d > 0 {
+    if self.start(d) <= pos && self.end(d) >= pos {
+      return d
+    }
+    d -= 1
+  }
+  0
+}
+
+fn PmPos::same_parent(self : PmPos, other : PmPos) -> Bool {
+  self.pos - self.offset == other.pos - other.offset
+}
+
+// (a run of children around two places (`NodeRange`))
+struct PmRange {
+  from : PmPos
+  to : PmPos
+  depth : Int
+}
+
+fn PmRange::start(self : PmRange) -> Int { self.from.before(self.depth + 1) }
+fn PmRange::end(self : PmRange) -> Int { self.to.after(self.depth + 1) }
+fn PmRange::parent(self : PmRange) -> PmNode { self.from.nodes[self.depth] }
+fn PmRange::first(self : PmRange) -> Int { self.from.index(self.depth) }
+fn PmRange::last(self : PmRange) -> Int { self.to.index_after(self.depth) }
+
+fn PmPos::block_range(self : PmPos, other : PmPos, fits~ : (PmNode) -> Bool = fn(_n) { true }) -> Option[PmRange] {
+  if other.pos < self.pos {
+    return other.block_range(self, fits=fits)
+  }
+  let mut d = self.depth() - (if self.parent().kind.is_textblock() || self.pos == other.pos { 1 } else { 0 })
+  while d >= 0 {
+    if other.pos <= self.end(d) && fits(self.nodes[d]) {
+      return Some(PmRange::{ from: self, to: other, depth: d })
+    }
+    d -= 1
+  }
+  None
+}
+
+// --- Pieces of a document and putting them in ----------------------------------------------------------------------
+
+///|
+/// A piece of a document: nodes, and how deep its two ends are cut open (`Slice`).
+pub struct PmSlice {
+  kids : Array[PmNode]
+  open_start : Int
+  open_end : Int
+}
+
+let pm_empty_slice : PmSlice = PmSlice::{ kids: [], open_start: 0, open_end: 0 }
+
+///|
+/// A piece of whole nodes.
+pub fn pm_slice(kids : Array[PmNode], open_start~ : Int = 0, open_end~ : Int = 0) -> PmSlice {
+  PmSlice::{ kids, open_start, open_end }
+}
+
+///|
+/// How many positions it takes.
+pub fn PmSlice::size(self : PmSlice) -> Int {
+  pm_size(self.kids) - self.open_start - self.open_end
+}
+
+///|
+/// What is between two places of a document; with `whole`, the nodes around it too.
+pub fn PmNode::slice(self : PmNode, from : Int, to : Int, whole~ : Bool = false) -> PmSlice {
+  if from == to {
+    return pm_empty_slice
+  }
+  let a = self.resolve(from)
+  let b = self.resolve(to)
+  let d = if whole { 0 } else { a.shared_depth(to) }
+  let start = a.start(d)
+  pm_slice(pm_cut(a.nodes[d].kids, a.pos - start, b.pos - start), open_start=a.depth() - d, open_end=b.depth() - d)
+}
+
+fn insert_into(kids : Array[PmNode], dist : Int, put : Array[PmNode], open_start : Int, open_end : Int, parent : Option[PmNode]) -> Option[Array[PmNode]] {
+  let size = pm_size(kids)
+  let (index, off) = pm_find(kids, size, dist)
+  if off == dist || kids[index].kind == PmKind::PmText {
+    match parent {
+      Some(p) if open_start <= 0 && open_end <= 0 && !p.can_replace(index, index, put) => return None
+      _ => ()
+    }
+    return Some(pm_joined(pm_joined(pm_cut(kids, 0, dist), put), pm_cut(kids, dist, size)))
+  }
+  let kid = kids[index]
+  let inner = insert_into(kid.kids, dist - off - 1, put, if index == 0 { open_start - 1 } else { 0 }, if index == kids.length() - 1 { open_end - 1 } else { 0 }, Some(kid))?
+  Some(pm_replaced(kids, index, kid.with_kids(inner)))
+}
+
+fn PmSlice::insert_at(self : PmSlice, pos : Int, put : Array[PmNode]) -> Option[PmSlice] {
+  let kids = insert_into(self.kids, pos + self.open_start, put, self.open_start + 1, self.open_end + 1, None)?
+  Some(PmSlice::{ ..self, kids })
+}
+
+fn remove_flat(kids : Array[PmNode], from : Int, to : Int) -> Array[PmNode] {
+  let size = pm_size(kids)
+  let (index, off) = pm_find(kids, size, from)
+  if off == from || kids[index].kind == PmKind::PmText {
+    return pm_joined(pm_cut(kids, 0, from), pm_cut(kids, to, size))
+  }
+  pm_replaced(kids, index, kids[index].with_kids(remove_flat(kids[index].kids, from - off - 1, to - off - 1)))
+}
+
+fn PmSlice::remove_between(self : PmSlice, from : Int, to : Int) -> PmSlice {
+  PmSlice::{ ..self, kids: remove_flat(self.kids, from + self.open_start, to + self.open_start) }
+}
+
+// (the document with the piece between two places; None where it does not fit (`replace`))
+fn pm_replace(from : PmPos, to : PmPos, slice : PmSlice) -> Option[PmNode] {
+  if slice.open_start > from.depth() || from.depth() - slice.open_start != to.depth() - slice.open_end {
+    return None
+  }
+  replace_outer(from, to, slice, 0)
+}
+
+fn replace_outer(from : PmPos, to : PmPos, slice : PmSlice, d : Int) -> Option[PmNode] {
+  let index = from.index(d)
+  let node = from.nodes[d]
+  if index == to.index(d) && d < from.depth() - slice.open_start {
+    let inner = replace_outer(from, to, slice, d + 1)?
+    Some(node.with_kids(pm_replaced(node.kids, index, inner)))
+  } else if slice.kids.length() == 0 {
+    closed(node, replace_two(from, to, d)?)
+  } else if slice.open_start == 0 && slice.open_end == 0 && from.depth() == d && to.depth() == d {
+    let parent = from.parent()
+    closed(parent, pm_joined(pm_joined(pm_cut(parent.kids, 0, from.offset), slice.kids), pm_cut(parent.kids, to.offset, parent.size)))
+  } else {
+    let extra = from.depth() - slice.open_start
+    let mut along = from.nodes[extra].with_kids(slice.kids)
+    let mut i = extra - 1
+    while i >= 0 {
+      along = from.nodes[i].with_kids([along])
+      i -= 1
+    }
+    closed(node, replace_three(from, along.resolve(slice.open_start + extra), along.resolve(along.size - slice.open_end - extra), to, d)?)
+  }
+}
+
+fn closed(node : PmNode, kids : Array[PmNode]) -> Option[PmNode] {
+  if node.kind.holds(kids) { Some(node.with_kids(kids)) } else { None }
+}
+
+fn joinable_at(before : PmPos, after : PmPos, d : Int) -> Option[PmNode] {
+  let node = before.nodes[d]
+  if after.nodes[d].kind.joins(node.kind) { Some(node) } else { None }
+}
+
+fn add_range(from : Option[PmPos], to : Option[PmPos], d : Int, out : Array[PmNode]) -> Unit {
+  let node = match to { Some(t) => t.nodes[d]; None => match from { Some(f) => f.nodes[d]; None => return } }
+  let mut a = 0
+  let b = match to { Some(t) => t.index(d); None => node.kids.length() }
+  match from {
+    Some(f) => {
+      a = f.index(d)
+      if f.depth() > d {
+        a += 1
+      } else if f.text_offset() > 0 {
+        match f.node_after() { Some(n) => pm_push(out, n); None => () }
+        a += 1
+      }
+    }
+    None => ()
+  }
+  for i in a..<b {
+    pm_push(out, node.kids[i])
+  }
+  match to {
+    Some(t) if t.depth() == d && t.text_offset() > 0 => match t.node_before() { Some(n) => pm_push(out, n); None => () }
+    _ => ()
+  }
+}
+
+fn replace_three(from : PmPos, start : PmPos, end : PmPos, to : PmPos, d : Int) -> Option[Array[PmNode]] {
+  let open_start = if from.depth() > d { Some(joinable_at(from, start, d + 1)?) } else { None }
+  let open_end = if to.depth() > d { Some(joinable_at(end, to, d + 1)?) } else { None }
+  let out : Array[PmNode] = []
+  add_range(None, Some(from), d, out)
+  match (open_start, open_end) {
+    (Some(a), Some(b)) if start.index(d) == end.index(d) => {
+      if !b.kind.joins(a.kind) {
+        return None
+      }
+      pm_push(out, closed(a, replace_three(from, start, end, to, d + 1)?)?)
+    }
+    _ => {
+      match open_start {
+        Some(a) => pm_push(out, closed(a, replace_two(from, start, d + 1)?)?)
+        None => ()
+      }
+      add_range(Some(start), Some(end), d, out)
+      match open_end {
+        Some(b) => pm_push(out, closed(b, replace_two(end, to, d + 1)?)?)
+        None => ()
+      }
+    }
+  }
+  add_range(Some(to), None, d, out)
+  Some(out)
+}
+
+fn replace_two(from : PmPos, to : PmPos, d : Int) -> Option[Array[PmNode]] {
+  let out : Array[PmNode] = []
+  add_range(None, Some(from), d, out)
+  if from.depth() > d {
+    let kind = joinable_at(from, to, d + 1)?
+    pm_push(out, closed(kind, replace_two(from, to, d + 1)?)?)
+  }
+  add_range(Some(to), None, d, out)
+  Some(out)
+}

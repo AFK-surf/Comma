@@ -455,6 +455,7 @@ test "team members: one member of each workspace status sits under its own bar, 
   let y = fn(w : String) { tm_at(t, w).1 }
   debug_assert(y(comma_app::msg("team_settings_binding_active")) < y("lin@example.com") && y("lin@example.com") < y(comma_app::msg("team_settings_binding_pending")) && y(comma_app::msg("team_settings_binding_pending")) < y("mia@example.com") && y("mia@example.com") < y(comma_app::msg("team_settings_binding_paused")) && y(comma_app::msg("team_settings_binding_paused")) < y("noa@example.com") && y("noa@example.com") < y(comma_app::msg("team_settings_binding_none")) && y(comma_app::msg("team_settings_binding_none")) < y("oto@example.com"), "each member under their status's bar: " + tm_words(t))
   t.dispose()
+  r.b.assert_current()
 }
 
 // P1-279: a page at a time, the search the server's (`limit`, `offset`, `query`).
@@ -500,6 +501,7 @@ test "team members: a team of 120 pages to its 101st member; a search asks the s
   t.run_shown(400.0)
   debug_assert(tm_shows(t, "m119@example.com") && !tm_shows(t, "m110@example.com"), "the later search's page stays: " + tm_words(t))
   t.dispose()
+  r.b.assert_current()
 }
 
 // P1-169: pause, invite again, the monthly limit (the three writes as the routes take them).
@@ -540,6 +542,7 @@ test "team members: an active member's menu edits their monthly limit and pauses
   debug_assert(r.srv.body_of("POST", "/team-admin/members") == "{\"email\":\"noa@example.com\"}", "POST …/members with the address alone: " + r.srv.body_of("POST", "/team-admin/members"))
   debug_assert(t.query(view::Role::Group, label=comma_app::msg("team_settings_binding_pending") + " 1") is Some(_) && tm_said(r) == comma_app::msg("team_settings_invited", args=[("email", "noa@example.com")]), "Noa invited again, and said so: " + tm_words(t))
   t.dispose()
+  r.b.assert_current()
 }
 
 // P1-280: a refused write says why by the server's code and keeps its dialog; only a write that went closes it.
@@ -593,6 +596,7 @@ test "team members: a refused invitation, role change or removal says the server
   r.step()
   debug_assert(!open("team_settings_remove_title") && tm_said(r) == comma_app::msg("team_settings_removed", args=[("name", "Kai")]) && r.srv.asked("DELETE", "/team-admin/members/u2") == 2, "taken: closed, said, Kai gone: " + tm_said(r))
   t.dispose()
+  r.b.assert_current()
 }
 
 // P2-069, P2-135: a member's own picture at the small avatar's size; a row lit under the pointer, over its menu too.
@@ -641,6 +645,7 @@ test "team members: a member with an avatar shows it at the small avatar's size,
   t.run_shown(200.0)
   debug_assert(!lit(), "not lit once the pointer is on another row")
   t.dispose()
+  r.b.assert_current()
 }
 
 // P2-261, P2-367: what a plain member sees, and the seats as bought.
@@ -679,6 +684,8 @@ test "team members: a member reads the directory with when each joined, no Invit
     debug_assert(seats == "" && tm_shows(n.t, "kai@example.com"), "no seats said where none are bought (\{bought}): " + seats)
     n.t.dispose()
   }
+  r.b.assert_current()
+  a.b.assert_current()
 }
 
 test "team seats: overview JSON reaches the seat preview with both pool dates" {
@@ -691,4 +698,5 @@ test "team seats: overview JSON reaches the seat preview with both pool dates" {
   let line = comma_app::msg("team_settings_seats_increase_summary", args=[("count", "1"), ("amount", "$40.00"), ("total", "$320")])
   debug_assert(tm_shows(t, line + " " + comma_app::msg("team_settings_seats_increase_note")), "one extra seat halfway through the pool period: " + tm_words(t))
   t.dispose()
+  r.b.assert_current()
 }

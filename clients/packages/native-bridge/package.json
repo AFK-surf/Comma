@@ -21,6 +21,6 @@
     "@comma/chat-contract": "workspace:*",
     "@comma/session-contract": "workspace:*",
     "async-call-rpc": "^6.4.2",
-    "zod": "^4.4.3"
+    "zod": "^4.6.7"
   }
 }

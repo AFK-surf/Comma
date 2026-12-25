@@ -46,8 +46,15 @@ fn is_external_url(href : String) -> Bool {
 // The link `href` pressed in the words `v`: opened, and told of where they are a proactive message's.
 fn open_message_link(v : view::View, model : Option[comma_app_state::AppModel], href : String) -> Unit {
   open_link_url(model, href)
-  match (model, code_scope.untracked(v)) {
-    (Some(_), Some(cs)) if cs.mark.receipt && is_external_url(href) =>
+  if model is Some(_) {
+    note_link_opened(v, href)
+  }
+}
+
+// (the receipt of the link `href` opened from the words `v`, where they are a proactive message's)
+fn note_link_opened(v : view::View, href : String) -> Unit {
+  match code_scope.untracked(v) {
+    Some(cs) if cs.mark.receipt && is_external_url(href) =>
     cs.model.ask_work(comma_app_state::WorkCmd::ProactiveUsed(cs.id, "link_opened"))
     _ => ()
   }

@@ -226,6 +226,8 @@ export async function initCommaWebBridge(getHost) {
   };
   window.addEventListener("focus", scheduleReconcile);
   window.addEventListener("online", scheduleReconcile);
+  // The network back: a connection the app gave up on is tried again (`AuthGate.tsx` ConnectionRecovery).
+  window.addEventListener("online", () => post("comma.lifecycle", JSON.stringify({ kind: "online" })));
   window.addEventListener("pageshow", (ev) => {
     if (ev?.persisted) scheduleReconcile();
   });

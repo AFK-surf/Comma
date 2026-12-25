@@ -87,7 +87,7 @@ test "Chat Markdown, highlighter edge cases, code copy reset, composer prefill/w
   t.run_for(300.0)
   // Verify rich markdown rendering (strikethrough, formatted link, image alt, GFM task list, quote, rust code)
   debug_assert(shows(t, "old plan and bold link") && shows(t, "arch diagram"), "strike, formatted link, image alt: \{joined(drawn_words(t))}")
-  debug_assert(shows(t, "☑") && shows(t, "☐") && shows(t, "Ship release") && shows(t, "Verify logs"), "GFM task list checkboxes: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::Checkbox, label="Ship release") is Some(_) && t.query(view::Role::Checkbox, label="Verify logs") is Some(_) && shows(t, "Ship release") && shows(t, "Verify logs"), "GFM task list checkboxes: \{joined(drawn_words(t))}")
   debug_assert(shows(t, "Quote line") && shows(t, "rust"), "blockquote and rust code block")
   // Code block Copy: the button reads "Code copied" with its check (MarkdownStream: no words beside it), back after 1.4 s
   t.click(view::Role::Button, label="Copy code")

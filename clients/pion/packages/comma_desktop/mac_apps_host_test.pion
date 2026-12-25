@@ -155,7 +155,7 @@ test "mac apps host: DeskHost begin_reset + reset_done drops stale pre-reset swi
   h.heard(MacEv::MacSwitched("contacts", true, false, "reset", 0, 1))
   debug_assert(h.reading == 0 && signals::untracked(fn() { b.model.mac.not_allowed.get() }).length() == 0, "stale aborted switch decremented reading and was dropped")
   // (DeskEv::ResetDone queues MacResetAndRead at gen=1)
-  desk.heard(DeskEv::ResetDone(3, [].to_imm()))
+  desk.heard(DeskEv::ResetDone(3, ImmArray::new()))
   debug_assert(h.reading == 1, "ResetDone queued gen=1 MacResetAndRead")
   // (an even later stale gen=0 read is ignored, while gen=1 read sets all switches off)
   h.heard(MacEv::MacReadDone("{\"enabled\":[\"calendar\"]}", true, mah_tools, true, mah_perms, 0))

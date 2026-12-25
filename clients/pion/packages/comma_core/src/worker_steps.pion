@@ -72,13 +72,16 @@ pub struct WorkerProgress {
 
 ///|
 /// The step a card shows (`ShownStep`), its words still to be made in the reader's language: `current` when it is the
-/// step in progress (`stepWords`' `current`).
+/// step in progress (`stepWords`' `current`), `at` when it started (0 not said), `working` while the owner says work runs
+/// now (`WorkerStepsView.working`: never of a step remembered from before).
 #derive(Eq)
 pub struct WorkerShown {
   pub kind : String
   pub detail : String
   pub failed : Bool
   pub current : Bool
+  pub at : Int64
+  pub working : Bool
 }
 
 struct WorkerFollow {
@@ -666,7 +669,7 @@ fn Core::steps_show(self : Core, f : WorkerFollow) -> Unit {
   let loaded = !f.failed && f.loaded
   let shown = if loaded {
     let fresh = match latest_worker_step(progress) {
-      Some((s, cur)) => Some(WorkerShown::{ kind: s.kind, detail: s.detail, failed: s.failed, current: cur })
+      Some((s, cur)) => Some(WorkerShown::{ kind: s.kind, detail: s.detail, failed: s.failed, current: cur, at: s.at, working: progress.current.is_some() })
       None => None
     }
     self.remember_step(key, fresh)
@@ -674,7 +677,7 @@ fn Core::steps_show(self : Core, f : WorkerFollow) -> Unit {
   } else if f.failed || f.ask.while_working {
     None
   } else {
-    self.remembered_step(key)
+    match self.remembered_step(key) { Some(s) => Some(WorkerShown::{ ..s, working: false }); None => None }
   }
   if shown != f.shown {
     f.shown = shown

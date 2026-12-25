@@ -1,0 +1,104 @@
+// A flash (flash_node): in and out once for each time it is asked, whoever asks bringing its look and its length.
+
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+let fl_ink : Int64 = 0x336699FFL
+
+// (a part 200 by 40 whose flash is asked `asked` times, made again as `made` changes)
+fn fl_case(asked : signals::Signal[Int], made : signals::Signal[Int], pulse : (Double) -> Double) -> ui::Tester {
+  let answered = signals::ref_new(0)
+  case(fn(p : view::View) {
+    p.switch_by(fn() { made.get() }, fn(s : view::View, _ : Int) {
+      let _ = s.width(view::Live::Is(Some(200.0))).height(view::Live::Is(Some(40.0)))
+      let _ = flash_node(s, fn() { asked.get() }, answered, pulse, ms=1000.0, reduced_ms=400.0, ground=fn() { fl_ink }, radius=fn() { comma_tokens::radius_lg })
+    })
+  })
+}
+
+fn fl_seen(t : ui::Tester) -> Double {
+  let mut a = 0.0
+  for d in t.drawn() {
+    if d.ground == fl_ink && d.w == 200.0 && d.h == 40.0 { a = d.alpha }
+  }
+  a
+}
+
+// (how many times it came up over `ms`, and how long it was seen)
+fn fl_over(t : ui::Tester, ms : Double) -> (Int, Double) {
+  let mut pulses = 0
+  let mut seen = 0.0
+  let mut last = fl_seen(t)
+  let mut rising = false
+  let mut at = 0.0
+  while at < ms {
+    t.run_shown(10.0)
+    at += 10.0
+    let a = fl_seen(t)
+    if a > 0.0 { seen += 10.0 }
+    if a > last && !rising { pulses += 1; rising = true }
+    if a < last { rising = false }
+    last = a
+  }
+  (pulses, seen)
+}
+
+test "a flash comes once for each time asked, never again for a part made again, and again when asked again" {
+  ui::set_reduced_motion(Some(false))
+  let (asked, made) = (signals::signal(0), signals::signal(0))
+  let t = fl_case(asked, made, flash_once(0.2, comma_tokens::ease_smooth_out))
+  debug_assert(fl_over(t, 300.0) == (0, 0.0), "not asked: none")
+  asked.set(1)
+  let (n, seen) = fl_over(t, 1500.0)
+  debug_assert(n == 1 && seen > 900.0 && seen <= 1010.0, "once, over its length: \{n}, \{seen}")
+  made.set(1)
+  debug_assert(fl_over(t, 500.0) == (0, 0.0), "made again: none")
+  asked.set(2)
+  let (again, _) = fl_over(t, 1500.0)
+  debug_assert(again == 1, "asked again: once more")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "a flash with motion reduced is seen over its shorter length; its pulse is the caller's" {
+  ui::set_reduced_motion(Some(true))
+  let (asked, made) = (signals::signal(0), signals::signal(0))
+  // (two pulses, as a message a search brought the reader to has)
+  let one = flash_once(0.3, comma_tokens::ease_smooth_out)
+  let t = fl_case(asked, made, fn(k) { if k < 0.5 { one(k * 2.0) } else { one(k * 2.0 - 1.0) * 0.75 } })
+  asked.set(1)
+  let (n, seen) = fl_over(t, 1200.0)
+  debug_assert(n == 2 && seen > 300.0 && seen <= 410.0, "two pulses in 400 ms: \{n}, \{seen}")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "the flash of what a jump landed on: up to 0.6 and gone by half way, then 0.45, over 1100 ms with motion reduced or not" {
+  debug_assert(flash_reveal(0.0) == 0.0 && flash_reveal(1.0) == 0.0 && flash_reveal(0.49) < 0.001, "away at its ends and between")
+  debug_assert(flash_reveal(0.13) == 0.6 && flash_reveal(0.62) == 0.45, "its pulses' tops")
+  debug_assert(flash_reveal(0.05) > 0.5 && flash_reveal(0.31) > 0.299 && flash_reveal(0.31) < 0.301, "there at once, going evenly")
+  for reduced in [false, true] {
+    ui::set_reduced_motion(Some(reduced))
+    let (asked, answered) = (signals::signal(0), signals::ref_new(0))
+    let t = case(fn(p : view::View) {
+      let _ = p.box(fn(s : view::View) {
+        let _ = s.width(view::Live::Is(Some(200.0))).height(view::Live::Is(Some(40.0)))
+        let _ = reveal_flash_node(s, fn() { asked.get() }, answered, radius=fn() { comma_tokens::radius_lg })
+      })
+    })
+    asked.set(1)
+    let mut seen = 0.0
+    for _ in 0..<130 {
+      t.run_shown(10.0)
+      for d in t.drawn() {
+        if d.ground == colors().utility_brand_50 && d.w == 200.0 && d.h == 40.0 && d.alpha > 0.0 { seen += 10.0 }
+      }
+    }
+    debug_assert(seen > 1000.0 && seen <= 1110.0, "seen \{seen}")
+    debug_assert(t.at_rest(), t.rest_why())
+    t.dispose()
+  }
+  ui::set_reduced_motion(None)
+}

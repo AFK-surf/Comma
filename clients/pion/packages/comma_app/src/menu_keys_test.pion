@@ -1,0 +1,62 @@
+// An open menu has the keys however it was opened, and what had them has them again as it closes.
+
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn mk_new_task() -> (comma_app_state::AppModel, ui::Tester) {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
+    comma_app_state::NewTaskModel::{ id: "x", name: "X", vendor: "anthropic", family: "", efforts: [], explicit: false, default: false },
+  ]))
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  let t = ui::Tester::tree(fn(r : view::View) { app_root(r, m) }, w=1280.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  (m, t)
+}
+
+test "New Task: Escape with a menu open closes the menu alone, the text field having the keys again; once more, the window" {
+  let (m, t) = mk_new_task()
+  for menu in [(msg("station_task_machine"), ""), (msg("station_task_builtin_model"), "X")] {
+    let (chip, row) = menu
+    let there = fn() {
+      if row == "" { return t.query(view::Role::Dialog, label=chip) is Some(_) }
+      t.query(view::Role::MenuItem, label=row) is Some(_)
+    }
+    t.click(view::Role::Button, label=chip)
+    t.run_for(400.0)
+    debug_assert(there(), "open: " + chip)
+    t.key(ui::key_escape)
+    t.run_for(500.0)
+    debug_assert(!there() && m.new_task.get() is Some(_), "the menu alone: " + chip)
+  }
+  t.key(ui::key_escape)
+  t.run_for(500.0)
+  debug_assert(m.new_task.get() is None, "then the window")
+  t.dispose()
+}
+
+test "the search hint names Search's own keys, and Search alone where it has none" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  debug_assert(search_keys(m) == "\u{2318}K", "the default: \{search_keys(m)}")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded([(comma_app_state::shortcuts_pref, "go-search=chord:cmd+shift:KeyP")])))
+  debug_assert(search_keys(m) == "\u{21E7}\u{2318}P", "changed: \{search_keys(m)}")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded([(comma_app_state::shortcuts_pref, "go-search=-")])))
+  debug_assert(search_hint(m) == msg("nav_search"), "none: \{search_hint(m)}")
+}
+
+test "the palette offers New Task in a Workspace alone" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let offered = fn() {
+    for g in signals::untracked(fn() { palette_groups_now(m) }) {
+      if g.entries.contains(comma_app_state::PaletteEntry::PaletteAction(comma_app_state::Shortcut::NewTask)) { return true }
+    }
+    false
+  }
+  debug_assert(!offered(), "none")
+  m.ui.workspace_id.set("ws")
+  debug_assert(offered(), "in one")
+}

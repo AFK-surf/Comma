@@ -107,7 +107,7 @@ test "desktop polish: mouse drag on desktop chat does not scroll, while wheel st
   t.dispose()
 }
 
-test "desktop polish: quotes, attached text, file card size + direct Download, sidebar chat preview, and Home empty report" {
+test "desktop polish: quotes, attached text, file card size, sidebar chat preview, and Home empty report" {
   let msgs = [
     comma_app_state::Message::{
       id: "u1",
@@ -141,10 +141,6 @@ test "desktop polish: quotes, attached text, file card size + direct Download, s
   t.run_for(250.0)
   debug_assert(shows(t, "summary.md") && shows(t, "MD · 2.0 KB"), "file card displays type + formatted size: \{joined(drawn_words(t))}")
   debug_assert(shows(t, "local.txt"), "local file card rendered")
-  // Click Download button on chat file card -> dispatches DownloadChatFile.
-  t.click(view::Role::Button, label=msg("drive_preview_download", args=[("fileName", "summary.md")]))
-  t.run_for(100.0)
-  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::DownloadChatFile("file:/uploads/summary.md", "summary.md"))), "direct Download button dispatches DownloadChatFile")
   // Open in sidebar -> requests LoadMedia and previews markdown cleanly (not file_preview_failed).
   t.click(view::Role::Button, label=msg("ui_file_preview", args=[("fileName", "summary.md")]))
   t.run_for(250.0)

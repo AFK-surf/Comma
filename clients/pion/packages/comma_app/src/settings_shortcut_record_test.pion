@@ -1,0 +1,227 @@
+// Settings › Keyboard shortcuts' keys while they are recorded (SettingsShortcut.tsx, AppKeybindingShortcut.tsx,
+// settings-shortcut.css): the modifiers held shown as they are, a chord green till its key is let go and kept only then,
+// the keycaps leaning one way and the other meanwhile; what is refused under them; how each is read out.
+
+fn sr_key(m : comma_app_state::AppModel, code : String, mods : String) -> Unit {
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key(code, mods~), 0.0, false))
+}
+
+fn sr_up(m : comma_app_state::AppModel, code : String) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ShortcutKeyUp(code)))
+}
+
+// (records the shortcut named `title`, the last of that name: an app shortcut and the global one are both "Open Comma")
+fn sr_record(m : comma_app_state::AppModel, t : ui::Tester, title : String) -> Unit {
+  let mut label = ""
+  for n in t.all(view::Role::Button) {
+    if n.label.starts_with(title + ": ") { label = n.label }
+  }
+  debug_assert(label != "", title + "'s keys shown")
+  t.act(view::Role::Button, view::Action::Activate, label~)
+  t.run_for(100.0)
+  debug_assert(m.settings_dialog.get() is comma_app_state::SettingsDialog::Recording(_), title + ": recorded")
+}
+
+fn sr_recording(t : ui::Tester, title : String) -> ui::SemNode {
+  match t.query(view::Role::Button, label=title + ": " + msg("settings_press_shortcut")) {
+    Some(n) => n
+    None => {
+      debug_assert(false, title + ": read out as waiting for its keys")
+      panic()
+    }
+  }
+}
+
+// (the keycaps of the shortcut recorded, in order, and whether they are green)
+fn sr_caps(t : ui::Tester, title : String) -> (String, Bool) {
+  let at = sr_recording(t, title).rect
+  let caps : Array[String] = []
+  let mut green = false
+  for d in t.drawn() {
+    let x = d.x + d.w / 2.0
+    let y = d.y + d.h / 2.0
+    if d.alpha > 0.5 && x >= at.0 && x <= at.0 + at.2 && y >= at.1 && y <= at.1 + at.3 {
+      if d.words != "" { caps.push(d.words) }
+      green = green || d.ground == comma_tokens::palette_success_700
+    }
+  }
+  (caps.join(" "), green)
+}
+
+test "shortcut recording: an app shortcut's modifiers show as they are held, its chord green, and it is kept once its key is let go" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, _) = opened(comma_app_state::SettingsTab::KeyboardShortcuts)
+  let title = msg("settings_new_task")
+  sr_record(m, t, title)
+  debug_assert(sr_caps(t, title) == ("⌘ N", false) && sc_clear_shown(t), "nothing pressed: its keys, a Clear")
+  t.hold_mods(ui::mod_cmd)
+  t.run_for(50.0)
+  debug_assert(sr_caps(t, title) == ("⌘", false), "⌘ held: \{sr_caps(t, title).0}")
+  t.hold_mods(ui::mod_cmd + ui::mod_shift_key)
+  t.run_for(50.0)
+  debug_assert(sr_caps(t, title) == ("⇧ ⌘", false), "⇧ too: \{sr_caps(t, title).0}")
+  sr_key(m, "KeyU", "cmd+shift")
+  t.run_for(50.0)
+  debug_assert(sr_caps(t, title) == ("⇧ ⌘ U", true) && !sc_clear_shown(t), "the chord held: green, no Clear: \{sr_caps(t, title).0}")
+  debug_assert(m.pref(comma_app_state::shortcuts_pref, "") == "", "nothing kept while it is held")
+  sr_up(m, "KeyP")
+  debug_assert(m.pref(comma_app_state::shortcuts_pref, "") == "", "another key let go: still held")
+  sr_up(m, "KeyU")
+  t.run_for(100.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "let go: recorded")
+  debug_assert(t.query(view::Role::Button, label=title + ": Shift + Command + U") is Some(_), "read out as kept")
+  t.dispose()
+}
+
+test "shortcut recording: another modifier starts an app chord again; its modifiers let go keep it" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, _) = opened(comma_app_state::SettingsTab::KeyboardShortcuts)
+  let title = msg("settings_new_task")
+  sr_record(m, t, title)
+  t.hold_mods(ui::mod_cmd)
+  sr_key(m, "KeyU", "cmd")
+  t.run_for(50.0)
+  t.hold_mods(ui::mod_cmd + ui::mod_alt)
+  t.run_for(50.0)
+  debug_assert(sr_caps(t, title) == ("⌥ ⌘", false), "⌥ pressed: the modifiers again: \{sr_caps(t, title).0}")
+  sr_up(m, "KeyU")
+  debug_assert(m.pref(comma_app_state::shortcuts_pref, "") == "", "the chord before is gone")
+  sr_key(m, "KeyU", "cmd+alt")
+  t.run_for(50.0)
+  t.hold_mods(ui::mod_alt)
+  t.run_for(50.0)
+  debug_assert(sr_caps(t, title) == ("⌥ ⌘ U", true), "one modifier let go: held still")
+  t.hold_mods(0)
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Button, label=title + ": Option + Command + U") is Some(_), "all let go: kept")
+  t.dispose()
+}
+
+test "shortcut recording: a global chord goes with its last modifier; it takes no bracket" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, _) = opened(comma_app_state::SettingsTab::KeyboardShortcuts)
+  let title = msg("settings_open_comma")
+  let first = m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default)
+  sr_record(m, t, title)
+  t.hold_mods(ui::mod_cmd + ui::mod_alt)
+  sr_key(m, "BracketLeft", "cmd+alt")
+  t.run_for(50.0)
+  debug_assert(sr_caps(t, title) == ("⌥ ⌘", false), "a bracket is no global shortcut's: \{sr_caps(t, title).0}")
+  sr_key(m, "KeyJ", "cmd+alt")
+  t.run_for(50.0)
+  debug_assert(sr_caps(t, title) == ("⌥ ⌘ J", true), "held: \{sr_caps(t, title).0}")
+  t.hold_mods(ui::mod_alt)
+  t.run_for(50.0)
+  debug_assert(sr_caps(t, title).1, "a modifier still held: held still")
+  t.hold_mods(0)
+  t.run_for(50.0)
+  debug_assert(!sr_caps(t, title).1, "the last let go: waiting again")
+  sr_up(m, "KeyJ")
+  debug_assert(m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) == first, "nothing kept")
+  t.dispose()
+}
+
+test "shortcut recording: Quick Chat's double tap is one modifier alone: not two, not one a key was pressed with, never the Windows key" {
+  set_locale(comma_i18n::Locale::En)
+  for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Windows] {
+    let m = comma_app_state::AppModel::new(tasks=[], platform~)
+    m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+    let t = page(m)
+    t.run_for(300.0)
+    let title = msg("settings_quick_chat")
+    let kept = fn() { m.pref(comma_app_state::quick_chat_pref, "") }
+    sr_record(m, t, title)
+    let tap = fn(holds : Array[Int], key : Bool) {
+      for h in holds { t.hold_mods(h); t.run_for(50.0) }
+      if key {
+        sr_key(m, "KeyU", "alt")
+        t.run_for(50.0)
+      }
+      t.hold_mods(0)
+      t.run_for(50.0)
+    }
+    tap([ui::mod_alt, ui::mod_alt + ui::mod_shift_key, ui::mod_alt], false)
+    debug_assert(kept() == "", "two held: no tap")
+    tap([ui::mod_alt], true)
+    debug_assert(kept() == "", "a key pressed with it: no tap")
+    if platform == comma_app_state::Platform::Windows {
+      tap([ui::mod_cmd], false)
+      debug_assert(kept() == "", "the Windows key: the system's")
+    }
+    tap([ui::mod_alt], false)
+    debug_assert(kept() == "tap:alt", "one alone: \{kept()}")
+    t.dispose()
+  }
+}
+
+test "shortcut recording: its keycaps lean 1.6 degrees one way and the other every 150 ms, still while a chord is held or motion is reduced" {
+  set_locale(comma_i18n::Locale::En)
+  debug_assert(shortcut_lean(0.0) < 0.0 && nr_near(shortcut_lean(149.0) * 1000.0, 27.9) && nr_near(shortcut_lean(0.0) * 1000.0, -27.9), "from one side to the other in 150 ms")
+  debug_assert(nr_near(shortcut_lean(151.0) * 1000.0, 27.9) && nr_near(shortcut_lean(299.0) * 1000.0, -27.9), "and back")
+  let (m, t, _) = opened(comma_app_state::SettingsTab::KeyboardShortcuts)
+  let title = msg("settings_new_task")
+  sr_record(m, t, title)
+  let sways = fn() {
+    let at = sr_recording(t, title).rect
+    let seen : Array[Double] = []
+    for _ in 0..<8 {
+      t.run_for(37.0)
+      for d in t.drawn() {
+        if d.words == "N" && d.x > at.0 && d.x < at.0 + at.2 && d.y > at.1 - 4.0 && d.y < at.1 + at.3 { seen.push(d.turn) }
+      }
+    }
+    let mut low = 0.0
+    let mut high = 0.0
+    for v in seen {
+      if v < low { low = v }
+      if v > high { high = v }
+    }
+    high - low
+  }
+  debug_assert(sways() > 0.02, "leaning while it waits: \{sways()}")
+  ui::set_reduced_motion(Some(true))
+  t.run_for(50.0)
+  debug_assert(sways() == 0.0, "still where motion is reduced")
+  ui::set_reduced_motion(Some(false))
+  sr_key(m, "KeyN", "cmd+alt")
+  t.run_for(50.0)
+  debug_assert(sways() == 0.0, "still with a chord held")
+  t.dispose()
+}
+
+test "shortcut keys: a refused chord's words end under its keycaps, 224 wide at most; a word's keycap is no wider than it needs" {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(tasks=[], platform=comma_app_state::Platform::Windows)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+  let t = page(m)
+  t.run_for(300.0)
+  let title = msg("settings_new_task")
+  let keys = match t.query(view::Role::Button, label=title + ": Control + N") {
+    Some(n) => n.rect
+    None => {
+      debug_assert(false, "New task's keys")
+      panic()
+    }
+  }
+  debug_assert(nr_near(keys.2, 2.0 * 39.6 + comma_tokens::space_xs), "Ctrl's keycap as wide as N's: \{keys.2}")
+  sr_record(m, t, title)
+  sr_key(m, "KeyK", "ctrl")
+  sr_up(m, "KeyK")
+  t.run_for(200.0)
+  let at = match t.query(view::Role::Button, label=title + ": Control + N") { Some(n) => n.rect; None => (0.0, 0.0, 0.0, 0.0) }
+  match t.query(view::Role::Alert, label=msg("settings_shortcut_conflict")) {
+    Some(n) => {
+      let r = n.rect
+      debug_assert(r.2 <= comma_tokens::space_11xl + comma_tokens::space_7xl + 0.5 && nr_near(r.0 + r.2, at.0 + at.2), "ends under them: \{wf_r(r)} / \{wf_r(at)}")
+      debug_assert(nr_near(r.1, at.1 + at.3 + comma_tokens::space_sm), "a spacing-sm under them: \{wf_r(r)} / \{wf_r(at)}")
+      // (two lines, each ending there)
+      let mut lines = 0
+      for d in t.drawn() {
+        if d.words != "" && d.y >= r.1 - 0.5 && d.y < r.1 + r.3 && nr_near(d.x + d.w, r.0 + r.2) { lines += 1 }
+      }
+      debug_assert(lines == 2, "each line ends at their end: \{lines}")
+    }
+    None => debug_assert(false, "said")
+  }
+  t.dispose()
+}

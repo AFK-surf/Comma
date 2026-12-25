@@ -636,7 +636,11 @@ defmodule BridgeForTeamsWeb.CLIControllerTest do
              Jason.decode!(conn.resp_body)
 
     conn2 =
-      api(:post, "/v1/orgs/#{member_org.slug}/runners/install-command?runner=#{runner.stable_id}", token)
+      api(
+        :post,
+        "/v1/orgs/#{member_org.slug}/runners/install-command?runner=#{runner.stable_id}",
+        token
+      )
 
     assert conn2.status == 403
 
@@ -1647,28 +1651,6 @@ defmodule BridgeForTeamsWeb.CLIControllerTest do
     assert guide_by_field["inbound_tasks"]["flag"] == "--tasks"
     assert guide_by_field["inbound_tasks"]["source"] =~ "Optional"
     assert guide_by_field["inbound_tasks"]["source"] =~ "Router"
-
-    # An AI coworker's new Slack app waits for an invite to each channel.
-    project
-    |> Ecto.Changeset.change(operator_role_template: "customer_support")
-    |> Repo.update!()
-
-    operator =
-      api(:post, "/v1/cli/slack/setup", member_token, %{
-        "org" => org.slug,
-        "project" => project.slug
-      })
-      |> json_data()
-
-    assert Enum.any?(
-             operator["manual_checklist"],
-             &String.contains?(&1, "do not automatically join newly created public channels")
-           )
-
-    refute Enum.any?(
-             operator["manual_checklist"],
-             &String.contains?(&1, "automatically joins newly created public channels")
-           )
   end
 
   test "meeting calendar status returns configuration evidence and bounded projected events", %{
@@ -2182,7 +2164,10 @@ defmodule BridgeForTeamsWeb.CLIControllerTest do
   } do
     admin = user_fixture(email: "org-admin-sso@example.com")
     {:ok, _} = Memberships.put_org_member(org.id, admin.id, "admin")
-    {:ok, %{token: admin_token, session: admin_session}} = Sessions.create(admin, device: "bft-cli")
+
+    {:ok, %{token: admin_token, session: admin_session}} =
+      Sessions.create(admin, device: "bft-cli")
+
     {:ok, _} = CLILogin.grant_cli_session_orgs(admin_session, [org.id], admin.id)
 
     # An org admin may still manage a plain (bot) binding.
@@ -2203,7 +2188,9 @@ defmodule BridgeForTeamsWeb.CLIControllerTest do
         })
 
       assert sso_conn.status == 403
-      assert %{"ok" => false, "error" => %{"code" => "forbidden"}} = Jason.decode!(sso_conn.resp_body)
+
+      assert %{"ok" => false, "error" => %{"code" => "forbidden"}} =
+               Jason.decode!(sso_conn.resp_body)
     end
 
     # The owner's own upsert passes the gate.
@@ -2242,7 +2229,9 @@ defmodule BridgeForTeamsWeb.CLIControllerTest do
       })
 
     assert bypass_conn.status == 403
-    assert %{"ok" => false, "error" => %{"code" => "forbidden"}} = Jason.decode!(bypass_conn.resp_body)
+
+    assert %{"ok" => false, "error" => %{"code" => "forbidden"}} =
+             Jason.decode!(bypass_conn.resp_body)
 
     # And the SSO binding is untouched.
     assert %{id: id, sso_enabled: true} =

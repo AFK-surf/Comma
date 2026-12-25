@@ -124,7 +124,7 @@ test "miniapps: bundle LRU cache (8 entries), link grants with manifest drop gua
   // Revoking grant from Settings takes effect immediately on running sessions (miniapps.test.ts:314).
   let hr = ma_opened()
   debug_assert(ma_status(ma_invoke(hr, "v1", "viewer", "{}")) == "done:", "viewer initially granted")
-  ma_cmd(hr, MiniAppCmd::SetGrants("a_board", [].to_imm()))
+  ma_cmd(hr, MiniAppCmd::SetGrants("a_board", ImmArray::new()))
   debug_assert(hr.respond("PUT", "/v1/comma/workspaces/ws_1/apps/a_board/grants", 200, MA_APP.replace("\"grants\":[\"identity.basic\"]", "\"grants\":[]")), "grants updated")
   debug_assert(ma_status(ma_invoke(hr, "v2", "viewer", "{}")) == "grant:identity.basic", "revoke effective immediately")
 

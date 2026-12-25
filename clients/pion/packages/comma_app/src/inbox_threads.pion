@@ -128,14 +128,14 @@ pub fn inbox_threads_filter_menu(parent : view::View, f : Frame) -> Unit {
   comma_ui::menu_node(f.layer, btn, open, fn() {
     let now = m.rt.inbox_platform.get()
     let pick = fn(p : String) { fn() { m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxPlatform(p))) } }
-    let rows = [comma_ui::menu_item(msg("inbox_threads_platform_all"), pick(""), icon=ic("SquareGridCircleIcon"), checked=now == "", key="platform:all")]
+    let rows = [comma_ui::menu_item(msg("inbox_threads_platform_all"), pick(""), icon=ic("SquareGridCircleIcon"), mark=comma_ui::menu_mark_end(comma_tokens::space_xl), checked=now == "", key="platform:all")]
     for k in comma_app_state::inbox_thread_platforms() {
       // (`icon={<span className="size-4" />}`: the names in a line with All's)
       rows.push(comma_ui::menu_item(origin_words(k), pick(k), leading=fn(v : view::View) {
         let _ = v.box(fn(e : view::View) -> Unit {
           let _ = e.width(view::Live::Is(Some(comma_ui::tw(4.0)))).height(view::Live::Is(Some(comma_ui::tw(4.0))))
         })
-      }, checked=now == k, key="platform:" + k))
+      }, mark=comma_ui::menu_mark_end(comma_tokens::space_xl), checked=now == k, key="platform:" + k))
     }
     rows
   }, label=msg("inbox_threads_filters"), width=comma_ui::tw(52.0), along=view::Along::End, live=true)

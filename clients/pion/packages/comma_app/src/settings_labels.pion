@@ -53,8 +53,9 @@ fn label_editor(cell : view::View, f : Frame, item : () -> comma_app_state::Labe
     }
   }
   label_popover(f, trigger, open, finish, fn(p : view::View) {
-    let x = comma_tokens::space_sm + comma_tokens::space_md + comma_tokens::border_width_0_5
-    let y = comma_tokens::space_sm + comma_tokens::space_xs + comma_tokens::border_width_0_5
+    let line = signals::untracked(fn() { comma_ui::line_width(p, comma_tokens::border_width_0_5) })
+    let x = comma_tokens::space_sm + comma_tokens::space_md + line
+    let y = comma_tokens::space_sm + comma_tokens::space_xs + line
     let _ = p.says(Some(view::said(view::Role::Dialog, label=title))).beside(cell.id(), side=view::Side::Bottom, along=view::Along::Start, flip=false,
       offset= -comma_tokens::type_small.line - y, along_offset= -x)
       .width(view::Live::By(fn() { Some(cell.laid_size_told().unwrap_or((comma_tokens::space_11xl, 0.0)).0 + 2.0 * comma_tokens::space_md) }))
@@ -68,10 +69,10 @@ fn label_editor(cell : view::View, f : Frame, item : () -> comma_app_state::Labe
 
 fn label_row(r : view::View) -> Unit {
   let _ = r.row(true).lines_up(Some(view::Along::Middle)).gap(2.0 * comma_tokens::space_md)
-    .padding((comma_tokens::space_xs, comma_tokens::space_sm + comma_tokens::border_width_default, comma_tokens::space_md, comma_tokens::space_sm))
+    .padding(view::Live::By(fn() { (comma_tokens::space_xs, comma_tokens::space_sm + comma_ui::default_border_width(r), comma_tokens::space_md, comma_tokens::space_sm) }))
     .ground(view::Live::By(fn() { if ui::pointing() == ui::Pointing::Mouse && (r.pointed() || r.pointed_in()) { comma_ui::colors().bg_secondary } else { 0L } }))
   let _ = r.box(fn(rule : view::View) -> Unit {
-    let _ = rule.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(comma_tokens::border_width_default).points(false)
+    let _ = rule.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::By(fn() { Some(comma_ui::default_border_width(rule)) })).points(false)
       .ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
   })
 }
@@ -126,9 +127,12 @@ fn label_draft(r : view::View, f : Frame, active : signals::Signal[Bool], name_w
   let make = fn(width : () -> Double, field : ui::Field, hint : String) {
     let cell = label_cell(r, width)
     let _ = cell.box(fn(bg : view::View) -> Unit {
-      let x = comma_tokens::space_sm + comma_tokens::space_md + comma_tokens::border_width_default
-      let y = comma_tokens::space_sm + comma_tokens::space_xs + comma_tokens::border_width_default
-      let _ = bg.over(true, edges=(Some(-x), Some(-y), Some(-x), Some(-y))).points(false)
+      let _ = bg.over_at(view::Live::By(fn() {
+        let line = comma_ui::default_border_width(bg)
+        let x = comma_tokens::space_sm + comma_tokens::space_md + line
+        let y = comma_tokens::space_sm + comma_tokens::space_xs + line
+        (Some(-x), Some(-y), Some(-x), Some(-y))
+      })).points(false)
       label_sheet(bg)
     })
     label_field(cell, field, hint, hint, submit)
@@ -186,7 +190,7 @@ fn labels_table(c : view::View, f : Frame) -> Unit {
     let _ = bar.row(true).lines_up(Some(view::Along::Middle)).gap(md)
     let _ = bar.box(fn(w : view::View) -> Unit {
       let _ = w.width(comma_ui::tw(96.0)).shrink(1.0).min_width(0.0)
-        .padding((comma_tokens::space_lg, xs + comma_tokens::border_width_default, comma_tokens::space_lg, xs + comma_tokens::border_width_default))
+        .padding(view::Live::By(fn() { let y = xs + comma_ui::default_border_width(w); (comma_tokens::space_lg, y, comma_tokens::space_lg, y) }))
       let hint = msg("settings_labels_filter_placeholder")
       let _ = label_field(w, filter, hint, hint, fn() { () })
       comma_ui::face(w, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_primary },
@@ -198,7 +202,18 @@ fn labels_table(c : view::View, f : Frame) -> Unit {
   })
   c.show(fn() { m.settings_feed.get().label_proposals.length() > 0 }, fn(slot : view::View) { label_proposals(slot, m) })
   let catalog = fn() { m.settings_feed.get().labels }
-  let none = fn() { catalog() == Some([]) && !active.get() && !m.settings_feed.get().labels_failed }
+  // (one row of the table says what failed (TaskLabelsSettings.tsx `error`): the catalog's read, else the last change
+  // of a label or of a proposal; the policy's is on its own row)
+  let failure = fn() {
+    if m.settings_feed.get().labels_failed {
+      "settings_labels_error"
+    } else if m.settings_failed_prefix("proposal:") || (m.settings_failed_prefix("label:") && !m.settings_failed("label:policy")) {
+      "settings_labels_save_failed"
+    } else {
+      ""
+    }
+  }
+  let none = fn() { catalog() == Some([]) && !active.get() && failure() == "" }
   let band = fn(e : view::View, text : String) {
     let _ = e.min_height(comma_tokens::space_11xl + comma_tokens::space_8xl).gap(md)
       .lines_up(Some(view::Along::Middle)).lies_along(view::Lies::Middle)
@@ -249,18 +264,28 @@ fn labels_table(c : view::View, f : Frame) -> Unit {
       let _ = label_cell(h, fn() { side }, right=true)
     })
     table.show(fn() { active.get() }, fn(r : view::View) { label_draft(r, f, active, name_width) }, at_once=true)
-    table.show(fn() { m.settings_feed.get().labels_failed }, fn(e : view::View) {
-      let _ = e.says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("settings_labels_error")))))
-      band(e, msg("settings_labels_error"))
-      row_button(e, fn() { msg("tasks_archive_retry") }, fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("labels")) })
+    // (Retry reads the catalog again; nothing says it loads meanwhile)
+    table.show(fn() { failure() != "" }, fn(slot : view::View) {
+      slot.switch_by(failure, fn(e : view::View, key : String) -> Unit {
+        if key != "" {
+          let _ = e.says(view::Live::Is(Some(view::said(view::Role::Status, label=msg(key)))))
+          band(e, msg(key))
+          row_button(e, fn() { msg("common_retry") }, fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("labels")) })
+        }
+      })
     })
-    table.show(fn() { m.settings_failed_prefix("label:") && !m.settings_failed("label:policy") }, fn(e : view::View) {
-      let _ = e.says(view::Live::Is(Some(view::said(view::Role::Alert, label=msg("settings_labels_save_failed")))))
-      let _ = words_node(e, fn() { msg("settings_labels_save_failed") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary })
-    })
-    table.show(fn() { layout.get().0.length() == 0 && !active.get() && !m.settings_feed.get().labels_failed }, fn(e : view::View) {
+    table.show(fn() { layout.get().0.length() == 0 && !active.get() && (failure() == "" || !(catalog() is None)) }, fn(e : view::View) {
       e.switch_by(fn() { catalog() is None }, fn(slot : view::View, loading : Bool) -> Unit {
-        band(slot, if loading { msg("settings_labels_loading") } else { msg("settings_labels_empty") })
+        if loading {
+          // (LoadingIndicator: its mark alone, read out)
+          let _ = slot.min_height(comma_tokens::space_11xl + comma_tokens::space_8xl).lines_up(Some(view::Along::Middle)).lies_along(view::Lies::Middle)
+          let _ = slot.box(fn(l : view::View) -> Unit {
+            let _ = l.says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("settings_labels_loading")))))
+            spins(comma_ui::icon_node(l, ic("LoadingCircleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_quaternary }))
+          })
+        } else {
+          band(slot, msg("settings_labels_empty"))
+        }
       })
     })
     let pending : signals::Keyed[String] = signals::keyed()
@@ -271,9 +296,9 @@ fn labels_table(c : view::View, f : Frame) -> Unit {
     })
     // The page already scrolls. Keep its full extent and mount only the rows near the viewport
     // plus the row holding a popover, so scrolling cannot discard an edit.
-    let height = side + 2.0 * sm + comma_tokens::border_width_default
+    let height = table.memo(fn() { side + 2.0 * sm + comma_ui::default_border_width(table) })
     let body = table.box(fn(b : view::View) -> Unit {
-      let _ = b.height(view::Live::By(fn() { Some(layout.get().0.length().to_double() * height) }))
+      let _ = b.height(view::Live::By(fn() { Some(layout.get().0.length().to_double() * height()) }))
     })
     let range = signals::signal((0, 0))
     let pinned = signals::signal("")
@@ -285,7 +310,8 @@ fn labels_table(c : view::View, f : Frame) -> Unit {
         return
       }
       let top = rect.1 - place.box.1
-      range.set(((top / height).floor().to_int() - 1, ((top + rect.3) / height).ceil().to_int() + 1))
+      let tall = signals::untracked(height)
+      range.set(((top / tall).floor().to_int() - 1, ((top + rect.3) / tall).ceil().to_int() + 1))
     }
     let _ = body.on_layout(fn(_x, _y, _w, _h) { update() })
     let _ = body.on_visibility(fn(_seen, _rect) { update() }, every_rect=true)
@@ -299,7 +325,7 @@ fn labels_table(c : view::View, f : Frame) -> Unit {
       rows
     }, fn(pair : (Int, comma_app_state::LabelRow)) { pair.1.id }, fn(r : view::View, pair : signals::Signal[(Int, comma_app_state::LabelRow)]) -> Unit {
       let _ = r.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None))
-        .offset(view::Live::By(fn() { (0.0, pair.get().0.to_double() * height) }))
+        .offset(view::Live::By(fn() { (0.0, pair.get().0.to_double() * height()) }))
       label_row(r)
       let item = fn() { pair.get().1 }
       let id = pair.untracked().1.id

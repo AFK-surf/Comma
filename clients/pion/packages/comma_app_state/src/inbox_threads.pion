@@ -215,11 +215,11 @@ pub fn AppModel::rt_inbox_filter(self : AppModel) -> (Bool, String) {
 }
 
 ///|
-/// Whether the Inbox's Task-only filters (status, request, schedule) are on (`narrowsTasksOnly`): they leave the
+/// Whether the Inbox's Task-only filters (status, request, schedule, trigger rule) are on (`narrowsTasksOnly`): they leave the
 /// threads out of All, as they do the requests.
 pub fn AppModel::rt_inbox_narrowed(self : AppModel) -> Bool {
   let f = self.inbox_filters.get()
-  f.chosen(inbox_by_status) is Some(_) || f.chosen(inbox_by_request) is Some(_) || f.chosen(inbox_by_schedule) is Some(_)
+  f.chosen(inbox_by_status) is Some(_) || f.chosen(inbox_by_request) is Some(_) || f.chosen(inbox_by_schedule) is Some(_) || f.chosen(inbox_by_loop_rule) is Some(_)
 }
 
 ///|
@@ -428,9 +428,9 @@ fn AppModel::rt_inbox_unroute(self : AppModel) -> Unit {
       _ => false
     }
   }
-  let back : Array[Route] = []
+  let back : Array[Visit] = []
   for r in self.back_stack {
-    if !thread(r) && (back.length() == 0 || back[back.length() - 1] != r) {
+    if !thread(r.route) && (back.length() == 0 || back[back.length() - 1].route != r.route) {
       back.push(r)
     }
   }
@@ -438,9 +438,9 @@ fn AppModel::rt_inbox_unroute(self : AppModel) -> Unit {
   for r in back {
     self.back_stack.push(r)
   }
-  let fwd : Array[Route] = []
+  let fwd : Array[Visit] = []
   for r in self.forward_stack {
-    if !thread(r) {
+    if !thread(r.route) {
       fwd.push(r)
     }
   }

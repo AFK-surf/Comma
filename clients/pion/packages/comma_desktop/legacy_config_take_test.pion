@@ -1,0 +1,246 @@
+// What the Electron app kept in small files of its own, taken into this app's (src/legacy_config_take.pion) on real
+// directories: each part by itself, also on a computer whose takeover was committed long ago; nothing of this app's
+// written over, nothing of the Electron app's changed, nothing taken twice, and what cannot be told tried again.
+
+import "comma_net"
+
+let lct_owner_file : String = "{\"version\":5,\"desiredEnabled\":true,\"revision\":7,\"registrationId\":\"reg_1\",\"workspaceId\":\"ws_1\",\"boundDeviceId\":\"dev_1\",\"accountOwner\":{\"audience\":\"https://salix.example.com\",\"subject\":\"u_lin\"}}"
+
+let lct_prefs : String = "{\"airDropName\":\"Lin's Mac\",\"defaultsRevision\":3,\"keepAwakeWhenLidClosed\":true,\"launchAtLogin\":false,\"notchSideWidth\":88,\"showInAirDrop\":false,\"showInDock\":true,\"showInMenuBar\":false,\"showInNotch\":true}"
+
+fn lct_dirs() -> (String, String) {
+  let root = "/tmp/comma-legacy-config-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(root + "/pion")
+  let _ = fs_mkdir_private(root + "/electron")
+  (root + "/pion", root + "/electron")
+}
+
+fn lct_put(path : String, text : String) -> Unit {
+  debug_assert(fs_mkdir_private(parent_of_path(path)) && fs_write_atomic(path, text), "fixture " + path)
+}
+
+fn lct_text(path : String) -> String {
+  ls_fs_read_text(path).unwrap_or("")
+}
+
+fn lct_intent_name() -> String {
+  let p = compute_intent_path("", "https://salix.example.com", "u_lin")
+  p.slice(p.length() - 69, p.length()).to_string()
+}
+
+// (every file of the Electron app's: its path and text)
+fn lct_old(electron : String) -> Array[(String, String)] {
+  [
+    (electron + "/app-preferences.json", lct_prefs),
+    (electron + "/mac-apps/switches.json", "{\"enabled\":[\"notes\",\"calendar\"]}\n"),
+    (electron + "/blender/switch.json", "{\"enabled\":true}\n"),
+    (electron + "/blender/apps.json", "{\"apps\":[\"/Applications/Blender 4.app/Contents/MacOS/Blender\",\"/Applications/Blender 5.app/Contents/MacOS/Blender\"]}\n"),
+    (electron + "/compute-node-intent.json.accounts/" + lct_intent_name(), lct_owner_file),
+  ]
+}
+
+fn lct_take(electron : String, pion : String) -> String {
+  legacy_config_take(legacy_profile_of(electron, ls_fs_kind), "/", pion, log=fn(_ : String) { () })
+}
+
+test "config import: every part taken on a computer whose takeover was committed before, the old files as they were" {
+  let (pion, electron) = lct_dirs()
+  let old = lct_old(electron)
+  for f in old {
+    lct_put(f.0, f.1)
+  }
+  let h = Handoff::new()
+  h.dirs_state = "committed"
+  h.login_state = "imported"
+  lct_put(pion + "/electron-handoff.json", h.to_json())
+  debug_assert(lct_take(electron, pion) == electron, "the snapshots still to copy")
+  let p = desk_prefs_of(lct_text(pion + "/desktop-prefs.json"))
+  debug_assert(p == DeskPrefs::{ in_menu_bar: false, keep_awake_when_lid_closed: true, show_in_airdrop: false, airdrop_name: "Lin's Mac", show_in_notch: true, notch_side_width: 88 }, "the desktop's keys: " + p.to_json())
+  debug_assert(mac_switches_of(lct_text(mac_switches_path(pion))) == ["calendar", "notes"], "the Mac apps turned on")
+  debug_assert(lct_text(pion + "/blender/switch.json") == "{\"enabled\":true}\n" && lct_text(pion + "/blender/apps.json") == old[3].1, "Blender's switch and apps")
+  debug_assert(lct_text(compute_intent_path(pion, "https://salix.example.com", "u_lin")) == lct_owner_file, "the account's compute node as it was")
+  for f in old {
+    debug_assert(lct_text(f.0) == f.1, "the old file changed: " + f.0)
+  }
+  debug_assert(lct_text(pion + "/electron-handoff.json") == h.to_json(), "the takeover's journal untouched")
+  debug_assert(legacy_config_done(pion).unwrap_or([]) == ["desk", "mac-apps", "blender-switch", "blender-apps", "compute", "local-disposals"], "each part written down")
+}
+
+test "config import: what this app keeps is never written over; a part of its own does not hold back the others" {
+  let (pion, electron) = lct_dirs()
+  for f in lct_old(electron) {
+    lct_put(f.0, f.1)
+  }
+  let own = [
+    // (a file from before the Notch's width was kept: that key alone is added)
+    (pion + "/desktop-prefs.json", "{\"showInMenuBar\":true,\"keepAwakeWhenLidClosed\":false,\"showInAirDrop\":true,\"airDropName\":\"\",\"showInNotch\":false}"),
+    (mac_switches_path(pion), "{\"enabled\":[]}\n"),
+    (pion + "/blender/switch.json", "{\"enabled\":false}\n"),
+    (compute_intent_path(pion, "https://salix.example.com", "u_lin"), "{\"version\":5,\"desiredEnabled\":false,\"revision\":2}"),
+  ]
+  for f in own {
+    lct_put(f.0, f.1)
+  }
+  let _ = lct_take(electron, pion)
+  debug_assert(desk_prefs_of(lct_text(own[0].0)) == DeskPrefs::{ ..default_desk_prefs(), notch_side_width: 88 }, "only the key not kept added: " + lct_text(own[0].0))
+  for i in 1..<own.length() {
+    debug_assert(lct_text(own[i].0) == own[i].1, "written over: " + own[i].0)
+  }
+  debug_assert(lct_text(pion + "/blender/apps.json").contains("Blender 5.app"), "the part it had none of, taken")
+}
+
+test "config import: settled once: what is removed here later does not come back" {
+  let (pion, electron) = lct_dirs()
+  for f in lct_old(electron) {
+    lct_put(f.0, f.1)
+  }
+  let _ = lct_take(electron, pion)
+  for p in ["/desktop-prefs.json", "/mac-apps/switches.json", "/blender/switch.json", "/blender/apps.json"] {
+    let _ = ls_fs_remove(pion + p)
+  }
+  let _ = lct_take(electron, pion)
+  for p in ["/desktop-prefs.json", "/mac-apps/switches.json", "/blender/switch.json", "/blender/apps.json"] {
+    debug_assert(ls_fs_kind(pion + p) == "none", "came back: " + p)
+  }
+}
+
+test "config import: a part not readable now is tried again next launch, the others done" {
+  let (pion, electron) = lct_dirs()
+  let old = lct_old(electron)
+  for i in 0..<old.length() {
+    if i != 1 {
+      lct_put(old[i].0, old[i].1)
+    }
+  }
+  // (a folder where the switches' file is: cannot tell)
+  let _ = fs_mkdir_private(old[1].0)
+  let _ = lct_take(electron, pion)
+  debug_assert(!legacy_config_done(pion).unwrap_or([]).contains("mac-apps") && legacy_config_done(pion).unwrap_or([]).contains("compute"), "only that part left")
+  let _ = ls_fs_rmdir_empty(old[1].0)
+  lct_put(old[1].0, old[1].1)
+  let _ = lct_take(electron, pion)
+  debug_assert(mac_switches_of(lct_text(mac_switches_path(pion))) == ["calendar", "notes"], "taken at the next launch")
+}
+
+test "config import: nothing from a profile not there, a record that does not read, or files that say nothing" {
+  let (pion, electron) = lct_dirs()
+  debug_assert(lct_take(electron + "-gone", pion) == "" && ls_fs_kind(pion + "/" + LEGACY_CONFIG_RECORD) == "none", "no old app: nothing, nothing written down")
+  for f in lct_old(electron) {
+    lct_put(f.0, f.1)
+  }
+  lct_put(pion + "/" + LEGACY_CONFIG_RECORD, "{oops")
+  debug_assert(lct_take(electron, pion) == "" && ls_fs_kind(pion + "/desktop-prefs.json") == "none" && lct_text(pion + "/" + LEGACY_CONFIG_RECORD) == "{oops", "the record not readable: nothing")
+  let (fresh, old) = lct_dirs()
+  lct_put(old + "/app-preferences.json", "not json")
+  lct_put(old + "/mac-apps/switches.json", "{\"enabled\":[\"notes\",\"gone\"]}")
+  lct_put(old + "/blender/switch.json", "{}")
+  // (an intent under another account's name, and one that does not read: the old app showed neither)
+  lct_put(old + "/compute-node-intent.json.accounts/" + proactivity_sha256_hex("another account") + ".json", lct_owner_file)
+  lct_put(old + "/compute-node-intent.json.accounts/" + proactivity_sha256_hex("a third") + ".json", "{oops")
+  let _ = lct_take(old, fresh)
+  for p in ["/desktop-prefs.json", "/mac-apps", "/blender", "/compute-node-intent.json.accounts"] {
+    debug_assert(ls_fs_kind(fresh + p) == "none", "made from nothing: " + p)
+  }
+  debug_assert(legacy_config_done(fresh).unwrap_or([]).length() == 6, "all settled")
+}
+
+fn lct_state(s : LocalFileSnapshotStore, e : LocalFileSnapshotEntry, state : String) -> Unit {
+  lct_put(s.root + "/entries/" + e.object_id + ".json", encode_snapshot_entry(LocalFileSnapshotEntry::{ ..e, state }))
+}
+
+test "config import: the local file snapshots still in their time copied by the station's worker at its ticks" {
+  let (pion, electron) = lct_dirs()
+  let src = LocalFileSnapshotStore::new(electron)
+  let t0 = 1000000L
+  let now = t0 + LOCAL_FILE_BOUND_TTL_MS - 1L
+  let bound = lfc_snap(src, electron, "bound.txt", t0)
+  lct_state(src, bound, "bound")
+  let old = lfc_snap(src, electron, "old.txt", t0)
+  let revoked = lfc_snap(src, electron, "revoked.txt", now)
+  lct_state(src, revoked, "revoked")
+  let draft = lfc_snap(src, electron, "draft.txt", now - 1000L)
+  let torn = lfc_snap(src, electron, "torn.txt", now)
+  let other = "bytes of torn.txT"
+  lct_put(src.root + "/objects/" + torn.object_id, other)
+  let st = StationWorkerState::new(pion, pion, pion, desktop_os())
+  st.legacy_snapshots = Some(LegacySnapshots::new(electron, pion))
+  // (one here already under the same ref, bound since: as it is)
+  let mine = lfc_snap(src, electron, "mine.txt", now)
+  let _ = st.snapshots.take_from(src, mine.object_id + ".json", now)
+  let _ = st.snapshots.mark_state(mine.local_file_ref, "registered", now_ms=now)
+  // (the start copies none: a large file never holds the station back)
+  station_step_at(now, "", st, StationCmd::Start, fn(_ev : StationEv) { () })
+  debug_assert(!lfc_there(st.snapshots, bound) && !lfc_there(st.snapshots, draft) && !legacy_config_done(pion).unwrap_or(["local-files"]).contains("local-files"), "nothing at the start")
+  station_step_at(now, "", st, StationCmd::Tick, fn(_ev : StationEv) { () })
+  debug_assert(lfc_there(st.snapshots, bound) && lfc_state(st.snapshots, bound) == "bound" && lfc_at(st.snapshots, bound) == t0, "a bound one as it was, its time kept")
+  debug_assert(ls_fs_read_text(st.snapshots.root + "/objects/" + bound.object_id) == Some("bytes of bound.txt"), "its bytes")
+  debug_assert(lfc_there(st.snapshots, draft), "a draft within its day")
+  debug_assert(lfc_gone(st.snapshots, old) && lfc_gone(st.snapshots, revoked) && lfc_gone(st.snapshots, torn), "past its time, revoked, or its bytes not the record's: not taken")
+  debug_assert(lfc_state(st.snapshots, mine) == "registered", "one here already stays")
+  debug_assert(lfc_there(src, bound) && lfc_there(src, old) && lfc_there(src, torn) && lfc_state(src, mine) == "draft", "the old app's store as it was")
+  debug_assert(legacy_config_done(pion).unwrap_or([]) == ["local-files"], "written down")
+  debug_assert(lct_take(electron, pion) == "", "nothing left for the next launch")
+}
+
+test "config import: snapshots a bounded part a tick; one not readable now leaves the part for the next launch" {
+  let (pion, electron) = lct_dirs()
+  let src = LocalFileSnapshotStore::new(electron)
+  let all : Array[LocalFileSnapshotEntry] = []
+  for i in 0..<70 {
+    all.push(lfc_snap(src, electron, "f" + i.to_string(), 1000L))
+  }
+  let dst = LocalFileSnapshotStore::new(pion)
+  let count = fn() {
+    let mut n = 0
+    for e in all {
+      if lfc_there(dst, e) {
+        n = n + 1
+      }
+    }
+    n
+  }
+  let run = LegacySnapshots::new(electron, pion)
+  run.step(dst, 2000L)
+  debug_assert(!run.finished && count() == 64, "64 at the first tick, got " + count().to_string())
+  run.step(dst, 2000L)
+  debug_assert(run.finished && count() == 70, "the rest at the next")
+  // (this app's records folder is a file: nothing can be put there now)
+  let (blocked, _) = lct_dirs()
+  lct_put(blocked + "/local-file-index/entries", "x")
+  let again = LegacySnapshots::new(electron, blocked)
+  again.step(LocalFileSnapshotStore::new(blocked), 2000L)
+  again.step(LocalFileSnapshotStore::new(blocked), 2000L)
+  debug_assert(again.finished && !legacy_config_done(blocked).unwrap_or(["local-files"]).contains("local-files"), "not written down")
+}
+
+test "config import: the local deletions' records this app has none of, the pointer last; links and other files not" {
+  let (pion, electron) = lct_dirs()
+  let ids = ["0b6f1d2e-0000-4000-8000-000000000001", "0b6f1d2e-0000-4000-8000-000000000002", "0b6f1d2e-0000-4000-8000-000000000003"]
+  let from = electron + "/local-compute-disposals/"
+  let to = pion + "/local-compute-disposals/"
+  let old = [
+    (from + ids[0] + ".json", "{\"n\":1}"), (from + ids[1] + ".json", "{\"n\":2}"), (from + "current.json", "{\"requestId\":\"" + ids[0] + "\"}"),
+    (from + "superseded/" + ids[2] + ".json", "{\"reset\":3}"), (from + "notes.txt", "x"), (from + "0b6f.json", "{}"), (electron + "/elsewhere.json", "{\"n\":9}"),
+  ]
+  for f in old {
+    lct_put(f.0, f.1)
+  }
+  let linked = "0b6f1d2e-0000-4000-8000-000000000004"
+  let (target, link) = (electron + "/elsewhere.json", from + linked + ".json")
+  debug_assert(comma_browser_symlink_test(target.as_cstr(), link.as_cstr()) == 0, "a link")
+  lct_put(to + ids[1] + ".json", "{\"mine\":true}")
+  let _ = lct_take(electron, pion)
+  debug_assert(lct_text(to + ids[0] + ".json") == old[0].1 && lct_text(to + "current.json") == old[2].1 && lct_text(to + "superseded/" + ids[2] + ".json") == old[3].1, "taken as they were")
+  debug_assert(lct_text(to + ids[1] + ".json") == "{\"mine\":true}", "this app's own stays")
+  for p in [linked + ".json", "notes.txt", "0b6f.json"] {
+    debug_assert(ls_fs_kind(to + p) == "none", "taken: " + p)
+  }
+  for f in old {
+    debug_assert(lct_text(f.0) == f.1, "the old file changed: " + f.0)
+  }
+  // (a record that cannot be put here now: the pointer to it not either, and all of it tried again)
+  let (blocked, _) = lct_dirs()
+  lct_put(blocked + "/local-compute-disposals/superseded", "a file where the folder goes")
+  let _ = lct_take(electron, blocked)
+  debug_assert(ls_fs_kind(blocked + "/local-compute-disposals/current.json") == "none" && !legacy_config_done(blocked).unwrap_or(["local-disposals"]).contains("local-disposals"), "waits")
+}

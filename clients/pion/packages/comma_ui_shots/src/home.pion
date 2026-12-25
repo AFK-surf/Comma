@@ -1,0 +1,444 @@
+// Home: its chat's replies, the Decision Desk with the floating Router, what waits over its composer, its daily loops and
+// calendars, and the account menu over it.
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+import "view"
+
+fn home_wave42_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    ("90-wave42-dock", 1440.0, 900.0, 900),
+    ("90-wave42-dock-popover", 1440.0, 900.0, 900),
+    ("90-wave42-home-collab-hover", 1440.0, 900.0, 902),
+  ]
+}
+
+fn home_chat_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    ("14-account-menu", 1440.0, 900.0, 1),
+    // (this device's Font size: Home at Large and at Small, beside 02-home-1440x900 at Default)
+    ("16-home-font-large", 1440.0, 900.0, 33),
+    ("16-home-font-small", 1440.0, 900.0, 34),
+    ("17-chat-replies-files", 1440.0, 900.0, 35),
+    ("18-settings-appearance-backdrop", 1440.0, 900.0, 36),
+    ("19-monoid-plugin-detail", 1440.0, 900.0, 37),
+    ("20-tasks-board-960", 960.0, 700.0, 38),
+    ("21-home-chat-replies", 1440.0, 900.0, 39),
+    // (Home's last send awaited 150 s and more: its line says the message went and no reply came)
+    ("21-home-chat-reply-wait", 1440.0, 900.0, 250),
+    // (the account menu's workspaces, each with its face: the person's own picture, a team's icon, a team's initials on
+    // the colour its name takes, a guest's; the floating Router chat over an open Task, its reply lines from a card)
+    ("37-workspace-menu-faces", 1440.0, 900.0, 170),
+    ("37-router-reply-lines", 1440.0, 900.0, 171),
+    // (the Tasks board's running cards, each saying its Worker's latest step, shimmering: a command the Worker
+    // described, a file it read)
+    ("38-tasks-board-worker-steps", 1440.0, 900.0, 187),
+  ]
+}
+
+fn home_desk_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // (Home as the Decision Desk with Router Chat floating (Wave E-20A, React #6671): the day's briefing beside To
+    // decide at a wide and a narrow window, the floating Router open compact and expanded over it, the deck's cards
+    // (a decision brief with its choices, a drafted reply, a long excerpt) and its cleared place)
+    ("34-home-desk-1440x900", 1440.0, 900.0, 135),
+    ("34-home-desk-960x720", 960.0, 720.0, 134),
+    ("34-router-compact", 1440.0, 900.0, 136),
+    ("34-router-expanded", 1600.0, 1000.0, 137),
+    ("34-todecide-cards", 1440.0, 1640.0, 138),
+    ("34-todecide-empty", 1440.0, 900.0, 139),
+  ]
+}
+
+fn home_loops_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // Home daily loops, floating/docked/busy agent browser, and Team Workspace Organization Drive (204-207)
+    ("41-home-daily-loops", 1440.0, 900.0, 204),
+    ("42-agent-browser-floating", 1440.0, 900.0, 205),
+    ("43-agent-browser-busy-docked", 1440.0, 900.0, 206),
+    ("44-drive-org-space", 1440.0, 900.0, 207),
+  ]
+}
+
+fn home_calendar_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // (Home's Connect calendar for meetings, its menu of the calendars to connect open, and the button before it opens
+    // (React #7031): home_desk shot)
+    ("47-home-calendar-menu", 1440.0, 900.0, 257),
+    ("47-home-calendar-connect", 1440.0, 900.0, 257),
+  ]
+}
+
+// (a picture of these drawn on a page of its own: whether `which` was one)
+fn home_own_page(root : view::View, which : Int, w : Double, h : Double) -> Bool {
+  if which == 902 {
+    wave42_collab_shot_page(root, w, h)
+    return true
+  }
+  if which == 900 {
+    wave42_dock_shot_page(root, w, h)
+    return true
+  }
+  if which >= 204 && which <= 207 {
+    agent_browser_drive_home_shot(root, which, w, h)
+    return true
+  }
+  false
+}
+
+// (what the app holds in picture `which`, over the fixture: app_page.pion)
+fn home_state(m : comma_app_state::AppModel, which : Int) -> Unit {
+  match which {
+    36 => { let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance)) }
+    33 | 34 => { let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("fontSize", if which == 33 { "large" } else { "small" })))) }
+    35 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
+        comma_app_state::ChatFile::{ message: "m-a1", index: -1, name: "release-report.pdf", mime: "application/pdf", kind: "file", path: "/uploads/release-report.pdf", size: 2457600L, local: false, hosted: false },
+        comma_app_state::ChatFile::{ message: "m-a1", index: -2, name: "summary.md", mime: "text/markdown", kind: "file", path: "/uploads/summary.md", size: 3240L, local: false, hosted: false },
+      ]))))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([
+        comma_app_state::ReplyLink::{ message: "m-a1", reply_to: "m-q1", thread_root: "m-q1" },
+        comma_app_state::ReplyLink::{ message: "m-u2", reply_to: "m-a1", thread_root: "m-q1" },
+        comma_app_state::ReplyLink::{ message: "m-a2", reply_to: "m-q1", thread_root: "m-q1" },
+      ]))))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media("file:/uploads/summary.md", comma_app_state::MediaState::MediaHere("# Release 0.1.106 Summary\n\n- Selectable chat text & native cursors\n- Workspace attachment downloads & preview\n- Reply connector lines & preview pills\n- Full-color plugin brand artwork\n".to_bytes(), "text/markdown")))))
+      comma_app::preview_in_sidebar(m, "file:/uploads/summary.md")
+    }
+    37 => {
+      let monoid = comma_app_state::Plugin::{
+        id: "monoid",
+        name: "Monoid",
+        summary: "Run tasks on still.fail stations",
+        description: "Connect Monoid workspaces and stations to execute tasks remotely across machines.",
+        icon: "brand:stillfail",
+        kind: comma_app_state::PluginKind::Mcp,
+        category: "plugins_category_integrations",
+        status: comma_app_state::PluginStatus::Connected, installed: true,
+        tools: ["station_exec", "station_file"],
+        mcp_ids: [],
+        skills: ["deploy-check", "release-verify"],
+        stations: true,
+        tool_groups: true,
+        locked: true,
+        credential: "",
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::PluginsLoaded([monoid]))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenPlugin(Some("monoid")))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginDetail(comma_app_state::PluginDetailFeed::{
+        plugin_id: "monoid",
+        stations: [
+          comma_app_state::PluginStationRow::{ id: "st-1", workspace: "Lab Alpha", emoji: "🧪", station: "gt1", connected: true, connected_at: "2026-12-07T00:00:00Z", station_count: 3 },
+          comma_app_state::PluginStationRow::{ id: "st-2", workspace: "Backup Lab", emoji: "", station: "mac-0", connected: false, connected_at: "2026-12-06T00:00:00Z", station_count: 1 },
+        ],
+        stations_loaded: true,
+        stations_error: "",
+        stations_busy: false,
+        tool_groups: [
+          comma_app_state::PluginToolGroupRow::{ id: "tg-run", name: "Shell Execution", category: "Compute", enabled: true },
+          comma_app_state::PluginToolGroupRow::{ id: "tg-sync", name: "File Sync", category: "Storage", enabled: false },
+        ],
+        tool_groups_error: "",
+        tool_groups_busy: false,
+        sources: [
+          comma_app_state::PluginSourceRow::{ connection_id: "conn-1", binding_id: "bind-1", toolkit: "monoid", kind: "managed_oauth", state: "needs_reauthorization", selected_account_id: "", account_labels: [], accounts: [], candidates: [], mcp_ids: [], missing_scopes: [], ccu_balance: None, active_vm_count: 0, account: None },
+        ],
+        sources_error: "",
+        sources_busy: "",
+        confirmation: None,
+        sources_pending: None,
+      }))))
+    }
+    187 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskSteps([
+        ("t-q4", "Run the quarterly report checks"),
+        ("t-trip", comma_app::msg("chat_activity_step_read", args=[("file", "itinerary.md")])),
+      ]))))
+    }
+    250 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatLive([
+        comma_app_state::ChatLive::{ thread: "home", status: None, activity: None, older: false, older_cursor: "", reply: comma_app_state::ReplyWait::AwaitTimedOut },
+      ]))))
+    }
+    39 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([
+        comma_app_state::ReplyLink::{ message: "ha2", reply_to: "ha1", thread_root: "ha1" },
+        comma_app_state::ReplyLink::{ message: "hu2", reply_to: "ha2", thread_root: "ha1" },
+      ]))))
+    }
+    170 => {
+      let fed = fn(f : comma_app_state::MoreFeed) { let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f))) }
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+        comma_app_state::WorkspaceRef::{ id: "ws_own", name: "Default workspace", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+        comma_app_state::WorkspaceRef::{ id: "ws_acme", name: "Acme", kind: "team", org_name: "Acme AI, Inc.", icon_hash: "", status: "", org_status: None },
+        comma_app_state::WorkspaceRef::{ id: "ws_design", name: "design-team", kind: "team", org_name: "", icon_hash: "ic1", status: "", org_status: None },
+        comma_app_state::WorkspaceRef::{ id: "ws_guest", name: "Partner test", kind: "guest", org_name: "", icon_hash: "", status: "", org_status: None },
+      ], "ws_own")))
+      // (the person's own picture and the design team's icon, their bytes here)
+      let feed = m.settings_feed.get()
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, avatar_id: "av1" })))
+      fed(comma_app_state::MoreFeed::Media("team-avatar::av1", comma_app_state::MediaState::MediaHere(comma_app::sample_png(), "image/png")))
+      fed(comma_app_state::MoreFeed::Media(comma_app::org_icon_key("ws_design", "ic1"), comma_app_state::MediaState::MediaHere(comma_app::sample_png(), "image/png")))
+    }
+    171 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([
+        comma_app_state::ReplyLink::{ message: "r3", reply_to: "r2", thread_root: "r2" },
+        comma_app_state::ReplyLink::{ message: "r4", reply_to: "r3", thread_root: "r2" },
+        comma_app_state::ReplyLink::{ message: "r6", reply_to: "r4", thread_root: "r2" },
+      ]))))
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+    }
+    _ => ()
+  }
+  if (which >= 134 && which <= 139) || which == 257 {
+    shot_home_desk(m, which)
+  }
+}
+
+// (what is done to picture `name` before it is taken, as a person would; "" nothing)
+fn home_script(name : String) -> String {
+  if name == "90-wave42-dock-popover" {
+    "wait 300\ntap " + comma_app::msg("chat_dock_attention_more_aria", args=[("formattedCount", "7")]) + "\nwait 600"
+  } else if name == "90-wave42-home-collab-hover" {
+    "move 240 524\nwait 600"
+  } else if name == "47-home-calendar-menu" {
+    "tap " + comma_app::msg("home_daily_meetings_connect") + "\nwait 600"
+  } else if name == "14-account-menu" {
+    "tap Smoke Workspace\nwait 600"
+  } else if name == "37-workspace-menu-faces" {
+    "tap Default workspace\nwait 500\ntap " + comma_app::msg("nav_workspace_switcher") + "\nwait 700"
+  } else {
+    ""
+  }
+}
+
+// (the Decision Desk's pictures: the briefing's rows (a meeting today from the calendar, a decision brief from Slack, a
+// drafted reply from Gmail, a long excerpt from Linear), the apps it reads, two Tasks running; the floating Router open
+// compact (136) and expanded (137); the deck cleared (139); the calendars to connect for meetings (257). Made-up names)
+fn shot_home_desk(m : comma_app_state::AppModel, which : Int) -> Unit {
+  let row = fn(id : String, title : String, prompt : String, url : String, detail : comma_app_state::RoutineDetail) -> comma_app_state::RoutineItem {
+    comma_app_state::RoutineItem::{
+      id,
+      title,
+      text: title,
+      action: Some(comma_app_state::RoutineAction::{ kind: "send_to_comma", label: "Reply", prompt, href: "" }),
+      source_id: "src-" + id,
+      source_url: url,
+      image_url: "",
+      detail: comma_app_state::RoutineDetail::{ ..detail, link_href: url },
+    }
+  }
+  let meeting = row("r-meet", "Design review at 3pm", "Prepare for the design review", "https://calendar.google.com/calendar/event?eid=e1", comma_app_state::RoutineDetail::{
+    ..comma_app_state::routine_detail_none,
+    app_id: "googlecalendar",
+    source_name: "Google Calendar",
+    origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, author: "Mia", channel: "Design", relationship: "invited_you", occurred_at: comma_app_state::fixture_now_ms },
+  })
+  let brief = row("r-brief", "Answer Kai about the launch", "Answer Kai about the launch", "https://acme.slack.com/archives/C1/p1", comma_app_state::RoutineDetail::{
+    ..comma_app_state::routine_detail_none,
+    app_id: "slack",
+    source_name: "Slack",
+    link_label: "Launch thread",
+    quote: "Kai: when do we ship?\nThe launch is close.",
+    origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, author: "Kai", channel: "#launch", relationship: "mentioned_you" },
+    brief: Some(comma_app_state::RoutineBrief::{
+      delivery_mode: "send",
+      understanding: "Kai wants a ship date for the launch before Friday's review.",
+      options: [
+        comma_app_state::RoutineBriefOption::{ label: "Friday", draft: "We ship Friday after the review.", effect: "reply" },
+        comma_app_state::RoutineBriefOption::{ label: "Ask the team", draft: "", effect: "task" },
+      ],
+    }),
+  })
+  let mail = row("r-mail", "Reply to Dana about the contract", "Hi Dana,\n\nThanks for the note, we will send the contract by Friday.\n\nBest", "https://mail.google.com/mail/u/0/#inbox/m1", comma_app_state::RoutineDetail::{
+    ..comma_app_state::routine_detail_none,
+    app_id: "gmail",
+    source_name: "Gmail",
+    link_label: "Contract",
+    quote: "Reply to Dana about the contract\nDana: Can you send the contract?",
+    origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, author: "Dana", subject: "Contract" },
+  })
+  let long = row("r-long", "Review the outage report", "Review the outage report", "https://linear.app/acme/issue/OPS-7", comma_app_state::RoutineDetail::{
+    ..comma_app_state::routine_detail_none,
+    app_id: "linear",
+    source_name: "Linear",
+    quote: "Outage review\nThe checkout service returned errors for twelve minutes while the database failed over to its replica, and the retry queue filled before the alerts fired.\n- Refund the double charges\n- Tune the alert threshold",
+  })
+  let items = if which == 139 { [] } else if which == 138 || which == 257 { [brief, mail, long] } else { [meeting, brief, mail] }
+  let _ = m.dispatch(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
+    ..comma_app_state::routines_none,
+    workspace: "w",
+    state: "fresh",
+    has_snapshot: true,
+    cards: [comma_app_state::RoutineCard::{ id: "c1", title: "Today", template: "text-list@1", fallback_text: "", items }],
+  }))
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..m.settings_feed.get(),
+    briefing: Some(comma_app_state::BriefingView::{
+      member: true,
+      auto_sources: true,
+      schedule_on: true,
+      hour: 8,
+      minute: 0,
+      timezone: "UTC",
+      sources: [comma_app_state::BriefingSourceRow::{ id: "c-cal", app_id: "googlecalendar", name: "Google Calendar", icon_url: "", on: true }, comma_app_state::BriefingSourceRow::{ id: "c-slack", app_id: "slack", name: "Slack", icon_url: "", on: true }, comma_app_state::BriefingSourceRow::{ id: "c-gmail", app_id: "gmail", name: "Gmail", icon_url: "", on: true }, comma_app_state::BriefingSourceRow::{ id: "c-linear", app_id: "linear", name: "Linear", icon_url: "", on: true }, comma_app_state::BriefingSourceRow::{ id: "c-gh", app_id: "github", name: "GitHub", icon_url: "", on: true }],
+    }),
+  })))
+  // (in a workspace, no meeting nor calendar read: Connect calendar for meetings, its menu open (257))
+  if which == 257 {
+    let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "w", name: "Acme", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "w")))
+  }
+  // (the briefed card's choice: Friday, its draft in the well)
+  if which == 136 || which == 137 {
+    if which == 137 {
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_expanded_pref, "true"))))
+    }
+    let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  }
+}
+
+fn agent_browser_drive_home_shot(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  if which == 204 {
+    let tasks = [
+      comma_app_state::TaskItem::{ id: "t-run", title: "Ship release notes", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "Drafting summary" },
+      comma_app_state::TaskItem::{ id: "t-loop-cron", title: "Morning PR triage digest", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "" },
+      comma_app_state::TaskItem::{ id: "t-loop-watch", title: "Watch crash alerts", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
+      comma_app_state::TaskItem::{ id: "t-loop-paused", title: "Weekly billing check", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 500L, report: "" },
+    ]
+    let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms, w~, h~)
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+      ..m.settings_feed.get(),
+      briefing: Some(comma_app_state::BriefingView::{
+        member: true,
+        auto_sources: true,
+        schedule_on: true,
+        hour: 8,
+        minute: 0,
+        timezone: "UTC",
+        sources: [comma_app_state::BriefingSourceRow::{ id: "c-gh", app_id: "github", name: "GitHub", icon_url: "", on: true }, comma_app_state::BriefingSourceRow::{ id: "c-gmail", app_id: "gmail", name: "Gmail", icon_url: "", on: true }, comma_app_state::BriefingSourceRow::{ id: "c-cal", app_id: "googlecalendar", name: "Google Calendar", icon_url: "", on: true }],
+      }),
+    })))
+    comma_app::app_root(root, m)
+    return
+  }
+  if which == 205 || which == 206 {
+    let tasks = [
+      comma_app_state::TaskItem::{ id: "t-1", title: "Verify deployment dashboard", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "Checking staging metrics" },
+    ]
+    let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms, w~, h~)
+    let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, Some("t-1"))))
+    let b = comma_app_state::AgentBrowserBinding::{
+      workspace_id: "w_1",
+      agent_id: "ag_1",
+      session_id: "s_1",
+      conversation_id: "t-1",
+      participant_id: "p_1",
+      shared_storage: true,
+    }
+    let _ = m.dispatch(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetBinding(Some(b))))
+    if which == 205 {
+      let _ = m.dispatch(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+      let _ = m.dispatch(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+        ..m.agent_browser.get(),
+        tabs: [
+          comma_app_state::AgentBrowserTab::{ tab_id: "tab-1", title: "Staging Metrics", url: "https://status.example.com/overview" },
+          comma_app_state::AgentBrowserTab::{ tab_id: "tab-2", title: "Release Notes", url: "https://docs.example.com/releases" },
+        ],
+        tab: "tab-1",
+        status: comma_app_state::AgentBrowserStatus::Human,
+        controlling: true,
+        error: None,
+        has_frame: true,
+      })))
+    } else {
+      let _ = m.dispatch(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Docked)))
+      let _ = m.dispatch(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+        ..m.agent_browser.get(),
+        status: comma_app_state::AgentBrowserStatus::Disconnected,
+        error: Some(comma_app_state::AgentBrowserError::Busy),
+        has_frame: false,
+      })))
+    }
+    comma_app::app_root(root, m)
+    return
+  }
+  // 205: Team Workspace Organization Drive with truncated banner
+  let m = comma_app_state::AppModel::new(clock=comma_app_state::fixture_now_ms, w~, h~)
+  let _ = m.dispatch(comma_app_state::AppAction::WorkspaceKind(true, false))
+  let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(
+    [
+      comma_app_state::fixture_system_space(),
+      comma_app_state::DriveSpace::{ id: "comma-drive", name: "Acme Engineering", remote: true, synced: true, writable: true },
+      comma_app_state::DriveSpace::{ id: "comma-task-files", name: "Task Files", remote: true, synced: true, writable: false },
+    ],
+    [
+      comma_app_state::DriveFile::{ id: "dir:comma-drive:runbooks", space: "comma-drive", path: [], name: "runbooks", folder: true, size: 0L, modified_ms: comma_app_state::fixture_now_ms - 3600000L, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "", mime: "" },
+      comma_app_state::DriveFile::{ id: "synch:comma-drive:Q4-architecture.md", space: "comma-drive", path: [], name: "Q4-architecture.md", folder: false, size: 18420L, modified_ms: comma_app_state::fixture_now_ms - 1800000L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "", mime: "" },
+      comma_app_state::DriveFile::{ id: "synch:comma-drive:release-checklist.pdf", space: "comma-drive", path: [], name: "release-checklist.pdf", folder: false, size: 412000L, modified_ms: comma_app_state::fixture_now_ms - 600000L, versions: 1, kind: comma_app_state::FileKind::KindPdf, body: "", mime: "" },
+    ],
+  ))
+  let _ = m.dispatch(comma_app_state::AppAction::OpenDriveSpace("comma-drive"))
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveStatus(comma_app_state::DriveLoad::{ loading: false, error: "", truncated: true })))
+  comma_app::set_drive_writer(Some(comma_app::DriveWriter::{ delete: fn(_d : comma_app::DriveDeletion, _done : (String) -> Unit) { () } }))
+  comma_app::app_root(root, m)
+}
+
+// (Wave 4.2 #7232: Home's daily collaborations, two a member may leave (the trailing `⋯`), one invited; the first
+// title long enough to reach the trigger's room)
+fn wave42_collab_shot_page(root : view::View, w : Double, h : Double) -> Unit {
+  let now = comma_app_state::fixture_now_ms
+  let m = comma_app_state::AppModel::new(clock=now, w~, h~)
+  let row = fn(id : String, title : String, invited : Bool, at : Int64) -> comma_app_state::CollabRow {
+    comma_app_state::CollabRow::{ id, invited, title, task: "t-" + id, group: "g-1", workspace: "ws-1", host: "u-maya", host_name: "Maya Lin", host_avatar: "", members: ["u-maya", "u-ray"], member_people: [("u-maya", "Maya Lin", ""), ("u-ray", "Ray Ortiz", "")], at_ms: at, task_status: "" }
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    collabs: Some([
+      row("c1", "Q4 launch readiness review with the platform and growth teams", false, now - 600000L),
+      row("c2", "Billing export audit", false, now - 1200000L),
+      row("c3", "Design tokens sign-off", true, now - 300000L),
+    ]),
+  })))
+  comma_app::app_root(root, m)
+}
+
+// (Wave 4.2: Home's chat waiting on the person for six things: a sign-in whose time runs, a secret, a CLI login, a
+// plugin, a question and the label changes its last reply proposed, under that reply; one Task to review)
+fn wave42_dock_shot_page(root : view::View, w : Double, h : Double) -> Unit {
+  let now = comma_app_state::fixture_now_ms
+  let tasks : Array[comma_app_state::TaskItem] = [
+    comma_app_state::TaskItem::{ id: "t-r1", title: "Review the billing export", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: now - 5000L, report: "" },
+  ]
+  let m = comma_app_state::AppModel::new(tasks~, clock=now, w~, h~)
+  let ask = fn(id : String, kind : comma_app_state::AskKind, account : comma_app_state::AskAccount, title : String, expires : Option[Int64]) -> comma_app_state::Part {
+    comma_app_state::Part::Card(comma_app_state::Card::Agent(comma_app_state::AgentAsk::{ ..comma_app_state::agent_ask(id, kind, title, reason="To finish the launch checklist"), account, expires_at: expires }))
+  }
+  let q = comma_app_state::Card::Question("q-ship", "Ship the release notes today or wait for QA?", [
+    comma_app_state::Choice::{ id: "today", label: "Ship today", detail: "", recommended: true },
+    comma_app_state::Choice::{ id: "wait", label: "Wait for QA", detail: "", recommended: false },
+  ], comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss: false })
+  let chat : Array[comma_app_state::Message] = [
+    comma_app_state::Message::{ id: "u1", from: "", at_ms: now - 300000L, parts: [comma_app_state::Part::Markdown("Prepare the launch: notes, accounts and labels for the open Tasks.")] },
+    comma_app_state::Message::{ id: "a1", from: "Comma", at_ms: now - 240000L, parts: [
+      comma_app_state::Part::Markdown("I need a few things from you first."),
+      ask("rq:google", comma_app_state::AskKind::AskPage(false, ""), comma_app_state::AskAccount::AccountProvider, "Connect Google Calendar", Some(now + 95000L)),
+      ask("rq:key", comma_app_state::AskKind::AskFill([], comma_app_state::AskFill::FillSecret), comma_app_state::AskAccount::AccountSecret, "OpenAI API key", None),
+      ask("rq:gh", comma_app_state::AskKind::AskPage(false, ""), comma_app_state::AskAccount::AccountCli, "Sign in to GitHub CLI", None),
+      ask("rq:linear", comma_app_state::AskKind::AskPlugin("linear", "ws-1"), comma_app_state::AskAccount::AccountProvider, "Install Linear", None),
+    ] },
+    comma_app_state::Message::{ id: "a2", from: "Comma", at_ms: now - 120000L, parts: [comma_app_state::Part::Card(q)] },
+    comma_app_state::Message::{ id: "a3", from: "Comma", at_ms: now - 60000L, parts: [comma_app_state::Part::Markdown("I sorted the open Tasks and suggest four labels to keep them apart.")] },
+  ]
+  let _ = m.dispatch(comma_app_state::AppAction::ChatLoaded("home", chat))
+  m.home_conversation_said("c-home")
+  let prop = fn(id : String, names : Array[String], colors : Array[String], status : String) -> comma_app_state::LabelProposalRow {
+    comma_app_state::LabelProposalRow::{ id, op: "create", names, descriptions: [], description: "", task_title: "", summary: "", status, application_status: "", application_error: "", colors, label_id: "", color: "", label_ids: [], task_id: "", conversation: "c-home", created_ms: now - 59000L }
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    labels: Some([]),
+    chat_label_proposals: [prop("p1", ["Launch", "Billing", "Design", "QA"], ["blue", "success", "purple", "orange"], "pending")],
+  })))
+  comma_app::app_root(root, m)
+}

@@ -58,6 +58,7 @@ test "R4 E2E: still.fail cold-start task_models projects from /stillfail-station
   debug_assert(body.contains("\"runs_on\":{\"kind\":\"station\",\"device_id\":\"sf-1\",\"station\":\"s1\"}"), "POST body has station runs_on: \{body}")
   debug_assert(body.contains("\"model\":{\"kind\":\"runtime\",\"provider\":\"codex\",\"model\":\"claude-b\"}"), "POST body carries runtime provider+model: \{body}")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "R4 E2E: Inbox waiting request in Cloud with single named model Claude B sends catalog model on direct Create" {
@@ -88,12 +89,16 @@ test "R4 E2E: Inbox waiting request in Cloud with single named model Claude B se
   pdt_click(r, t, view::Role::MenuItem, comma_app::msg("station_task_cloud"))
   debug_assert(t.query(view::Role::Button, label="Claude B") is Some(_), "Inbox Cloud model chip displays Claude B")
   // Click Create task directly without re-picking model -> POST /accept MUST send catalog claude-b (never platform/worker)
-  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_create"))
+  pdt_click(r, t, view::Role::Button, comma_app::msg("task_requests_accept"))
   let accept_path = "/v1/comma/workspaces/ws_1/task-requests/rq-r4/accept"
   debug_assert(r.asks("POST", accept_path) == 1, "exactly one POST /accept sent")
   let body = pdt_body(r, "POST", accept_path)
   debug_assert(body == "{\"to\":\"task\",\"model\":{\"kind\":\"catalog\",\"model\":\"claude-b\",\"allow_paid\":true}}", "accept POST carries catalog claude-b: \{body}")
+  // Accepted with no Task that opens: the request leaves the list and its pane closes.
+  pdt_answer(r, t, "POST", accept_path, 200, "{\"id\":\"rq-r4\",\"grant_id\":\"g1\",\"sender\":{\"id\":\"u_a\",\"name\":\"Lin\",\"email\":\"lin@example.com\"},\"title\":\"Review R4\",\"content\":\"Please review\",\"status\":\"accepted\",\"task\":null,\"created_at\":1719990000,\"decline_reason\":null}")
+  debug_assert(r.b.model.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "nothing to open: the Inbox, nothing selected")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "R4 E2E: empty cloud model list disables both Model and Create and emits 0 POSTs even with non-empty text; TargetComputer waits for its station's runs" {
@@ -131,6 +136,7 @@ test "R4 E2E: empty cloud model list disables both Model and Create and emits 0 
   pdt_frame(r, t)
   debug_assert(r.asks("POST", tasks_path) == 0, "TargetComputer emits 0 POST /tasks")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "R5 E2E (P1 #1): Inbox Cloud with team catalog [Claude B (default), Comma built-in] picks workspace default Claude B on direct Accept and honors explicit built-in pick" {
@@ -193,6 +199,7 @@ test "R5 E2E (P1 #1): Inbox Cloud with team catalog [Claude B (default), Comma b
   debug_assert(r.asks("POST", accept2) == 1, "one accept POST for rq-team-2")
   debug_assert(pdt_body(r, "POST", accept2) == "{\"to\":\"task\",\"model\":{\"kind\":\"platform\",\"tier\":\"worker\"}}", "explicit built-in sends platform/worker")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "R5 E2E (P1 #2): Settings Devices stale codex/gpt-a is ignored when /stillfail-stations returns task_models: {}" {
@@ -244,6 +251,7 @@ test "R5 E2E (P1 #2): Settings Devices stale codex/gpt-a is ignored when /stillf
   debug_assert(body.contains("\"runs_on\":{\"kind\":\"station\",\"device_id\":\"sf-1\",\"station\":\"s1\"}"), "POST has station runs_on: \{body}")
   debug_assert(!body.contains("\"model\"") && !body.contains("codex") && !body.contains("gpt-a"), "POST omits stale provider/model: \{body}")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "R5 E2E (P2 #3): Cloud model effort submenu (high) in both New Task and Inbox Request updates chip and POSTs effort" {
@@ -312,6 +320,8 @@ test "R5 E2E (P2 #3): Cloud model effort submenu (high) in both New Task and Inb
   let accept_body = pdt_body(r2, "POST", accept_path)
   debug_assert(accept_body == "{\"to\":\"task\",\"model\":{\"kind\":\"catalog\",\"model\":\"claude-b\",\"reasoning_effort\":\"high\",\"allow_paid\":true}}", "Inbox accept POST carries reasoning_effort high: \{accept_body}")
   t2.dispose()
+  r.b.assert_current()
+  r2.b.assert_current()
 }
 
 test "R6 E2E (P1): Inbox personal workspace implicit Comma built-in (explicit=false) omits model and POSTs runs_on salix" {
@@ -352,6 +362,7 @@ test "R6 E2E (P1): Inbox personal workspace implicit Comma built-in (explicit=fa
   let body = pdt_body(r, "POST", accept_path)
   debug_assert(body == "{\"to\":\"task\",\"runs_on\":{\"kind\":\"salix\"}}", "implicit built-in omits model and sends runs_on salix: \{body}")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "R6 E2E (P2): Reopening New Task preserves cloud effort (Claude B / high) and still.fail runtime+model (codex / claude-b)" {
@@ -433,6 +444,8 @@ test "R6 E2E (P2): Reopening New Task preserves cloud effort (Claude B / high) a
   debug_assert(sf_body.contains("\"runs_on\":{\"kind\":\"station\",\"device_id\":\"sf-1\",\"station\":\"s1\"}"), "reopened stillfail runs_on: \{sf_body}")
   debug_assert(sf_body.contains("\"model\":{\"kind\":\"runtime\",\"provider\":\"codex\",\"model\":\"claude-b\"}"), "reopened stillfail POST preserves codex/claude-b: \{sf_body}")
   t2.dispose()
+  r.b.assert_current()
+  r2.b.assert_current()
 }
 
 // (the account's machines read: no station, no computer; a place put back waits for them, NewStationTaskDialog.tsx:1393)
@@ -566,6 +579,9 @@ test "R7 E2E (P2): still.fail runtime+model persists across workspace A->B->A sw
   debug_assert(t3.query(view::Role::Button, label="gpt-a") is Some(_), "withdrawn claude-b falls back cleanly to catalog first item gpt-a")
   t3.dispose()
   t2.dispose()
+  b1.assert_current()
+  b2.assert_current()
+  b3.assert_current()
 }
 
 test "New Task model chip E2E: opened, it spins while the cloud models are read, then names the Workspace's default (Opus 5.5)" {
@@ -588,4 +604,5 @@ test "New Task model chip E2E: opened, it spins while the cloud models are read,
   let chip = t.get(view::Role::Button, label="Opus 5.5")
   debug_assert(!chip.disabled, "the Workspace's default chosen: Opus 5.5")
   t.dispose()
+  r.b.assert_current()
 }

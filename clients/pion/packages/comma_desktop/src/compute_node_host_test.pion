@@ -96,6 +96,16 @@ test "disk: read on one boot, canonical counts; another boot shows none; a faile
     Ok(Some(d)) => debug_assert(d.used_bytes == "13207024640" && d.capacity_bytes == "68719476736" && d.fresh && d.collected_at == 1797242400000L, "read")
     _ => panic("not read")
   }
+  // (the guest's breakdown: whole or none, and the disk read either way)
+  let held = fn(at : String, other : String) -> Option[comma_app::ComputeDiskParts] {
+    match compute_disk_of(page, "{\"collectedAt\":\"2026-12-14T10:00:00Z\",\"bootId\":\"b1\",\"guestStateFs\":{\"usedBytes\":\"10\",\"capacityBytes\":\"20\",\"importReservationBytes\":\"0\",\"imageRuntimeBytes\":\"4\",\"buildCacheBytes\":\"3\",\"privateBytes\":\"2\",\"otherBytes\":" + other + ",\"breakdownSampledAt\":\"" + at + "\"}}") {
+      Ok(Some(d)) => d.parts
+      _ => panic("the disk is read whatever its breakdown")
+    }
+  }
+  let parts = Some(comma_app::ComputeDiskParts::{ image_runtime: "4", build_cache: "3", private_data: "2", other: "1", sampled_at: 1797242390000L })
+  debug_assert(held("2026-12-14T09:59:50Z", "\"1\"") == parts && held("2026-12-14T17:59:50.000+08:00", "\"1\"") == parts, "read, at either offset")
+  debug_assert(held("2026-12-14T09:59:50", "\"1\"").is_none() && held("2026-12-14T09:59:50Z", "\"01\"").is_none() && held("2026-12-14T09:59:50Z", "1").is_none(), "no offset, or not a count: none of it")
   debug_assert(compute_disk_of("{\"bootId\":\"b0\",\"collectedAt\":\"2026-12-14T10:00:00Z\"}", disk) == Ok(None), "another boot")
   debug_assert(compute_disk_of(page, "{\"collectedAt\":\"2026-12-14T10:00:00Z\",\"bootId\":\"b1\",\"guestStateFs\":{\"usedBytes\":\"-1\",\"capacityBytes\":\"2\"}}") is Err(_), "not a count")
   debug_assert(compute_disk_of("nope", disk) is Err(_), "unreadable page")
@@ -104,7 +114,7 @@ test "disk: read on one boot, canonical counts; another boot shows none; a faile
     run: fn(_f, a, _i, _t) { log.push(a[0]); Err(compute_failure("gone", reason="outcome_unknown")) }, read: fn(_p) { Err(true) },
     write: fn(_p, _t) { true }, remove: fn(_p) { true }, now: fn() { 0L }, new_id: fn() { "x" },
   }
-  let last = comma_app::ComputeDisk::{ used_bytes: "1", capacity_bytes: "2", collected_at: 5L, fresh: true }
+  let last = comma_app::ComputeDisk::{ used_bytes: "1", capacity_bytes: "2", collected_at: 5L, fresh: true, parts: None }
   debug_assert(compute_disk_read(LocalOperator::new(ports, "/helper", "/d"), Some(last)) == Some({ ..last, fresh: false }), "kept, not fresh")
   debug_assert(log == ["local-environments"], "the summary is not read once the page failed: " + log.join(","))
 }

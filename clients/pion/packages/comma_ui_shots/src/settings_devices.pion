@@ -1,0 +1,284 @@
+// Settings › Devices: this computer, its sandbox and recovery, workloads, and this computer's data held.
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+import "signals"
+
+fn settings_devices_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // Settings › Devices: the list (this computer, two others, the Cloud VM) and a computer's page (188-189)
+    ("39-settings-devices", 1440.0, 900.0, 188),
+    ("39-settings-device-detail", 1440.0, 900.0, 189),
+    ("39-settings-devices-connecting", 1440.0, 900.0, 3792),
+    ("39-settings-device-local", 1440.0, 900.0, 3793),
+    ("39-settings-device-access-menu", 1440.0, 900.0, 3794),
+    ("39-settings-device-add-command", 1440.0, 900.0, 3795),
+    ("39-settings-device-rename", 1440.0, 900.0, 3796),
+    // Add device's More options: the Linux server's Get command (1348) and its command issued (1349); another computer's
+    // page with its details unfolded, how this app reaches it first (1350)
+    ("39-settings-device-add-linux", 1440.0, 900.0, 1348),
+    ("39-settings-device-add-linux-issued", 1440.0, 900.0, 1349),
+    ("39-settings-device-connection", 1440.0, 900.0, 1350),
+    // This Mac's page with its sandbox (ready, its storage, Sandbox settings and Disconnect), Disconnect's confirmation
+    // naming the workspace, and Sandbox settings' uninstall confirming what it deletes (1340-1342)
+    ("39-settings-device-sandbox", 1440.0, 900.0, 1340),
+    ("39-settings-device-sandbox-disconnect", 1440.0, 900.0, 1341),
+    ("39-settings-device-sandbox-uninstall", 1440.0, 900.0, 1342),
+    // This Mac's binding gone: Recover looks for its earlier connections (1343), one chosen shows its facts (1344)
+    ("39-settings-device-sandbox-recovery", 1440.0, 900.0, 1343),
+    ("39-settings-device-sandbox-recovery-confirm", 1440.0, 900.0, 1344),
+    // The workspace's workloads that need the person in the devices list: a Shell failed with Retry, one being deleted,
+    // an external worker, a creation with no answer and its Retry, and the next page (1345); the failed Shell's page
+    // with its banner, uses and Manage (1346), and its Delete confirmation (1347)
+    ("39-settings-devices-workloads", 1440.0, 900.0, 1345),
+    ("39-settings-workload-detail", 1440.0, 900.0, 1346),
+    ("39-settings-workload-delete", 1440.0, 900.0, 1347),
+  ]
+}
+
+fn local_hold_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // This computer's data held this launch: the three kinds in Drive, this computer's page, Models and a chat (350-361)
+    ("61-local-hold-drive-wait-old", 1440.0, 900.0, 350),
+    ("61-local-hold-drive-wait-read", 1440.0, 900.0, 351),
+    ("61-local-hold-drive-needs-help", 1440.0, 900.0, 352),
+    ("61-local-hold-device-wait-old", 1440.0, 900.0, 353),
+    ("61-local-hold-device-wait-read", 1440.0, 900.0, 354),
+    ("61-local-hold-device-needs-help", 1440.0, 900.0, 355),
+    ("61-local-hold-models-wait-old", 1440.0, 900.0, 356),
+    ("61-local-hold-models-wait-read", 1440.0, 900.0, 357),
+    ("61-local-hold-models-needs-help", 1440.0, 900.0, 358),
+    ("61-local-hold-chat-wait-old", 1440.0, 900.0, 359),
+    ("61-local-hold-chat-wait-read", 1440.0, 900.0, 360),
+    ("61-local-hold-chat-needs-help", 1440.0, 900.0, 361),
+    ("61-local-hold-zh-drive-wait-old", 1440.0, 900.0, 362),
+    ("61-local-hold-zh-device-needs-help", 1440.0, 900.0, 363),
+    ("61-local-hold-zh-models-wait-read", 1440.0, 900.0, 364),
+    ("61-local-hold-zh-chat-wait-old", 1440.0, 900.0, 365),
+    ("61-local-hold-device-station-only", 1440.0, 900.0, 366),
+  ]
+}
+
+// (what the app holds in picture `which`, over the fixture: app_page.pion)
+fn settings_devices_state(m : comma_app_state::AppModel, which : Int) -> Unit {
+  match which {
+    // (Settings › Devices on the desktop app: this computer before the workspace lists it, connecting (3792), its page
+    // (3793); its access menu (3794), Add device's command (3795), Rename (3796))
+    3792 | 3793 | 3794 | 3795 | 3796 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+      let feed = shot_devices()
+      let unlisted = which <= 3793
+      let rows : Array[comma_app_state::DeviceRow] = []
+      for r in feed.rows {
+        if !unlisted || r.id != feed.local {
+          rows.push(r)
+        }
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(comma_app_state::DevicesFeed::{
+        ..feed,
+        rows,
+        local: if unlisted { "" } else { feed.local },
+        this_app: Some(comma_app_state::LocalComputer::{ available: which != 3792, access: "full", pending: false }),
+      })))
+      if which == 3795 {
+        let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, enrollment: Some(comma_app_state::DeviceEnrollmentView::{ command: "curl -fsSL https://comma.surf/install.sh | sh -s -- --token=st_4k9P7Hq2Vx1mRw8ZtB3n", expires_at: comma_app_state::fixture_now_ms / 1000L + 3600L }) })))
+        let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddDevice)))
+      }
+    }
+    188 | 189 | 1340 | 1341 | 1342 | 1343 | 1344 | 1345 | 1346 | 1347 | 1348 | 1349 | 1350 | 9991 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(shot_devices())))
+      if which == 9991 {
+        let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ProactivityLoaded(comma_app_state::ProactivityRuntime::{
+          ..comma_app_state::proactivity_runtime_none,
+          reported: true,
+          sensor_status: "running",
+          accessibility_granted: true,
+          local_cli: Some(comma_app_state::ProactivityLocalCli::{
+            ..comma_app_state::proactivity_local_cli_empty,
+            loaded: true,
+            tools: [
+              comma_app_state::ProactivityLocalTool::{ runtime: "claude", enabled: true, available: true, account_source: "local_cli" },
+              comma_app_state::ProactivityLocalTool::{ runtime: "codex", enabled: true, available: true, account_source: "workspace" },
+              comma_app_state::ProactivityLocalTool::{ runtime: "cursor", enabled: false, available: false, account_source: "" },
+            ].to_imm(),
+            choice: Some(("claude", "/Users/lin/Projects/comma")),
+            device_name: "Lin MacBook Pro",
+          }),
+        })))
+      }
+      // (Add device with its More options: the Linux server's Get command (1348), its command issued (1349))
+      if which == 1348 || which == 1349 {
+        let cmd = fn(c : String) { Some(comma_app_state::DeviceEnrollmentView::{ command: c, expires_at: comma_app_state::fixture_now_ms / 1000L + 3600L }) }
+        let linux = if which == 1349 { cmd("curl -fsSL https://comma.surf/install/agent-vmm.sh | sudo sh -s -- --token cnt_7Hq2") } else { None }
+        let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, enrollment: cmd("curl -fsSL https://comma.surf/install.sh | sh -s -- st_4k9P"), linux_command: linux })))
+        let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddDevice)))
+      }
+      // (recovery acts on the workspace the app works in: its earlier connections are that workspace's)
+      if which >= 1345 {
+        let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+          comma_app_state::WorkspaceRef::{ id: "ws_own", name: "Default workspace", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+        ], "ws_own")))
+        comma_app::compute_workloads_reset("ws_own")
+        comma_app::compute_workloads_feed(shot_workloads())
+      } else if which >= 1343 {
+        let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+          comma_app_state::WorkspaceRef::{ id: "ws_own", name: "Default workspace", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+        ], "ws_own")))
+      }
+    }
+    _ => ()
+  }
+  // (this computer's data held this launch, each of its three kinds in each place it shows: Drive, this computer's page
+  // in Settings › Devices, Settings › Models, a local file sent in a chat (350-361); one of each place in Chinese
+  // (362-365); this computer's page with the station alone held, Drive's node running (366). Held, this computer's
+  // station does not connect: its row as the server then has it, disconnected)
+  if which >= 350 && which <= 366 {
+    let codes = ["deferred:synch-held", "deferred:unreadable", "halted:both"]
+    let code = if which <= 361 { codes[(which - 350) % 3] } else if which == 366 { "deferred:quarantine" } else { ["deferred:synch-held", "halted:both", "deferred:unreadable", "deferred:synch-held"][which - 362] }
+    let place = if which <= 361 { (which - 350) / 3 } else if which >= 366 { 1 } else { which - 362 }
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalHold(code, if which == 366 { "" } else { code }, "1796900000000")))
+    if place == 1 {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+      let feed = shot_devices()
+      let rows : Array[comma_app_state::DeviceRow] = []
+      for r in feed.rows {
+        // (366: the list's last word still online, the station held all the same)
+        rows.push(if r.id == feed.local && which != 366 { comma_app_state::DeviceRow::{ ..r, connected: false } } else { r })
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(comma_app_state::DevicesFeed::{ ..feed, rows })))
+    } else if place == 2 {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+    } else if place == 3 {
+      match comma_app::local_hold_failure_said(code, code) {
+        Some((title, said)) => { let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(title, said, comma_app_state::NoticeTone::NoticeFailed))) }
+        None => ()
+      }
+    }
+  }
+}
+
+// (what is done to picture `name` before it is taken, as a person would; "" nothing)
+fn settings_devices_script(name : String) -> String {
+  let said = match name {
+    "39-settings-device-local" => "tap " + comma_app::msg("settings_devices_open", args=[("name", comma_app::msg("settings_this_device"))]) + "\nwait 600"
+    "39-settings-device-access-menu" => "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\ntap Lin MacBook Pro " + comma_app::msg("settings_devices_access") + ": " + comma_app::msg("settings_devices_access_full") + "\nwait 600"
+    "39-settings-device-rename" => "tap " + comma_app::msg("settings_devices_open", args=[("name", "Build server")]) + "\nwait 600\ntap " + comma_app::msg("settings_devices_rename") + "\nwait 600"
+    _ => ""
+  }
+  if said != "" {
+    return said
+  }
+  if name == "39-settings-device-sandbox" {
+    "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600"
+  } else if name == "39-settings-device-sandbox-disconnect" {
+    "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_ui_disconnect") + "\nwait 700"
+  } else if name == "39-settings-device-sandbox-uninstall" {
+    "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_sandbox_settings_title") + "\nwait 700\ntap " + comma_app::msg("compute_sandbox_uninstall_action") + "\nwait 700"
+  } else if name.starts_with("39-settings-device-sandbox-recovery") {
+    "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_recovery_title") + "\nwait 700"
+  } else if name.starts_with("39-settings-workload-") {
+    "tap " + comma_app::msg("settings_devices_open", args=[("name", "Release build box")]) + "\nwait 700" + (if name.ends_with("delete") { "\ntap " + comma_app::msg("compute_delete_shell") + "\nwait 700" } else { "" })
+  } else if name.starts_with("39-settings-device-add-linux") {
+    "tap " + comma_app::msg("settings_devices_more_options") + "\nwait 700"
+  } else if name == "39-settings-device-connection" {
+    "tap " + comma_app::msg("settings_devices_open", args=[("name", "Build server")]) + "\nwait 600\ntap " + comma_app::msg("settings_devices_details") + "\nwait 600"
+  } else if name == "39-settings-device-detail" || name == "99-p213-device-local-cli" || name.starts_with("61-local-hold-device-") || name == "61-local-hold-zh-device-needs-help" {
+    "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600" + (if name == "99-p213-device-local-cli" { "\nwheel 420\nwait 400" } else { "" })
+  } else {
+    ""
+  }
+}
+
+// (this Mac's sandbox as its host would say it: ready in the workspace, the Host current, its disk read; `unbound`: its
+// binding gone, Recover offered)
+fn shot_compute_port(unbound~ : Bool = false) -> comma_app::ComputePort {
+  let node = comma_app::ComputeNodeState::{
+    revision: 3, status: if unbound { "action_required" } else { "ready" }, eligible: true, problem: "", problem_detail: "",
+    primary_action: if unbound { "recover" } else { "" }, request_kind: "configure", deadline_at: 0L,
+    binding_workspace_id: if unbound { "" } else { "ws_own" }, binding_registration_id: if unbound { "" } else { "reg_5d0c" }, binding_revision: 2, confirmation_id: "s1",
+    observed_at: comma_app_state::fixture_now_ms - 60000L, facets: "connected, accepting, ready, work: idle", disk_required_bytes: 0L,
+  }
+  let host = comma_app::HostMaintenanceState::{
+    installation: "installed", installed_release_id: "2026.12.1", selected_release_id: "2026.12.1", update_available: false,
+    operation: None, record_unreadable: false, force_recovery_recommended: false, preparation_phase: "",
+  }
+  comma_app::ComputePort::{
+    node: signals::signal(Some(node)), maintenance: signals::signal(Some(host)),
+    disk: signals::signal(Some(comma_app::ComputeDisk::{ used_bytes: "13207024640", capacity_bytes: "68719476736", collected_at: comma_app_state::fixture_now_ms - 120000L, fresh: true, parts: Some(comma_app::ComputeDiskParts::{ image_runtime: "6442450944", build_cache: "3221225472", private_data: "2469606400", other: "1073741824", sampled_at: comma_app_state::fixture_now_ms - 125000L }) })),
+    node_pending: signals::signal(false), maintenance_pending: signals::signal(false), maintenance_unread: signals::signal(false),
+    error: signals::signal(""), hidden: signals::signal(false), loading: signals::signal(false), desktop: true, available: true, force_available: false, workspace: "", workspace_id: "",
+    can_manage: true, read_only: false, run: fn(_a : comma_app::ComputeAction) { () }, refresh: fn() { () },
+  }
+}
+
+// (recovery's page as the host finds it: two earlier connections of this workspace and a next page (1343); the first one
+// chosen, its facts over Cancel and Recover (1344))
+fn shot_recovery_port(chosen : Bool) -> comma_app::ComputeRecoveryPort {
+  let row = fn(key : String, label : String) { comma_app::ComputeRecoveryCandidate::{ key, label, workspace_id: "ws_own" } }
+  let pick = signals::signal("")
+  comma_app::ComputeRecoveryPort::{
+    page: signals::signal(Some(comma_app::ComputeRecoveryPage::{
+      workspace_id: "ws_own", confirmation_id: "s1", account: "lin@example.com", candidates: [row("k1", "5d0c41a7"), row("k2", "9e2b7c10")].to_imm(),
+      next_cursor: "c2", first: true,
+    })),
+    pick, pending: signals::signal(false), error: signals::signal(""),
+    discover: fn(_ws : String, _c : String) { if chosen { pick.set("k1") } }, recover: fn(_k : String, _c : String) { () }, forget: fn() { () },
+  }
+}
+
+// (the workspace's workloads: a Shell whose start failed for capacity (retryable), a Shell being deleted, an external
+// worker that runs, two environments that take a Shell, a creation that got no answer, and a next page)
+fn shot_workloads() -> comma_app::WorkloadsShown {
+  let w = fn(id : String, name : String, kind : String, phase : String) -> comma_app::Workload {
+    comma_app::Workload::{ id, environment_id: "env-7f3a9c21", name, kind, revision: 3L, generation: 2L, desired_state: "ready", observed_state: if phase == "ready" { "ready" } else { "pending" }, phase, deletion: None, provider: "agent_vmm", device_id: "mac-1", can_rename: true, can_delete: true, can_retry: false, uses: [], uses_truncated: false, owned: false, problem: "", has_actions: true, has_uses: true, has_owner: true, has_problem: true }
+  }
+  let failed = { ..w("wl-0c4e8d1a", "Release build box", "shell", "action_required"), can_retry: true, problem: "capacity_unavailable", uses: [("meeting", "m-1", "Weekly design review"), ("service", "s-1", "")] }
+  let deleting = { ..w("wl-5b2f90e7", "", "shell", "deleting"), deletion: Some(comma_app::WorkloadDeletion::{ request_id: "r-1", phase: "cloud_cleanup", generation: 2L, error: "" }) }
+  let worker = { ..w("wl-a81d3c44", "Nightly indexer", "external_worker", "ready"), provider: "cloudflare" }
+  comma_app::WorkloadsShown::{ ..comma_app::workloads_none(), workspace: "ws_own", read: true, can_manage: true, workspace_name: "Default workspace", environments: [("env-7f3a9c21", true, ""), ("env-2d6b0e95", true, "")], workloads: [failed, deleting, worker], next_cursor: "c2", creation: ("req-5e1c", "env-7f3a9c21", "Staging shell") }
+}
+
+// (Settings › Devices' stand-in: this computer, a build server, an offline mini, the Cloud VM)
+fn shot_devices() -> comma_app_state::DevicesFeed {
+  let rt = fn(id : String, provider : String, status : String, version : String) -> comma_app_state::DeviceRuntimeRow {
+    comma_app_state::DeviceRuntimeRow::{ id, provider, status, issue: "", message: "", version, fresh: true }
+  }
+  let row = fn(id : String, name : String, connected : Bool, access : String, os : String, host : String, runtimes : Array[comma_app_state::DeviceRuntimeRow]) -> comma_app_state::DeviceRow {
+    let mac = os == "darwin"
+    comma_app_state::DeviceRow::{
+      id,
+      name,
+      kind: "computer",
+      connected,
+      access,
+      station_id: "",
+      link: "",
+      screen_view: false,
+      tasks_readiness: if !connected { "offline" } else if access == "full" { "ready" } else { "device_needs_station" },
+      task_models: [],
+      os,
+      source: "connector",
+      hostname: host,
+      cpu_model: if mac { "Apple M3 Pro" } else { "AMD EPYC 9354" },
+      memory_gb: if mac { 36 } else { 128 },
+      os_version: if mac { "15.2" } else { "Ubuntu 24.04" },
+      disconnected_at: if connected { 0L } else { comma_app_state::fixture_now_ms - 7200000L },
+      runtimes,
+    }
+  }
+  comma_app_state::DevicesFeed::{
+    ..comma_app_state::devices_feed_empty,
+    workspace: "ws_own",
+    local: "dev_7f3a91c2",
+    rows: [
+      row("dev_7f3a91c2", "Lin MacBook Pro", true, "full", "darwin", "lin-mbp.local", [rt("rt-1", "claude", "ready", "2.1.4"), rt("rt-2", "codex", "ready", "0.64.0")]),
+      comma_app_state::DeviceRow::{ ..row("dev_b81c04de", "Build server", true, "read", "linux", "build-01", [rt("rt-3", "codex", "ready", "0.64.0")]), station_id: "st_b81c04de", link: "relay" },
+      row("dev_c2e95a17", "Office mini", false, "off", "darwin", "office-mini.local", []),
+    ],
+    cloud: Some(comma_app_state::DeviceRow::{ ..row("cvm_5d20e8b4", "Cloud VM", true, "full", "linux", "cvm-5d20", [rt("rt-4", "claude", "ready", "2.1.4")]), source: "cloud_vm" }),
+    loaded: true,
+    loading: false,
+  }
+}

@@ -169,6 +169,150 @@ test "Send to collaboration: the first Task is picked, Send sends it; a 403's re
   t.dispose()
 }
 
+// (the sends asked, a line each: "group/task key", or "new key dialog title" for a new Task's start)
+fn cpg_sends(fx : Array[comma_app_state::Effect]) -> Array[Array[String]] {
+  let out : Array[Array[String]] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Forward(g, c, _, k, _)) => out.push([g + "/" + c, k])
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::ForwardNew(_, _, _, k, dialog, title, _)) => out.push(["new", k, dialog, title])
+      _ => ()
+    }
+  }
+  out
+}
+
+test "Send to collaboration: Send pressed again after a failure is the same send; another Task's, or the dialog opened again, is another" {
+  let (m, fx, t) = task_with([agent_msg("m-fw", "Deploy started.")])
+  let rooms = [
+    comma_app_state::CollabTarget::{ group: "g2", task: "c1", workspace: "ws2", title: "Launch room", people: ["Kai"], members: 1 },
+    comma_app_state::CollabTarget::{ group: "g3", task: "c2", workspace: "ws2", title: "Review room", people: ["Mia"], members: 1 },
+  ]
+  let press = fn() -> String {
+    t.click(view::Role::Button, label=msg("collab_forward_send"))
+    t.run_for(200.0)
+    let all = cpg_sends(fx)
+    all[all.length() - 1][1]
+  }
+  open_send_to(m, "m-fw")
+  more_fed(m, comma_app_state::MoreFeed::Targets(rooms))
+  t.run_for(300.0)
+  let first = press()
+  more_fed(m, comma_app_state::MoreFeed::Change(first, "failed:network"))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("collab_forward_failed")), "said")
+  let again = press()
+  debug_assert(cpg_sends(fx).length() == 2 && again == first, "the same send: \{first}, \{again}")
+  // (what it comes to is told again, another reason this time)
+  more_fed(m, comma_app_state::MoreFeed::Change(again, "failed:forbidden"))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("collab_forward_failed_forbidden")), "told again: \{joined(drawn_words(t))}")
+  t.tap_text("Review room")
+  t.run_for(200.0)
+  let other = press()
+  debug_assert(other != first, "another Task's is its own")
+  more_fed(m, comma_app_state::MoreFeed::Change(other, "failed:network"))
+  t.run_for(300.0)
+  t.tap_text("Launch room")
+  t.run_for(200.0)
+  debug_assert(press() == first, "back to the first: its own again")
+  more_fed(m, comma_app_state::MoreFeed::Change(first, "sent"))
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("collab_forward_title")) is None, "sent: closed")
+  open_send_to(m, "m-fw")
+  more_fed(m, comma_app_state::MoreFeed::Targets(rooms))
+  t.run_for(400.0)
+  debug_assert(press() != first, "opened again: sent anew")
+  reset_chat_dialogs()
+  t.dispose()
+}
+
+test "Send to collaboration: a new Task asked again is the same start; started already, its message goes into it, never a second Task" {
+  let (m, fx, t) = task_with([agent_msg("m-fwn", "Deploy started.")])
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-lin", name: "Lin", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws-acme", name: "Acme Engineering", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+  ], "ws-lin")))
+  open_send_to(m, "m-fwn")
+  more_fed(m, comma_app_state::MoreFeed::Targets([]))
+  let person = fn(id : String, name : String) { comma_app_state::PersonRow::{ id, name, email: id + "@example.com", sends: None, receives: "", blocked: false, avatar: "" } }
+  let feed = signals::untracked(fn() { m.settings_feed.get() })
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded({ ..feed, requests_pages: [("ws-acme", comma_app_state::RequestsPageView::{ workspace: Some("ws-acme"), people: Some([person("u-2", "Mia Chen"), person("u-3", "Ada Park")]) })] })))
+  t.run_for(300.0)
+  let pick = fn(name : String) {
+    t.click(view::Role::Button, label=msg("people_add_people"))
+    t.run_for(300.0)
+    t.tap_text(name)
+    t.run_for(150.0)
+    t.click(view::Role::Button, label=msg("people_add_people"))
+    t.run_for(300.0)
+  }
+  let press = fn() -> Array[String] {
+    t.click(view::Role::Button, label=msg("collab_forward_send"))
+    t.run_for(200.0)
+    let all = cpg_sends(fx)
+    all[all.length() - 1]
+  }
+  pick("Mia Chen")
+  let first = press()
+  debug_assert(first[0] == "new" && first[3] == "Deploy started.", "a start, titled by the message: " + first.join(" "))
+  more_fed(m, comma_app_state::MoreFeed::Change("why:" + first[1], "Not enough credits."))
+  more_fed(m, comma_app_state::MoreFeed::Change(first[1], "failed:http_402"))
+  t.run_for(300.0)
+  debug_assert(shows(t, "Not enough credits."), "the start's own reason: \{joined(drawn_words(t))}")
+  debug_assert(press() == first, "asked again: the same start")
+  more_fed(m, comma_app_state::MoreFeed::Change(first[1], "failed:network"))
+  t.run_for(300.0)
+  // (someone more: another start)
+  pick("Ada Park")
+  let two = press()
+  debug_assert(two[0] == "new" && two[1] != first[1] && two[2] == first[2], "with other people: another start: " + two.join(" "))
+  // (started, its message not in it)
+  more_fed(m, comma_app_state::MoreFeed::Change("opened:" + two[1], "g-new/t-new"))
+  more_fed(m, comma_app_state::MoreFeed::Change(two[1], "failed:network"))
+  t.run_for(300.0)
+  let into = press()
+  debug_assert(into == ["g-new/t-new", comma_app_state::forward_key_in(two[2], "t-new")], "into the Task started: " + into.join(" "))
+  more_fed(m, comma_app_state::MoreFeed::Change(into[1], "sent"))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("collab_forward_started_toast", args=[("title", "Deploy started.")])), "said started: \{joined(drawn_words(t))}")
+  reset_chat_dialogs()
+  t.dispose()
+}
+
+test "Send to collaboration: P-516: a new Task is titled by the first line with words, its ends trimmed of any white space" {
+  let (m, fx, t) = task_with([agent_msg("m-fwt", "\u{3000}\n\u{3000}Launch plan\u{3000}\nDetails")])
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-lin", name: "Lin", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws-acme", name: "Acme Engineering", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+  ], "ws-lin")))
+  open_send_to(m, "m-fwt")
+  more_fed(m, comma_app_state::MoreFeed::Targets([]))
+  let person = fn(id : String, name : String) { comma_app_state::PersonRow::{ id, name, email: id + "@example.com", sends: None, receives: "", blocked: false, avatar: "" } }
+  let feed = signals::untracked(fn() { m.settings_feed.get() })
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded({ ..feed, requests_pages: [("ws-acme", comma_app_state::RequestsPageView::{ workspace: Some("ws-acme"), people: Some([person("u-2", "Mia Chen"), person("u-3", "Ada Park")]) })] })))
+  t.run_for(300.0)
+  let pick = fn(name : String) {
+    t.click(view::Role::Button, label=msg("people_add_people"))
+    t.run_for(300.0)
+    t.tap_text(name)
+    t.run_for(150.0)
+    t.click(view::Role::Button, label=msg("people_add_people"))
+    t.run_for(300.0)
+  }
+  let press = fn() -> Array[String] {
+    t.click(view::Role::Button, label=msg("collab_forward_send"))
+    t.run_for(200.0)
+    let all = cpg_sends(fx)
+    all[all.length() - 1]
+  }
+  pick("Mia Chen")
+  let first = press()
+  debug_assert(first[0] == "new" && first[3] == "Launch plan", "titled [" + first[3] + "]")
+  reset_chat_dialogs()
+  t.dispose()
+}
+
 test "Send to collaboration: a read that failed says so with Try again; none to send to says why and asks nothing more" {
   let (m, fx, t) = task_with([agent_msg("m-fw", "Deploy started.")])
   open_send_to(m, "m-fw")
@@ -275,5 +419,104 @@ test "Question card keys: ↓ and ↑ move one pick between the choices and on i
   t.run_for(100.0)
   debug_assert(m.card_state(card).pick == "long" && !m.card_state(card).other_on && focused_is(t, view::Role::Button, "The long one"), "↑ back up: " + t.focus_said())
   debug_assert(answers_of(fx, "q-keys").length() == 0, "nothing answered")
+  t.dispose()
+}
+
+// (Send to collaboration opened on the message `id`, New collaboration the one choice, over two Team Workspaces with
+// People of their own: Acme's Mia and Ada, Globex's Kai)
+fn cpg_new_in_teams(id : String) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let (m, fx, t) = task_with([agent_msg(id, "Deploy started.")])
+  let team = fn(id : String, name : String) { comma_app_state::WorkspaceRef::{ id, name, kind: "team", org_name: name, icon_hash: "", status: "", org_status: None } }
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-lin", name: "Lin", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+    team("ws-acme", "Acme Engineering"),
+    team("ws-globex", "Globex Design"),
+  ], "ws-lin")))
+  open_send_to(m, id)
+  more_fed(m, comma_app_state::MoreFeed::Targets([]))
+  cpg_people(m, false)
+  t.run_for(300.0)
+  (m, fx, t)
+}
+
+fn cpg_people(m : comma_app_state::AppModel, ada_blocked : Bool) -> Unit {
+  let person = fn(id : String, name : String, blocked : Bool) { comma_app_state::PersonRow::{ id, name, email: id + "@example.com", sends: None, receives: "", blocked, avatar: "" } }
+  let page = fn(ws : String, people : Array[comma_app_state::PersonRow]) { (ws, comma_app_state::RequestsPageView::{ workspace: Some(ws), people: Some(people) }) }
+  let feed = signals::untracked(fn() { m.settings_feed.get() })
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded({ ..feed, requests_pages: [page("ws-acme", [person("u-2", "Mia Chen", false), person("u-3", "Ada Park", ada_blocked)]), page("ws-globex", [person("u-9", "Kai Ito", false)])] })))
+}
+
+fn cpg_pick(t : ui::Tester, name : String) -> Unit {
+  t.click(view::Role::Button, label=msg("people_add_people"))
+  t.run_for(300.0)
+  t.tap_text(name)
+  t.run_for(150.0)
+  t.click(view::Role::Button, label=msg("people_add_people"))
+  t.run_for(300.0)
+}
+
+// (the Team Workspace's dropdown, `from` chosen, to `to`)
+fn cpg_workspace(t : ui::Tester, from : String, to : String) -> Unit {
+  t.tap_text(from)
+  t.run_for(300.0)
+  t.tap_text(to)
+  t.run_for(300.0)
+}
+
+fn cpg_press(fx : Array[comma_app_state::Effect], t : ui::Tester) -> Array[String] {
+  t.click(view::Role::Button, label=msg("collab_forward_send"))
+  t.run_for(200.0)
+  let all = cpg_sends(fx)
+  all[all.length() - 1]
+}
+
+test "Send to collaboration: a Task started, its message not in it: another Team Workspace looked at and back, the people picked are there and the message goes into that Task" {
+  let (m, fx, t) = cpg_new_in_teams("m-fwt")
+  cpg_pick(t, "Mia Chen")
+  let first = cpg_press(fx, t)
+  debug_assert(first[0] == "new", "a start: " + first.join(" "))
+  more_fed(m, comma_app_state::MoreFeed::Change("opened:" + first[1], "g-new/t-new"))
+  more_fed(m, comma_app_state::MoreFeed::Change(first[1], "failed:network"))
+  t.run_for(300.0)
+  let with_mia = msg("people_together_with", args=[("names", "Mia Chen")])
+  cpg_workspace(t, "Acme Engineering", "Globex Design")
+  debug_assert(!shows(t, with_mia) && t.get(view::Role::Button, label=msg("collab_forward_send")).disabled, "none of Globex's picked: \{joined(drawn_words(t))}")
+  cpg_workspace(t, "Globex Design", "Acme Engineering")
+  debug_assert(shows(t, with_mia), "Mia still picked: \{joined(drawn_words(t))}")
+  let into = cpg_press(fx, t)
+  debug_assert(into == ["g-new/t-new", comma_app_state::forward_key_in(first[2], "t-new")], "into the Task started: " + into.join(" "))
+  reset_chat_dialogs()
+  t.dispose()
+}
+
+test "Send to collaboration: people picked in another Team Workspace are that one's, in the place of those before" {
+  let (_, fx, t) = cpg_new_in_teams("m-fwu")
+  cpg_pick(t, "Mia Chen")
+  cpg_workspace(t, "Acme Engineering", "Globex Design")
+  cpg_pick(t, "Kai Ito")
+  debug_assert(shows(t, msg("people_together_with", args=[("names", "Kai Ito")])), "Kai alone: \{joined(drawn_words(t))}")
+  cpg_workspace(t, "Globex Design", "Acme Engineering")
+  debug_assert(shows(t, msg("collab_forward_new_pick")) && t.get(view::Role::Button, label=msg("collab_forward_send")).disabled, "none of Acme's picked any more: \{joined(drawn_words(t))}")
+  debug_assert(cpg_sends(fx).length() == 0, "nothing sent")
+  reset_chat_dialogs()
+  t.dispose()
+}
+
+test "Send to collaboration: a Task started for other people than those it would be for now is let go, not taken up again as they come back" {
+  let (m, fx, t) = cpg_new_in_teams("m-fwv")
+  cpg_pick(t, "Mia Chen")
+  cpg_pick(t, "Ada Park")
+  let first = cpg_press(fx, t)
+  more_fed(m, comma_app_state::MoreFeed::Change("opened:" + first[1], "g-new/t-new"))
+  more_fed(m, comma_app_state::MoreFeed::Change(first[1], "failed:network"))
+  t.run_for(300.0)
+  // (Ada blocked meanwhile, then not)
+  cpg_people(m, true)
+  t.run_for(300.0)
+  cpg_people(m, false)
+  t.run_for(300.0)
+  let next = cpg_press(fx, t)
+  debug_assert(next[0] == "new" && next[1] != first[1], "a start of its own: " + next.join(" "))
+  reset_chat_dialogs()
   t.dispose()
 }

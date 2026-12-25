@@ -39,7 +39,7 @@ test "meeting: a microphone that never starts fails the recording; one stopped l
   h.effect(comma_app_state::MoreCmd::StopMeeting)
   debug_assert(meeting_now(b) == comma_app_state::MeetingRecorder::Uploading(60000L), "stopping")
   // (what it kept goes to its Task through the meeting lane: src/meeting_host_test.pion)
-  a.heard(AudioEv::Saved("/tmp/comma-meeting-test/recording-big.wav", 60000L, [].to_imm()))
+  a.heard(AudioEv::Saved("/tmp/comma-meeting-test/recording-big.wav", 60000L, ImmArray::new()))
   h.tick()
   debug_assert(meeting_now(b) == comma_app_state::MeetingRecorder::Uploading(60000L), "kept: uploading, never Saved before its Task took it")
   debug_assert(signals::untracked(fn() { b.model.more.meeting_local_path.get() }) == "/tmp/comma-meeting-test/recording-big.wav", "local path kept for reveal")
@@ -77,7 +77,7 @@ test "meeting security: a capture left running across a sign-out is cancelled an
   b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
   b.act(comma_app_state::AppAction::SubmitEmail)
   b.act(comma_app_state::AppAction::TypeCode("424242"))
-  a.heard(AudioEv::Saved("/tmp/account-a.wav", 10000L, [].to_imm()))
+  a.heard(AudioEv::Saved("/tmp/account-a.wav", 10000L, ImmArray::new()))
   h.tick()
   for e in b.ports.core.meeting_entries() {
     debug_assert(e.final_.is_none(), "never finalized into the next session")

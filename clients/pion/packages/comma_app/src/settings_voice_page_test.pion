@@ -1,0 +1,270 @@
+// Settings › Voice as useVoiceSettingsCategory.tsx has it: its two reads failing apart, what each number and key says and
+// does, a change under way holding every control, a failed one said where it was asked, and its dialogs' fields.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+let vp_view : comma_app_state::VoiceView = comma_app_state::VoiceView::{
+  ..comma_app_state::voice_view_empty,
+  lines: ["+15550100100"],
+  numbers: [
+    comma_app_state::VoiceNumberRow::{ e164: "+15550100200", pin_set: true, verified_ms: 1719950000000L, locked_until_ms: 0L },
+    comma_app_state::VoiceNumberRow::{ e164: "+15550100300", pin_set: true, verified_ms: 1719950000000L, locked_until_ms: 1719990000000L },
+  ],
+  keys: [
+    comma_app_state::VoiceKeyRow::{ id: "vk-1", name: "Desk phone", prefix: "cvk_1a", active: true, created_ms: 1719950000000L, used_ms: 0L },
+    comma_app_state::VoiceKeyRow::{ id: "vk-2", name: "Old phone", prefix: "cvk_2b", active: false, created_ms: 1719950000000L, used_ms: 1719990000000L },
+  ],
+  ready: true,
+  voices: ["alloy", "nova"],
+}
+
+fn vp_feed(v : comma_app_state::VoiceView, busy~ : Array[String] = [], failed~ : Option[(String, String)] = None) -> comma_app_state::SettingsFeed {
+  comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, voice: Some(v), busy, failed }
+}
+
+fn vp_load(m : comma_app_state::AppModel, t : ui::Tester, f : comma_app_state::SettingsFeed) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(f)))
+  t.run_for(300.0)
+}
+
+fn vp_ask(m : comma_app_state::AppModel, t : ui::Tester, d : comma_app_state::SettingsDialog) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(d)))
+  t.run_for(400.0)
+}
+
+fn vp_open(v : comma_app_state::VoiceView) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+  let all = opened(comma_app_state::SettingsTab::Voice, feed=vp_feed(v))
+  ui::words_over_known([("", 16)])
+  all
+}
+
+// (the `nth` control so named, pressed where it is; one that cannot be used takes nothing)
+fn vp_press(t : ui::Tester, role : view::Role, label : String, nth~ : Int = 0) -> Unit {
+  let found = t.all(role, label~)
+  debug_assert(found.length() > nth, "\{label}, \{nth} of \{found.length()}")
+  if !found[nth].disabled {
+    t.act_on(found[nth], view::Action::Activate)
+  }
+  t.run_for(250.0)
+}
+
+// (what the field `label` holds)
+fn vp_value(t : ui::Tester, label : String) -> String {
+  t.get(view::Role::TextField, label=msg(label)).value
+}
+
+fn vp_picks(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for n in t.all(view::Role::MenuItem) {
+    out.push(n.label)
+  }
+  out
+}
+
+test "Voice: the line and the keys are read and fail apart, each with its own words and Retry" {
+  let part = comma_app_state::VoiceView::{ ..vp_view, lines: [], numbers: [], line_read: false, line_failed: true }
+  let (m, t, fx) = vp_open(part)
+  debug_assert(shows(t, msg("settings_voice_error")) && shows(t, "Desk phone"), "the line failed, the keys there: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, msg("settings_voice_voice_description")) && shows(t, msg("settings_voice_readiness_title")), "no calls section before the line is read")
+  debug_assert(!shows(t, msg("settings_voice_status_ready")) && !shows(t, msg("settings_voice_status_not_ready")), "readiness not known")
+  vp_press(t, view::Role::Button, msg("common_retry"))
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::OpenArea("voice")), "Retry reads them again")
+  // (the keys' failure: the numbers stay, New voice key gives way to Retry)
+  vp_load(m, t, vp_feed(comma_app_state::VoiceView::{ ..vp_view, keys: [], keys_read: false, keys_failed: true }))
+  debug_assert(shows(t, "+15550100200") && shows(t, msg("settings_voice_error")), "the numbers there")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_voice_new_key")) is None && t.all(view::Role::Button, label=msg("common_retry")).length() == 1, "one Retry, no New voice key")
+  // (nothing read yet)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::settings_feed_empty)))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("settings_voice_numbers")) && shows(t, msg("settings_voice_loading")) && !shows(t, msg("settings_voice_keys_none")), "loading")
+  vp_press(t, view::Role::Button, msg("settings_voice_new_key"))
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "New voice key waits for the keys")
+  t.dispose()
+}
+
+test "Voice: a number says when it was verified and its PIN, a locked one until when; a key its times and state" {
+  let (m, t, fx) = vp_open(vp_view)
+  let day = key_date(1719950000000L)
+  let on = msg("settings_voice_number_verified", args=[("date", day)]) + " · "
+  debug_assert(shows(t, on + msg("settings_voice_pin_set")), "verified, a PIN: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, on + msg("settings_voice_pin_locked", args=[("time", comma_app_state::clock_time(1719990000000L, false))])), "locked until its time")
+  debug_assert(shows(t, msg("settings_voice_status_verified")) && shows(t, msg("settings_voice_status_locked")), "their badges")
+  debug_assert(shows(t, msg("settings_voice_key_details", args=[("prefix", "cvk_1a"), ("created", day), ("used", "—")])), "a key never used")
+  debug_assert(shows(t, msg("settings_inbound_api_status_active")) && shows(t, msg("settings_inbound_api_status_disabled")), "the keys' badges")
+  // (a key's menu: Rename, Disable or Enable, Delete)
+  vp_press(t, view::Role::Button, msg("settings_inbound_api_actions"))
+  debug_assert(vp_picks(t) == [msg("settings_inbound_api_rename"), msg("settings_inbound_api_disable"), msg("settings_inbound_api_delete")], "its menu: \{joined(vp_picks(t))}")
+  vp_press(t, view::Role::MenuItem, msg("settings_inbound_api_disable"))
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::VoiceSetKeyActive("vk-1", false)), "Disable")
+  vp_press(t, view::Role::Button, msg("settings_inbound_api_actions"), nth=1)
+  vp_press(t, view::Role::MenuItem, msg("settings_inbound_api_enable"))
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::VoiceSetKeyActive("vk-2", true)), "Enable")
+  debug_assert(!shows(t, msg("settings_voice_keys_description") + " " + msg("settings_voice_keys_none")), "there are keys")
+  vp_load(m, t, vp_feed(comma_app_state::VoiceView::{ ..vp_view, keys: [] }))
+  debug_assert(shows(t, msg("settings_voice_keys_description") + " " + msg("settings_voice_keys_none")), "none said")
+  t.dispose()
+}
+
+test "Voice: while a change is under way every control waits; reading a sample holds only Preview" {
+  let (m, t, _fx) = vp_open(vp_view)
+  let presses = fn() -> Bool {
+    vp_press(t, view::Role::Button, msg("settings_voice_add_number"))
+    let there = m.settings_dialog.get() != comma_app_state::SettingsDialog::NoDialog
+    vp_ask(m, t, comma_app_state::SettingsDialog::NoDialog)
+    there
+  }
+  vp_load(m, t, vp_feed(vp_view, busy=["voice:prefs"]))
+  debug_assert(!presses(), "Add number waits for the preferences")
+  vp_press(t, view::Role::Button, msg("settings_inbound_api_actions"))
+  debug_assert(vp_picks(t).length() == 0, "a key's menu waits")
+  vp_load(m, t, vp_feed(vp_view, busy=["voice:preview"]))
+  debug_assert(presses(), "a sample read holds nothing else")
+  t.dispose()
+}
+
+test "Voice: a change that failed is said on its own section's row" {
+  let (m, t, _fx) = vp_open(vp_view)
+  let below = fn(title : String) -> String {
+    // (the section whose title is the last above the failure's words)
+    let at = wf_words(t, msg("settings_voice_save_failed")).1
+    let mut best = ""
+    let mut top = -1.0
+    for s in [msg("settings_voice_numbers"), msg("settings_voice_keys"), msg("settings_voice_calls", args=[("name", "Comma")])] {
+      let y = wf_words(t, s).1
+      if y < at && y > top {
+        top = y
+        best = s
+      }
+    }
+    if best == title { "" } else { "under \{best}" }
+  }
+  debug_assert(!shows(t, msg("settings_voice_save_failed")), "none failed")
+  vp_load(m, t, vp_feed(vp_view, failed=Some(("voice:clear_pin:+15550100300", "http_500"))))
+  debug_assert(below(msg("settings_voice_numbers")) == "", "a PIN not taken away: \{below(msg("settings_voice_numbers"))}")
+  vp_load(m, t, vp_feed(vp_view, failed=Some(("voicekey:status:vk-2", "http_500"))))
+  debug_assert(below(msg("settings_voice_keys")) == "", "a key not turned on: \{below(msg("settings_voice_keys"))}")
+  vp_load(m, t, vp_feed(vp_view, failed=Some(("voice:prefs", "http_500"))))
+  debug_assert(shows(t, msg("settings_voice_voice_description")) && below(msg("settings_voice_calls", args=[("name", "Comma")])) == "", "the voice not saved, its description still there")
+  vp_load(m, t, vp_feed(vp_view, failed=Some(("voice:pin:+15550100300", "http_500"))))
+  debug_assert(!shows(t, msg("settings_voice_save_failed")), "a dialog's failure is the dialog's")
+  t.dispose()
+}
+
+test "Voice: a sample refused for credits says so, any other that it could not be played" {
+  let (m, t, _fx) = vd_open(comma_app_state::SettingsTab::Voice, can=[comma_app_state::voice_preview_audio])
+  vp_load(m, t, vp_feed(vp_view, failed=Some(("voice:preview", "billing"))))
+  debug_assert(shows(t, msg("settings_voice_preview_insufficient_credits")) && shows(t, msg("settings_voice_preview_description")), "out of credits")
+  vp_load(m, t, vp_feed(vp_view, failed=Some(("voice:preview", "http_500"))))
+  debug_assert(shows(t, msg("settings_voice_preview_failed")) && !shows(t, msg("settings_voice_preview_insufficient_credits")), "failed")
+  t.dispose()
+}
+
+test "Voice's fields keep only what they may hold, say what is wrong under them, and why a save failed" {
+  let (m, t, fx) = vp_open(vp_view)
+  // (the number: its spaces and brackets dropped, not one until it is whole)
+  vp_ask(m, t, comma_app_state::SettingsDialog::VoiceAddNumber("+15550100100"))
+  t.type_text("+1 (555) 010")
+  t.run_for(200.0)
+  debug_assert(vp_value(t, "settings_voice_number_label") == "+1555010" && !shows(t, msg("settings_voice_number_invalid")), "seven digits are a number: '\{vp_value(t, "settings_voice_number_label")}'")
+  t.key(ui::key_code_backspace)
+  t.run_for(200.0)
+  debug_assert(vp_value(t, "settings_voice_number_label") == "+155501" && shows(t, msg("settings_voice_number_invalid")) && shows(t, msg("settings_voice_add_number_description")), "said under the field, the dialog's words kept")
+  t.type_text("00400")
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("settings_voice_send_code"))
+  t.run_for(200.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::VoiceVerifyStart("+15550100400", "+15550100100")), "the code sent for")
+  vp_load(m, t, vp_feed(vp_view, failed=Some(("voice:verify_start", "voice_number_in_use"))))
+  debug_assert(shows(t, msg("settings_voice_number_in_use")), "why it failed")
+  // (opened again: a failure of before is not this one's)
+  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  t.run_for(300.0)
+  vp_ask(m, t, comma_app_state::SettingsDialog::VoiceAddNumber("+15550100100"))
+  debug_assert(!shows(t, msg("settings_voice_number_in_use")) && vp_value(t, "settings_voice_number_label") == "", "a new question, empty")
+  vp_ask(m, t, comma_app_state::SettingsDialog::NoDialog)
+  // (the PIN: digits alone, never shown, eight at most)
+  vp_ask(m, t, comma_app_state::SettingsDialog::VoiceSetPin("+15550100200"))
+  t.type_text("1a2-3")
+  t.run_for(200.0)
+  debug_assert(vp_value(t, "settings_voice_pin_label") == "" && shows(t, msg("settings_voice_pin_invalid")), "three digits, unseen")
+  t.type_text("4567890")
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("settings_voice_save_pin"))
+  t.run_for(200.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::VoiceSetPin("+15550100200", "12345678")), "eight digits sent")
+  t.dispose()
+}
+
+test "Voice: a key renamed from its menu: its name to begin with, the dialog closed once it is taken" {
+  let (m, t, fx) = vp_open(vp_view)
+  vp_press(t, view::Role::Button, msg("settings_inbound_api_actions"))
+  vp_press(t, view::Role::MenuItem, msg("settings_inbound_api_rename"))
+  t.run_for(200.0)
+  t.type_text(" 2")
+  t.run_for(100.0)
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::VoiceRenameKey("vk-1", "Desk phone 2")), "renamed")
+  vp_load(m, t, vp_feed(vp_view, busy=["voicekey:name:vk-1"]))
+  vp_load(m, t, vp_feed(vp_view, failed=Some(("voicekey:name:vk-1", "http_500"))))
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_inbound_api_rename")) is Some(_) && shows(t, msg("settings_voice_save_failed")), "refused, it stays and says so")
+  vp_load(m, t, vp_feed(vp_view, busy=["voicekey:name:vk-1"]))
+  vp_load(m, t, vp_feed(vp_view))
+  debug_assert(t.query(view::Role::Dialog, label=msg("settings_inbound_api_rename")) is None, "taken, it closes")
+  t.dispose()
+}
+
+test "Voice: a code that worked closes Add number; a number not removed says why in the question's place" {
+  let (m, t, fx) = vp_open(vp_view)
+  vp_ask(m, t, comma_app_state::SettingsDialog::VoiceAddNumber("+15550100100"))
+  let coded = comma_app_state::VoiceView::{ ..vp_view, verify_sent_e164: "+15550100400" }
+  vp_load(m, t, vp_feed(coded))
+  t.type_text("12 34 56")
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("settings_voice_verify"))
+  t.run_for(200.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::VoiceVerifyCheck("+15550100400", "123456", "+15550100100")), "the code, its spaces dropped")
+  vp_load(m, t, vp_feed(coded, busy=["voice:verify_check"]))
+  vp_load(m, t, vp_feed(coded, failed=Some(("voice:verify_check", "invalid_code"))))
+  debug_assert(shows(t, msg("settings_voice_code_invalid")) && vp_value(t, "settings_voice_code_label") == "123456", "a wrong code said, kept")
+  vp_load(m, t, vp_feed(coded, busy=["voice:verify_check"]))
+  vp_load(m, t, vp_feed(vp_view))
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "taken, it closes")
+  let question = msg("settings_voice_remove_number_description", args=[("e164", "+15550100200")])
+  vp_ask(m, t, comma_app_state::SettingsDialog::VoiceRemoveNumber("+15550100200"))
+  debug_assert(shows(t, question), "asked")
+  t.click(view::Role::Button, label=msg("settings_voice_remove_number"))
+  t.run_for(200.0)
+  vp_load(m, t, vp_feed(vp_view, busy=["voice:+15550100200"]))
+  vp_load(m, t, vp_feed(vp_view, failed=Some(("voice:+15550100200", "rate_limited"))))
+  debug_assert(shows(t, msg("settings_voice_rate_limited")) && !shows(t, question), "why, in its place")
+  t.dispose()
+}
+
+test "Voice left: a key just made is forgotten, its dialog closes, a sample still asked for stops" {
+  let (m, t, fx) = vp_open(comma_app_state::VoiceView::{ ..vp_view, created_key_name: "Studio", created_key_secret: "cvk_shown_once", created_key_readiness_url: "" })
+  debug_assert(shows(t, "cvk_shown_once") && shows(t, "Desk phone"), "over the keys, on the page")
+  vp_press(t, view::Role::Button, msg("settings_voice_copy_command"))
+  debug_assert(t.clipboard().contains("export COMMA_VOICE_GROUP='<group-id>'"), "its commands copied: '\{t.clipboard()}'")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_voice_copy_command")) is None, "Copied said")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), busy: ["voice:preview"] })))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::VoiceCustom)))
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  t.run_for(300.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::ClearVoiceCreatedKey) && match m.settings_feed.get().voice { Some(v) => v.created_key_secret == ""; None => false }, "forgotten")
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "no dialog over the next page")
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::VoiceSampleStop), "not played when it comes")
+  t.dispose()
+}
+
+test "voice_key_example: the server and the Group from the readiness URL, their marks where it is not one" {
+  let there = voice_key_example("cvk_x", "https://api.example.com/base/v1/agent-groups/g%209/voice")
+  debug_assert(there.contains("COMMA_VOICE_SERVER='https://api.example.com/base'") && there.contains("COMMA_VOICE_GROUP='g 9'"), there)
+  for url in ["", "https://api.example.com/v1/agent-groups/g_9", "https://api.example.com/v1/agent-groups/g_9/x/voice"] {
+    let marked = voice_key_example("cvk_x", url)
+    debug_assert(marked.contains("COMMA_VOICE_SERVER='<salix-base-url>'") && marked.contains("COMMA_VOICE_GROUP='<group-id>'"), url)
+  }
+}

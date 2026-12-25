@@ -296,7 +296,7 @@ pub fn clock_in_text(text : String) -> Option[(String, Int)] {
 
 ///|
 /// A meeting today (HomeDailyMeetingReminder): its title, the channel or app it is in, its time ("" none) and minute
-/// for the order, its address ("" none) and the app it comes from.
+/// for the order, its address ("" none), the app it comes from and its row on the deck ("" none).
 #derive(Eq)
 pub struct DailyMeeting {
   id : String
@@ -307,6 +307,8 @@ pub struct DailyMeeting {
   href : String
   app : String
   review_item_id : String
+  // The connection its address is read with first ("" not known).
+  source_id : String
 }
 
 fn upcoming_platform_label(platform : String) -> String {
@@ -329,14 +331,57 @@ fn upcoming_toolkit_name(toolkit : String) -> String {
   }
 }
 
+// (a meeting with no time said: after every other (`Number.MAX_SAFE_INTEGER`))
+let untimed : Int = 1 << 30
+
+// (`normalizeDedupKey`)
+fn dedup_key(s : String) -> String {
+  squash_spaces(lower_ascii(s.trim(" \t\r\n").to_string()))
+}
+
+// (`shortAppName`)
+fn short_app_name(name : String) -> String {
+  let n = name.trim(" ").to_string()
+  if n.starts_with("Microsoft ") { n.slice(10, n.length()).trim(" ").to_string() } else { n }
+}
+
+// (the first time of day said in `texts`, else `other`)
+fn first_clock(texts : Array[String], other : () -> Option[(String, Int)]) -> Option[(String, Int)] {
+  for t in texts {
+    match clock_in_text(t) {
+      Some(c) => return Some(c)
+      None => ()
+    }
+  }
+  other()
+}
+
+// (the connection of the one source of the app `toolkit`; none or several: "", so a link is matched by its address
+// rather than read with the wrong account)
+fn only_source_of(sources : Array[comma_app_state::RoutineSource], toolkit : String) -> String {
+  let mut found = ""
+  for s in sources {
+    if s.app_id == toolkit || app_key(s.app_id) == app_key(toolkit) {
+      if found != "" {
+        return ""
+      }
+      found = s.connection_id
+    }
+  }
+  found
+}
+
 ///|
 /// Today's meetings from direct connected calendars (`upcoming_meetings`, #6908) merged with the briefing's rows
-/// (HomeDailyReminders.tsx `buildHomeDailyReminders` 0 & 1): preserves distinct same-day occurrences, deduplicates
-/// briefing rows that match a direct calendar occurrence, sorted by time, at most five.
+/// and the calendar links in its summary (HomeDailyReminders.tsx `buildHomeDailyReminders` 0, 1 & 2): preserves distinct
+/// same-day occurrences, deduplicates what the briefing says that matches a direct calendar occurrence or a row before
+/// it, sorted by time, at most five. `rows` are the deck's own (a row dismissed or done is no reminder any more).
 pub fn daily_meetings_with_upcoming(
   rows : Array[(String, comma_app_state::RoutineItem)],
   upcoming : Array[comma_app_state::UpcomingMeetingItem],
   now : Int64,
+  links~ : Array[comma_app_state::SummaryLink] = [],
+  sources~ : Array[comma_app_state::RoutineSource] = [],
 ) -> Array[DailyMeeting] {
   let out : Array[DailyMeeting] = []
   let seen_briefing : Array[String] = []
@@ -347,7 +392,7 @@ pub fn daily_meetings_with_upcoming(
   // 0. Direct calendar meetings from bound calendar plugins.
   for um in upcoming {
     if um.html_link != "" {
-      let hk = "url:" + lower_ascii(um.html_link.trim(" ").to_string())
+      let hk = "url:" + dedup_key(um.html_link)
       if !direct_event_urls.contains(hk) {
         direct_event_urls.push(hk)
       }
@@ -365,8 +410,8 @@ pub fn daily_meetings_with_upcoming(
     let plat = upcoming_platform_label(um.meeting_platform)
     let app_name = upcoming_toolkit_name(um.source_toolkit)
     let meta = if plat != "" { plat } else if app_name.starts_with("Microsoft ") { app_name.slice(10, app_name.length()).to_string() } else { app_name }
-    let room_key = if um.meeting_url != "" { "url:" + lower_ascii(um.meeting_url.trim(" ").to_string()) } else { "" }
-    let title_key = "title:" + lower_ascii(um.title.trim(" ").to_string())
+    let room_key = if um.meeting_url != "" { "url:" + dedup_key(um.meeting_url) } else { "" }
+    let title_key = "title:" + dedup_key(um.title)
     direct_occs.push((mm, room_key, title_key))
     out.push(DailyMeeting::{
       id: "meeting:upcoming:" + um.occurrence_key,
@@ -377,7 +422,33 @@ pub fn daily_meetings_with_upcoming(
       href,
       app: um.source_toolkit,
       review_item_id: "",
+      source_id: only_source_of(sources, um.source_toolkit),
     })
+  }
+  // (`registerMeeting`: kept unless it is a direct calendar occurrence, or was said by the briefing before)
+  let register = fn(x : DailyMeeting) {
+    let url_key = if x.href != "" { "url:" + dedup_key(x.href) } else { "" }
+    let title_key = "title:" + dedup_key(x.title)
+    if url_key != "" && (direct_event_urls.contains(url_key) || seen_briefing.contains(url_key)) || seen_briefing.contains(title_key) {
+      return
+    }
+    for occ in direct_occs {
+      if (x.minute == untimed || occ.0 == x.minute) && ((url_key != "" && occ.1 == url_key) || occ.2 == title_key) {
+        return
+      }
+    }
+    if url_key != "" {
+      seen_briefing.push(url_key)
+    }
+    seen_briefing.push(title_key)
+    out.push(x)
+  }
+  let clock_of = fn(occurred_at : Int64) -> Option[(String, Int)] {
+    if occurred_at < 0L {
+      return None
+    }
+    let (_d, mm) = local_day_minute(occurred_at)
+    Some((clock_two(mm / 60) + ":" + clock_two(mm % 60), mm))
   }
   // 1. Briefing rows (deduped against direct calendar occurrences).
   for row in rows {
@@ -392,53 +463,45 @@ pub fn daily_meetings_with_upcoming(
     if o.occurred_at >= 0L && local_day_minute(o.occurred_at).0 != today {
       continue
     }
-    let clock = match clock_in_text(it.title) {
-      Some(c) => Some(c)
-      None =>
-        match clock_in_text(o.subject) {
-          Some(c) => Some(c)
-          None =>
-            if o.occurred_at >= 0L {
-              let (_d, mm) = local_day_minute(o.occurred_at)
-              Some((clock_two(mm / 60) + ":" + clock_two(mm % 60), mm))
-            } else {
-              None
-            }
-        }
-    }
-    let url_key = if href != "" { "url:" + lower_ascii(href.trim(" ").to_string()) } else { "" }
-    let title_key = "title:" + lower_ascii(it.title.trim(" ").to_string())
-    let sort_min = match clock { Some((_, mm)) => mm; None => 1 << 30 }
-    let mut matched_direct = url_key != "" && direct_event_urls.contains(url_key)
-    if !matched_direct {
-      for occ in direct_occs {
-        let same_time = sort_min == (1 << 30) || occ.0 == sort_min
-        if same_time && ((url_key != "" && occ.1 == url_key) || occ.2 == title_key) {
-          matched_direct = true
-          break
-        }
-      }
-    }
-    if matched_direct || (url_key != "" && seen_briefing.contains(url_key)) || seen_briefing.contains(title_key) {
-      continue
-    }
-    if url_key != "" {
-      seen_briefing.push(url_key)
-    }
-    seen_briefing.push(title_key)
-    let short = {
-      let name = if d.source_name != "" { d.source_name } else { row.0 }
-      if name.starts_with("Microsoft ") { name.slice(10, name.length()).to_string() } else { name }
-    }
-    out.push(DailyMeeting::{
+    let clock = first_clock([it.title, o.subject], fn() { clock_of(o.occurred_at) })
+    register(DailyMeeting::{
       id: "meeting:" + it.id,
       title: it.title,
-      meta: if o.channel != "" { o.channel } else { short },
+      meta: if o.channel != "" { o.channel } else { short_app_name(if d.source_name != "" { d.source_name } else { row.0 }) },
       time: match clock { Some((l, _)) => l; None => "" },
-      minute: sort_min,
+      minute: match clock { Some((_, mm)) => mm; None => untimed },
       href,
       app,
       review_item_id: it.id,
+      source_id: d.connection_id,
+    })
+  }
+  // 2. Calendar links in the briefing's summary ("Team's Meeting at 3pm"): the time said right after the link, in its
+  // label, or right before it, else when it was.
+  for l in links {
+    let o = l.origin
+    if !(pure_calendar_app(l.app_id) || calendar_url(l.href) || o.relationship == "invited_you") {
+      continue
+    }
+    if o.occurred_at >= 0L && local_day_minute(o.occurred_at).0 != today {
+      continue
+    }
+    let n = u_len(l.before)
+    let clock = first_clock([
+      u_slice(l.after, 0, if u_len(l.after) < 48 { u_len(l.after) } else { 48 }),
+      l.label,
+      u_slice(l.before, if n > 36 { n - 36 } else { 0 }, n),
+    ], fn() { clock_of(o.occurred_at) })
+    register(DailyMeeting::{
+      id: "meeting:summary:\{l.index}:" + l.label,
+      title: if l.objective != "" { l.objective } else { l.label },
+      meta: if o.channel != "" { o.channel } else { short_app_name(l.app_name) },
+      time: match clock { Some((t, _)) => t; None => "" },
+      minute: match clock { Some((_, mm)) => mm; None => untimed },
+      href: l.href,
+      app: l.app_id,
+      review_item_id: "",
+      source_id: l.source_id,
     })
   }
   // (by their time, the untimed last, keeping insertion order among equals)
@@ -493,6 +556,8 @@ pub struct DailyCollab {
   invited : Bool
   status : String
   at_ms : Int64
+  // Whether its menu offers Close collaboration (`collab_closeable`).
+  closeable : Bool
 }
 
 ///|
@@ -660,7 +725,7 @@ pub fn daily_collabs(
             comma_app_state::TaskState::NeedsReview => "needs_review"
             _ => "active"
           }
-          all.push(DailyCollab::{ id: "collab:host:" + t.id, collab_id: "", title: t.title, meta, faces, face_total, task_id: t.id, invited: false, status, at_ms: t.updated_ms })
+          all.push(DailyCollab::{ id: "collab:host:" + t.id, collab_id: "", title: t.title, meta, faces, face_total, task_id: t.id, invited: false, status, at_ms: t.updated_ms, closeable: collab_closeable(t, metas) })
         }
       None => ()
     }
@@ -720,6 +785,7 @@ pub fn daily_collabs(
       invited: c.invited,
       status: if c.invited { "invited" } else { "active" },
       at_ms: c.at_ms,
+      closeable: false,
     })
   }
   let sorted : Array[DailyCollab] = []
@@ -794,9 +860,9 @@ fn open_task_of(m : comma_app_state::AppModel) -> (String) -> Unit {
 // The greeting's column (`.comma-fp-greeting-col`): the date (sm medium quaternary, one 20px line, the deck's title
 // on the same line), the greeting (lg semibold primary, `xxs` under it), what waits (`N items to decide`, else All
 // cleared once a briefing was made; sm tertiary, `xxs` under it) and the day's reminders (`one`: the single column's
-// rhythm). While the deck is folded (`deck_folded`) and holds cards, what waits is a button (`expand_deck`) that
-// brings the deck back (`.comma-fp-greeting-subtitle-button`), told expanded while `deck_shown` says so.
-fn greeting_node(col : view::View, f : Frame, one : Bool, rw : () -> Double, deck_folded~ : () -> Bool = fn() { false }, deck_shown~ : () -> Bool = fn() { false }, expand_deck~ : () -> Unit = fn() { () }) -> Unit {
+// rhythm). What waits is always a button (`expand_deck`) that opens the deck, with nothing waiting too, told expanded
+// while `deck_shown` says so.
+fn greeting_node(col : view::View, f : Frame, one : Bool, rw : () -> Double, deck_shown~ : () -> Bool = fn() { false }, expand_deck~ : () -> Unit = fn() { () }) -> Unit {
   let m = f.model
   let _ = col.min_width(view::Live::Is(Some(0.0)))
   let _ = col.box(fn(head : view::View) -> Unit {
@@ -804,29 +870,21 @@ fn greeting_node(col : view::View, f : Frame, one : Bool, rw : () -> Double, dec
     let _ = words_node(head, fn() { greeting_date(m.clock.get(), locale() == comma_i18n::Locale::ZhCn) }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium, tabular=true)
     let _ = head.box(fn(t : view::View) -> Unit {
       let _ = t.margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
-      let _ = words_node(t, fn() { greeting_title(greeting_name(m.account.get()), m.clock.get()) }, comma_tokens::type_scale_text_lg, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true)
+      // (`text-wrap: balance`: a name too long for one line leaves no short last one)
+      let _ = t.words(view::Live::By(fn() { greeting_title(greeting_name(m.account.get()), m.clock.get()) }), look={ ..comma_ui::words_in(comma_tokens::type_scale_text_lg, weight=comma_tokens::weight_semibold, wrap=true), balance: true }).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
     })
-    head.show(fn() { greeting_subtitle(m) != "" }, at_once=true, fn(sub : view::View) -> Unit {
-      let _ = sub.margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Start)))
-      sub.switch_by(fn() { deck_folded() && deck_count(m) > 0 }, fn(s : view::View, press : Bool) -> Unit {
-        if !press {
-          let _ = words_node(s, fn() { greeting_subtitle(m) }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_tertiary }, wrap=true, tabular=true)
-          return
-        }
-        // (`.comma-fp-greeting-subtitle-button`: as wide as its words, `padding xxs sm` hung `sm` out to the left,
-        // rounded sm; under the pointer bg-secondary-hover and text-primary over state-change, pressed to 0.98; the
-        // grey focus ring)
-        let _ = s.margin(view::Live::Is((-comma_tokens::space_sm, 0.0, 0.0, 0.0)))
-        let b = plain_button(s, fn() { greeting_subtitle(m) }, fn() {
-          expand_deck()
-        }, fn(b : view::View) {
-          let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-          let _ = b.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xxs, comma_tokens::space_sm, comma_tokens::space_xxs))).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) }))
-          comma_ui::press_scale(b, 0.98)
-          let _ = words_node(b, fn() { greeting_subtitle(m) }, comma_tokens::type_scale_text_sm, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, hand.shown(b), c.text_tertiary) }, wrap=true, tabular=true)
-        })
-        let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=greeting_subtitle(m), expanded=deck_shown())) }))
+    // (`.comma-fp-greeting-subtitle-button`: as wide as its words, `padding xxs sm` hung `sm` out to the left, rounded
+    // sm; under the pointer bg-secondary-hover and text-primary over state-change, pressed to 0.98; the grey focus ring)
+    let _ = head.box(fn(s : view::View) -> Unit {
+      let _ = s.margin(view::Live::Is((-comma_tokens::space_sm, comma_tokens::space_xxs, 0.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Start)))
+      let says = s.memo_by(fn() { greeting_subtitle(m) }, fn(a, b) { a == b })
+      let b = plain_button(s, says, expand_deck, fn(b : view::View) {
+        let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+        let _ = b.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xxs, comma_tokens::space_sm, comma_tokens::space_xxs))).ground(view::Live::By(fn() { let k = hand.shown(b); if k > 0.0 { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, k) } else { 0L } }))
+        comma_ui::press_scale(b, 0.98)
+        let _ = words_node(b, says, comma_tokens::type_scale_text_sm, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, hand.shown(b), c.text_tertiary) }, wrap=true, tabular=true)
       })
+      let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=says(), expanded=deck_shown())) }))
     })
   })
   daily_reminders(col, f, one, rw)
@@ -834,7 +892,7 @@ fn greeting_node(col : view::View, f : Frame, one : Bool, rw : () -> Double, dec
 
 ///|
 /// What waits under the greeting (HomeFirstPrinciples.tsx `greetingSubtitle`): `N items to decide` while the deck
-/// holds cards, All cleared once a briefing was made and nothing waits, else nothing.
+/// holds cards, All cleared once a briefing was made and nothing waits, else the deck's own name.
 pub fn greeting_subtitle(m : comma_app_state::AppModel) -> String {
   let n = deck_count(m)
   if n > 0 {
@@ -845,7 +903,7 @@ pub fn greeting_subtitle(m : comma_app_state::AppModel) -> String {
   if feed.has_snapshot {
     msg("recommendations_status_cleared")
   } else {
-    ""
+    msg("home_deck_title")
   }
 }
 
@@ -854,8 +912,11 @@ pub fn greeting_subtitle(m : comma_app_state::AppModel) -> String {
 // Tasks In progress, and the apps read at the column's foot.
 fn daily_reminders(col : view::View, f : Frame, one : Bool, rw : () -> Double) -> Unit {
   let m = f.model
-  // (C04 + #6908: merge direct calendar meetings with all briefing routine rows unfiltered by snooze/handled)
-  let meetings = col.memo_by(fn() { daily_meetings_with_upcoming(routine_rows(m.recommendations.get()), m.upcoming_meetings.get().meetings, m.clock.get()) }, fn(a, b) { a == b })
+  // (C04 + #6908: direct calendar meetings merged with the briefing rows still on the deck and its summary's links)
+  let meetings = col.memo_by(fn() {
+    let feed = m.recommendations.get()
+    daily_meetings_with_upcoming(deck_routines(m), m.upcoming_meetings.get().meetings, m.clock.get(), links=feed.summary_links, sources=feed.known_sources)
+  }, fn(a, b) { a == b })
   let todos = col.memo_by(fn() { daily_todos(m.salix_tasks(), metas=m.more.task_meta.get()) }, fn(a, b) { a == b })
   let loops = col.memo_by(fn() { daily_loops(m.salix_tasks(), metas=m.more.task_meta.get()) }, fn(a, b) { a == b })
   let leaving_collabs : signals::Signal[Array[String]] = signals::signal([])
@@ -884,7 +945,7 @@ fn daily_reminders(col : view::View, f : Frame, one : Bool, rw : () -> Double) -
       comma_ui::cause(fn() { leaving_collabs.set(kept) })
     }
   })
-  let leave_collab = fn(cid : String, ctid : String) {
+  let leave_collab = fn(cid : String) {
     if cid == "" {
       return
     }
@@ -893,9 +954,6 @@ fn daily_reminders(col : view::View, f : Frame, one : Bool, rw : () -> Double) -
     if !next.contains(cid) { next.push(cid) }
     comma_ui::cause(fn() { leaving_collabs.set(next) })
     more_do(m, comma_app_state::MoreCmd::AnswerCollaboration(cid, "leave"))
-    if ctid != "" {
-      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("task:" + ctid)))
-    }
   }
   let collabs = col.memo_by(fn() {
     let _ = locale()
@@ -988,7 +1046,7 @@ fn connect_apps(m : comma_app_state::AppModel) -> Unit {
 // (`.comma-fp-daily`: `3xl` under the greeting on a 0.5px border-secondary rule; in two columns the middle groups
 // scroll between the top hairline and the pinned connected-apps footer; in one column (`<= 820`) the whole page
 // scrolls as one, groups `2xl` apart and two columns per row from 600 to 820)
-fn daily_lists(v : view::View, f : Frame, one : Bool, rw : () -> Double, meetings : () -> Array[DailyMeeting], todos : () -> Array[comma_app_state::TaskItem], loops : () -> Array[comma_app_state::TaskItem], collabs : () -> Array[DailyCollab], sources : () -> Array[String], logos : () -> Array[String], leave_collab : (String, String) -> Unit) -> Unit {
+fn daily_lists(v : view::View, f : Frame, one : Bool, rw : () -> Double, meetings : () -> Array[DailyMeeting], todos : () -> Array[comma_app_state::TaskItem], loops : () -> Array[comma_app_state::TaskItem], collabs : () -> Array[DailyCollab], sources : () -> Array[String], logos : () -> Array[String], leave_collab : (String) -> Unit) -> Unit {
   let _ = v.box(fn(d : view::View) -> Unit {
     if !one {
       let _ = d.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0)))
@@ -1242,8 +1300,7 @@ fn meetings_group(g : view::View, f : Frame, meetings : () -> Array[DailyMeeting
             })
           } else if href != "" {
             Some(fn() {
-              m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Browser))
-              m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab(href)))
+              open_in_comma(m, href, x.source_id)
             })
           } else {
             None
@@ -1254,7 +1311,7 @@ fn meetings_group(g : view::View, f : Frame, meetings : () -> Array[DailyMeeting
               None => { let _ = comma_ui::icon_node(gl, ic("CalendarIcon"), 14.0, fn() { comma_ui::colors().text_tertiary }) }
             }
           }, x.title, x.meta, x.time, on_row=fn(b) {
-            home_link_menu(f.layer, b, m, href)
+            home_link_menu(f.layer, b, m, href, source_id=x.source_id)
           })
         }
       })
@@ -1393,10 +1450,10 @@ fn loops_group(g : view::View, f : Frame, loops : () -> Array[comma_app_state::T
 // Collaborations: People collaborative Tasks (hosted active + joined/invited), invited first opening Inbox, active
 // opening the Task; active member collaborations also offer Leave task via context menu and trailing `⋯` (#7080).
 // Hidden by `daily_lists` when empty.
-fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], leave_collab : (String, String) -> Unit) -> Unit {
+fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], leave_collab : (String) -> Unit) -> Unit {
   let m = f.model
   let confirming : signals::Signal[Bool] = signals::signal(false)
-  let leave_target : signals::Ref[(String, String)] = signals::ref_new(("", ""))
+  let leave_target : signals::Ref[String] = signals::ref_new("")
   let confirming_close : signals::Signal[Bool] = signals::signal(false)
   let close_target : signals::Ref[String] = signals::ref_new("")
   group_head(g, msg("home_daily_collabs"), fn() { collabs().length() })
@@ -1411,7 +1468,7 @@ fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], 
         let invited = r.invited
         let status = r.status
         let can_leave = cid != "" && !invited
-        let can_close = cid == "" && !invited && tid != "" && !tid.starts_with("station:") && (status == "in_progress" || status == "needs_review")
+        let can_close = r.closeable
         let press : Option[() -> Unit] = if invited {
           Some(fn() { m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox))) })
         } else if tid != "" {
@@ -1432,7 +1489,7 @@ fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], 
           Some(fn(copy : view::View, ring : () -> Int64) -> Unit {
             let _ = copy.box(fn(row : view::View) -> Unit {
               let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).min_width(view::Live::Is(Some(0.0)))
-              let _ = face_stack(row, names, size=comma_ui::AvatarSize::Avatar2xs, surface=ring, max=3, total=face_total, flush=true, pictures~, model=m)
+              let _ = face_stack(row, names, size=comma_ui::AvatarSize::Avatar2xs, surface=ring, max=3, total=face_total, pictures~, model=m)
               if meta_text != "" {
                 let w = words_node(row, fn() { meta_text }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
                 let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
@@ -1462,7 +1519,7 @@ fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], 
             let items : Array[comma_ui::MenuRow] = []
             if can_leave {
               items.push(comma_ui::menu_item(msg("people_member_leave"), fn() {
-                leave_target.v = (cid, tid)
+                leave_target.v = cid
                 comma_ui::cause(fn() { confirming.set(true) })
               }, icon=ic("CircleMinusOutlineIcon"), danger=true))
             }
@@ -1535,8 +1592,7 @@ fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], 
     let _ = comma_ui::dialog_action_node(a, fn() { msg("people_cancel") }, fn() { comma_ui::cause(fn() { confirming.set(false) }) })
     let _ = comma_ui::dialog_action_node(a, fn() { msg("people_member_leave_confirm") }, fn() {
       comma_ui::cause(fn() { confirming.set(false) })
-      let (cid, ctid) = leave_target.v
-      leave_collab(cid, ctid)
+      leave_collab(leave_target.v)
     }, hierarchy=comma_ui::Hierarchy::Destructive)
   })
   comma_ui::dialog_node(f.layer, confirming_close, fn() { msg("people_collab_close_title") }, description=fn() { msg("people_collab_close_description") }, actions=fn(a : view::View) {
@@ -1593,7 +1649,6 @@ fn daily_footer(d : view::View, f : Frame, logos : () -> Array[String]) -> Unit 
     foot.switch_by(logos, fn(row : view::View, names : Array[String]) -> Unit {
       let _ = row.min_width(view::Live::Is(Some(0.0)))
       // (home-desk.css: `.comma-fp-daily-footer-action` / `.comma-fp-daily-footer-row` match the 38px center composer)
-      let daily_footer_min_height = 36.0 + 2.0 * comma_tokens::border_width_default
       let label = if names.length() > 0 { msg("home_daily_sources_manage") } else { msg("home_daily_sources_add") }
       let _ = plain_button(row, fn() { label }, fn() { connect_apps(m) }, fn(b : view::View) {
         let hand = comma_ui::eased_by(b, fn() { desk_lit(b) }, 140.0, desk_css_ease)
@@ -1604,7 +1659,7 @@ fn daily_footer(d : view::View, f : Frame, logos : () -> Array[String]) -> Unit 
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .gap(view::Live::Is(comma_tokens::space_md))
-        .min_height(view::Live::Is(Some(daily_footer_min_height)))
+        .min_height(view::Live::By(fn() { Some(36.0 + 2.0 * comma_ui::default_border_width(b)) }))
         .padding(view::Live::Is((daily_bleed, comma_tokens::space_sm, daily_bleed, comma_tokens::space_sm)))
         .margin(view::Live::Is((-daily_bleed, 0.0, -daily_bleed, 0.0)))
         .radius(view::Live::Is(comma_tokens::radius_xl))

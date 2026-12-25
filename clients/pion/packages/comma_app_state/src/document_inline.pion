@@ -1,0 +1,1332 @@
+// A document's inline Markdown as tokens: the inline half of document_lexer.pion (marked 17's `inlineTokens` with
+// syntax.ts's and @incremark/core's rules before its own).
+
+import "markdown"
+
+// (what marked reads emphasis from: the text with references, escapes, links, code and HTML blotted out, letter for
+// letter, so no mark inside one opens or closes anything)
+fn Lex::masked(self : Lex, s : String) -> String {
+  if !s.contains("*") && !s.contains("_") && !s.contains("~") {
+    return s
+  }
+  let blot = fn(sb : StringBuilder, n : Int) {
+    sb.write_string("[")
+    for _k in 0..<(n - 2) {
+      sb.write_string("a")
+    }
+    sb.write_string("]")
+  }
+  let mut m = s
+  if self.links.length() > 0 && m.contains("[") {
+    let sb = StringBuilder::new()
+    let mut i = 0
+    while i < m.length() {
+      match self.reference_at(m, i) {
+        Some((_, label, full, end)) => {
+          // (`[a][]` counts by its last bracket, which holds nothing)
+          let mut e = end
+          if !full && str_at(m, end, "[]") && byte_at(m, end + 2) != 0x28 {
+            e = end + 2
+          }
+          if full || byte_at(m, e) != 0x28 {
+            let last = if full { label } else if e > end { "" } else { part(m, i + (if byte_at(m, i) == 0x21 { 2 } else { 1 }), end - 1) }
+            if self.links.get(last) is Some(_) {
+              blot(sb, e - i)
+            } else {
+              sb.write_string(part(m, i, e))
+            }
+            i = e
+            continue
+          }
+        }
+        None => ()
+      }
+      sb.write_byte(m.code_unit_at(i).to_byte())
+      i += 1
+    }
+    m = sb.to_string()
+  }
+  if m.contains("\\") {
+    let sb = StringBuilder::new()
+    let mut i = 0
+    while i < m.length() {
+      if m.code_unit_at(i) == 0x5C {
+        let (cp, n) = letter_at(m, i + 1)
+        if is_mark_letter(cp) {
+          for _k in 0..<(n + 1) {
+            sb.write_string("+")
+          }
+          i += n + 1
+          continue
+        }
+      }
+      sb.write_byte(m.code_unit_at(i).to_byte())
+      i += 1
+    }
+    m = sb.to_string()
+  }
+  if !m.contains("[") && !m.contains("`") && !m.contains("<") {
+    return m
+  }
+  let mut square = m.length() - 1
+  while square >= 0 && m.code_unit_at(square) != 0x5D {
+    square -= 1
+  }
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < m.length() {
+    let c = m.code_unit_at(i)
+    let e = if c == 0x5B && i < square {
+      self.whole_link_end(m, i)
+    } else if c == 0x60 && byte_at(m, i - 1) != 0x60 {
+      self.plain_code_end(m, i)
+    } else if c == 0x3C && byte_at(m, i + 1) != 0x20 {
+      let mut j = i + 1
+      while j < m.length() && m.code_unit_at(j) != 0x3C && m.code_unit_at(j) != 0x3E {
+        j += 1
+      }
+      self.spend(j - i)
+      if byte_at(m, j) == 0x3E { j + 1 } else { -1 }
+    } else {
+      -1
+    }
+    if e > 0 {
+      blot(sb, e - i)
+      i = e
+    } else {
+      sb.write_byte(c.to_byte())
+      i += 1
+    }
+  }
+  sb.to_string()
+}
+
+// (a run of backticks, what holds none, and the same run)
+fn Lex::plain_code_end(self : Lex, s : String, at : Int) -> Int {
+  let n = run_from(s, at, 0x60)
+  let mut i = at + n
+  while i < s.length() && s.code_unit_at(i) != 0x60 {
+    i += 1
+  }
+  self.spend(i - at)
+  if i > at + n && i < s.length() && run_from(s, i, 0x60) == n { i + n } else { -1 }
+}
+
+// (`[words](address)`)
+fn Lex::whole_link_end(self : Lex, s : String, at : Int) -> Int {
+  let mut i = at + 1
+  while i < s.length() && s.code_unit_at(i) != 0x5D {
+    let c = s.code_unit_at(i)
+    if c == 0x5B {
+      return -1
+    }
+    if c == 0x60 {
+      let e = self.plain_code_end(s, i)
+      if e < 0 {
+        return -1
+      }
+      i = e
+    } else {
+      i += 1
+    }
+  }
+  self.spend(i - at)
+  if !str_at(s, i, "](") {
+    return -1
+  }
+  i += 2
+  while i < s.length() {
+    self.spend(1)
+    let c = s.code_unit_at(i)
+    if c == 0x29 {
+      return i + 1
+    }
+    if c == 0x5C {
+      i += 2
+    } else if c == 0x28 {
+      i += 1
+      while i < s.length() && s.code_unit_at(i) != 0x29 {
+        self.spend(1)
+        if s.code_unit_at(i) == 0x28 {
+          return -1
+        }
+        i += if s.code_unit_at(i) == 0x5C { 2 } else { 1 }
+      }
+      if i >= s.length() {
+        return -1
+      }
+      i += 1
+    } else {
+      i += 1
+    }
+  }
+  -1
+}
+
+// --- Emphasis ----------------------------------------------------------------------------------------------------
+
+// (a letter beside a run of marks: 0 a space or an end, 1 punctuation, 2 any other; a `~` is no punctuation to `*`)
+fn beside(cp : Int, mark : Int) -> Int {
+  if cp < 0 || is_space_letter(cp) {
+    0
+  } else if is_mark_letter(cp) && !(cp == 0x7E && mark == 0x2A) {
+    1
+  } else {
+    2
+  }
+}
+
+fn opens_after(prev : Int) -> Bool {
+  prev < 0 || is_space_letter(prev) || (is_mark_letter(prev) && prev != 0x2A && prev != 0x5F)
+}
+
+// (past what marks of the other kind leave open inside a strong span)
+fn orphan_end(m : String, from : Int, mark : Int) -> Int {
+  let other = if mark == 0x2A { 0x5F } else { 0x2A }
+  let plain = fn(i : Int) -> Int {
+    let mut j = i
+    while j < m.length() && m.code_unit_at(j) != 0x2A && m.code_unit_at(j) != 0x5F {
+      j += 1
+    }
+    j
+  }
+  let a = plain(from)
+  if byte_at(m, a) != other || byte_at(m, a + 1) != other {
+    return -1
+  }
+  let b = plain(a + 2)
+  if byte_at(m, b) != mark {
+    return -1
+  }
+  let c = plain(b + 1)
+  if byte_at(m, c) == other && byte_at(m, c + 1) == other { c } else { -1 }
+}
+
+// The last place of what can close each kind of span (-1: none), so that an opener with nothing ahead is told at once
+// and text of openers alone costs its length, not its square.
+struct Ahead {
+  mail : Int
+  square : Int
+  tex : Int
+  star : Int
+  low : Int
+  wave : Int
+  lit : Int
+  added : Int
+  // (where the spaces it ends in start)
+  last : Int
+}
+
+fn ahead_in(s : String, m : String) -> Ahead {
+  let mut mail = -1
+  let mut square = -1
+  let mut tex = -1
+  let mut lit = -1
+  let mut added = -1
+  for i in 0..<s.length() {
+    match s.code_unit_at(i) {
+      0x40 => mail = i
+      0x5D => square = i
+      0x29 => if i > 0 && s.code_unit_at(i - 1) == 0x5C {
+        tex = i
+      }
+      0x3D | 0x2B => if i > 1 && s.code_unit_at(i - 1) == s.code_unit_at(i) && s.code_unit_at(i - 2) != 0x20 {
+        if s.code_unit_at(i) == 0x3D {
+          lit = i - 1
+        } else {
+          added = i - 1
+        }
+      }
+      _ => ()
+    }
+  }
+  // (a run after a space closes nothing)
+  let mut star = -1
+  let mut low = -1
+  let mut wave = -1
+  for i in 1..<m.length() {
+    let c = m.code_unit_at(i)
+    if c == 0x2A || c == 0x5F || c == 0x7E {
+      let before = m.code_unit_at(i - 1)
+      if before != c && before != 0x20 && before != 0x0A {
+        match c {
+          0x2A => star = i
+          0x5F => low = i
+          _ => wave = i
+        }
+      }
+    }
+  }
+  Ahead::{ mail, square, tex, star, low, wave, lit, added, last: space_before(s, s.length()) }
+}
+
+// (emphasis opening at `at`: how many marks its span wears, and its end)
+fn Lex::emphasis_at(self : Lex, s : String, m : String, at : Int, prev : Int, ahead : Ahead) -> Option[(Int, Int)] {
+  let mark = s.code_unit_at(at)
+  let opened = run_from(s, at, mark)
+  let from = at + opened
+  if from > (match mark { 0x2A => ahead.star, 0x5F => ahead.low, _ => ahead.wave }) {
+    return None
+  }
+  let (next, _) = letter_at(s, from)
+  if mark == 0x7E && opened > 2 {
+    return None
+  }
+  let side = if next == 0x7E && mark == 0x5F { 2 } else { beside(next, mark) }
+  if side == 0 || (mark == 0x5F && side == 2 && is_word_letter(prev)) || (side == 1 && !opens_after(prev)) {
+    return None
+  }
+  let mut total = opened
+  let mut middle = 0
+  let mut p = from
+  if mark != 0x7E {
+    let e = orphan_end(m, from, mark)
+    self.spend((if e < 0 { from } else { e }) - from)
+    if e >= 0 {
+      p = e
+    }
+  }
+  while p < m.length() {
+    // (the letter before the next run)
+    let mut r = p
+    while r < m.length() && m.code_unit_at(r) != mark {
+      r += 1
+    }
+    self.spend(r + 1 - p)
+    if r >= m.length() {
+      return None
+    }
+    let run = run_from(m, r, mark)
+    let none = r == p
+    p = r + run
+    if none || (mark == 0x7E && run > 2) {
+      continue
+    }
+    let (before, _) = markdown::utf8_decode_prev(m, r)
+    let (after, _) = letter_at(m, p)
+    let a = beside(before, mark)
+    let b = beside(after, mark)
+    if a == 0 && b == 0 {
+      continue
+    }
+    if (a < 2 && b == 2) || (a == 0 && b == 1) {
+      // (another opens)
+      if mark != 0x7E || run == opened {
+        total += run
+      }
+      continue
+    }
+    if mark == 0x5F && a == 2 && b == 2 {
+      continue
+    }
+    if mark == 0x7E {
+      if run != opened {
+        continue
+      }
+    } else if a == b && opened % 3 != 0 && (opened + run) % 3 == 0 {
+      middle += run
+      continue
+    }
+    total -= run
+    if total > 0 {
+      continue
+    }
+    let left = run + total + middle
+    let closed = if left < run { left } else { run }
+    let end = r + closed
+    if mark == 0x7E {
+      return Some((opened, end))
+    }
+    return Some((if (if opened < closed { opened } else { closed }) % 2 == 1 { 1 } else { 2 }, end))
+  }
+  None
+}
+
+// --- Links -------------------------------------------------------------------------------------------------------
+
+// (a link's words from its `[` at `open`: where their `]` is, -1 none)
+fn Lex::words_close(self : Lex, s : String, open : Int) -> Int {
+  let mut i = open + 1
+  while i < s.length() {
+    self.spend(1)
+    let c = s.code_unit_at(i)
+    if c == 0x5D {
+      return i
+    }
+    if c == 0x5C {
+      i += 1 + letter_at(s, i + 1).1
+    } else if c == 0x5B {
+      i += 1
+      while i < s.length() && s.code_unit_at(i) != 0x5D {
+        if s.code_unit_at(i) == 0x5B {
+          return -1
+        }
+        self.spend(1)
+        i += if s.code_unit_at(i) == 0x5C { 2 } else { 1 }
+      }
+      if i >= s.length() {
+        return -1
+      }
+      i += 1
+    } else if c == 0x60 {
+      let n = run_from(s, i, 0x60)
+      let mut j = i + n
+      while j < s.length() && s.code_unit_at(j) != 0x60 {
+        j += 1
+      }
+      self.spend(j - i)
+      if j < s.length() {
+        i = j + run_from(s, j, 0x60)
+      } else if n >= 2 && byte_at(s, i + n) == 0x5D {
+        i += n
+      } else {
+        return -1
+      }
+    } else {
+      i += 1
+    }
+  }
+  -1
+}
+
+// (after a link's address: its title and the `)`: (title, end))
+fn Lex::link_tail(self : Lex, s : String, at : Int) -> Option[(String, Int)] {
+  let bare = skip_space(s, at)
+  if byte_at(s, bare) == 0x29 {
+    return Some(("", bare + 1))
+  }
+  let mut t = skip_blanks(s, at)
+  if byte_at(s, t) == 0x0A {
+    t = skip_blanks(s, t + 1)
+  }
+  let open = byte_at(s, t)
+  if t == at || (open != 0x22 && open != 0x27 && open != 0x28) {
+    return None
+  }
+  let close = if open == 0x28 { 0x29 } else { open }
+  let mut c = t + 1
+  while c < s.length() && s.code_unit_at(c) != close {
+    c += if s.code_unit_at(c) == 0x5C { 2 } else { 1 }
+  }
+  self.spend(c - t)
+  let e = skip_space(s, c + 1)
+  if byte_at(s, c) == close && byte_at(s, e) == 0x29 { Some((unescaped(part(s, t + 1, c)), e + 1)) } else { None }
+}
+
+// (`[words](address "title")` at `at`: its words, address, title, and end)
+fn Lex::link_at(self : Lex, s : String, at : Int) -> Option[(String, String, String, Int)] {
+  let open = if byte_at(s, at) == 0x21 { at + 1 } else { at }
+  if byte_at(s, open) != 0x5B {
+    return None
+  }
+  let close = self.words_close(s, open)
+  if close < 0 || byte_at(s, close + 1) != 0x28 {
+    return None
+  }
+  let words = part(s, open + 1, close)
+  let a = skip_space(s, close + 2)
+  let mut b = -1
+  let mut tail : Option[(String, Int)] = None
+  if byte_at(s, a) == 0x3C {
+    let mut e = a + 1
+    while !at_line_end(s, e) && s.code_unit_at(e) != 0x3C && s.code_unit_at(e) != 0x3E {
+      e += if s.code_unit_at(e) == 0x5C { 2 } else { 1 }
+    }
+    if e > a + 1 && byte_at(s, e) == 0x3E {
+      b = e + 1
+      tail = self.link_tail(s, b)
+    }
+  }
+  if tail is None {
+    b = a
+    while b < s.length() && s.code_unit_at(b) > 0x20 {
+      b += 1
+    }
+    self.spend((b - a) * 2)
+    tail = self.link_tail(s, b)
+    // (as far as a `)` inside it)
+    while tail is None && b > a {
+      b -= 1
+      if s.code_unit_at(b) == 0x29 {
+        tail = Some(("", b + 1))
+      }
+    }
+  }
+  guard tail is Some((title0, end0)) else { return None }
+  let mut title = title0
+  let mut end = end0
+  let mut href = part(s, a, b)
+  if href.starts_with("<") {
+    if !href.ends_with(">") {
+      return None
+    }
+    let mut slashes = 0
+    while href.length() - 2 - slashes > 0 && href.code_unit_at(href.length() - 2 - slashes) == 0x5C {
+      slashes += 1
+    }
+    if slashes % 2 == 1 {
+      return None
+    }
+    href = part(href, 1, href.length() - 1)
+  } else {
+    // (the `)` that closes the link, not one more)
+    self.spend(href.length() * 2)
+    let mut level = 0
+    let mut i = 0
+    let mut last = -1
+    while i < href.length() {
+      let c = href.code_unit_at(i)
+      if c == 0x5C {
+        i += 1
+      } else if c == 0x28 {
+        level += 1
+      } else if c == 0x29 {
+        level -= 1
+        if level < 0 {
+          last = i
+          break
+        }
+      }
+      i += 1
+    }
+    if last >= 0 {
+      let raw = trim_all(part(s, at, at + (open - at) + 4 + words.length() + last))
+      href = part(href, 0, last)
+      title = ""
+      end = at + raw.length()
+    } else if level > 0 && href.contains(")") {
+      return None
+    }
+  }
+  Some((words, unescaped(href), title, end))
+}
+
+// (`[words][label]` or `[label]`: whether of a picture, its label, whether it has words of its own, and its end)
+fn Lex::reference_at(self : Lex, s : String, at : Int) -> Option[(String, String, Bool, Int)] {
+  let open = if byte_at(s, at) == 0x21 { at + 1 } else { at }
+  if byte_at(s, open) != 0x5B {
+    return None
+  }
+  let close = self.words_close(s, open)
+  if close >= 0 && byte_at(s, close + 1) == 0x5B {
+    let e = self.label_end(s, close + 2)
+    if e >= 0 {
+      return Some((part(s, open + 1, close), part(s, close + 2, e), true, e + 1))
+    }
+  }
+  let e = self.label_end(s, open + 1)
+  if e < 0 {
+    return None
+  }
+  let label = part(s, open + 1, e)
+  Some((label, label, false, e + 1))
+}
+
+// (brackets as @incremark/core takes them for a reference, defined or not: where their `]` is, -1 none)
+fn Lex::loose_close(self : Lex, s : String, open : Int) -> Int {
+  let mut i = open + 1
+  while i < s.length() {
+    self.spend(1)
+    let c = s.code_unit_at(i)
+    if c == 0x5B {
+      i = self.find(s, i + 1, "]")
+      if i < 0 {
+        return -1
+      }
+    } else if c == 0x5D {
+      let mut j = i + 1
+      while j < s.length() && s.code_unit_at(j) != 0x5B && s.code_unit_at(j) != 0x5D {
+        j += 1
+      }
+      self.spend(j - i)
+      if byte_at(s, j) != 0x5D {
+        return i
+      }
+    }
+    i += 1
+  }
+  -1
+}
+
+fn Lex::loose_reference_at(self : Lex, s : String, at : Int) -> Option[(InTok, Int)] {
+  let picture = byte_at(s, at) == 0x21
+  let open = if picture { at + 1 } else { at }
+  if byte_at(s, open) != 0x5B {
+    return None
+  }
+  let close = self.loose_close(s, open)
+  if close < 0 {
+    return None
+  }
+  let words = part(s, open + 1, close)
+  let mut end = close + 1
+  let mut label : Option[String] = None
+  let second = skip_space(s, end)
+  if byte_at(s, second) == 0x5B {
+    let e = self.loose_close(s, second)
+    if e >= 0 {
+      label = Some(part(s, second + 1, e))
+      end = e + 1
+    }
+  }
+  if byte_at(s, end) == 0x28 || byte_at(s, end) == 0x3A || words.starts_with("^") {
+    return None
+  }
+  match label {
+    None => if words == " " || words == "x" || words == "X" { None } else { Some((InTok::InRef(picture, words, words, 0), end)) }
+    Some("") => Some((InTok::InRef(picture, words, words, 1), end))
+    Some(l) => Some((InTok::InRef(picture, words, l, 2), end))
+  }
+}
+
+// --- Bare addresses ----------------------------------------------------------------------------------------------
+
+fn scheme_end(s : String, at : Int) -> Int {
+  let n = if str_at_any_case(s, at, "https") { 5 } else if str_at_any_case(s, at, "http") { 4 } else if str_at_any_case(s, at, "ftp") { 3 } else { return -1 }
+  if str_at(s, at + n, "://") { at + n + 3 } else { -1 }
+}
+
+fn is_url_byte(c : Int) -> Bool {
+  is_name_byte(c) || (c >= 0x23 && c <= 0x2F) || c == 0x21 || c == 0x3A || c == 0x3B || c == 0x3D || c == 0x3F || c == 0x40 || c == 0x5B || c == 0x5D || c == 0x7E
+}
+
+fn note_end(s : String, from : Int, end : Int) -> Int {
+  // (a character reference that ends at `end`: how long)
+  if end - from < 3 || s.code_unit_at(end - 1) != 0x3B {
+    return 0
+  }
+  let mut i = end - 2
+  while i >= from && end - i <= 40 && (is_alnum_byte(s.code_unit_at(i)) || s.code_unit_at(i) == 0x23) {
+    i -= 1
+  }
+  if i < from || end - i > 40 || s.code_unit_at(i) != 0x26 {
+    return 0
+  }
+  let body = part(s, i + 1, end - 1)
+  let digits = fn(a : Int, hex : Bool) -> Bool {
+    for k in a..<body.length() {
+      let c = lower_byte(body.code_unit_at(k))
+      if !(is_digit_byte(c) || (hex && c >= 0x61 && c <= 0x66)) {
+        return false
+      }
+    }
+    a < body.length()
+  }
+  let ok = if body.starts_with("#x") { digits(2, true) } else if body.starts_with("#") { digits(1, false) } else { body != "" && !body.contains("#") }
+  if ok { end - i } else { 0 }
+}
+
+// (an address in the text (bareLinks.ts): its end)
+fn bare_url_end(s : String, at : Int) -> Int {
+  let mut e = scheme_end(s, at)
+  if e >= 0 {
+    if byte_at(s, e) == 0x5B {
+      let mut j = e + 1
+      while byte_at(s, j) == 0x3A || is_digit_byte(byte_at(s, j)) || (lower_byte(byte_at(s, j)) >= 0x61 && lower_byte(byte_at(s, j)) <= 0x66) {
+        j += 1
+      }
+      if j == e + 1 || byte_at(s, j) != 0x5D {
+        return -1
+      }
+    } else if !is_alnum_byte(byte_at(s, e)) {
+      return -1
+    }
+  } else if str_at(s, at, "www.") && is_alnum_byte(byte_at(s, at + 4)) {
+    e = at + 4
+  } else {
+    return -1
+  }
+  let mut round = 0
+  let mut square = 0
+  let mut end = at
+  while is_url_byte(byte_at(s, end)) {
+    match s.code_unit_at(end) {
+      0x28 => round -= 1
+      0x29 => round += 1
+      0x5B => square -= 1
+      0x5D => square += 1
+      _ => ()
+    }
+    end += 1
+  }
+  while end > at {
+    let n = note_end(s, at, end)
+    if n > 0 {
+      end -= n
+      continue
+    }
+    let c = s.code_unit_at(end - 1)
+    if c == 0x2E || c == 0x2C || c == 0x3A || c == 0x3B || c == 0x21 || c == 0x3F || c == 0x27 || c == 0x2A || c == 0x5F || c == 0x7E {
+      end -= 1
+    } else if c == 0x29 && round > 0 {
+      end -= 1
+      round -= 1
+    } else if c == 0x5D && square > 0 {
+      end -= 1
+      square -= 1
+    } else {
+      break
+    }
+  }
+  if end > at { end } else { -1 }
+}
+
+fn is_mail_byte(c : Int) -> Bool {
+  is_name_byte(c) || c == 0x2E || c == 0x2B || c == 0x2D
+}
+
+// (a mail address at `at`: its end)
+fn mail_end(s : String, at : Int) -> Int {
+  let mut a = at
+  while is_mail_byte(byte_at(s, a)) {
+    a += 1
+  }
+  if a == at || byte_at(s, a) != 0x40 {
+    return -1
+  }
+  let mut e = a + 1
+  while is_note_byte(byte_at(s, e)) {
+    e += 1
+  }
+  if e == a + 1 {
+    return -1
+  }
+  let mut best = -1
+  while byte_at(s, e) == 0x2E {
+    let from = e + 1
+    let mut b = from
+    while is_note_byte(byte_at(s, b)) {
+      b += 1
+    }
+    // (a part ends in a letter or digit; the address is followed by no `-` or `_`)
+    let mut last = b
+    while last > from && !is_alnum_byte(s.code_unit_at(last - 1)) {
+      last -= 1
+    }
+    if last == from {
+      break
+    }
+    let mut stop = last
+    while stop > from && !(is_alnum_byte(s.code_unit_at(stop - 1)) && byte_at(s, stop) != 0x2D && byte_at(s, stop) != 0x5F) {
+      stop -= 1
+    }
+    if stop > from {
+      best = stop
+    }
+    if last < b {
+      break
+    }
+    e = b
+  }
+  best
+}
+
+// (the address marked takes a bare one for, its trailing punctuation given back: its end)
+fn Lex::backed_end(self : Lex, s : String, at : Int, to : Int) -> Int {
+  let trailing = fn(c : Int) -> Bool { c == 0x3F || c == 0x21 || c == 0x2E || c == 0x2C || c == 0x3A || c == 0x3B || c == 0x2A || c == 0x5F || c == 0x27 || c == 0x22 || c == 0x7E || c == 0x29 }
+  let mut end = to
+  while true {
+    let mut i = at
+    while i < end {
+      let c = s.code_unit_at(i)
+      if trailing(c) {
+        let mut j = i
+        while j < end && trailing(s.code_unit_at(j)) {
+          j += 1
+        }
+        if j == end {
+          i = if j - 1 > i { j - 1 } else { i }
+          break
+        }
+        i = j
+      } else if c == 0x28 {
+        let e = find_str(s, i, ")")
+        if e < 0 || e >= end {
+          break
+        }
+        i = e + 1
+      } else if c == 0x26 {
+        let mut j = i + 1
+        while j < end && is_alnum_byte(s.code_unit_at(j)) {
+          j += 1
+        }
+        if j > i + 1 && j == end - 1 && s.code_unit_at(j) == 0x3B {
+          break
+        }
+        i += 1
+      } else {
+        i += 1
+      }
+    }
+    if i == end {
+      return end
+    }
+    self.spend(i - at)
+    end = i
+  }
+  end
+}
+
+// (marked's own rule for an address in the text: its link and its end)
+fn Lex::gfm_url_at(self : Lex, s : String, at : Int, ahead : Ahead) -> Option[(String, String, Int)] {
+  let scheme = scheme_end(s, at)
+  let host = if scheme >= 0 { scheme } else if str_at(s, at, "www.") { at + 4 } else { -1 }
+  if host >= 0 && (is_alnum_byte(byte_at(s, host)) || byte_at(s, host) == 0x2D) {
+    let mut e = host
+    while e < s.length() {
+      let (cp, n) = letter_at(s, e)
+      if is_space_letter(cp) || cp == 0x3C {
+        break
+      }
+      e += n
+    }
+    e = self.backed_end(s, at, e)
+    let raw = part(s, at, e)
+    return Some((raw, if scheme >= 0 { raw } else { "http://" + raw }, e))
+  }
+  let e = if at < ahead.mail { mail_end(s, at) } else { -1 }
+  if e < 0 { None } else { Some((part(s, at, e), "mailto:" + part(s, at, e), e)) }
+}
+
+// --- Marks and math Comma adds -----------------------------------------------------------------------------------
+
+// (`==words==`: the end of the words)
+fn Lex::doubled_end(self : Lex, s : String, at : Int, mark : Int) -> Int {
+  let (first, _) = letter_at(s, at + 2)
+  if first < 0 || is_space_letter(first) || first == mark {
+    return -1
+  }
+  let mut i = at + 2
+  while i < s.length() {
+    self.spend(1)
+    let c = s.code_unit_at(i)
+    if c == 0x0A {
+      return -1
+    }
+    let (cp, n) = letter_at(s, i)
+    if c == 0x5C {
+      let (next, w) = letter_at(s, i + 1)
+      if next < 0 || next == 0x0A {
+        return -1
+      }
+      i += 1 + w
+      continue
+    }
+    i += n
+    if !is_space_letter(cp) && byte_at(s, i) == mark && byte_at(s, i + 1) == mark {
+      return i
+    }
+  }
+  -1
+}
+
+// (`~words~`: no space in them)
+fn Lex::single_end(self : Lex, s : String, at : Int, mark : Int) -> Int {
+  let mut i = at + 1
+  while i < s.length() {
+    self.spend(1)
+    let (cp, n) = letter_at(s, i)
+    if cp == mark {
+      return if i > at + 1 && !(mark == 0x7E && byte_at(s, i + 1) == 0x7E) { i } else { -1 }
+    }
+    if is_space_letter(cp) || cp == 0x5C {
+      return -1
+    }
+    i += n
+  }
+  -1
+}
+
+fn Lex::own_inline(self : Lex, s : String, at : Int, ahead : Ahead) -> Option[(InTok, Int)] {
+  let c = s.code_unit_at(at)
+  let c1 = byte_at(s, at + 1)
+  if c == 0x5B || (c == 0x21 && c1 == 0x5B) {
+    return if at < ahead.square { self.loose_reference_at(s, at) } else { None }
+  }
+  match c {
+    0x68 | 0x48 | 0x77 | 0x57 | 0x66 | 0x46 => {
+      if self.in_link {
+        return None
+      }
+      let e = bare_url_end(s, at)
+      if e < 0 {
+        return None
+      }
+      let raw = part(s, at, e)
+      Some((InTok::InLink(raw, if raw.starts_with("www.") { "http://" + raw } else { raw }, "", [InTok::InText(raw)]), e))
+    }
+    0x5C => {
+      if c1 != 0x28 || at > ahead.tex {
+        return None
+      }
+      let e = self.find(s, at + 3, "\\)")
+      if e < 0 || !is_inline_tex(part(s, at + 2, e)) { None } else { Some((InTok::InMath(trim_all(part(s, at + 2, e))), e + 2)) }
+    }
+    0x24 => {
+      if c1 == 0x24 {
+        let mut i = at + 2
+        while i < s.length() && s.code_unit_at(i) != 0x24 {
+          self.spend(1)
+          if s.code_unit_at(i) == 0x5C {
+            let (next, w) = letter_at(s, i + 1)
+            if next < 0 || next == 0x0A {
+              return None
+            }
+            i += w
+          }
+          i += 1
+        }
+        return if i > at + 2 && str_at(s, i, "$$") { Some((InTok::InMath(trim_all(part(s, at + 2, i))), i + 2)) } else { None }
+      }
+      let (first, _) = letter_at(s, at + 1)
+      if first < 0 || is_space_letter(first) {
+        return None
+      }
+      let mut i = at + 1
+      // (what it ends in is a letter of its own, no space)
+      let mut ends = false
+      while i < s.length() && s.code_unit_at(i) != 0x24 {
+        self.spend(1)
+        let (cp, n) = letter_at(s, i)
+        if cp == 0x0A {
+          return None
+        }
+        if cp == 0x5C {
+          let (next, w) = letter_at(s, i + 1)
+          if next < 0 || next == 0x0A {
+            return None
+          }
+          i += 1 + w
+          ends = false
+        } else {
+          i += n
+          ends = !is_space_letter(cp)
+        }
+      }
+      if i >= s.length() || !ends || is_digit_byte(byte_at(s, i + 1)) || !is_inline_tex(part(s, at + 1, i)) { None } else { Some((InTok::InMath(part(s, at + 1, i)), i + 1)) }
+    }
+    0x2A => {
+      // (`**标签：**正文`: closing after a CJK mark and before a CJK letter)
+      let (first, _) = letter_at(s, at + 2)
+      if c1 != 0x2A || first < 0 || first == 0x2A || is_space_letter(first) {
+        return None
+      }
+      let mut i = at + 2
+      while i < s.length() && !str_at(s, i, "**") {
+        if str_at(s, i, "\n\n") {
+          return None
+        }
+        self.spend(1)
+        i += 1
+      }
+      if i >= s.length() || byte_at(s, i + 2) == 0x2A {
+        return None
+      }
+      let (last, _) = markdown::utf8_decode_prev(s, i)
+      if !is_cjk_stop(last) || !is_cjk_letter(letter_at(s, i + 2).0) {
+        return None
+      }
+      Some((InTok::InMarked(MdMark::MarkBold, self.inline(part(s, at + 2, i))), i + 2))
+    }
+    0x3D | 0x2B => {
+      if c1 != c || at + 2 > (if c == 0x3D { ahead.lit } else { ahead.added }) {
+        return None
+      }
+      let e = self.doubled_end(s, at, c)
+      if e < 0 { None } else { Some((InTok::InMarked(if c == 0x3D { MdMark::MarkHighlight } else { MdMark::MarkInsert }, self.inline(part(s, at + 2, e))), e + 2)) }
+    }
+    0x7E | 0x5E => {
+      let e = self.single_end(s, at, c)
+      if e >= 0 {
+        return Some((InTok::InMarked(if c == 0x7E { MdMark::MarkSubscript } else { MdMark::MarkSuperscript }, self.inline(part(s, at + 1, e))), e + 1))
+      }
+      // (a lone `~` is text)
+      if c == 0x7E && c1 != 0x7E { Some((InTok::InText("~"), at + 1)) } else { None }
+    }
+    _ => None
+  }
+}
+
+// (where a rule of Comma's own may start, which ends the text before it)
+fn own_inline_starts(s : String, at : Int) -> Bool {
+  let c1 = byte_at(s, at + 1)
+  match byte_at(s, at) {
+    0x5B | 0x24 | 0x7E | 0x5E => true
+    0x21 => c1 == 0x5B
+    0x5C => c1 == 0x28
+    0x2A => c1 == 0x2A
+    0x3D => c1 == 0x3D
+    0x2B => c1 == 0x2B
+    0x68 | 0x48 | 0x66 | 0x46 => scheme_end(s, at) >= 0
+    0x77 | 0x57 => str_at_any_case(s, at, "www.")
+    _ => false
+  }
+}
+
+// --- marked's inline rules ---------------------------------------------------------------------------------------
+
+fn Lex::inline_tag_end(self : Lex, s : String, at : Int) -> Int {
+  if str_at(s, at, "<!--") {
+    if str_at(s, at + 4, ">") {
+      return at + 5
+    }
+    if str_at(s, at + 4, "->") {
+      return at + 6
+    }
+    let e = self.find(s, at + 4, "-->")
+    return if e < 0 { -1 } else { e + 3 }
+  }
+  let c = byte_at(s, at + 1)
+  if c == 0x2F {
+    if !is_letter_byte(byte_at(s, at + 2)) {
+      return -1
+    }
+    let mut e = at + 3
+    while is_note_byte(byte_at(s, e)) || byte_at(s, e) == 0x3A {
+      e += 1
+    }
+    e = skip_space(s, e)
+    return if byte_at(s, e) == 0x3E { e + 1 } else { -1 }
+  }
+  if c == 0x3F {
+    let e = self.find(s, at + 2, "?>")
+    return if e < 0 { -1 } else { e + 2 }
+  }
+  if str_at(s, at, "<![CDATA[") {
+    let e = self.find(s, at + 9, "]]>")
+    return if e < 0 { -1 } else { e + 3 }
+  }
+  if c == 0x21 {
+    let mut e = at + 2
+    while is_letter_byte(byte_at(s, e)) {
+      e += 1
+    }
+    if e == at + 2 || skip_space(s, e) == e {
+      return -1
+    }
+    let z = self.find(s, e + 1, ">")
+    return if z < 0 { -1 } else { z + 1 }
+  }
+  let n = tag_name_end(s, at + 1)
+  if n < 0 { -1 } else { self.tag_end(s, n, one_line=false) }
+}
+
+// (`<https://…>` or `<name@host>`: its words, its address and its end)
+fn autolink_at(s : String, at : Int) -> Option[(String, String, Int)] {
+  let a = at + 1
+  let mut b = a
+  if is_letter_byte(byte_at(s, a)) {
+    b = a + 1
+    while is_alnum_byte(byte_at(s, b)) || byte_at(s, b) == 0x2B || byte_at(s, b) == 0x2E || byte_at(s, b) == 0x2D {
+      b += 1
+    }
+    if b - a >= 2 && b - a <= 32 && byte_at(s, b) == 0x3A {
+      let mut e = b + 1
+      while e < s.length() {
+        let (cp, n) = letter_at(s, e)
+        if cp < 0x20 || is_space_letter(cp) || cp == 0x3C || cp == 0x3E {
+          break
+        }
+        e += n
+      }
+      if byte_at(s, e) == 0x3E {
+        return Some((part(s, a, e), part(s, a, e), e + 1))
+      }
+    }
+  }
+  b = a
+  while is_mail_local_byte(byte_at(s, b)) {
+    b += 1
+  }
+  if b == a || byte_at(s, b) != 0x40 {
+    return None
+  }
+  let mut e = b + 1
+  let mut parts = 0
+  while true {
+    let from = e
+    while is_alnum_byte(byte_at(s, e)) || byte_at(s, e) == 0x2D {
+      e += 1
+    }
+    if e == from || e - from > 63 || s.code_unit_at(from) == 0x2D || s.code_unit_at(e - 1) == 0x2D {
+      return None
+    }
+    parts += 1
+    if byte_at(s, e) != 0x2E {
+      break
+    }
+    e += 1
+  }
+  if parts < 2 || byte_at(s, e) != 0x3E { None } else { Some((part(s, a, e), "mailto:" + part(s, a, e), e + 1)) }
+}
+
+// (`[a-zA-Z0-9.!#$%&'*+/=?_`{|}~-]`)
+fn is_mail_local_byte(c : Int) -> Bool {
+  is_name_byte(c) || c == 0x2E || c == 0x21 || (c >= 0x23 && c <= 0x27) || c == 0x2A || c == 0x2B || c == 0x2D || c == 0x2F || c == 0x3D || c == 0x3F || c == 0x5E || c == 0x60 || (c >= 0x7B && c <= 0x7E)
+}
+
+// (code between runs of as many backticks: its text and its end)
+fn Lex::code_span_at(self : Lex, s : String, at : Int) -> Option[(String, Int)] {
+  let n = run_from(s, at, 0x60)
+  let mut i = at + n
+  while i < s.length() {
+    if s.code_unit_at(i) == 0x60 {
+      let m = run_from(s, i, 0x60)
+      if m == n && i > at + n {
+        let mut text = part(s, at + n, i).replace("\n", " ")
+        if text.starts_with(" ") && text.ends_with(" ") && skip_spaces(text, 0) < text.length() {
+          text = part(text, 1, text.length() - 1)
+        }
+        return Some((text, i + m))
+      }
+      self.spend(m)
+      i += m
+    } else {
+      self.spend(1)
+      i += 1
+    }
+  }
+  None
+}
+
+fn Lex::break_end(self : Lex, s : String, at : Int, ahead : Ahead) -> Int {
+  let e = if byte_at(s, at) == 0x5C {
+    at + 1
+  } else {
+    let i = skip_spaces(s, at)
+    if i - at < 2 && !self.breaks {
+      return -1
+    }
+    i
+  }
+  if byte_at(s, e) != 0x0A || e + 1 >= ahead.last { -1 } else { e + 1 }
+}
+
+// (where a run of text from `at` ends)
+fn Lex::text_end(self : Lex, s : String, at : Int, ahead : Ahead) -> Int {
+  let own = fn(i : Int) -> Bool { self.comma && i > at && own_inline_starts(s, i) }
+  let least = if self.breaks { 0 } else { 2 }
+  let breaks_at = fn(i : Int) -> Bool { let e = skip_spaces(s, i); e - i >= least && byte_at(s, e) == 0x0A }
+  let mail_at = fn(i : Int) -> Bool {
+    if i > ahead.mail {
+      return false
+    }
+    let mut e = i
+    while is_mail_local_byte(byte_at(s, e)) && !own(e) {
+      e += 1
+    }
+    e > i && byte_at(s, e) == 0x40
+  }
+  let mut j = at
+  let c = s.code_unit_at(at)
+  if c == 0x60 || c == 0x7E {
+    j += 1
+    while (byte_at(s, j) == 0x60 || byte_at(s, j) == 0x7E) && !own(j) {
+      j += 1
+    }
+  } else {
+    j += letter_at(s, at).1
+  }
+  if own(j) || breaks_at(j) || mail_at(j) {
+    return j
+  }
+  while j < s.length() {
+    let u = s.code_unit_at(j)
+    if own(j) || u == 0x5C || u == 0x3C || u == 0x21 || u == 0x5B || u == 0x60 || u == 0x2A || u == 0x7E || u == 0x5F || scheme_end(s, j) >= 0 || str_at(s, j, "www.") {
+      return j
+    }
+    if self.breaks && breaks_at(j) {
+      return j
+    }
+    j += letter_at(s, j).1
+    if (u != 0x20 && breaks_at(j)) || (!is_mail_local_byte(u) && mail_at(j)) {
+      return j
+    }
+  }
+  s.length()
+}
+
+// (a text's inline tokens; past what is read (`cost_of`), the text as it was written)
+fn Lex::inline(self : Lex, s : String) -> Array[InTok] {
+  let top = self.deep == 0
+  if top {
+    self.left = cost_of(s.length())
+  }
+  self.spend(s.length() * 4)
+  if self.deep > most_deep {
+    self.left = 0
+  }
+  self.deep += 1
+  let out = self.inline_run(s)
+  self.deep -= 1
+  if top && self.left == 0 { [InTok::InKept(s)] } else { out }
+}
+
+fn Lex::inline_run(self : Lex, s : String) -> Array[InTok] {
+  let out : Array[InTok] = []
+  // (text runs beside one another are one)
+  let text = StringBuilder::new()
+  let flush = fn() {
+    let t = text.to_string()
+    if t != "" {
+      out.push(InTok::InText(t))
+      text.reset()
+    }
+  }
+  let m = self.masked(s)
+  let ahead = ahead_in(s, m)
+  let mut prev = -1
+  let mut keep = false
+  let mut i = 0
+  while i < s.length() && self.left > 0 {
+    if !keep {
+      prev = -1
+    }
+    keep = false
+    let c = s.code_unit_at(i)
+    if self.comma {
+      match self.own_inline(s, i, ahead) {
+        Some((tok, e)) => {
+          flush()
+          out.push(tok)
+          i = e
+          continue
+        }
+        None => ()
+      }
+    }
+    if c == 0x5C && markdown::is_ascii_punct(byte_at(s, i + 1)) {
+      flush()
+      out.push(InTok::InEscape(part(s, i + 1, i + 2)))
+      i += 2
+      continue
+    }
+    if c == 0x3C {
+      let e = self.inline_tag_end(s, i)
+      if e >= 0 {
+        flush()
+        if !self.in_link && str_at_any_case(s, i, "<a ") {
+          self.in_link = true
+        } else if self.in_link && str_at_any_case(s, i, "</a>") {
+          self.in_link = false
+        }
+        out.push(InTok::InTag(part(s, i, e)))
+        i = e
+        continue
+      }
+    }
+    if i < ahead.square && (c == 0x5B || (c == 0x21 && byte_at(s, i + 1) == 0x5B)) {
+      let linked = fn(words : String, href : String, title : String, named : Bool) {
+        flush()
+        let label = words.replace("\\[", "[").replace("\\]", "]")
+        if c == 0x21 {
+          out.push(InTok::InImage(unescaped(words), href, title))
+        } else {
+          self.in_link = true
+          out.push(InTok::InLink(if named { label } else { "" }, href, title, self.inline(label)))
+        }
+        self.in_link = false
+      }
+      match self.link_at(s, i) {
+        Some((words, href, title, e)) => {
+          linked(words, href, title, false)
+          i = e
+          continue
+        }
+        None => ()
+      }
+      match self.reference_at(s, i) {
+        Some((words, label, full, end)) => {
+          match self.links.get(definition_key(label)) {
+            Some((href, title)) => {
+              self.used.set(definition_key(label), true)
+              linked(words, href, title, true)
+              i = if !full && str_at(s, end, "[]") { end + 2 } else { end }
+            }
+            None => {
+              text.write_byte(c.to_byte())
+              i += 1
+            }
+          }
+          continue
+        }
+        None => ()
+      }
+    }
+    if c == 0x2A || c == 0x5F {
+      match self.emphasis_at(s, m, i, prev, ahead) {
+        Some((n, e)) => {
+          flush()
+          out.push(InTok::InMarked(if n == 1 { MdMark::MarkItalic } else { MdMark::MarkBold }, self.inline(part(s, i + n, e - n))))
+          i = e
+          continue
+        }
+        None => ()
+      }
+    }
+    if c == 0x60 {
+      match self.code_span_at(s, i) {
+        Some((code, e)) => {
+          flush()
+          out.push(InTok::InCode(code))
+          i = e
+          continue
+        }
+        None => ()
+      }
+    }
+    if c == 0x20 || c == 0x5C || (self.breaks && c == 0x0A) {
+      let e = self.break_end(s, i, ahead)
+      if e >= 0 {
+        flush()
+        out.push(InTok::InBreak)
+        i = e
+        continue
+      }
+    }
+    if c == 0x7E {
+      match self.emphasis_at(s, m, i, prev, ahead) {
+        Some((n, e)) => {
+          flush()
+          out.push(InTok::InMarked(MdMark::MarkStrike, self.inline(part(s, i + n, e - n))))
+          i = e
+          continue
+        }
+        None => ()
+      }
+    }
+    if c == 0x3C {
+      match autolink_at(s, i) {
+        Some((words, href, e)) => {
+          flush()
+          out.push(InTok::InLink(words, href, "", [InTok::InText(words)]))
+          i = e
+          continue
+        }
+        None => ()
+      }
+    }
+    if !self.in_link && is_mail_byte(c) {
+      match self.gfm_url_at(s, i, ahead) {
+        Some((words, href, e)) if e > i => {
+          flush()
+          out.push(InTok::InLink(words, href, "", [InTok::InText(words)]))
+          i = e
+          continue
+        }
+        _ => ()
+      }
+    }
+    let e = self.text_end(s, i, ahead)
+    let (last, _) = markdown::utf8_decode_prev(s, e)
+    if last != 0x5F {
+      // (marked looks at one UTF-16 unit: half of a letter past the first plane is neither a mark nor a word)
+      prev = if last > 0xFFFF { 0xDFFF } else { last }
+    }
+    keep = true
+    text.write_string(part(s, i, e))
+    i = e
+  }
+  flush()
+  out
+}

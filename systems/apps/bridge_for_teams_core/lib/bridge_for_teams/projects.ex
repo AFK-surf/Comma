@@ -663,7 +663,6 @@ defmodule BridgeForTeams.Projects do
       with {:ok, archived} <- Repo.update(changeset),
            :ok <- Departments.reconcile_after_project_archived(org, archived, before_search),
            :ok <- enqueue_cxo_global_read(archived),
-           :ok <- BridgeForTeams.Operators.after_archive(archived),
            {:ok, _cleanup} <-
              Outbox.enqueue("project", archived.id, "delete_group_im_connects", %{
                "tenant_id" => org.salix_tenant_id,

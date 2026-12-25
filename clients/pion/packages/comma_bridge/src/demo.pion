@@ -38,7 +38,8 @@ let DEMO_MCP_SERVERS : String = "{\"servers\":[{\"id\":\"mcp-docs\",\"name\":\"D
 
 pub fn demo_task(id : String, title : String, status : String, updated_at : Int64) -> String {
   "{\"group_id\":\"g_demo\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"" + status + "\",\"title\":" +
-  comma_protocol::encode(comma_protocol::jstr(title)) + ",\"updated_at\":" + updated_at.to_string() + "}"
+  comma_protocol::encode(comma_protocol::jstr(title)) + ",\"updated_at\":" + updated_at.to_string() +
+  ",\"archive_availability\":" + (if status == "active" { "{\"allowed\":false,\"reason\":\"not_finished\"}" } else { "{\"allowed\":true,\"reason\":null}" }) + "}"
 }
 
 // (fixture.pion's tasks, their moments in seconds as the wire carries them: fixture_now_ms less 30 s, 60 s, 120 s),

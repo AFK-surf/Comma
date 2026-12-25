@@ -42,6 +42,7 @@ test "bridge share: Update link keeps the link (PUT …/share); only Reset link 
   debug_assert(r.app.host.respond("POST", path + "/reset", 200, owner_share(fresh, false)), "a new link issued")
   r.app.settle()
   debug_assert(link_of(m, "t-q4") == comma_app_state::LinkState::LinkShared(fresh, 12, false), "the new URL")
+  r.b.assert_current()
 }
 
 test "bridge briefing: each setting saved is taken by the server (whole schedule, timezone, new sources)" {
@@ -63,6 +64,7 @@ test "bridge briefing: each setting saved is taken by the server (whole schedule
   debug_assert(f.failed == None, "none refused")
   let b = f.briefing.unwrap_or(none)
   debug_assert(!b.auto_sources && !b.schedule_on && b.hour == 7 && b.minute == 30 && !b.member, "the server's settings shown")
+  r.b.assert_current()
 }
 
 test "bridge people: a signed-in account never sees the fixture's people; a failed read is said and read again" {
@@ -128,6 +130,7 @@ test "bridge people: a signed-in account never sees the fixture's people; a fail
   settle()
   let ps = comma_app::people_of(m)
   debug_assert(ps.length() == 1 && ps[0].id == "u_ray" && signals::untracked(fn() { m.settings_feed.get().people_failed }) == "", "the account's own people: \{ps.length()}")
+  b.assert_current()
 }
 
 test "document share: the link keeps the attachment identity from the server" {
@@ -139,4 +142,5 @@ test "document share: the link keeps the attachment identity from the server" {
   r.app.settle()
   let link = signals::untracked(fn() { r.b.model.share_of("t-q4", file="plan.md") })
   debug_assert(link is Some(row) && row.state == comma_app_state::LinkState::LinkDocument("https://share.example.com/d/demo", "m2", 1), "message and index reach the dialog")
+  r.b.assert_current()
 }

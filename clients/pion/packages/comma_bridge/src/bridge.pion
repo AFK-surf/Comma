@@ -158,6 +158,9 @@ pub struct Bridge {
   mut home_read_for : String
   mut home_read_focus_req : Int
   mut home_shown_seen : Bool
+  mut home_front_seen : Bool
+  // The Router's replies that came while the person was not viewing Router Chat (`home_unread`).
+  mut home_badge : HomeBadge
   mut home_status_seen : String
   home_waiting : Array[String]
   mut home_retries_seen : Int
@@ -181,6 +184,8 @@ pub struct Bridge {
   mut summary_version : Int
   task_ref_groups : Map[String,String]
   task_ref_snapshots : Map[String, comma_app_state::TaskItem]
+  // Of those snapshots, the ones their message says are archived.
+  task_ref_archived : Map[String, Bool]
   mut home_marks_seen : Array[comma_app_state::CardMark]
   mut home_watching : (String, String)
   // Drive: opened this session, the listing last given, the files read (their text), the file previewed.
@@ -333,6 +338,8 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     home_read_for: "",
     home_read_focus_req: 0,
     home_shown_seen: false,
+    home_front_seen: false,
+    home_badge: HomeBadge::none(),
     home_status_seen: "",
     home_waiting: [],
     home_retries_seen: 0,
@@ -346,6 +353,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     summary_version: -1,
     task_ref_groups: Map::new(),
     task_ref_snapshots: Map::new(),
+    task_ref_archived: Map::new(),
     home_marks_seen: [],
     home_watching: ("", ""),
     uis_asked: Map::new(),
@@ -535,7 +543,7 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     // (the command palette is the model's own; the core keeps no search of its own yet)
     comma_app_state::Effect::OpenSearch => ()
     comma_app_state::Effect::StartTask(key, words) => send(comma_core::CoreCmd::StartTask(key, words))
-    comma_app_state::Effect::StartCollaboration(key, ws, people, words) => send(comma_core::CoreCmd::StartCollaboration(key, ws, people.to_imm(), words))
+    comma_app_state::Effect::StartCollaboration(key, ws, people, words) => send(comma_core::CoreCmd::StartCollaboration(key, ws, people.to_imm(), words, ""))
     comma_app_state::Effect::StartTogether(key, ws, people, emails, words) => send(comma_core::CoreCmd::StartTogether(key, ws, people.to_imm(), emails.to_imm(), words))
     comma_app_state::Effect::StartCloudTask(key, words, model, effort) => send(comma_core::CoreCmd::StartTaskAt(key, "", words, comma_protocol::TaskPlace::CloudModelPlace(model, effort)))
     comma_app_state::Effect::StartWorkDeviceTask(key, words, device, model, effort) => send(comma_core::CoreCmd::StartTaskAt(key, "", words, comma_protocol::TaskPlace::WorkDevicePlace(model, effort, device)))
@@ -641,7 +649,7 @@ fn Bridge::answer_card(self : Bridge, id : String, pick : String) -> Unit {
         self.home_projection = None
         self.home_marks_seen = []
         if s.answer == comma_app_state::CardAnswer::Skipped {
-          send(comma_core::CoreCmd::AnswerCard(conv, question, [].to_imm(), None, true))
+          send(comma_core::CoreCmd::AnswerCard(conv, question, ImmArray::new(), None, true))
         } else {
           let picks : Array[String] = if s.picks.length() > 0 { s.picks } else if pick == "" { [] } else { [pick] }
           // (the images added to its Other answer, uploaded, listed in its words)
@@ -802,6 +810,7 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.home_read_for = ""
   self.home_read_focus_req = 0
   self.home_shown_seen = false
+  self.home_badge = HomeBadge::none()
   self.home_status_seen = ""
   self.home_waiting.clear()
   self.inbox_seen = None
@@ -815,6 +824,7 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.watching = ("", "")
   self.home_refs.clear()
   self.task_ref_snapshots.clear()
+  self.task_ref_archived.clear()
   self.task_ref_groups.clear()
   self.summary_version = -1
   self.home_marks_seen = []
@@ -951,7 +961,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     match p.operation {
       // (a failed sign-out never recovers by itself: a probe that went through would sign the person back in)
       comma_protocol::ProblemOperation::SignOut => comma_app_state::SessionGate::GateProblem(p.code.name())
-      _ => if p.retryable { comma_app_state::SessionGate::GateOffline } else { comma_app_state::SessionGate::GateProblem(p.code.name()) }
+      _ => if p.retryable && !self.ports.core.session_recovery_exhausted() { comma_app_state::SessionGate::GateConnecting } else if p.retryable { comma_app_state::SessionGate::GateOffline } else { comma_app_state::SessionGate::GateProblem(p.code.name()) }
     }
     _ => comma_app_state::SessionGate::GateOpen
   }
@@ -1120,6 +1130,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       self.unwatch_home()
       self.home_refs.clear()
       self.task_ref_snapshots.clear()
+      self.task_ref_archived.clear()
       self.task_ref_groups.clear()
       self.summary_version = -1
       self.home_marks_seen = []
@@ -1172,6 +1183,8 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       if switched {
         // (the composer's attachments went to the workspace before's files)
         self.more.attachments = comma_app_state::ThreadAttachments::new()
+        // (the Tasks beside the route's close with the workspace they are of)
+        self.close_sides([], "")
         self.wire.forget()
         if self.open_conv != "" {
           (self.ports.dispatch)(comma_core::CoreCmd::CloseChat(self.open_conv))
@@ -1349,7 +1362,8 @@ fn same_tasks(a : Array[comma_protocol::TaskConversation], b : Array[comma_proto
   for i, t in a {
     let u = b[i]
     if t.id != u.id || t.title != u.title || t.status != u.status || t.loop_state != u.loop_state || t.updated_at != u.updated_at || t.labels != u.labels ||
-    t.origin != u.origin || t.task_loop != u.task_loop || t.pull_request != u.pull_request || t.runs_on != u.runs_on || t.together_count != u.together_count || t.requested_by != u.requested_by {
+    t.origin != u.origin || t.task_loop != u.task_loop || t.pull_request != u.pull_request || t.runs_on != u.runs_on || t.together_count != u.together_count || t.requested_by != u.requested_by ||
+    t.archive_availability != u.archive_availability {
       return false
     }
   }
@@ -1651,11 +1665,16 @@ fn assistant_parts_of(
     Some(id) => id != ""
     None => false
   }
+  // (taskPresentations.ts `messageTaskPresentations`: a Task named again in the same message has one card)
+  let carded : Array[String] = []
   for p in msg.content {
     match p {
       comma_protocol::ContentPart::Other("conversation_ref", block) =>
         match block.get_str("conversation_id") {
-          Some(cid) if cid != "" => parts.push(comma_app_state::Part::TaskCard(cid))
+          Some(cid) if cid != "" && !carded.contains(cid) => {
+            carded.push(cid)
+            parts.push(comma_app_state::Part::TaskCard(cid))
+          }
           _ => ()
         }
       comma_protocol::ContentPart::Other("mini_app", block) =>

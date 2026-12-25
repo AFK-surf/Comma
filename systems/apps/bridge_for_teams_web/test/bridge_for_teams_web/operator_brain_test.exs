@@ -138,12 +138,14 @@ defmodule BridgeForTeamsWeb.OperatorBrainTest do
   end
 
   defp hire!(actor, org) do
-    project =
-      BridgeForTeams.TestSupport.OperatorFixture.existing!(org, actor, %{
-        "name" => "Support colleague",
-        "role_template" => "customer_support"
-      })
+    {:ok, project} =
+      Projects.create_project(
+        org.id,
+        %{"name" => "Support swarm", "slug" => "support-swarm"},
+        created_by_user_id: actor.id
+      )
 
+    {:ok, _} = Memberships.put_project_member(project.id, actor.id, "admin")
     drain_all()
     Repo.get!(Project, project.id)
   end

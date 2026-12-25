@@ -155,3 +155,76 @@ test "renameAgent: PATCH the Router's agent with its name; the name shows once s
     None => debug_assert(false, "models")
   }
 }
+
+let MS_WAIT_AGENTS : String = "/v1/comma/workspaces/ws_1/agent-models"
+let MS_WAIT_PROFILES : String = "/v1/comma/workspaces/ws_1/subscription-accounts"
+
+fn ms_setup(after : String) -> String {
+  "{\"error\":\"workspace_provisioning\"" + (if after == "" { "" } else { ",\"retry_after_seconds\":" + after }) + "}"
+}
+
+fn ms_reads(h : FakeHost, prefix : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == "GET" && r.req.path.starts_with(prefix) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+test "P-522: a workspace still being set up (202) is no failure: its models are read again after the server's hint, 1-10 s, until they come" {
+  let h = ms_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("models")))
+  debug_assert(h.respond("GET", "/v1/comma/model-catalog", 200, "{\"sources\":{},\"models\":[]}"), "the catalog")
+  debug_assert(h.respond("GET", MS_WAIT_AGENTS, 202, ms_setup("3")) && h.respond("GET", MS_WAIT_PROFILES, 202, ms_setup("3")), "both being set up")
+  debug_assert(h.core.extra().models_error is None && h.core.extra().models is None && !h.core.extra().profiles_read, "still loading, nothing failed")
+  h.advance(2999L)
+  debug_assert(!h.has_request("GET", MS_WAIT_AGENTS) && !h.has_request("GET", MS_WAIT_PROFILES), "not before the hint")
+  h.advance(1L)
+  debug_assert(ms_reads(h, MS_WAIT_AGENTS) == 2 && ms_reads(h, MS_WAIT_PROFILES) == 2, "each read once more at 3 s")
+  // (no hint: 1 s; the profiles came, so they are not read again)
+  debug_assert(h.respond("GET", MS_WAIT_PROFILES, 200, "{\"accounts\":[" + ms_profile("p1", "v1") + "],\"next\":\"\"}"), "the profiles")
+  debug_assert(h.respond("GET", MS_WAIT_AGENTS, 202, ms_setup("")), "no hint")
+  h.advance(1000L)
+  debug_assert(ms_reads(h, MS_WAIT_AGENTS) == 3 && ms_reads(h, MS_WAIT_PROFILES) == 2, "after 1 s, the Agents alone")
+  // (a hint past ten seconds: ten)
+  debug_assert(h.respond("GET", MS_WAIT_AGENTS, 202, ms_setup("60")), "a long hint")
+  h.advance(9999L)
+  debug_assert(!h.has_request("GET", MS_WAIT_AGENTS), "not before 10 s")
+  h.advance(1L)
+  debug_assert(h.respond("GET", MS_WAIT_AGENTS, 200, "{\"workspace_id\":\"ws_1\",\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"name\":\"Comma\",\"role\":\"router\"}},\"task_model\":{\"selection\":{\"kind\":\"builtin\"}},\"task_place\":{\"place\":{\"kind\":\"salix\"},\"sandboxes\":false}}"), "ready at 10 s")
+  let v = h.core.extra()
+  debug_assert(v.models is Some(_) && v.profiles_read && v.catalog is Some(_) && v.models_error is None, "the page has it all")
+  h.advance(30000L)
+  debug_assert(ms_reads(h, MS_WAIT_AGENTS) == 4 && ms_reads(h, MS_WAIT_PROFILES) == 2, "and asks no more")
+}
+
+test "P-522: the wait ends with the page; opened again it reads at once and waits once; a refusal is still said" {
+  let h = ms_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("models")))
+  debug_assert(h.respond("GET", MS_WAIT_AGENTS, 202, ms_setup("2")) && h.respond("GET", MS_WAIT_PROFILES, 202, ms_setup("2")), "being set up")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Close("models")))
+  h.advance(20000L)
+  debug_assert(ms_reads(h, MS_WAIT_AGENTS) == 1 && ms_reads(h, MS_WAIT_PROFILES) == 1, "no page, no read")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("models")))
+  debug_assert(h.respond("GET", MS_WAIT_AGENTS, 202, ms_setup("5")) && h.respond("GET", MS_WAIT_PROFILES, 202, ms_setup("5")), "still being set up")
+  h.advance(1000L)
+  // (opened again while it waits: read now, the wait before let go)
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("models")))
+  debug_assert(h.respond("GET", MS_WAIT_AGENTS, 202, ms_setup("8")) && h.respond("GET", MS_WAIT_PROFILES, 202, ms_setup("8")), "still")
+  h.advance(4000L)
+  debug_assert(ms_reads(h, MS_WAIT_AGENTS) == 3, "the older wait asks nothing")
+  h.advance(4000L)
+  debug_assert(ms_reads(h, MS_WAIT_AGENTS) == 4 && ms_reads(h, MS_WAIT_PROFILES) == 4, "one read each")
+  debug_assert(h.respond("GET", MS_WAIT_AGENTS, 500, "{\"error\":{\"code\":\"internal\"}}"), "refused")
+  debug_assert(h.core.extra().models_error == Some("internal"), "a failure is said")
+}
+
+test "P-522: the Router's name alone (no page) is not asked again while the workspace is set up, and nothing is said failed" {
+  let h = ms_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("router")))
+  debug_assert(h.respond("GET", MS_WAIT_AGENTS, 202, ms_setup("1")), "being set up")
+  h.advance(20000L)
+  debug_assert(ms_reads(h, MS_WAIT_AGENTS) == 1 && h.core.extra().models_error is None, "left as it was")
+}

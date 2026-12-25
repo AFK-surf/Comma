@@ -1,0 +1,90 @@
+///| More: the person and their workspace at the head, then the pages the bar has no tab for (Apps, Drive, Plugins,
+///| Settings), each pushed; and Drive's and Plugins' pages.
+
+import "comma_app"
+import "comma_app_state"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "view"
+
+fn more_bar(layer : view::View, phone : Phone) -> Unit {
+  let sc = phone.scrolls[tab_more]
+  let _ = mobile_ui::NavBar(layer, title=said("file_preview_document_format_more"), mode=mobile_ui::TitleMode::Large, scrolled=fn() { sc.scrolled() }, scroll=fn() { sc.scroll() })
+}
+
+///| More's page down `col`.
+fn more_page(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  account_row(col, phone)
+  let _ = mobile_ui::GroupRule(col)
+  gap(col, mobile_tokens::Spacing::Md)
+  let _ = mobile_ui::PushRow(col, title=said("nav_apps"), icon="layout-grid", on_push=fn() { phone.push("apps:") }, value=fn() {
+    let n = m.apps.get().length()
+    if n > 0 { "\{n}" } else { "" }
+  })
+  let _ = mobile_ui::PushRow(col, title=said("nav_drive"), icon="folder", on_push=fn() { phone.push("drive:") })
+  let _ = mobile_ui::PushRow(col, title=said("nav_plugins"), icon="puzzle", on_push=fn() { phone.push("plugins:") })
+  let _ = mobile_ui::PushRow(col, title=said("nav_settings"), icon="settings", on_push=fn() { phone.push("settings:") })
+}
+
+///| The person: their avatar, name and address; pressed, their profile.
+fn account_row(col : view::View, phone : Phone) -> Unit {
+  let a = fn() { phone.model.account.get() }
+  let _ = mobile_ui::ListRow(col, title=fn() { a().name }, subtitle=fn() { a().email }, lead_centred=true, leading=fn(l) {
+    let _ = mobile_ui::Avatar(l, content=fn() { mobile_ui::AvatarContent::Initials(mobile_ui::avatar_initials(a().name)) }, tint_by=fn() { mobile_ui::avatar_tint_of(a().name) })
+  }, on_press=fn() { phone.push("profile:") })
+}
+
+///| Drive: what stands at its top, then Comma's own files.
+fn drive_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ListSystemFiles("/"))))
+  pushed_page(v, phone, said("nav_drive"), fn(col : view::View) {
+    let top = fn() {
+      let out : Array[comma_app_state::DriveFile] = []
+      for f in m.files.get() {
+        if f.path.length() == 0 {
+          out.push(f)
+        }
+      }
+      out
+    }
+    let system = fn() { m.more.system_files.get().files }
+    col.each(top, fn(f : comma_app_state::DriveFile) -> String { f.name }, fn(row : view::View, f : signals::Signal[comma_app_state::DriveFile]) -> Unit {
+      let folder = signals::untracked(fn() { f.get().folder })
+      let _ = mobile_ui::ListRow(row, title=fn() { f.get().name }, icon=if folder { "folder" } else { "file-text" })
+    }, at_once=true)
+    col.show(fn() { system().length() > 0 }, fn(g : view::View) -> Unit {
+      let _ = mobile_ui::GroupHeader(g, title=said("drive_system_files_space"))
+      g.each(system, fn(f : comma_app_state::SystemFileRow) -> String { f.path }, fn(row : view::View, f : signals::Signal[comma_app_state::SystemFileRow]) -> Unit {
+        let _ = mobile_ui::ListRow(row, title=fn() { f.get().path }, icon="file-text")
+      }, at_once=true)
+    }, at_once=true)
+    col.show(fn() { top().length() == 0 && system().length() == 0 }, fn(e : view::View) -> Unit {
+      empty_page(e, "folder", said("drive_empty_folder_title"))
+    }, at_once=true)
+  })
+}
+
+///| Plugins: each with its own mark and whether it is connected.
+fn plugins_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  pushed_page(v, phone, said("nav_plugins"), fn(col : view::View) {
+    col.each(fn() { m.plugins.get() }, fn(p : comma_app_state::Plugin) -> String { p.name }, fn(row : view::View, p : signals::Signal[comma_app_state::Plugin]) -> Unit {
+      let first = signals::untracked(fn() { p.get() })
+      let _ = mobile_ui::ListRow(row, title=fn() { p.get().name }, leading=fn(l) { let _ = PluginMark(l, icon=first.icon, title=first.name, side=mobile_tokens::g_20) }, trailing=fn(e) {
+        e.switch_by(fn() { p.get().status }, fn(t : view::View, s : comma_app_state::PluginStatus) -> Unit {
+          match s {
+            comma_app_state::PluginStatus::Connected => { let _ = mobile_ui::Tag(t, label=said("settings_telegram_connected"), tone=mobile_ui::TagTone::Positive) }
+            comma_app_state::PluginStatus::NeedsSetup => { let _ = mobile_ui::Tag(t, label=said("phone_needs_setup"), tone=mobile_ui::TagTone::Warning) }
+            comma_app_state::PluginStatus::Available => ()
+          }
+        })
+      })
+    }, at_once=true)
+    col.show(fn() { m.plugins.get().length() == 0 }, fn(e : view::View) -> Unit {
+      empty_page(e, "puzzle", said("team_settings_plugins_none"))
+    }, at_once=true)
+  })
+}

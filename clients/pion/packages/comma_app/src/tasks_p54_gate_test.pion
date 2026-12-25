@@ -76,7 +76,7 @@ test "P-54: a long machine and model on a Board card and a List row: the chip no
   set_new_task_source(None)
 }
 
-test "P-54: List row chips sit at the compact 22px row height; the Display panel's three tiles are one width" {
+test "P-54: List row chips sit at the compact row height, their line and their border; the Display panel's three tiles are one width" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None), tasks=[p54_task("a", "Alpha", 0L)])
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([comma_app_state::TaskMeta::{ requested_by_avatar: "", host: Some(comma_app_state::TaskHost::{ station: "st-x", model: "gpt-5" }), id: "a", activity: "", labels: [], origin: "", pull: None, repeats: None, together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }]))))
   let t = page(m)
@@ -90,7 +90,7 @@ test "P-54: List row chips sit at the compact 22px row height; the Display panel
       chip_h = g.h
     }
   }
-  debug_assert((chip_h - 22.0).abs() <= 0.5, "a List row's chip 22 tall (task-list.css padding-block 0): \{chip_h}")
+  debug_assert((chip_h - (comma_tokens::type_small.line + 2.0 * comma_tokens::border_width_0_5)).abs() < 0.01, "a List row's chip a line and its border tall at 2x (task-list.css padding-block 0): \{chip_h}")
   t.click(view::Role::Button, label=msg("tasks_board_view"))
   t.run_for(400.0)
   let w0 = t.get(view::Role::Button, label=msg("tasks_board")).rect.2

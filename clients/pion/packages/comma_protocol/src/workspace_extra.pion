@@ -1192,7 +1192,10 @@ pub fn proactive_body(enabled : Bool, request_id : String) -> json::Json {
 #derive(Eq)
 pub struct BriefingSource {
   pub connection_id : String
+  pub app_id : String
   pub app_name : String
+  // (its connection's own picture, "" none)
+  pub icon_url : String
   pub label : String
   pub enabled : Bool
 }
@@ -1230,7 +1233,9 @@ pub fn decode_briefing_settings(v : json::Json, path : String) -> Result[Briefin
     let _ = obj_of(r, rp)?
     sources.push(BriefingSource::{
       connection_id: req_str(r, "connectionId", rp)?,
+      app_id: req_str(r, "appId", rp)?,
       app_name: req_str(r, "appName", rp)?,
+      icon_url: opt_str(r, "iconUrl", rp)?.unwrap_or(""),
       label: req_str(r, "label", rp)?,
       enabled: req_bool(r, "enabled", rp)?,
     })
@@ -1376,8 +1381,12 @@ pub fn voice_update_key_body(name : Option[String], active : Option[Bool]) -> js
 #derive(Eq)
 pub struct VoiceNumber {
   pub e164 : String
+  pub line : String
   pub verified : Bool
   pub pin_set : Bool
+  // When it was verified and until when its PIN is locked, in ms (0: not said).
+  pub verified_at : Double
+  pub pin_locked_until : Double
 }
 
 #derive(Eq)
@@ -1391,6 +1400,8 @@ pub struct VoiceLine {
   pub voice_name : String
   pub custom_voice_name : String
   pub custom_voice_desc : String
+  // What its sample is kept under (`sample_key`; its description where the server gives none).
+  pub custom_sample_key : String
   pub router_calls : Bool
   pub voices : Array[String]
 }
@@ -1410,8 +1421,11 @@ pub fn decode_voice_line(v : json::Json, path : String) -> Result[VoiceLine, Dec
     let _ = obj_of(r, p)?
     numbers.push(VoiceNumber::{
       e164: req_str(r, "e164", p)?,
+      line: nullish_str(r, "line", p)?.unwrap_or(""),
       verified: req_enum(r, "status", p, ["verified", "locked"])? == "verified",
       pin_set: req_bool(r, "pin_set", p)?,
+      verified_at: nullish_num(r, "verified_at", p)?.unwrap_or(0.0),
+      pin_locked_until: nullish_num(r, "pin_locked_until", p)?.unwrap_or(0.0),
     })
   }
   let (ready, readiness_reason) = match v.get("readiness") {
@@ -1440,6 +1454,7 @@ pub fn decode_voice_line(v : json::Json, path : String) -> Result[VoiceLine, Dec
   let mut voice_name = ""
   let mut custom_voice_name = ""
   let mut custom_voice_desc = ""
+  let mut custom_sample_key = ""
   let mut router_calls = true
   match v.get("preferences") {
     Some(pref) =>
@@ -1474,6 +1489,7 @@ pub fn decode_voice_line(v : json::Json, path : String) -> Result[VoiceLine, Dec
                   let _ = obj_of(cv, cp)?
                   custom_voice_name = opt_str(cv, "name", cp)?.unwrap_or("")
                   custom_voice_desc = opt_str(cv, "description", cp)?.unwrap_or("")
+                  custom_sample_key = nullish_str(cv, "sample_key", cp)?.unwrap_or(custom_voice_desc)
                 }
               }
             None => ()
@@ -1494,7 +1510,7 @@ pub fn decode_voice_line(v : json::Json, path : String) -> Result[VoiceLine, Dec
     }
     _ => ()
   }
-  Ok(VoiceLine::{ lines, numbers, ready, readiness_reason, call_ready, voice_kind, voice_name, custom_voice_name, custom_voice_desc, router_calls, voices })
+  Ok(VoiceLine::{ lines, numbers, ready, readiness_reason, call_ready, voice_kind, voice_name, custom_voice_name, custom_voice_desc, custom_sample_key, router_calls, voices })
 }
 
 #derive(Eq)

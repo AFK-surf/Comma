@@ -39,6 +39,7 @@ test "plugins P1-126: Add on an API key plugin's row asks for its key over the c
   t.run_shown(500.0)
   debug_assert(t.query(view::Role::Dialog, label=title) is None && r.status("x-twitter") == Some(comma_app_state::PluginStatus::Connected), "installed, closed")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "plugins P1-128: Add on Feishu shows its scan's code; Cancel ends its checks; a scan that ends is said" {
@@ -63,6 +64,7 @@ test "plugins P1-128: Add on Feishu shows its scan's code; Cancel ends its check
   pdt_answer(r, t, "POST", PCB_AT + "/feishu/install", 200, "{\"plugin\":" + pdt_plugin("feishu", "Feishu", false) + ",\"authorization\":null,\"registration\":{\"state\":\"denied\"}}")
   debug_assert(r.toast() == (comma_app::msg("plugins_scan_denied"), "", true), "said: " + r.toast().0)
   t.dispose()
+  r.b.assert_current()
 }
 
 test "plugins P1-244 & P2-337: a refused MCP add keeps its dialog and its address; a refused removal is a toast naming it" {
@@ -88,4 +90,5 @@ test "plugins P1-244 & P2-337: a refused MCP add keeps its dialog and its addres
   pdt_answer(r, t, "DELETE", "/v1/comma/workspaces/ws_1/mcp-servers/s1", 500, "{\"error\":\"plugins_unavailable\"}")
   debug_assert(r.toast() == (comma_app::msg("plugins_mcp_remove_failed", args=[("name", "Docs")]), "", true), "said: " + r.toast().0)
   t.dispose()
+  r.b.assert_current()
 }

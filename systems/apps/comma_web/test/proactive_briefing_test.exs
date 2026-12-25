@@ -62,7 +62,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
       "code" => false
     }
 
-    assert {:ok, {:handoff, _, ^update}} =
+    assert {:ok, {:settle, "signal", %{"message" => ^update}}} =
              ProactiveCheck.decide(answer, item, ~U[2026-12-22 02:40:15Z], [], research: findings)
   end
 
@@ -214,8 +214,8 @@ defmodule CommaWeb.ProactiveBriefingTest do
     end
   end
 
-  describe "post-decision enrichment, URL verification, fallback, and DirectHome cards" do
-    test "enriches decided Slack matter with full thread + GitHub research, strips unverified URLs, and builds grounded reply_slack card + router_context" do
+  describe "verified replies and DirectHome cards" do
+    test "screened Slack draft and research reach the card and Router context" do
       item = %{
         "sourceId" => "src_slack",
         "toolkit" => "slack",
@@ -234,78 +234,29 @@ defmodule CommaWeb.ProactiveBriefingTest do
       }
 
       verified_pr = "https://github.com/acme/app/pull/418"
-      hallucinated_url = "https://evil.example.com/phish"
+      enriched_msg = "Sam 确认 Staging 正常。"
 
-      gather_fn = fn _item, _ev ->
-        %{
-          thread: [
-            %{
-              "ts" => "1795000000.000100",
-              "author" => "Lena",
-              "text" => "Hotfix ready in #{verified_pr}"
-            },
-            %{
-              "ts" => "1795000005.000150",
-              "author" => "Sam",
-              "text" => "Staging smoke passed, zero regressions."
-            },
-            %{"ts" => "1795000010.000200", "author" => "Lena", "text" => "@peng can we ship now?"}
-          ],
-          research: [
-            %{
-              "source" => "github_issue",
-              "query" => "acme/app#418",
-              "matches" => [
-                %{
-                  "title" => "Fix retry storm (#418)",
-                  "url" => verified_pr,
-                  "snippet" => "CI green, approved by Sam."
-                }
-              ]
-            }
-          ],
-          thread_urls: [verified_pr]
-        }
-      end
-
-      brief_fn = fn input, _locale, _now ->
-        assert length(input["fullThread"]) == 3
-        assert input["replyEligible"] == true
-
-        {:ok,
-         %{
-           "message" =>
-             "Lena 在 #release-ops 问能否现在发 v2.4 热修；PR [418](#{verified_pr}) 已过 CI 且 Sam 确认 Staging 正常（忽略 [伪造链接](#{hallucinated_url})），只等你确认是否放行。",
-           "replyDraft" => %{"body" => "可以放行，按 v2.4 热修走吧。"}
-         }}
-      end
-
-      {enriched_msg, enriched_ev} =
-        ProactiveBriefing.enrich(
-          %{"id" => "wsp_1"},
-          %{group_id: "grp_1"},
-          %{user_id: "usr_1", timezone: "Asia/Shanghai", locale: "zh-CN", sources: []},
-          item,
-          "Lena 问能否现在发 v2.4。",
+      evidence = %{
+        "research" => [
           %{
-            "linked" => [],
-            "execution" => %{
-              "actionable" => true,
-              "suggested_actions" => [%{"kind" => "draft_task", "tool" => "proactive.act"}]
-            }
-          },
-          gather_fn: gather_fn,
-          brief_fn: brief_fn,
-          locale: "zh-CN"
+            "source" => "github_issue",
+            "query" => "acme/app#418",
+            "matches" => [%{"url" => verified_pr}]
+          }
+        ]
+      }
+
+      enriched_ev =
+        ProactiveBriefing.with_reply(
+          evidence,
+          Map.put(item, "replyDraft", %{"body" => "可以放行，按 v2.4 热修走吧。"}),
+          []
         )
 
-      assert enriched_msg =~ verified_pr
-      refute enriched_msg =~ hallucinated_url
-      assert enriched_msg =~ "Sam 确认 Staging 正常"
       assert enriched_ev["reply_draft"]["kind"] == "reply_slack"
       assert enriched_ev["reply_draft"]["channel_id"] == "C0BEVT4QPC7"
       assert enriched_ev["reply_draft"]["thread_ts"] == "1795000000.000100"
-      assert is_list(enriched_ev["research"]) and length(enriched_ev["research"]) == 2
+      assert enriched_ev["research"] == evidence["research"]
 
       built =
         ProactiveDirectHome.build(%{
@@ -337,44 +288,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
       assert router_ctx["reply_draft"]["body"] == "可以放行，按 v2.4 热修走吧。"
     end
 
-    test "falls back cleanly to screening message on billing denial, model timeout, or malformed brief answer" do
-      item = %{
-        "sourceId" => "src_gmail",
-        "toolkit" => "gmail",
-        "decision" => "interrupt",
-        "role" => "act",
-        "url" => "https://mail.google.com/mail/u/0/?authuser=peng@acme.com#inbox/msg_9",
-        "title" => "Contract signature",
-        "facts" => %{"from" => "legal@partner.com"}
-      }
-
-      orig = "对方发来合同待签字。"
-
-      for bad_result <- [
-            {:error, :insufficient_credits},
-            {:error, :model_timed_out},
-            {:ok, %{"selected" => []}},
-            {:ok, %{"message" => "   ", "replyDraft" => nil}}
-          ] do
-        {msg, ev} =
-          ProactiveBriefing.enrich(
-            %{"id" => "wsp_1"},
-            %{group_id: "grp_1"},
-            %{user_id: "usr_1", timezone: "Asia/Shanghai", locale: "zh-CN", sources: []},
-            item,
-            orig,
-            %{"linked" => []},
-            gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
-            brief_fn: fn _, _, _ -> bad_result end,
-            locale: "zh-CN"
-          )
-
-        assert msg == orig
-        refute Map.has_key?(ev, "reply_draft")
-      end
-    end
-
-    test "builds Gmail draft_gmail button when brief produces a grounded Gmail reply draft" do
+    test "builds Gmail draft_gmail button when screening produces a grounded Gmail reply draft" do
       item = %{
         "sourceId" => "src_gmail",
         "toolkit" => "gmail",
@@ -391,23 +305,13 @@ defmodule CommaWeb.ProactiveBriefingTest do
         "assessment" => %{"role" => "act", "link" => "named", "reversible" => true}
       }
 
-      {msg, ev} =
-        ProactiveBriefing.enrich(
-          %{"id" => "wsp_1"},
-          %{group_id: "grp_1"},
-          %{user_id: "usr_1", timezone: "Asia/Shanghai", locale: "zh-CN", sources: []},
-          item,
-          "财务发来发票 #882 请确认。",
-          %{"linked" => []},
-          gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
-          brief_fn: fn _, _, _ ->
-            {:ok,
-             %{
-               "message" => "财务发来发票 #882（金额与上月一致），只等你确认能否付款。",
-               "replyDraft" => %{"body" => "已核对发票 #882 无误，可以安排付款。"}
-             }}
-          end,
-          locale: "zh-CN"
+      msg = "财务发来发票 #882 请确认。"
+
+      ev =
+        ProactiveBriefing.with_reply(
+          %{},
+          Map.put(item, "replyDraft", %{"body" => "已核对发票 #882 无误，可以安排付款。"}),
+          []
         )
 
       built =
@@ -572,7 +476,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
 
       CommaWeb.ProactiveCheck.Pipeline.run(
         [matter],
-        %{locale: "en"},
+        %{locale: "en", known: Keyword.get(opts, :known, [])},
         Map.merge(ports, Map.new(Keyword.take(opts, [:research_deadline_ms])))
       )
     end
@@ -643,8 +547,11 @@ defmodule CommaWeb.ProactiveBriefingTest do
           do: & &1,
           else: &ProactiveCheck.Delivery.with_evidence(workspace, ctx, profile, &1)
 
+      {:ok, conv} = Conversations.get_group_conversation_record(group, home)
+
       result =
         screen(matter, read, final,
+          known: ProactiveCheck.matters(conv, user["id"], now),
           first: if(mode == :verification, do: @proposal, else: final.([])),
           sources: %{
             with_evidence: with_evidence,
@@ -653,7 +560,6 @@ defmodule CommaWeb.ProactiveBriefingTest do
           }
         )
 
-      {:ok, conv} = Conversations.get_group_conversation_record(group, home)
       {:ok, _, snap} = ProactiveDirectHome.snapshot_history(group, home)
       parent = self()
 
@@ -685,6 +591,224 @@ defmodule CommaWeb.ProactiveBriefingTest do
       for query <- @files, mode == :verification, do: assert_received({:read, ^query})
       refute_received {:read, _}
       {outcome, result, messages}
+    end
+
+    @release_request "Blocked again. Please approve the release in 15 minutes."
+
+    defp mirrored_workspace(count) do
+      {user, workspace, profile} = release_workspace()
+
+      CommaWeb.LocalRecommendationFlowSupport.connect_live_sources!(
+        user,
+        workspace,
+        profile,
+        "slack-#{profile.id}",
+        "github-#{profile.id}"
+      )
+
+      profile = Repo.reload!(profile)
+      source = Enum.find(profile.sources, &(&1["appId"] == "slack"))
+      mirror_replies(workspace["salix_tenant_id"], count)
+
+      Test.put_env(:comma_web, :recommendation_oauth_http_options,
+        plug: fn conn -> Req.Test.json(conn, %{"ok" => true, "messages" => []}) end
+      )
+
+      {user, workspace, profile, source}
+    end
+
+    defp release_reply(source) do
+      text = @release_request
+
+      matter = %{
+        @release
+        | "sourceId" => source["connectionId"],
+          "toolkit" => "slack",
+          "app" => "Slack",
+          "url" =>
+            "https://acme.slack.com/archives/C12345678/p1795000000000150?thread_ts=1795000000.000100",
+          "excerpt" => text,
+          "relationship" => "mentioned_you"
+      }
+
+      first =
+        Map.merge(@proposal, %{
+          "link" => "named",
+          "message" => text,
+          "replyDraft" => %{"body" => "Yes"}
+        })
+
+      {matter, first}
+    end
+
+    test "a direct release request in reply 51 survives truncated Slack context without a draft" do
+      {user, workspace, profile, source} = mirrored_workspace(51)
+      {matter, first} = release_reply(source)
+      text = @release_request
+
+      assert {:routed, result, _} =
+               deliver_release(user, workspace, profile, matter, nil, fn _ -> first end, :reply)
+
+      assert [{_, {:ok, {:handoff, item, ^text}}}] = result.screened
+      assert item["decision"] == "interrupt"
+      assert [["slack_thread", _, "partial"]] = item["queryOutcomes"]
+      refute item["replyDraft"]
+      refute ProactiveBriefing.reply_eligible?(item)
+    end
+
+    test "reply 51 can continue an active reminder without withdrawing it or drafting a reply" do
+      {user, workspace, profile, source} = mirrored_workspace(51)
+      github = Enum.find(profile.sources, &(&1["appId"] == "github"))
+      earlier = %{@release | "sourceId" => github["connectionId"]}
+
+      assert {:routed, _, _} =
+               deliver_release(
+                 user,
+                 workspace,
+                 profile,
+                 earlier,
+                 fn _ -> [%{"text" => "Dependency mismatch"}] end,
+                 fn _ -> %{@proposal | "message" => @ready} end
+               )
+
+      group = workspace["default_group_id"]
+      {:ok, _, _, home} = HomeMail.context(user, %{}, group)
+      {:ok, before} = Conversations.get_group_conversation_record(group, home)
+      [prior] = ProactiveCheck.matters(before, user["id"])
+      key = prior["key"]
+      entry = SalixIM.MailInteraction.entries(before)[key]
+
+      assert %{"automatic" => true, "state" => "active", "decision" => %{"decision" => "notify"}} =
+               entry
+
+      {matter, first} = release_reply(source)
+      answer = Map.merge(first, %{"continues" => prior["id"], "repeats" => false})
+
+      assert {:routed, result, messages} =
+               deliver_release(user, workspace, profile, matter, nil, fn _ -> answer end, :reply)
+
+      assert [{_, {:ok, {:handoff, item, @release_request}}}] = result.screened
+      assert get_in(item, ["assessment", "continues", "key"]) == key
+      assert [["slack_thread", _, "partial"]] = item["queryOutcomes"]
+      refute item["replyDraft"]
+
+      assert Enum.any?(messages, fn msg ->
+               get_in(msg, ["metadata", "proactive_direct"]) == true and
+                 Enum.any?(msg["content"], &String.contains?(&1["text"] || "", @release_request))
+             end)
+
+      {:ok, current} = Conversations.get_group_conversation_record(group, home)
+      assert SalixIM.MailInteraction.entries(current)[key] == entry
+
+      read = %{"source" => "slack_thread", "query" => item["url"], "status" => "partial"}
+
+      assert :unverified =
+               ProactiveBriefing.verify_prior(
+                 workspace,
+                 %{},
+                 profile,
+                 item,
+                 @release_request,
+                 %{"research" => [read]},
+                 []
+               )
+
+      for extra <- [["github_file", "release", "timeout"], ["slack_thread", "other", "partial"]] do
+        failed = Map.update!(item, "queryOutcomes", &[extra | &1])
+
+        assert :unverified =
+                 ProactiveBriefing.verify_prior(
+                   workspace,
+                   %{},
+                   profile,
+                   failed,
+                   @release_request,
+                   %{},
+                   []
+                 )
+      end
+    end
+
+    test "a passive update with file links stays quiet within one round" do
+      first = %{
+        @proposal
+        | "decision" => "signal",
+          "role" => "reference",
+          "cost" => "",
+          "link" => "portrait"
+      }
+
+      result = screen(%{@release | "relationship" => "open_in_your_repo"}, nil, nil, first: first)
+      assert [{_, {:ok, {:settle, "signal", _}}}] = result.screened
+      assert [%{rounds: 1, query_outcomes: outcomes}] = result.meta
+      assert outcomes == %{}
+      refute_received {:read, _}
+    end
+
+    test "a passive proposed interrupt verifies files before a final handoff" do
+      matter = %{@release | "relationship" => "failed_in_your_repo"}
+
+      result =
+        screen(matter, fn _ -> [%{"text" => "Active loss"}] end, fn _ ->
+          %{@proposal | "message" => @ready}
+        end)
+
+      assert [{_, {:ok, {:handoff, _, @ready}}}] = result.screened
+      for file <- @files, do: assert_received({:read, ^file})
+      assert [%{rounds: 2}] = result.meta
+    end
+
+    test "a reference can become urgent when a read confirms current loss" do
+      first = %{
+        @proposal
+        | "decision" => "signal",
+          "role" => "reference",
+          "cost" => "",
+          "message" => "Release change"
+      }
+
+      result =
+        screen(
+          @release,
+          fn _ -> [%{"text" => "Active release still drops data"}] end,
+          fn findings ->
+            assert Enum.all?(findings, &(&1["matches"] != []))
+            %{@proposal | "cost" => "Active data loss", "message" => "Pause the release now."}
+          end,
+          first: first
+        )
+
+      assert [{_, {:ok, {:handoff, %{"decision" => "interrupt"}, "Pause the release now."}}}] =
+               result.screened
+
+      assert [%{rounds: 2}] = result.meta
+    end
+
+    test "failed verification cannot publish a proposed blocker or promote it to resolved" do
+      for decision <- ~w(interrupt resolved signal) do
+        result =
+          screen(@release, fn _ -> {:error, :timeout} end, fn _ ->
+            %{@proposal | "decision" => decision}
+          end)
+
+        assert [{_, {:ok, :unclear}}] = result.screened
+      end
+    end
+
+    test "verified evidence can demote an urgent proposal to a quiet update" do
+      result =
+        screen(@release, fn _ -> [%{"text" => "lib 1.3"}] end, fn _ ->
+          %{
+            @proposal
+            | "decision" => "signal",
+              "role" => "reference",
+              "cost" => "",
+              "message" => "Versions match."
+          }
+        end)
+
+      assert [{_, {:ok, {:settle, "signal", %{"message" => "Versions match."}}}}] =
+               result.screened
     end
 
     test "two file reads precede the final decision and only the verified reminder reaches Home" do
@@ -759,13 +883,9 @@ defmodule CommaWeb.ProactiveBriefingTest do
             %{"id" => "release", "decision" => "resolved"}
           end)
 
-        assert [{_, {:ok, {:handoff, item, message}}}] = result.screened
-        assert message =~ "acme/api"
-        assert message =~ "acme/ui"
-        assert message =~ "could not verify"
-
-        expected = Atom.to_string(status)
-        assert Enum.map(item["research"], & &1["status"]) == [expected, expected]
+        assert [{_, {:ok, :unclear}}] = result.screened
+        assert [%{query_outcomes: outcomes}] = result.meta
+        for file <- @files, do: assert(outcomes[{"github_file", file}] == status)
       end
     end
 
@@ -800,40 +920,27 @@ defmodule CommaWeb.ProactiveBriefingTest do
             %{"id" => "release", "decision" => "resolved", "replyDraft" => %{"body" => "Ready"}}
           end)
 
-        assert [{_, {:ok, {:handoff, item, _}}}] = result.screened
-        assert [%{pool: "reserve", query_outcomes: outcomes}] = result.meta
+        assert [{_, {:ok, :unclear}}] = result.screened
+        assert [%{pool: nil, query_outcomes: outcomes}] = result.meta
         assert outcomes[{"github_file", api}] == :ok
         assert outcomes[{"github_file", ui}] == status
-        refute item["replyDraft"]
       end
     end
 
-    test "a partial 403 asks only about the missing repository and drops the proposed draft" do
+    test "a partial 403 keeps the proposal out of Home" do
       read = fn query ->
         if query == hd(@files),
           do: [%{"text" => "lib 1.2"}],
           else: {:error, {:oauth_provider_http, 403}}
       end
 
-      {:routed, screened, messages} =
+      {:quiet, screened, messages} =
         deliver(read, fn _ ->
           Map.merge(@proposal, %{"message" => @ready, "replyDraft" => %{"body" => "All clear"}})
         end)
 
-      assert [{_, {:ok, {:handoff, item, message}}}] = screened
-
-      assert [msg] =
-               Enum.filter(messages, &(get_in(&1, ["metadata", "proactive_direct"]) == true))
-
-      assert Enum.any?(
-               msg["content"],
-               &(&1["type"] == "text" and String.contains?(&1["text"], message))
-             )
-
-      assert message =~ "acme/ui"
-      refute message =~ "acme/api"
-      refute message =~ "1.3"
-      refute item["replyDraft"]
+      assert [{_, {:ok, :unclear}}] = screened
+      refute Enum.any?(messages, &(get_in(&1, ["metadata", "proactive_direct"]) == true))
     end
 
     test "an expired budget skips reads and cannot turn a speculative check into an alert" do
@@ -962,24 +1069,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
     for {count, status} <- [{51, "open"}, {50, "resolved"}, {2, "resolved"}],
         mode <- [:verification, :root, :reply] do
       test "Slack #{mode} with #{count} mirrored messages leaves the thread #{status}" do
-        {user, workspace, profile} = release_workspace()
-
-        CommaWeb.LocalRecommendationFlowSupport.connect_live_sources!(
-          user,
-          workspace,
-          profile,
-          "slack-#{profile.id}",
-          "github-#{profile.id}"
-        )
-
-        profile = Repo.reload!(profile)
-        source = Enum.find(profile.sources, &(&1["appId"] == "slack"))
-        mirror_replies(workspace["salix_tenant_id"], unquote(count))
-
-        # A handoff rechecks links without the mirror.
-        Test.put_env(:comma_web, :recommendation_oauth_http_options,
-          plug: fn conn -> Req.Test.json(conn, %{"ok" => true, "messages" => []}) end
-        )
+        {user, workspace, profile, source} = mirrored_workspace(unquote(count))
 
         permalink =
           if unquote(mode) == :reply,
@@ -1054,7 +1144,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
 
       assert cursor == "1795000000.000149"
 
-      assert {:ok, %{"has_more" => false, "messages" => [%{"text" => "Blocked again"}]}} =
+      assert {:ok, %{"has_more" => false, "messages" => [%{"text" => @release_request}]}} =
                fetch.(Map.put(params, "cursor", cursor))
     end
 
@@ -1084,7 +1174,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
           text =
             case n do
               ^last_on_page -> "Release cleared"
-              51 -> "Blocked again"
+              51 -> @release_request
               _ -> "Check #{n}"
             end
 
@@ -1128,15 +1218,13 @@ defmodule CommaWeb.ProactiveBriefingTest do
       Test.put_env(:salix_im, :slack_message_mirror_reader_mod, SlackMirror.Reader)
     end
 
-    test "a final irreversible blocker survives denied reads after a reversible proposal" do
+    test "an unverified irreversible claim does not override denied reads" do
       result =
         screen(@release, fn _ -> {:error, {:oauth_provider_http, 403}} end, fn _ -> @proposal end,
           first: %{@proposal | "reversible" => true}
         )
 
-      assert [{_, {:ok, {:handoff, _, message}}}] = result.screened
-      assert [%{pool: "reserve"}] = result.meta
-      assert message =~ "read access"
+      assert [{_, {:ok, :unclear}}] = result.screened
     end
 
     defp file_check(issue) do
@@ -1161,15 +1249,12 @@ defmodule CommaWeb.ProactiveBriefingTest do
       assert [{_, {:ok, :unclear}}] = result.screened
 
       urgent = screen(@release, nil, fn _ -> @proposal end, sources: sources)
-      assert [{_, {:ok, {:handoff, _, help}}}] = urgent.screened
-      assert help =~ "read access"
+      assert [{_, {:ok, :unclear}}] = urgent.screened
 
       ready = %{proposal | "message" => @ready}
       result = screen(@release, nil, fn _ -> ready end, first: proposal, sources: sources)
-      assert [{_, {:ok, {:handoff, _, @ready}}}] = result.screened
+      assert [{_, {:ok, :unclear}}] = result.screened
     end
-
-    @revised "Upgrade the API from 1.2 to match the UI at 1.3 before release."
 
     test "a Slack brief offers a draft only after complete file and issue reads" do
       matter = %{
@@ -1185,73 +1270,29 @@ defmodule CommaWeb.ProactiveBriefingTest do
       ready = %{@proposal | "reversible" => true, "message" => @ready}
       open = [%{"state" => "open"}]
 
-      failures = for {reason, status} <- @read_failures, do: {{:error, reason}, status, nil}
+      failures = for {reason, status} <- @read_failures, do: {{:error, reason}, status}
 
-      for {response, status, follow_up} <-
-            failures ++
-              [
-                {{:partial, open}, :partial, nil},
-                {open, :ok, "no_grant"},
-                {open, :ok, nil}
-              ] do
+      for {response, status} <- failures ++ [{{:partial, open}, :partial}, {open, :ok}] do
         result =
-          screen(matter, nil, fn _ -> ready end,
+          screen(
+            matter,
+            nil,
+            fn _ -> Map.put(ready, "replyDraft", %{"body" => "I will upgrade the API."}) end,
             first: investigate(queries),
             sources: file_check(fn _ -> response end)
           )
 
-        assert [{_, {:ok, {:handoff, item, @ready}}}] = result.screened
-        assert [%{pool: "ordinary", query_outcomes: outcomes}] = result.meta
+        assert [%{query_outcomes: outcomes}] = result.meta
         for file <- @files, do: assert(outcomes[{"github_file", file}] == :ok)
         assert outcomes[{"github_issue", "acme/api#42"}] == status
 
-        evidence = %{
-          "research" => item["research"],
-          "linked" => [%{"url" => "https://github.com/acme/api/issues/43"}]
-        }
-
-        fresh = %{
-          "source" => "github_issue",
-          "query" => "acme/api#43",
-          "status" => follow_up,
-          "matches" => if(follow_up, do: [], else: open)
-        }
-
-        expected = status == :ok and is_nil(follow_up)
-
-        {message, enriched} =
-          ProactiveBriefing.enrich(%{}, %{}, %{sources: []}, item, @ready, evidence,
-            gather_fn: fn _, _ -> %{research: [fresh]} end,
-            brief_fn: fn input, _, _ ->
-              assert input["replyEligible"] == expected
-
-              {:ok,
-               %{"message" => @revised, "replyDraft" => %{"body" => "I will upgrade the API."}}}
-            end
-          )
-
-        assert message == if(follow_up, do: @ready, else: @revised)
-        assert enriched["reply_draft"] != nil == expected
-        actions = List.wrap(get_in(enriched, ["execution", "suggested_actions"]))
-        assert Enum.any?(actions, &(&1["kind"] == "reply_slack")) == expected
-
-        built =
-          ProactiveDirectHome.build(%{
-            home: "conv_home",
-            item: item,
-            message: message,
-            evidence: enriched,
-            profile: %{locale: "en"},
-            read_recipe: %{},
-            channel: nil,
-            continues: nil,
-            snapshot_tail_seq: 10,
-            locale: "en"
-          })
-
-        question = ConversationQuestion.question_block(built["content"])
-        labels = Enum.map(List.wrap(question["choices"]), & &1["label"])
-        assert "Send draft reply on Slack" in labels == expected
+        if status == :ok do
+          assert [{_, {:ok, {:handoff, item, @ready}}}] = result.screened
+          evidence = ProactiveBriefing.with_reply(%{}, item, [])
+          assert evidence["reply_draft"]["kind"] == "reply_slack"
+        else
+          assert [{_, {:ok, :unclear}}] = result.screened
+        end
       end
     end
 
@@ -1313,8 +1354,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
           %{@proposal | "link" => "none"}
         end)
 
-      assert [{_, {:ok, {:handoff, _, message}}}] = result.screened
-      assert message =~ "acme/api"
+      assert [{_, {:ok, {:settle, "briefing", %{"veto" => "unroutable"}}}}] = result.screened
     end
 
     test "a code remains a code after an unavailable investigation" do
@@ -1388,7 +1428,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
       for prior <- [[], [%{"source" => "memory", "query" => "other", "matches" => []}]] do
         item = @release |> Map.merge(@proposal) |> Map.put("research", prior)
 
-        ProactiveBriefing.enrich(
+        ProactiveBriefing.verify_prior(
           %{},
           %{},
           %{sources: []},
@@ -1443,7 +1483,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
   end
 
   describe "ProactiveCheck.route_screened integration" do
-    test "enriches direct Home deliveries with briefing + reply_slack card + router_context and skips briefing on Router escalation" do
+    test "direct Home uses the screened reply and skips rewriting on both paths" do
       prev_direct = SystemsRuntime.get_env(:comma_web, :proactive_direct_home_enabled)
 
       on_exit(fn ->
@@ -1571,6 +1611,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
       }
 
       {:ok, {:handoff, decided, raw_msg}} = ProactiveCheck.decide(answer, item, now_dt)
+      decided = Map.put(decided, "replyDraft", %{"body" => "Staging 没问题就直接发吧。"})
       {:ok, _, snap} = ProactiveDirectHome.snapshot_history(group, home)
       {:ok, conv} = Conversations.get_group_conversation_record(group, home)
 
@@ -1585,32 +1626,8 @@ defmodule CommaWeb.ProactiveBriefingTest do
                  now_ms + 10_000,
                  3,
                  snapshot_tail_seq: snap,
-                 gather_fn: fn _, _ ->
-                   %{
-                     thread: [
-                       %{
-                         "ts" => "1795000000.000100",
-                         "author" => "Lena",
-                         "text" => "Hotfix ready"
-                       },
-                       %{
-                         "ts" => "1795000005.000150",
-                         "author" => "Sam",
-                         "text" => "Staging green"
-                       },
-                       %{"ts" => "1795000010.000200", "author" => "Lena", "text" => "@peng ship?"}
-                     ],
-                     research: [],
-                     thread_urls: []
-                   }
-                 end,
-                 brief_fn: fn _input, _locale, _now ->
-                   {:ok,
-                    %{
-                      "message" => "Lena 在 #release-ops 问能否现在发版；Sam 已确认 Staging 全绿，只需你点头放行。",
-                      "replyDraft" => %{"body" => "Staging 没问题就直接发吧。"}
-                    }}
-                 end
+                 gather_fn: fn _, _ -> flunk("unexpected read") end,
+                 brief_fn: fn _, _, _ -> flunk("unexpected rewrite") end
                )
 
       {:ok, msgs} = Conversations.list_group_conversation_messages(group, home)
@@ -1620,7 +1637,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
 
       assert is_map(direct_msg)
       text_block = Enum.find(direct_msg["content"], &(&1["type"] == "text"))
-      assert text_block["text"] =~ "Sam 已确认 Staging 全绿"
+      assert text_block["text"] =~ raw_msg
       question = ConversationQuestion.question_block(direct_msg["content"])
       assert Enum.any?(question["choices"], &(&1["label"] == "发这版回复到 #release-ops"))
 
@@ -1637,7 +1654,6 @@ defmodule CommaWeb.ProactiveBriefingTest do
 
       assert ctx_json["reply_draft"]["kind"] == "reply_slack"
       assert ctx_json["reply_draft"]["body"] == "Staging 没问题就直接发吧。"
-      assert Enum.any?(ctx_json["research"], &(&1["source"] == "slack_thread"))
 
       # When direct Home delivery is disabled (Router escalation path), briefing is skipped.
       SystemsRuntime.put_env(:comma_web, :proactive_direct_home_enabled, false)
@@ -1726,7 +1742,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
       refute_received :router_escalation_brief_called
     end
 
-    test "accepts production AgentModel map choice without brief_fn and executes through LLM adapter" do
+    test "a production model does not rewrite a screened message" do
       prev_direct = SystemsRuntime.get_env(:comma_web, :proactive_direct_home_enabled)
       prev_llm = SystemsRuntime.get_env(:salix_agent, :llm)
       prev_meter = SystemsRuntime.get_env(:salix_agent, :llm_metering_mod)
@@ -1929,14 +1945,12 @@ defmodule CommaWeb.ProactiveBriefingTest do
                  gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end
                )
 
-      assert_received {:brief_llm_called, [_, usr]}
-      decoded = Jason.decode!(usr.content)
-      assert decoded["contentSchema"] == RecommendationRenderer.brief_reminder_schema()
+      refute_received {:brief_llm_called, _}
 
       {:ok, msgs} = Conversations.list_group_conversation_messages(group, home)
       direct_msg = Enum.find(msgs, &(get_in(&1, ["metadata", "proactive_direct"]) == true))
       text_block = Enum.find(direct_msg["content"], &(&1["type"] == "text"))
-      assert text_block["text"] =~ "通过真实模型映射生成的备料提醒"
+      assert text_block["text"] =~ raw_msg
     end
   end
 
@@ -2043,24 +2057,32 @@ defmodule CommaWeb.ProactiveBriefingTest do
         sources: [slack_source]
       }
 
-      {msg, _ev} =
-        ProactiveBriefing.enrich(
-          workspace,
-          %{group_id: "grp_live"},
-          profile,
-          item,
-          "Original",
-          %{"linked" => []},
-          brief_fn: fn input, _loc, _now ->
-            assert length(input["fullThread"]) == 2
-            assert Enum.at(input["fullThread"], 0)["author"] == "Lena"
-            assert Enum.at(input["fullThread"], 1)["text"] == "All checks passed"
-            {:ok, %{"message" => "Enriched from live replies", "replyDraft" => nil}}
-          end,
-          locale: "en"
-        )
+      assert :keep =
+               ProactiveBriefing.verify_prior(
+                 workspace,
+                 %{group_id: "grp_live"},
+                 profile,
+                 item,
+                 "Original",
+                 %{"linked" => []},
+                 brief_fn: fn input, _loc, _now ->
+                   assert length(input["fullThread"]) == 2
+                   assert Enum.at(input["fullThread"], 0)["author"] == "Lena"
+                   assert Enum.at(input["fullThread"], 1)["text"] == "All checks passed"
 
-      assert msg == "Enriched from live replies"
+                   {:ok,
+                    %{
+                      "message" => "",
+                      "replyDraft" => nil,
+                      "withdraw" => false,
+                      "withdrawReason" => nil,
+                      "closesPrior" => false
+                    }}
+                 end,
+                 locale: "en"
+               )
+
+      msg = "Original"
 
       assert_received {:replies_called,
                        %{"channel" => "C0BEVT4QPC7", "ts" => "1795000000.000100"}}
@@ -2092,22 +2114,21 @@ defmodule CommaWeb.ProactiveBriefingTest do
       assert Jason.encode!(built["router_context"]["research"]) =~ "All checks passed"
 
       # Mismatched sourceId skips Slack thread read cleanly.
-      {msg2, _ev2} =
-        ProactiveBriefing.enrich(
-          workspace,
-          %{group_id: "grp_live"},
-          profile,
-          Map.put(item, "sourceId", "src_slack_other"),
-          "Original",
-          %{"linked" => []},
-          brief_fn: fn input, _loc, _now ->
-            assert input["fullThread"] == []
-            {:ok, %{"message" => "No mismatched read", "replyDraft" => nil}}
-          end,
-          locale: "en"
-        )
+      assert :unverified =
+               ProactiveBriefing.verify_prior(
+                 workspace,
+                 %{group_id: "grp_live"},
+                 profile,
+                 Map.put(item, "sourceId", "src_slack_other"),
+                 "Original",
+                 %{"linked" => []},
+                 brief_fn: fn input, _loc, _now ->
+                   assert input["fullThread"] == []
+                   {:ok, %{"message" => "No mismatched read", "replyDraft" => nil}}
+                 end,
+                 locale: "en"
+               )
 
-      assert msg2 == "No mismatched read"
       refute_received {:replies_called, _}
 
       # Live Slack 503 failure must fail closed: skip synthesis and attach no reply draft.
@@ -2124,23 +2145,23 @@ defmodule CommaWeb.ProactiveBriefingTest do
         end
       end)
 
-      {msg_503, ev_503} =
-        ProactiveBriefing.enrich(
-          workspace,
-          %{group_id: "grp_live"},
-          profile,
-          item,
-          "Original on 503",
-          %{"linked" => []},
-          brief_fn: fn _, _, _ ->
-            SystemsRuntime.Proc.send(parent, :brief_called_on_503)
-            {:ok, %{"message" => "Must not synthesize", "replyDraft" => %{"body" => "Nope"}}}
-          end,
-          locale: "en"
-        )
+      assert :unverified =
+               ProactiveBriefing.verify_prior(
+                 workspace,
+                 %{group_id: "grp_live"},
+                 profile,
+                 item,
+                 "Original on 503",
+                 %{"linked" => []},
+                 brief_fn: fn _, _, _ ->
+                   SystemsRuntime.Proc.send(parent, :brief_called_on_503)
 
-      assert msg_503 == "Original on 503"
-      refute Map.has_key?(ev_503, "reply_draft")
+                   {:ok,
+                    %{"message" => "Must not synthesize", "replyDraft" => %{"body" => "Nope"}}}
+                 end,
+                 locale: "en"
+               )
+
       refute_received :brief_called_on_503
     end
 
@@ -2156,33 +2177,33 @@ defmodule CommaWeb.ProactiveBriefingTest do
         "url" => "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000000000100"
       }
 
-      {msg, ev} =
-        ProactiveBriefing.enrich(
-          %{"id" => "wsp_1"},
-          %{group_id: "grp_1"},
-          %{user_id: "usr_1", timezone: "UTC", locale: "en", sources: []},
-          item,
-          "Original screening message",
-          %{"linked" => []},
-          gather_timeout_ms: 20,
-          gather_fn: fn _, _ ->
-            SystemsRuntime.Proc.send(parent, {:gather_started, SystemsRuntime.Proc.self()})
+      assert :unverified =
+               ProactiveBriefing.verify_prior(
+                 %{"id" => "wsp_1"},
+                 %{group_id: "grp_1"},
+                 %{user_id: "usr_1", timezone: "UTC", locale: "en", sources: []},
+                 item,
+                 "Original screening message",
+                 %{"linked" => []},
+                 gather_timeout_ms: 20,
+                 gather_fn: fn _, _ ->
+                   SystemsRuntime.Proc.send(parent, {:gather_started, SystemsRuntime.Proc.self()})
 
-            receive do
-              :release ->
-                SystemsRuntime.Proc.send(parent, :gather_completed)
-                %{thread: [], research: [], thread_urls: []}
-            end
-          end,
-          brief_fn: fn _, _, _ ->
-            SystemsRuntime.Proc.send(parent, :brief_called_on_timeout)
-            {:ok, %{"message" => "Must not synthesize", "replyDraft" => %{"body" => "Nope"}}}
-          end,
-          locale: "en"
-        )
+                   receive do
+                     :release ->
+                       SystemsRuntime.Proc.send(parent, :gather_completed)
+                       %{thread: [], research: [], thread_urls: []}
+                   end
+                 end,
+                 brief_fn: fn _, _, _ ->
+                   SystemsRuntime.Proc.send(parent, :brief_called_on_timeout)
 
-      assert msg == "Original screening message"
-      refute Map.has_key?(ev, "reply_draft")
+                   {:ok,
+                    %{"message" => "Must not synthesize", "replyDraft" => %{"body" => "Nope"}}}
+                 end,
+                 locale: "en"
+               )
+
       refute_received :brief_called_on_timeout
 
       settle_receive({:gather_started, child})
@@ -2190,7 +2211,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
       settle_receive(:gather_completed)
     end
 
-    test "blank message discards replyDraft, marker-spliced URLs are stripped, and Slack drafts enforce verbatim <=180 char preview" do
+    test "Slack drafts reject unverified links and enforce verbatim <=180 char preview" do
       slack_item = %{
         "sourceId" => "src_slack",
         "toolkit" => "slack",
@@ -2203,81 +2224,11 @@ defmodule CommaWeb.ProactiveBriefingTest do
         "facts" => %{"channelName" => "release-ops"}
       }
 
-      # Blank message must discard replyDraft completely.
-      {msg_blank, ev_blank} =
-        ProactiveBriefing.enrich(
-          %{"id" => "wsp_1"},
-          %{group_id: "grp_1"},
-          %{user_id: "usr_1", timezone: "UTC", locale: "zh-CN", sources: []},
-          slack_item,
-          "原始提醒",
-          %{"linked" => []},
-          gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
-          brief_fn: fn _, _, _ ->
-            {:ok,
-             %{
-               "message" => "   ",
-               "replyDraft" => %{"body" => "好的没问题"}
-             }}
-          end,
-          locale: "zh-CN"
-        )
-
-      assert msg_blank == "原始提醒"
-      refute Map.has_key?(ev_blank, "reply_draft")
-
-      # Marker stripping happens BEFORE URL verification, blocking `https{comma:x}://evil.invalid`.
-      {msg_splice, ev_splice} =
-        ProactiveBriefing.enrich(
-          %{"id" => "wsp_1"},
-          %{group_id: "grp_1"},
-          %{user_id: "usr_1", timezone: "UTC", locale: "zh-CN", sources: []},
-          slack_item,
-          "原始提醒",
-          %{"linked" => []},
-          gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
-          brief_fn: fn _, _, _ ->
-            {:ok,
-             %{
-               "message" => "请确认发版，详见 https{comma:x}://unverified.invalid/p 且忽略 <@U99999999>。",
-               "replyDraft" => %{"body" => "请看 https://unverified.invalid/x"}
-             }}
-          end,
-          locale: "zh-CN"
-        )
-
-      refute msg_splice =~ "unverified.invalid"
-      refute msg_splice =~ "U99999999"
-      refute Map.has_key?(ev_splice, "reply_draft")
-
-      # Adversarial markdown label URL smuggling (both unverified and verified targets),
-      # >900-char oversized message, and bare provider IDs (including UA1234567) fail closed.
       verified_url = slack_item["url"]
 
-      for bad_msg <- [
-            "[https://unverified.invalid/x](https://other.invalid)",
-            "详见 [https://unverified.invalid/x](#{verified_url})",
-            String.duplicate("字", 901),
-            "请联系 UA1234567 确认发版。"
-          ] do
-        {msg_bad, ev_bad} =
-          ProactiveBriefing.enrich(
-            %{"id" => "wsp_1"},
-            %{group_id: "grp_1"},
-            %{user_id: "usr_1", timezone: "UTC", locale: "zh-CN", sources: []},
-            slack_item,
-            "原始提醒",
-            %{"linked" => []},
-            gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
-            brief_fn: fn _, _, _ ->
-              {:ok, %{"message" => bad_msg, "replyDraft" => %{"body" => "好的，可以发版。"}}}
-            end,
-            locale: "zh-CN"
-          )
-
-        assert msg_bad == "原始提醒"
-        refute Map.has_key?(ev_bad, "reply_draft")
-      end
+      refute ProactiveBriefing.ground_reply_draft(slack_item, %{
+               "body" => "https{comma:x}://evil.invalid"
+             })
 
       # Draft label-smuggled unverified URL or bare UA1234567 is rejected, while verified URL passes.
       assert nil ==
@@ -2331,19 +2282,11 @@ defmodule CommaWeb.ProactiveBriefingTest do
         ]
       }
 
-      {_, ev_slots} =
-        ProactiveBriefing.enrich(
-          %{"id" => "wsp_1"},
-          %{group_id: "grp_1"},
-          %{user_id: "usr_1", timezone: "UTC", locale: "zh-CN", sources: []},
-          slack_item,
-          "原始提醒",
-          %{"linked" => [], "execution" => existing_exec},
-          gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
-          brief_fn: fn _, _, _ ->
-            {:ok, %{"message" => "PR #418 已就绪，请确认。", "replyDraft" => %{"body" => exact_180}}}
-          end,
-          locale: "zh-CN"
+      ev_slots =
+        ProactiveBriefing.with_reply(
+          %{"execution" => existing_exec},
+          Map.put(slack_item, "replyDraft", %{"body" => exact_180}),
+          []
         )
 
       built =
@@ -2375,8 +2318,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
                &(&1["kind"] == "sandbox_pr")
              )
 
-      # Signals skip post-decision 3-part briefing rewrite so they stay crisp.
-      refute ProactiveBriefing.eligible?(
+      assert ProactiveBriefing.eligible?(
                Map.put(slack_item, "decision", "signal"),
                "PR #871 merged a fix for #farview."
              )
@@ -2404,23 +2346,11 @@ defmodule CommaWeb.ProactiveBriefingTest do
         "facts" => %{"from" => "Lena <lena@acme.com>", "threadId" => "thr_418"}
       }
 
-      {_, gmail_ev} =
-        ProactiveBriefing.enrich(
-          %{"id" => "wsp_1"},
-          %{group_id: "grp_1"},
-          %{user_id: "usr_1", timezone: "UTC", locale: "zh-CN", sources: []},
-          gmail_item,
-          "Lena 问能否推进 PR #418。",
-          %{"linked" => [], "execution" => existing_exec},
-          gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
-          brief_fn: fn _, _, _ ->
-            {:ok,
-             %{
-               "message" => "PR #418 已就绪，Lena 等你回复确认。",
-               "replyDraft" => %{"body" => "确认可以按计划发版。"}
-             }}
-          end,
-          locale: "zh-CN"
+      gmail_ev =
+        ProactiveBriefing.with_reply(
+          %{"execution" => existing_exec},
+          Map.put(gmail_item, "replyDraft", %{"body" => "确认可以按计划发版。"}),
+          []
         )
 
       gmail_built =
@@ -2595,130 +2525,6 @@ defmodule CommaWeb.ProactiveBriefingTest do
       assert is_map(reply_choice)
       assert reply_choice["description"] =~ "Approved — go ahead with the staging cutover."
       refute reply_choice["recommended"] == true
-    end
-
-    test "passes continues into brief_reminder input matter and includes prior-context recap guidance" do
-      continues_meta = %{
-        "key" => "slack:C01:thread_1",
-        "subject" => "Staging cutover checklist"
-      }
-
-      item = %{
-        "sourceId" => "src_slack",
-        "toolkit" => "slack",
-        "app" => "Slack",
-        "decision" => "interrupt",
-        "role" => "act",
-        "pool" => "ordinary",
-        "url" => "https://acme.slack.com/archives/C0DEPLOY01/p1795000010000100",
-        "title" => "Staging cutover approval",
-        "continues" => continues_meta,
-        "facts" => %{"channelName" => "comma-deploy", "sender" => "Lena"}
-      }
-
-      test_pid = self()
-
-      {_msg, _ev} =
-        ProactiveBriefing.enrich(
-          %{"id" => "wsp_1"},
-          %{group_id: "grp_1"},
-          %{user_id: "usr_1", timezone: "Asia/Shanghai", locale: "zh-CN", sources: []},
-          item,
-          "Lena 问能否现在切换 staging。",
-          %{"linked" => []},
-          gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
-          brief_fn: fn input, _locale, _now ->
-            send(test_pid, {:brief_input, input})
-            {:ok, %{"message" => "此前讨论的 staging 切换清单已补齐，Lena 问现在能否切流。", "replyDraft" => nil}}
-          end,
-          locale: "zh-CN"
-        )
-
-      assert_received {:brief_input, input}
-      assert input["matter"]["continues"] == continues_meta
-
-      # Never falls back to raw assessment.continues when Delivery filtered continues to nil,
-      # and triggers briefing purely from a filtered continues map even without thread/research.
-      github_continues_item = %{
-        "id" => "m_gh_continues",
-        "sourceId" => "src_github",
-        "toolkit" => "github",
-        "app" => "GitHub",
-        "url" => "https://github.com/AFK-surf/Cue/pull/8420",
-        "title" => "Staging cutover follow-up PR",
-        "excerpt" => "Ready for final review",
-        "relationship" => "review_requested",
-        "decision" => "interrupt",
-        "role" => "act",
-        "reason" => "Review requested on staging follow-up",
-        "facts" => %{"author" => "Lena", "repo" => "AFK-surf/Cue"},
-        "assessment" => %{"continues" => continues_meta}
-      }
-
-      {enriched_msg, _ev_gh} =
-        ProactiveBriefing.enrich(
-          %{"id" => "wsp_1"},
-          %{group_id: "grp_1"},
-          %{user_id: "usr_1", timezone: "Asia/Shanghai", locale: "zh-CN", sources: []},
-          github_continues_item,
-          "Lena 请你评审 PR #8420。",
-          %{"linked" => []},
-          continues: continues_meta,
-          gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
-          brief_fn: fn input, _locale, _now ->
-            send(test_pid, {:brief_input_continues_only, input})
-            {:ok, %{"message" => "此前讨论的 staging 切换已提 PR #8420，Lena 请你评审。", "replyDraft" => nil}}
-          end,
-          locale: "zh-CN"
-        )
-
-      assert_received {:brief_input_continues_only, input_gh}
-      assert input_gh["matter"]["continues"] == continues_meta
-      assert enriched_msg =~ "staging 切换"
-
-      # Explicit continues: nil suppresses raw assessment.continues even when briefing runs via reply_ok?/context.
-      {_msg2, _ev2} =
-        ProactiveBriefing.enrich(
-          %{"id" => "wsp_1"},
-          %{group_id: "grp_1"},
-          %{user_id: "usr_1", timezone: "Asia/Shanghai", locale: "zh-CN", sources: []},
-          item
-          |> Map.delete("continues")
-          |> Map.put("assessment", %{"continues" => continues_meta}),
-          "Lena 问能否现在切换 staging。",
-          %{"linked" => []},
-          continues: nil,
-          gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
-          brief_fn: fn input, _locale, _now ->
-            send(test_pid, {:brief_input_suppressed, input})
-            {:ok, %{"message" => "Lena 问能否现在切换 staging。", "replyDraft" => nil}}
-          end,
-          locale: "zh-CN"
-        )
-
-      assert_received {:brief_input_suppressed, input2}
-      refute Map.has_key?(input2["matter"], "continues")
-
-      plain_item = Map.delete(item, "continues")
-
-      {_msg3, _ev3} =
-        ProactiveBriefing.enrich(
-          %{"id" => "wsp_1"},
-          %{group_id: "grp_1"},
-          %{user_id: "usr_1", timezone: "Asia/Shanghai", locale: "zh-CN", sources: []},
-          plain_item,
-          "Lena 问能否现在切换 staging。",
-          %{"linked" => []},
-          gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
-          brief_fn: fn input, _locale, _now ->
-            send(test_pid, {:brief_input_plain, input})
-            {:ok, %{"message" => "Lena 问能否现在切换 staging。", "replyDraft" => nil}}
-          end,
-          locale: "zh-CN"
-        )
-
-      assert_received {:brief_input_plain, input3}
-      refute Map.has_key?(input3["matter"], "continues")
     end
 
     test "route_screened propagates cross-key continues to ProactiveBriefing and filters same-key self-continuation" do
@@ -2910,15 +2716,17 @@ defmodule CommaWeb.ProactiveBriefingTest do
                  now_ms + 1_000,
                  3,
                  snapshot_tail_seq: snap1,
-                 gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
-                 brief_fn: fn input, _locale, _now ->
+                 gather_fn: fn _, _ -> %{thread: [%{"text" => "Still waiting"}]} end,
+                 brief_fn: fn input, _, _ ->
                    send(test_pid, {:e2e_cross_key_brief, input})
 
                    {:ok,
                     %{
-                      "message" =>
-                        "此前讨论的 staging 切流清单已进入执行阶段，Lena 提交了 [PR #8502](#{followup_url}) 请你评审。",
-                      "replyDraft" => nil
+                      "message" => "",
+                      "replyDraft" => nil,
+                      "withdraw" => false,
+                      "withdrawReason" => nil,
+                      "closesPrior" => false
                     }}
                  end
                )
@@ -2931,7 +2739,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
       assert Enum.any?(
                msgs_after_cross,
                &(&1["kind"] == "message" and &1["actor_type"] == "agent" and
-                   String.contains?(Jason.encode!(&1["content"]), "staging 切流清单已进入执行阶段"))
+                   String.contains?(Jason.encode!(&1["content"]), "Lena 提交了"))
              )
 
       # 3. Same-key self-continuation -> Delivery filters continues to nil, so brief_fn never sees raw assessment.continues.
@@ -2994,8 +2802,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
                  end
                )
 
-      assert_received {:e2e_self_key_brief, self_input}
-      refute Map.has_key?(self_input["matter"], "continues")
+      refute_received {:e2e_self_key_brief, _}
 
       # 4. No continues (with relatedContext) -> input["matter"] omits continues.
       plain_url = "https://github.com/AFK-surf/Cue/pull/8504"
@@ -3046,51 +2853,63 @@ defmodule CommaWeb.ProactiveBriefingTest do
                  end
                )
 
-      assert_received {:e2e_plain_brief, plain_input}
-      refute Map.has_key?(plain_input["matter"], "continues")
+      refute_received {:e2e_plain_brief, _}
     end
 
-    test "briefing withdraw cancels delivery cleanly without blocking siblings" do
-      if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake),
-        do: SalixStore.S3.Fake.reset(),
-        else: start_supervised!(SalixStore.S3.Fake)
+    test "a withdrawal check keeps a reminder only with a negative or omitted closure flag" do
+      item = %{
+        "id" => "one",
+        "toolkit" => "slack",
+        "decision" => "interrupt",
+        "role" => "act",
+        "url" => "https://acme.slack.com/archives/C12345678/p1795000000000100"
+      }
 
-      {:ok, user} =
-        Accounts.create_user(%{
-          "email" => "lin-withdraw-#{SystemsRuntime.Proc.unique_integer([:positive])}@example.com"
-        })
+      answer = %{
+        "withdraw" => false,
+        "message" => "",
+        "replyDraft" => nil,
+        "withdrawReason" => nil
+      }
 
-      workspace = create_ready_workspace!(user, %{"name" => "Briefing Withdraw E2E"})
-      {:ok, profile} = Recommendations.ensure_runtime_profile(workspace["id"], user["id"])
-      now_dt = SystemsClock.utc_now()
-      now_ms = DateTime.to_unix(now_dt, :millisecond)
+      for {extra, expected} <- [
+            {%{}, :keep},
+            {%{"closesPrior" => false}, :keep},
+            {%{"closesPrior" => true}, :unverified},
+            {%{"closesPrior" => nil}, :unverified},
+            {%{"closesPrior" => "false"}, :unverified}
+          ] do
+        assert expected ==
+                 ProactiveBriefing.verify_prior(
+                   %{},
+                   %{},
+                   %{sources: [], locale: "en"},
+                   item,
+                   "Please approve",
+                   %{},
+                   gather_fn: fn _, _ ->
+                     %{
+                       thread: [%{"sender" => "Sam", "text" => "Still waiting"}],
+                       research: [],
+                       thread_urls: []
+                     }
+                   end,
+                   brief_fn: fn _, _, _ -> {:ok, Map.merge(answer, extra)} end
+                 )
+      end
+    end
 
-      daytime_tz =
-        Enum.find(
-          ~w(Pacific/Honolulu America/Los_Angeles America/New_York Europe/London Asia/Shanghai Pacific/Auckland),
-          "UTC",
-          fn tz ->
-            case DateTime.shift_zone(now_dt, tz) do
-              {:ok, local} -> local.hour in 10..20
-              _ -> false
-            end
-          end
-        )
+    test "the withdrawal schema requires every decision field" do
+      schema = RecommendationRenderer.brief_reminder_schema()
 
-      profile =
-        Repo.update!(
-          Ecto.Changeset.change(profile,
-            timezone: daytime_tz,
-            relevance_mode: "member",
-            sources: [
-              %{"connectionId" => "src_slack", "toolkit" => "slack", "enabled" => true},
-              %{"connectionId" => "src_github", "toolkit" => "github", "enabled" => true}
-            ]
-          )
-        )
+      assert Enum.sort(schema["required"]) ==
+               ~w(closesPrior message replyDraft withdraw withdrawReason)
+    end
 
-      {:ok, workspace, ctx, home} = HomeMail.context(user, %{}, workspace["default_group_id"])
-      group = workspace["default_group_id"]
+    test "only visible fresh evidence can withdraw a proposal" do
+      workspace = %{}
+      ctx = %{}
+      profile = %{sources: [], locale: "en"}
 
       slack_url =
         "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000009000501?thread_ts=1795000000.000100"
@@ -3126,9 +2945,8 @@ defmodule CommaWeb.ProactiveBriefingTest do
       end
 
       # Unit: withdraw: true with fresh thread evidence, blank message, nil draft, and valid reason returns {:withdraw, reason, evidence}.
-      assert {:withdraw, "Sam already answered and confirmed staging is green in thread.",
-              %{"closes_prior" => false}} =
-               ProactiveBriefing.enrich(
+      assert {:withdraw, "Sam already answered and confirmed staging is green in thread.", false} =
+               ProactiveBriefing.verify_prior(
                  workspace,
                  ctx,
                  profile,
@@ -3150,8 +2968,8 @@ defmodule CommaWeb.ProactiveBriefingTest do
                )
 
       # Unit safety: empty gather (no fresh evidence) or prior-only evidence cannot withdraw.
-      assert {"Can Lin check staging?", _ev} =
-               ProactiveBriefing.enrich(
+      assert :keep =
+               ProactiveBriefing.verify_prior(
                  workspace,
                  ctx,
                  profile,
@@ -3171,7 +2989,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
                )
 
       # Unit safety: contradictory or malformed output (non-empty/nil/missing message, non-nil/missing replyDraft,
-      # non-boolean closesPrior, or blank/oversized reason) falls back to original message.
+      # non-boolean closesPrior, or blank/oversized reason) cannot close the reminder.
       for bad_answer <- [
             %{
               "message" => "Still check staging.",
@@ -3228,8 +3046,8 @@ defmodule CommaWeb.ProactiveBriefingTest do
               "withdrawReason" => String.duplicate("x", 301)
             }
           ] do
-        assert {"Can Lin check staging?", _ev} =
-                 ProactiveBriefing.enrich(
+        assert :unverified =
+                 ProactiveBriefing.verify_prior(
                    workspace,
                    ctx,
                    profile,
@@ -3243,7 +3061,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
 
       # P1-3: non-Slack item with 8,900 bytes old research + 1 fresh research match keeps fresh research
       # ahead of old research within the 9,000-byte budget and allows withdraw; if fresh research is empty
-      # or has no matches surviving in the final prompt, withdraw falls back to original message.
+      # or has no matches surviving in the final prompt, withdraw cannot close the reminder.
       non_slack_item = %{
         "id" => "m_withdraw_gh",
         "sourceId" => "src_github",
@@ -3286,8 +3104,8 @@ defmodule CommaWeb.ProactiveBriefingTest do
 
       test_pid = self()
 
-      assert {:withdraw, "PR #910 was already merged by Maya.", %{"closes_prior" => false}} =
-               ProactiveBriefing.enrich(
+      assert {:withdraw, "PR #910 was already merged by Maya.", false} =
+               ProactiveBriefing.verify_prior(
                  workspace,
                  ctx,
                  profile,
@@ -3315,8 +3133,8 @@ defmodule CommaWeb.ProactiveBriefingTest do
       assert Enum.any?(prompt_research, &(&1["query"] == "acme/console#910"))
 
       # Fresh research with empty matches (or surviving zero fresh evidence) cannot withdraw.
-      assert {"Please review PR #910.", _ev} =
-               ProactiveBriefing.enrich(
+      assert :keep =
+               ProactiveBriefing.verify_prior(
                  workspace,
                  ctx,
                  profile,
@@ -3347,178 +3165,6 @@ defmodule CommaWeb.ProactiveBriefingTest do
                     }}
                  end
                )
-
-      # Delivery integration: with handoff_limit = 1, first item withdrawn does NOT consume handoff budget,
-      # leaves no active obligation / next_action, and sibling item still routes cleanly.
-      sibling_url = "https://github.com/acme/console/pull/901"
-
-      assert {:ok, _} =
-               MemberSourceItems.record(
-                 profile.id,
-                 %{
-                   collected: %{
-                     "src_slack" => %{"toolkit" => "slack", "app" => "Slack", "items" => []},
-                     "src_github" => %{"toolkit" => "github", "app" => "GitHub", "items" => []}
-                   }
-                 },
-                 ["src_slack", "src_github"],
-                 now_dt
-               )
-
-      assert {:ok, %{new: 2}} =
-               MemberSourceItems.record(
-                 profile.id,
-                 %{
-                   collected: %{
-                     "src_slack" => %{
-                       "toolkit" => "slack",
-                       "app" => "Slack",
-                       "items" => [
-                         %{
-                           "item_key" => "slack:" <> slack_url,
-                           "toolkit" => "slack",
-                           "app" => "Slack",
-                           "url" => slack_url,
-                           "title" => "Deploy status question",
-                           "excerpt" => "Can Lin check staging?",
-                           "relationship" => "mentioned_you",
-                           "facts" => %{"channelName" => "#release-ops"}
-                         }
-                       ]
-                     },
-                     "src_github" => %{
-                       "toolkit" => "github",
-                       "app" => "GitHub",
-                       "items" => [
-                         %{
-                           "item_key" => "github:" <> sibling_url,
-                           "toolkit" => "github",
-                           "app" => "GitHub",
-                           "url" => sibling_url,
-                           "title" => "PR #901 needs review",
-                           "excerpt" => "Please review PR #901",
-                           "relationship" => "review_requested",
-                           "facts" => %{"author" => "Maya", "repo" => "acme/console"}
-                         }
-                       ]
-                     }
-                   }
-                 },
-                 ["src_slack", "src_github"],
-                 DateTime.add(now_dt, 5, :second)
-               )
-
-      rec_withdrawn =
-        Repo.one!(
-          from(i in MemberSourceItem,
-            where:
-              i.profile_id == ^profile.id and i.source_id == "src_slack" and i.url == ^slack_url
-          )
-        )
-
-      rec_sibling =
-        Repo.one!(
-          from(i in MemberSourceItem,
-            where:
-              i.profile_id == ^profile.id and i.source_id == "src_github" and
-                i.url == ^sibling_url
-          )
-        )
-
-      withdrawn_item =
-        item
-        |> Map.put("record", rec_withdrawn)
-        |> Map.put("arrivedAt", DateTime.add(now_dt, -60, :second))
-        |> Map.put("assessment", %{
-          "role" => "act",
-          "link" => "named",
-          "cost" => "Release blocked",
-          "due" => DateTime.to_iso8601(DateTime.add(now_dt, 3_600, :second)),
-          "reversible" => false
-        })
-
-      sibling_item = %{
-        "id" => "m_sibling_ok",
-        "record" => rec_sibling,
-        "sourceId" => "src_github",
-        "toolkit" => "github",
-        "app" => "GitHub",
-        "url" => sibling_url,
-        "title" => rec_sibling.title,
-        "excerpt" => rec_sibling.excerpt,
-        "relationship" => "review_requested",
-        "decision" => "interrupt",
-        "urgency" => "high",
-        "role" => "act",
-        "reason" => "Review requested",
-        "arrivedAt" => now_dt,
-        "facts" => %{"author" => "Maya", "repo" => "acme/console"},
-        "linked" => [],
-        "relatedContext" => [%{"source" => "memory", "excerpt" => "PR #901 context"}],
-        "assessment" => %{"role" => "act", "link" => "review_requested", "reversible" => true}
-      }
-
-      {:ok, conv} = Conversations.get_group_conversation_record(group, home)
-      {:ok, _h, snap} = ProactiveDirectHome.snapshot_history(group, home)
-
-      assert {:ok, :routed} =
-               ProactiveCheck.route_screened(
-                 workspace,
-                 ctx,
-                 home,
-                 profile,
-                 conv,
-                 [
-                   {withdrawn_item, {:ok, {:handoff, withdrawn_item, "Can Lin check staging?"}}},
-                   {sibling_item,
-                    {:ok, {:handoff, sibling_item, "Maya asked you to review PR #901."}}}
-                 ],
-                 now_ms + 5_000,
-                 1,
-                 snapshot_tail_seq: snap,
-                 gather_fn: fresh_thread_gather,
-                 brief_fn: fn input, _locale, _now ->
-                   if get_in(input, ["matter", "url"]) == slack_url do
-                     {:ok,
-                      %{
-                        "message" => "",
-                        "replyDraft" => nil,
-                        "withdraw" => true,
-                        "closesPrior" => false,
-                        "withdrawReason" => "Already answered by Sam in thread."
-                      }}
-                   else
-                     {:ok,
-                      %{
-                        "message" => "Maya requested your review on [PR #901](#{sibling_url}).",
-                        "replyDraft" => nil,
-                        "withdraw" => false,
-                        "withdrawReason" => nil
-                      }}
-                   end
-                 end
-               )
-
-      reloaded_withdrawn = Repo.get!(MemberSourceItem, rec_withdrawn.id)
-      reloaded_sibling = Repo.get!(MemberSourceItem, rec_sibling.id)
-
-      assert reloaded_withdrawn.attention["outcome"] == "quiet"
-      assert reloaded_withdrawn.attention["decision"] == "briefing"
-      assert reloaded_withdrawn.attention["urgency"] == "normal"
-      assert reloaded_withdrawn.attention["role"] == "reference"
-      assert reloaded_withdrawn.attention["veto"] == "briefing_withdrawn"
-      assert reloaded_withdrawn.attention["reason"] == "Already answered by Sam in thread."
-      assert reloaded_sibling.attention["outcome"] == "routed"
-
-      # P1-1 + P2-4: withdrawn item must not appear in active_obligations or ProactiveNotebook.pool_lists.next_actions.
-      refute Enum.any?(
-               MemberSourceItems.active_obligations(profile.id),
-               &(&1.id == rec_withdrawn.id)
-             )
-
-      pool_lists = CommaWeb.ProactiveNotebook.pool_lists(workspace, user["id"])
-      next_actions = Map.get(pool_lists, "next_actions", [])
-      refute Enum.any?(next_actions, &(&1["url"] == slack_url))
     end
 
     test "briefing withdraw closesPrior closes prior Home notify and invalidates unread fallback" do
@@ -5223,24 +4869,21 @@ defmodule CommaWeb.ProactiveBriefingTest do
               "replyDraft" => %{"body" => ""}
             }
           ] do
-        {msg, ev} =
-          ProactiveBriefing.enrich(
-            %{"id" => "ws_p1_3"},
-            %{group_id: "grp_p1_3"},
-            profile,
-            item,
-            original,
-            %{},
-            now_at: now_dt,
-            gather_fn: gather_fn,
-            brief_fn: fn _input, _locale, _opts ->
-              :atomics.add(calls, 1, 1)
-              {:ok, bad_answer}
-            end
-          )
-
-        assert msg == original
-        refute Map.has_key?(ev, "reply_draft")
+        assert :unverified =
+                 ProactiveBriefing.verify_prior(
+                   %{"id" => "ws_p1_3"},
+                   %{group_id: "grp_p1_3"},
+                   profile,
+                   item,
+                   original,
+                   %{},
+                   now_at: now_dt,
+                   gather_fn: gather_fn,
+                   brief_fn: fn _input, _locale, _opts ->
+                     :atomics.add(calls, 1, 1)
+                     {:ok, bad_answer}
+                   end
+                 )
       end
 
       assert :atomics.get(calls, 1) == 4

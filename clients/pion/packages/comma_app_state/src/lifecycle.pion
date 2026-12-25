@@ -327,9 +327,10 @@ fn hex_digit(c : Int) -> Int {
   }
 }
 
-// A query value or path segment decoded as `URLSearchParams` and `decodeURIComponent` read it: each `%XX` its byte
-// (a `%` not followed by two hex digits kept as it is), `+` a space when `plus`, the bytes read as UTF-8.
-fn percent_decode(s : String, plus : Bool) -> String {
+///|
+/// A query value or path segment decoded as `URLSearchParams` and `decodeURIComponent` read it: each `%XX` its byte
+/// (a `%` not followed by two hex digits kept as it is), `+` a space when `plus`, the bytes read as UTF-8.
+pub fn percent_decode(s : String, plus : Bool) -> String {
   let src = s.to_bytes()
   let out : Array[Byte] = []
   let mut i = 0
@@ -971,7 +972,8 @@ pub fn dictation_step(s : Dictation, e : DictationEvent) -> (Dictation, Option[S
     (Dictation::Listening(done, _), DictationEvent::Heard(w, true)) => (Dictation::Listening(join_words(done, w), ""), None)
     (Dictation::Listening(done, _), DictationEvent::Heard(w, false)) => (Dictation::Listening(done, w), None)
     (Dictation::Listening(done, partial), DictationEvent::Stop) => (Dictation::Finishing(join_words(done, partial)), None)
-    (Dictation::Requesting, DictationEvent::Stop) => (Dictation::DictationIdle, None)
+    // (confirmed, or let go, before the microphone was on: nothing was heard, and that is said (dictationController.ts))
+    (Dictation::Requesting, DictationEvent::Stop) => (Dictation::DictationFailed("transcribe:empty"), None)
     (Dictation::Finishing(done), DictationEvent::Heard(w, true)) => (Dictation::Finishing(join_words(done, w)), None)
     (Dictation::Finishing(done), DictationEvent::Ended(last)) | (Dictation::Listening(done, _), DictationEvent::Ended(last)) => {
       let text = join_words(done, last)

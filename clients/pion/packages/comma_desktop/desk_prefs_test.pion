@@ -1,0 +1,207 @@
+// The desktop's own choices (`desktop-prefs.json`) and the core's preferences fill one table of the model: neither order
+// of their coming, a Notch that cannot start, nor a change made before the file is read writes over what the file holds.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "comma_protocol"
+import "signals"
+import "ui"
+import "view"
+
+let DP_FILE : String = "/home/lin/.comma/desktop-prefs.json"
+
+// (as the Electron app's choices are taken: only the keys it had, no `showInMenuBar`)
+let DP_TAKEN : String = "{\"airDropName\":\"Drill computer\",\"showInAirDrop\":false,\"notchSideWidth\":200,\"keepAwakeWhenLidClosed\":true,\"showInNotch\":true}"
+
+fn dp_taken() -> Map[String, String] {
+  let files : Map[String, String] = Map::new()
+  files.set(DP_FILE, DP_TAKEN)
+  files
+}
+
+struct DpRig {
+  b : comma_bridge::Bridge
+  desk : DeskHost
+  t : ui::Tester
+  files : Map[String, String]
+  // (the worker's commands, held till `dp_work`)
+  held : Array[() -> Unit]
+  // (what it was asked of the keep-awake guard, and to write, in order)
+  asked : Array[String]
+  end : () -> Unit
+}
+
+// (the desktop started over `files`, its worker's commands held; `before`: the file read before the window, as main.pion
+// does, or not readable then)
+fn dp_start(files : Map[String, String], before~ : Bool = true) -> DpRig {
+  let b = signed_in_bridge()
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let held : Array[() -> Unit] = []
+  let asked : Array[String] = []
+  let worker : ui::Worker[DeskCmd, DeskEv] = ui::Worker::inline(fn(cmd : DeskCmd, emit : (DeskEv) -> Unit) {
+    match cmd {
+      DeskCmd::SleepGuardRefresh(on) => asked.push("refresh " + on.to_string())
+      DeskCmd::SleepGuardSet(on) => asked.push("set " + on.to_string())
+      DeskCmd::SleepGuardOpenLoginItems => asked.push("login items")
+      DeskCmd::Save(_, _) => asked.push("save")
+      _ => ()
+    }
+    held.push(fn() { disk(files, cmd, emit) })
+  })
+  let desks : Array[DeskHost] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let prefs = desk_prefs_of(if before { files.get(DP_FILE).unwrap_or("") } else { "" })
+    let mini = comma_host::install_mini_app_host(b, windows=false)
+    let sh = install_shell(b, comma_protocol::CommaChannel::Staging, "", updates, mini, prefs~)
+    let desk = DeskHost::new(b, worker, MB_DIR, script_book([], []), prefs~)
+    sh.attach(desk~)
+    // (as main.pion does on every system: the Notch's follower runs where there is no Notch too)
+    sh.notch = Some(NotchHost::new(None, supported=false))
+    sh.follow(root)
+    desks.push(desk)
+  })
+  t.frame(ms=16.0)
+  DpRig::{ b, desk: desks[0], t, files, held, asked, end: fn() {
+    comma_app::set_web_views(None)
+    comma_app::set_browser_view(None)
+    updates.close()
+    worker.close()
+    t.dispose()
+  } }
+}
+
+// (the worker's turn, till it has nothing left)
+fn dp_work(r : DpRig) -> Unit {
+  r.t.frame(ms=16.0)
+  while r.held.length() > 0 {
+    (r.held.remove(0))()
+    r.t.frame(ms=16.0)
+  }
+}
+
+fn dp_core(r : DpRig, ps : Array[(String, String)]) -> Unit {
+  let _ = r.b.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded(ps)))
+  r.t.frame(ms=16.0)
+}
+
+fn dp_set(r : DpRig, k : String, v : String) -> Unit {
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(k, v))))
+  r.t.frame(ms=16.0)
+}
+
+fn dp_kept(r : DpRig) -> DeskPrefs {
+  desk_prefs_of(r.files.get(DP_FILE).unwrap_or(""))
+}
+
+fn dp_shown(r : DpRig) -> String {
+  let m = r.b.model
+  signals::untracked(fn() { [m.pref("airDropName", "-"), m.pref("showInAirDrop", "-"), m.pref("notchSideWidth", "-"), m.pref("keepAwakeWhenLidClosed", "-"), m.pref("showInNotch", "-")].join("|") })
+}
+
+test "desktop choices: whichever comes first, the file or the core's preferences, the file and what is shown stay as it holds them" {
+  // (nothing of the desktop's in the core's preferences, as on the first launch after the Electron app; then an old copy)
+  for core in [[("fontSize", "large")], [("fontSize", "large"), ("airDropName", "Old"), ("showInAirDrop", "true"), ("notchSideWidth", "90"), ("showInNotch", "false")]] {
+    for before in [true, false] {
+      for core_first in [true, false] {
+        let r = dp_start(dp_taken(), before~)
+        let told = "before " + before.to_string() + ", core first " + core_first.to_string() + ", core " + core.length().to_string()
+        if core_first {
+          dp_core(r, core)
+          dp_work(r)
+        } else {
+          dp_work(r)
+          dp_core(r, core)
+          dp_work(r)
+        }
+        debug_assert(r.files.get(DP_FILE) == Some(DP_TAKEN), told + ": written over: " + r.files.get(DP_FILE).unwrap_or("-"))
+        debug_assert(dp_shown(r) == "Drill computer|false|200|true|true", told + ": shown " + dp_shown(r))
+        debug_assert(signals::untracked(fn() { r.b.model.pref("fontSize", "") }) == "large", told + ": the core's taken")
+        // (a person's change after that is kept, the rest as it was)
+        dp_set(r, "airDropName", "Office Mac")
+        dp_work(r)
+        debug_assert(dp_kept(r) == DeskPrefs::{ ..desk_prefs_of(DP_TAKEN), airdrop_name: "Office Mac" }, told + ": a change kept")
+        (r.end)()
+      }
+    }
+  }
+}
+
+test "desktop choices: a Notch that cannot start turns off Show in Notch alone, heard before the file is read or after" {
+  for early in [true, false] {
+    let r = dp_start(dp_taken())
+    if !early {
+      dp_work(r)
+    }
+    r.desk.notch_said("", false)
+    r.t.frame(ms=16.0)
+    if early {
+      debug_assert(!r.asked.contains("save"), "nothing written before the file is read")
+    }
+    dp_core(r, [])
+    dp_work(r)
+    debug_assert(dp_kept(r) == DeskPrefs::{ ..desk_prefs_of(DP_TAKEN), show_in_notch: false }, "the rest kept: " + r.files.get(DP_FILE).unwrap_or("-"))
+    debug_assert(dp_shown(r) == "Drill computer|false|200|true|false", "shown " + dp_shown(r))
+    (r.end)()
+  }
+}
+
+test "desktop choices: a change made before the file is read is made on what the file holds" {
+  let r = dp_start(dp_taken(), before=false)
+  dp_set(r, "notchSideWidth", "120")
+  r.b.act(comma_app_state::AppAction::SetMenuBarIcon(false))
+  r.desk.set_in_menu_bar(false)
+  dp_work(r)
+  debug_assert(dp_kept(r) == DeskPrefs::{ ..desk_prefs_of(DP_TAKEN), notch_side_width: 120, in_menu_bar: false }, "both, over the file's: " + r.files.get(DP_FILE).unwrap_or("-"))
+  debug_assert(dp_shown(r) == "Drill computer|false|120|true|true", "shown " + dp_shown(r))
+  (r.end)()
+}
+
+test "desktop choices: a reset brings them back to the defaults, shown too, a file read before it not heard" {
+  for read in [true, false] {
+    let r = dp_start(dp_taken())
+    if read {
+      dp_work(r)
+    }
+    r.asked.clear()
+    debug_assert(r.desk.reset(), "a reset starts")
+    dp_work(r)
+    debug_assert(r.asked == ["set false"], "keep-awake let go once, nothing kept before asked again: " + r.asked.join(", "))
+    debug_assert(r.files.get(DP_FILE) is None && signals::untracked(fn() { r.desk.prefs.get() }) == default_desk_prefs(), "nothing kept: " + r.files.get(DP_FILE).unwrap_or("-"))
+    debug_assert(dp_shown(r) == "|true|156|false|false", "shown " + dp_shown(r))
+    (r.end)()
+  }
+}
+
+test "desktop choices: a press of Login Items kept by an earlier run opens nothing as Comma starts; one made now does" {
+  let r = dp_start(Map::new())
+  dp_core(r, [("openLoginItemsSettings", "01")])
+  dp_work(r)
+  debug_assert(!r.asked.contains("login items"), "not opened")
+  dp_set(r, "openLoginItemsSettings", "01")
+  debug_assert(r.asked.contains("login items"), "opened")
+  (r.end)()
+}
+
+test "desktop choices: keep-awake that fails before the file is read turns itself off alone; its state said stays as the core's preferences come" {
+  let r = dp_start(dp_taken())
+  r.desk.heard(DeskEv::SleepGuardState("unavailable", false, true))
+  r.t.frame(ms=16.0)
+  debug_assert(!r.asked.contains("save"), "nothing written before the file is read")
+  dp_core(r, [("fontSize", "large")])
+  debug_assert(signals::untracked(fn() { r.b.model.pref("keepAwakeWhenLidClosedStatus", "-") }) == "unavailable", "its state still shown")
+  dp_work(r)
+  debug_assert(dp_kept(r) == DeskPrefs::{ ..desk_prefs_of(DP_TAKEN), keep_awake_when_lid_closed: false }, "the rest kept: " + r.files.get(DP_FILE).unwrap_or("-"))
+  debug_assert(dp_shown(r) == "Drill computer|false|200|false|true", "shown " + dp_shown(r))
+  (r.end)()
+}
+
+test "desktop choices: as Comma starts keep-awake is taken up again where it was approved, never registered (lid-sleep-guard.ts `atLaunch`)" {
+  let r = dp_start(dp_taken())
+  dp_work(r)
+  dp_core(r, [])
+  dp_work(r)
+  debug_assert(r.asked == ["refresh true"], "asked: " + r.asked.join(", "))
+  (r.end)()
+}

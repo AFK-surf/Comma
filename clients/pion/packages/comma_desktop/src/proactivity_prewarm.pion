@@ -1,0 +1,369 @@
+// The warm-up of the ranker's own pool from Spotlight's record, 1:1 with Electron's `spotlight-prewarm.ts`: the files
+// used in the last 30 days anywhere in the home folder and the documents changed in Downloads, by name and date only.
+// It never makes a card by itself: what it finds enters the recall pool, which only the ranker picks from.
+// `ProactivityHost` says when (`#prewarmIfDue`, `#cutPrewarm`); the reading and the links followed run on a worker of
+// their own, so that neither a frame nor the fs worker's probes ever wait for them.
+
+///|
+pub let PREWARM_DEADLINE_MS : Int64 = 2000L
+pub let PREWARM_MAX_FILES : Int = 500
+
+let MD_LAST_USED : String = "kMDItemLastUsedDate"
+let MD_CONTENT_CHANGE : String = "kMDItemFSContentChangeDate"
+
+///|
+/// A file Spotlight told of (`PrewarmedFile`): its path and the dates that could be read.
+#derive(Eq)
+pub struct PrewarmedFile {
+  pub path : String
+  pub opened_at_ms : Option[Int64]
+  pub modified_at_ms : Option[Int64]
+}
+
+// (`2026-12-10 19:58:59 +0900`, as `mdfind -attr` prints a date; none for `(null)` or anything else)
+fn mdfind_date_ms(raw : String) -> Option[Int64] {
+  let shape = "dddd-dd-dd dd:dd:dd +dddd"
+  if raw.length() != shape.length() { return None }
+  for i in 0..<shape.length() {
+    let c = raw.code_unit_at(i)
+    let s = shape.code_unit_at(i)
+    let ok = if s == 0x64 { c >= 0x30 && c <= 0x39 } else if s == 0x2B { c == 0x2B || c == 0x2D } else { c == s }
+    if !ok { return None }
+  }
+  // (a leap second is no date to `Date.parse`)
+  if raw.code_unit_at(17) == 0x36 { return None }
+  comma_protocol::parse_iso_timestamp_ms(raw.slice(0, 10).to_string() + "T" + raw.slice(11, 19).to_string() + raw.slice(20, 23).to_string() + ":" + raw.slice(23, 25).to_string())
+}
+
+///|
+/// One line of `mdfind -attr A -attr B` (`parseMdfindLine`): the path up to the first attribute's last mark, whatever
+/// spaces it holds, and each date that reads as one. None when what comes first is no absolute path.
+pub fn parse_mdfind_line(line : String, attributes : Array[String]) -> Option[PrewarmedFile] {
+  // (each attribute with where its mark starts, first first)
+  let marks : Array[(String, Int)] = []
+  for a in attributes {
+    let at = last_index_of_str(line, "   " + a + " = ")
+    if at >= 0 {
+      let mut i = marks.length()
+      while i > 0 && marks[i - 1].1 > at { i -= 1 }
+      marks.insert(i, (a, at))
+    }
+  }
+  let path = line.slice(0, if marks.length() == 0 { line.length() } else { marks[0].1 }).to_string().trim().to_string()
+  if !path.starts_with("/") { return None }
+  let mut opened : Option[Int64] = None
+  let mut modified : Option[Int64] = None
+  for i in 0..<marks.length() {
+    let (a, at) = marks[i]
+    let from = at + a.length() + 6
+    let to = if i + 1 < marks.length() { marks[i + 1].1 } else { line.length() }
+    if from <= to && mdfind_date_ms(line.slice(from, to).to_string().trim().to_string()) is Some(ms) {
+      if a == MD_LAST_USED { opened = Some(ms) }
+      if a == MD_CONTENT_CHANGE { modified = Some(ms) }
+    }
+  }
+  Some(PrewarmedFile::{ path, opened_at_ms: opened, modified_at_ms: modified })
+}
+
+fn prewarm_recorded_at(f : PrewarmedFile) -> Int64 {
+  match (f.opened_at_ms, f.modified_at_ms) { (Some(o), _) => o; (None, Some(m)) => m; _ => 0L }
+}
+
+///|
+/// What the three channels tell of (`prewarmRecentFiles`), one after another, each file once, oldest first, so that the
+/// most recent end up the pool's most recent. The reading ends at 500 files the pool would take, after 2 s, or when
+/// `stopped`; what was read before the deadline is kept. `run` is `mdfind` with the arguments given (`MdfindRunner`): it
+/// tells each line until answered false, and may ask whether the reading is over.
+pub fn prewarm_recent_files(
+  home_directory : String,
+  tmp_directories : Array[String],
+  run : (Array[String], (String) -> Bool, () -> Bool) -> Unit,
+  exists : (String) -> Bool,
+  mono_ms : () -> Int64,
+  stopped : () -> Bool,
+) -> Array[PrewarmedFile] {
+  let deadline = mono_ms() + PREWARM_DEADLINE_MS
+  let mut full = false
+  let over = fn() -> Bool { full || mono_ms() >= deadline || stopped() }
+  let types : Array[String] = []
+  for t in ["public.composite-content", "public.presentation", "public.spreadsheet", "public.plain-text", "public.image"] {
+    types.push("kMDItemContentTypeTree == \"" + t + "\"")
+  }
+  let documents = types.join(" || ")
+  // Only a folder the app already reads: a search inside another one waits on macOS asking the person for it.
+  let downloads = home_directory + "/Downloads"
+  let has_downloads = exists(downloads)
+  // (a folder opened in Finder has a last-used date too)
+  let channels : Array[(Array[String], String, String)] = [
+    ([MD_LAST_USED, MD_CONTENT_CHANGE], home_directory, MD_LAST_USED + " >= $time.today(-30) && kMDItemContentTypeTree != \"public.folder\""),
+  ]
+  if has_downloads {
+    for days in ["7", "30"] {
+      channels.push(([MD_CONTENT_CHANGE], downloads, MD_CONTENT_CHANGE + " >= $time.today(-" + days + ") && (" + documents + ")"))
+    }
+  }
+  let seen : Map[String, Bool] = Map::new()
+  let found : Array[PrewarmedFile] = []
+  for c in channels {
+    if over() || found.length() >= PREWARM_MAX_FILES { break }
+    let (attributes, root, query) = c
+    let args : Array[String] = []
+    for a in attributes { args.push("-attr"); args.push(a) }
+    args.push("-onlyin")
+    args.push(root)
+    args.push(query)
+    run(args, fn(line : String) -> Bool {
+      if found.length() >= PREWARM_MAX_FILES { full = true }
+      if over() { return false }
+      if parse_mdfind_line(line, attributes) is Some(f) {
+        // (only a file the pool would take holds one of the places)
+        if seen.get(f.path) is None && hot_file_rejection(f.path, home_directory, tmp_directories) is None {
+          seen.set(f.path, true)
+          found.push(f)
+        }
+      }
+      true
+    }, over)
+  }
+  // (equal dates keep the order they were found in)
+  let out : Array[PrewarmedFile] = []
+  for f in found {
+    let at = prewarm_recorded_at(f)
+    let mut i = out.length()
+    while i > 0 && prewarm_recorded_at(out[i - 1]) > at { i -= 1 }
+    out.insert(i, f)
+  }
+  out
+}
+
+///|
+/// A process's output cut into its lines, however its chunks fall (a path in Chinese may be split inside a character).
+pub struct ByteLines {
+  mut rest : Array[Bytes]
+}
+
+pub fn ByteLines::new() -> ByteLines { ByteLines::{ rest: [] } }
+
+pub fn ByteLines::push(self : ByteLines, chunk : Bytes) -> Array[String] {
+  let out : Array[String] = []
+  let mut from = 0
+  for i in 0..<chunk.length() {
+    if (chunk[i].to_int() & 0xFF) == 10 {
+      self.rest.push(bytes_slice(chunk, from, i))
+      out.push(proactivity_concat_chunks_utf8(self.rest))
+      self.rest = []
+      from = i + 1
+    }
+  }
+  if from < chunk.length() { self.rest.push(bytes_slice(chunk, from, chunk.length())) }
+  out
+}
+
+/// What came after the last line's end, once the output is over.
+pub fn ByteLines::end(self : ByteLines) -> Option[String] {
+  if self.rest.length() == 0 { return None }
+  let last = proactivity_concat_chunks_utf8(self.rest)
+  self.rest = []
+  Some(last)
+}
+
+///|
+/// The Mac's `mdfind` (`runMdfind`). Never run on another system.
+pub fn macos_mdfind(w : World, args : Array[String], on_line : (String) -> Bool, over : () -> Bool) -> Unit {
+  if desktop_os() != DesktopOs::MacOS { return }
+  let argv = ["/usr/bin/mdfind"]
+  for a in args { argv.push(a) }
+  read_process_lines(w, argv, on_line, over)
+}
+
+///|
+/// Tells each line a process writes as it comes, until it ends, the callback answers false or the reading is over: it is
+/// killed then at once. One that cannot start, or fails, is one that wrote nothing more.
+pub fn read_process_lines(w : World, argv : Array[String], on_line : (String) -> Bool, over : () -> Bool) -> Unit {
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), stdin: proc::Stdio::Null, stdout: proc::Stdio::Pipe, stderr: proc::Stdio::Null }
+  let child = match proc::start(w, argv, opts) {
+    Ok(c) => c
+    Err(_) => return
+  }
+  let lines = ByteLines::new()
+  let mut reading = true
+  let mut ended = false
+  while reading {
+    if over() { break }
+    match proc::child_read_stdout_timeout(w, child, 65536, 25) {
+      Ok(proc::ReadChunk::Data(b)) => { for l in lines.push(b) { if reading && !on_line(l) { reading = false } } }
+      Ok(proc::ReadChunk::Timeout) => ()
+      Ok(proc::ReadChunk::Eof) => {
+        if lines.end() is Some(l) { let _ = on_line(l) }
+        reading = false
+        ended = true
+      }
+      Err(_) => reading = false
+    }
+  }
+  if !ended { let _ = proc::child_kill_tree(w, child) }
+  let _ = proc::child_wait(w, child)
+  proc::child_close(w, child)
+}
+
+///|
+/// The temporary folder as Node's `tmpdir()` says it: without its last `/`.
+pub fn node_tmpdir(dir : String) -> String {
+  if dir.length() > 1 && dir.ends_with("/") { dir.slice(0, dir.length() - 1).to_string() } else { dir }
+}
+
+// --- The worker ---------------------------------------------------------------------------------------------------
+
+///|
+/// Read: (the batch, the home folder, the temporary folders).
+pub enum PrewarmCmd { Read(Int, String, ImmArray[String]) }
+
+///|
+/// File: (the batch, whether the path is its own real path, the real path, when last opened, when last changed). Missed:
+/// a file not followed, as nothing might enter the pool then. Done: the batch is over, however it went; always told.
+pub enum PrewarmEv { File(Int, Bool, String, Option[Int64], Option[Int64]); Missed(Int); Done(Int) }
+
+///|
+/// One batch: the record read, then each file's link followed, oldest first, one at a time, with no deadline for them
+/// all. A batch let go (`ProactivityLiveGate::prewarm_id`) reads and follows nothing more.
+pub fn proactivity_prewarm_step(
+  live : Mutex[ProactivityLiveGate],
+  cmd : PrewarmCmd,
+  emit : (PrewarmEv) -> Unit,
+  run~ : (Array[String], (String) -> Bool, () -> Bool) -> Unit,
+  exists~ : (String) -> Bool,
+  realpath~ : (String) -> Option[String],
+  mono_ms~ : () -> Int64,
+) -> Unit {
+  let (id, home, tmp) = match cmd { PrewarmCmd::Read(id, home, tmp) => (id, home, tmp) }
+  let stopped = fn() -> Bool { live.with_lock(fn(g : ProactivityLiveGate) -> Bool { g.closed || g.prewarm_id != id }) }
+  for f in prewarm_recent_files(home, tmp.to_array(), run, exists, mono_ms, stopped) {
+    if stopped() { break }
+    if !live.with_lock(fn(g : ProactivityLiveGate) -> Bool { g.prewarm_open }) {
+      emit(PrewarmEv::Missed(id))
+    } else if realpath(f.path) is Some(real) {
+      emit(PrewarmEv::File(id, real == f.path, real, f.opened_at_ms, f.modified_at_ms))
+    }
+  }
+  emit(PrewarmEv::Done(id))
+}
+
+pub fn proactivity_prewarm_worker_run(w : World, ctx : ui::WorkerCtx[PrewarmCmd, PrewarmEv], live : Mutex[ProactivityLiveGate]) -> Unit {
+  ctx.run_loop(fn(cmd, emit) { proactivity_prewarm_prod_step(w, live, cmd, emit, fn(args, on_line, over) { macos_mdfind(w, args, on_line, over) }) })
+}
+
+// (`realpath_ms`: `createRealpathProbe`'s time for each path; one that takes longer is left out, and the next followed)
+fn proactivity_prewarm_prod_step(w : World, live : Mutex[ProactivityLiveGate], cmd : PrewarmCmd, emit : (PrewarmEv) -> Unit, run : (Array[String], (String) -> Bool, () -> Bool) -> Unit, realpath_ms~ : Int64 = STAT_PROBE_TIMEOUT_MS) -> Unit {
+  proactivity_prewarm_step(live, cmd, emit, run~, exists=fn(p) { fs_exists(w, p) }, realpath=fn(p) { ls_realpath_within(p, realpath_ms) }, mono_ms=fn() { clock_monotonic_us() / 1000L })
+}
+
+// --- When (`proactivity-service.ts`) ------------------------------------------------------------------------------
+
+///|
+/// The host's side of the warm-up: whether one is owed (`#prewarmDue`) and the one running (`#prewarm`).
+pub struct PrewarmState {
+  worker : Option[ui::Worker[PrewarmCmd, PrewarmEv]]
+  tmp_directories : Array[String]
+  // The person had something private in front (`#lastFocusPrivacyVetoed`). Not the service's `privacy_vetoed`: a lock
+  // sets that one until the next focus, and the warm-up goes on as soon as the Mac is unlocked.
+  mut front_private : Bool
+  mut due : Bool
+  mut seq : Int
+  mut batch : Option[PrewarmBatch]
+}
+
+struct PrewarmBatch {
+  id : Int
+  auth_epoch : Int
+  mut missed : Bool
+  mut stopped : Bool
+}
+
+fn PrewarmState::new(worker : Option[ui::Worker[PrewarmCmd, PrewarmEv]], tmp_directories : Array[String]) -> PrewarmState {
+  PrewarmState::{ worker, tmp_directories, front_private: false, due: true, seq: 0, batch: None }
+}
+
+// (`#admissionStamp`: whether a file's link may be followed for the pool now)
+fn ProactivityHost::prewarm_open(self : ProactivityHost) -> Bool {
+  self.lane_f_policy_allows() && !self.prewarm.front_private
+}
+
+// (`anchorVetoed` with `UNLOCKED_ENV`)
+fn ProactivityHost::front_private(self : ProactivityHost, f : SensorFocus) -> Bool {
+  anchor_vetoed(f, DeviceEnvironment::{ locked: false, session_active: true, screen_sharing: false }, self.service.veto_settings())
+}
+
+// (the worker told at once: it follows no link while nothing may enter)
+fn ProactivityHost::tell_prewarm_open(self : ProactivityHost) -> Unit {
+  let open = self.prewarm_open()
+  self.live.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.prewarm_open = open })
+}
+
+// What is in front now: once something private left, the warm-up that is owed starts.
+fn ProactivityHost::prewarm_front(self : ProactivityHost, f : SensorFocus) -> Unit {
+  let was = self.prewarm.front_private
+  self.prewarm.front_private = self.front_private(f)
+  self.tell_prewarm_open()
+  if was && !self.prewarm.front_private { self.prewarm_if_due() }
+}
+
+///|
+/// Starts the warm-up that is owed, if files may enter the pool now and none runs (`#prewarmIfDue`). It belongs to the
+/// account signed in as it starts.
+fn ProactivityHost::prewarm_if_due(self : ProactivityHost) -> Unit {
+  let s = self.prewarm
+  let worker = match s.worker { Some(w) => w; None => return }
+  self.tell_prewarm_open()
+  if !s.due || s.batch is Some(_) || !self.prewarm_open() { return }
+  s.due = false
+  s.seq += 1
+  let id = s.seq
+  s.batch = Some(PrewarmBatch::{ id, auth_epoch: self.service.governance.auth_epoch, missed: false, stopped: false })
+  self.live.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.prewarm_id = id })
+  if !worker.send(PrewarmCmd::Read(id, self.home_directory, ImmArray::from_array(s.tmp_directories))) {
+    s.batch = None
+    s.due = true
+  }
+}
+
+///|
+/// The pool was emptied (`#cutPrewarm`): the warm-up is owed again, and the one running stops at once. The next waits
+/// for its end.
+fn ProactivityHost::cut_prewarm(self : ProactivityHost) -> Unit {
+  let s = self.prewarm
+  s.due = true
+  s.front_private = false
+  if s.batch is Some(b) {
+    b.missed = true
+    b.stopped = true
+    self.live.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.prewarm_id = 0 })
+  }
+}
+
+fn ProactivityHost::on_prewarm_event(self : ProactivityHost, ev : PrewarmEv) -> Unit {
+  let s = self.prewarm
+  let b = match s.batch { Some(b) => b; None => return }
+  match ev {
+    PrewarmEv::File(id, direct, real, opened_at_ms, modified_at_ms) if id == b.id => {
+      if b.stopped { return }
+      if b.auth_epoch != self.service.governance.auth_epoch { return self.cut_prewarm() }
+      // (a privacy veto that came while the link was followed drops nothing: the ranker's own pool alone takes it)
+      if !self.lane_f_policy_allows() { b.missed = true; return }
+      if self.recall_pool.admit(HotFileAdmission::new(real, HotFileSource::SpotlightRecent, source_edge=Some("spotlight_recent"), opened_at_ms~, modified_at_ms~)) is HotFileAdmitResult::Admitted(f) {
+        f.direct_path = direct
+        self.direct_asks.remove(real)
+      }
+    }
+    PrewarmEv::Missed(id) if id == b.id => b.missed = true
+    PrewarmEv::Done(id) if id == b.id => {
+      s.batch = None
+      if b.missed { s.due = true }
+      self.prewarm_if_due()
+    }
+    _ => ()
+  }
+}
+
+fn ProactivityHost::drain_prewarm(self : ProactivityHost) -> Unit {
+  if self.prewarm.worker is Some(w) { let _ = w.drain(fn(ev : PrewarmEv) { self.on_prewarm_event(ev) }) }
+}

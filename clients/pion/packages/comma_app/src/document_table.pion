@@ -1,0 +1,587 @@
+// A table of a document's page (DocumentTableControls.tsx, documentPreview.css `.comma-document-table-*`): its cells, and,
+// while the caret is in one of them, what a reader does with it. A handle stands on the table's top edge over the caret's
+// column and one on its left edge by the caret's row: a press opens the column's or the row's menu, a drag moves it to
+// where it is let go. A bar under the table adds a row, one at its end a column, and six dots in the page's margin by the
+// first row select every cell. A Markdown table has one header row, and a cell is one line: the header stays the first
+// row, never moved or deleted, and no row is put in above it.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+// (a row or a column being dragged: which it is, the edge it would go to, how far down or across the table that is, and
+// where in the table it stands itself)
+#derive(Eq)
+struct TableDrag {
+  row : Bool
+  edge : Int
+  at : Double
+  from : (Double, Double, Double, Double)
+}
+
+// (the width of a column with no words in it yet at the least (`columnMinWidth`, 9rem))
+let table_column_least : Double = comma_ui::tw(36.0)
+
+// (a table in its window: `wrap` holds both, and the controls that stand on the table's edges)
+struct TableShown {
+  wrap : view::View
+  port : view::View
+  grid : view::View
+  across : view::Scroll
+  rows : Array[view::View]
+  // (each column's part of its width)
+  parts : () -> Array[Double]
+}
+
+// (as laid out: how wide its window is, how big it is, how far it is moved)
+fn TableShown::now(self : TableShown) -> Option[(Double, Double, Double, Double)] {
+  let (pw, _) = self.port.laid_size_told()?
+  let (w, h) = self.grid.laid_size_told()?
+  Some((pw, w, h, self.across.drawn_now()))
+}
+
+// (where a row is in it: the part its window shows)
+fn TableShown::row(self : TableShown, at : Int) -> (Double, Double, Double, Double) {
+  let mut top = comma_tokens::border_width_0_5
+  for i in 0..<at {
+    match self.rows[i].laid_size_told() { Some((_, h)) => top += h; None => () }
+  }
+  let tall = match self.rows[at].laid_size_told() { Some((_, h)) => h; None => 0.0 }
+  match self.now() {
+    Some((pw, w, _, x)) => (0.0, top, if w - x < pw { w - x } else { pw }, tall)
+    None => (0.0, top, 0.0, tall)
+  }
+}
+
+// (where a column is, moved as the table is)
+fn TableShown::column(self : TableShown, at : Int) -> (Double, Double, Double, Double) {
+  match self.now() {
+    Some((_, w, h, x)) => {
+      let all = w - 2.0 * comma_tokens::border_width_0_5
+      let parts = (self.parts)()
+      (comma_tokens::border_width_0_5 + parts_before(parts, at) * all - x, 0.0, parts[at] * all, h)
+    }
+    None => (0.0, 0.0, 0.0, 0.0)
+  }
+}
+
+// (what a table's controls share)
+struct TableHand {
+  e : DocEditing
+  r : comma_app_state::PageRow
+  layer : comma_ui::Layer
+  shown : TableShown
+  rows : Array[view::View]
+  columns : Array[view::View]
+  // (the caret's row and column while its controls are there; the handle held, 1 the row's and 2 the column's)
+  place : () -> Option[(Int, Int)]
+  held : signals::Signal[Int]
+  drag : signals::Signal[Option[TableDrag]]
+  row_open : signals::Signal[Bool]
+  column_open : signals::Signal[Bool]
+}
+
+// (changes the table, and puts the caret back in the page)
+fn TableHand::act(self : TableHand, a : comma_app_state::TableAct) -> Unit {
+  let e = self.e
+  if e.held() {
+    return
+  }
+  let (row, column) = match e.ed.table_place() { Some((t, row, column)) if t == self.r.at() => (row, column); _ => (0, 0) }
+  let _ = e.ed.change_table(self.r.at(), a, e.now(), row~, column~)
+  e.did()
+  e.focus()
+}
+
+fn page_table(parent : view::View, layer : Option[comma_ui::Layer], e : DocEditing, r : comma_app_state::PageRow) -> Unit {
+  let cols = if r.cells.length() > 0 { r.cells[0].length() } else { 0 }
+  let hair = comma_tokens::border_width_0_5
+  let _ = parent.box(fn(wrap : view::View) -> Unit {
+    // (the bar under it takes room the page keeps for it, read or edited)
+    let _ = wrap.min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_lg + comma_tokens::space_xs))).says(view::Live::Is(Some(view::said(view::Role::Table, label=msg("file_preview_document_block_table")))))
+    // (a table its page has no room for goes sideways in a window of its own)
+    let across = view::Scroll::across()
+    let _ = wrap.box(fn(port : view::View) -> Unit {
+      let wide = column_parts(port, e, r, cols)
+      let parts = fn() { wide().0 }
+      let _ = port.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).scrolls(across, fn(held : view::View) -> Unit {
+        let _ = held.box(fn(grid : view::View) -> Unit {
+          // (the cells selected in it: the first row and column, and the last)
+          let area_now = fn() -> Option[(Int, Int, Int, Int)] {
+            let _ = e.picked.get()
+            match e.ed.cells_area() {
+              Some((t, top, left, bottom, right)) if t == r.at() => Some((top, left, bottom, right))
+              _ => None
+            }
+          }
+          let area : signals::Signal[Option[(Int, Int, Int, Int)]] = signals::signal(signals::untracked(area_now))
+          grid.reacts(area_now, fn(now) { area.set(now) }, at_start=false)
+          // (as wide as its columns come to, whatever its words would take on one line)
+          let whole = fn() -> Double { match port.laid_size_told() { Some((w, _)) if w > wide().1 => w; _ => wide().1 } }
+          let _ = grid.shrink(view::Live::Is(0.0)).width(view::Live::By(fn() { Some(whole()) })).padding(view::Live::Is((hair, hair, hair, hair)))
+          // (the line around it, under the handles that stand on it)
+          let _ = grid.box(fn(around : view::View) -> Unit {
+            let _ = around.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+            comma_ui::face(around, fn() { 0.0 }, fn() { 0L }, edge=fn() { (hair, comma_ui::colors().markdown_border_table) })
+          })
+          let rows : Array[view::View] = []
+          let columns : Array[view::View] = []
+          for rw, cells in r.cells {
+            let _ = grid.box(fn(line : view::View) -> Unit {
+              let _ = line.row(view::Live::Is(true))
+              if rw == 0 {
+                // (one ground for the whole header, no seam between its cells, while none of them is selected)
+                let _ = line.ground(view::Live::By(fn() { if head_picked(area.get()) { 0L } else { comma_ui::colors().markdown_bg_table } }))
+              }
+              rows.push(line)
+              for c in 0..<cols {
+                let _ = line.box(fn(cell : view::View) -> Unit {
+                  if rw == 0 {
+                    columns.push(cell)
+                  }
+                  page_cell(cell, e, r, rw, c, if c < cells.length() { Some(cells[c]) } else { None }, area, port, fn() { parts()[c] * (whole() - 2.0 * hair) - 2.0 * comma_tokens::space_xl })
+                })
+              }
+            })
+          }
+          match layer {
+            Some(l) if !e.reading => table_controls(TableShown::{ wrap, port, grid, across, rows, parts }, rows, columns, l, e, r)
+            _ => ()
+          }
+        })
+      }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar(), fades=false)
+    })
+  })
+}
+
+// (each column's part of the table's width, and the least width it all takes: by what its cells say, read and edited
+// alike (a table's `width: 100%` shares what its columns leave by their widths), told again as the page is written, so
+// still while its words are typed. A column with no words yet has room for some (`columnMinWidth`))
+fn column_parts(port : view::View, e : DocEditing, r : comma_app_state::PageRow, cols : Int) -> () -> (Array[Double], Double) {
+  let told = port.memo(fn() {
+    let _ = e.written.get()
+    column_words(r, cols)
+  })
+  let room = fn() { match port.laid_size_told() { Some((w, _)) => w - 2.0 * comma_tokens::border_width_0_5; None => -1.0 } }
+  let tracks = port.tracks(fn() { told().0 }, room, fn(extents : Array[Array[view::TrackExtent]], room : Double) { table_widths(extents, told().1, fn(_c : Int) { 2.0 * comma_tokens::space_xl }, room) })
+  port.memo(fn() {
+    let (widths, all) = (tracks.widths)()
+    let out : Array[Double] = []
+    for w in widths {
+      out.push(if all > 0.0 { w / all } else { 1.0 / cols.to_double() })
+    }
+    (out, all + 2.0 * comma_tokens::border_width_0_5)
+  })
+}
+
+// (what each cell says, to be measured, and what its column keeps to)
+fn column_words(r : comma_app_state::PageRow, cols : Int) -> (Array[Array[view::TrackCell]], Array[(Bool, Bool, Double)]) {
+  let said : Array[Array[view::TrackCell]] = []
+  let units : Array[(Int, Int)] = Array::make(cols, (0, 0))
+  for rw, cells in r.cells {
+    let row : Array[view::TrackCell] = []
+    for c in 0..<cols {
+      let runs : Array[text::Run] = []
+      if c < cells.length() {
+        for i in cells[c].from..<cells[c].to {
+          runs.extend(line_runs(r.lines[i].node))
+        }
+      }
+      let long = text_units(runs)
+      let (head, body) = units[c]
+      units[c] = if rw == 0 { (long, body) } else { (head, if long > body { long } else { body }) }
+      row.push(line_said(runs, if rw == 0 { comma_tokens::weight_semibold } else { comma_tokens::weight_regular }))
+    }
+    said.push(row)
+  }
+  let rules : Array[(Bool, Bool, Double)] = []
+  for u in units {
+    let rule = table_rule(u.0, u.1, cols)
+    rules.push(if u.0 == 0 && u.1 == 0 { (rule.0, rule.1, table_column_least) } else { rule })
+  }
+  (said, rules)
+}
+
+// (how much of a table's width is before its column `at`)
+fn parts_before(parts : Array[Double], at : Int) -> Double {
+  let mut x = 0.0
+  for i in 0..<at {
+    x += parts[i]
+  }
+  x
+}
+
+// (whether the cells selected reach the header row)
+fn head_picked(area : Option[(Int, Int, Int, Int)]) -> Bool {
+  match area { Some((top, _, _, _)) => top == 0; None => false }
+}
+
+fn page_cell(cell : view::View, e : DocEditing, r : comma_app_state::PageRow, row : Int, column : Int, has : Option[comma_app_state::PageCell], area : signals::Signal[Option[(Int, Int, Int, Int)]], port : view::View, room : () -> Double) -> Unit {
+  let hair = comma_tokens::border_width_0_5
+  // (the line over it is part of it)
+  let over = if row > 0 { hair } else { 0.0 }
+  let align = r.cells[0][column].align
+  let along = match align { "center" => view::Along::Middle; "right" => view::Along::End; _ => view::Along::Start }
+  let _ = cell
+  // (its room for words, beside its padding: what a line shares out is what the paddings leave)
+  .grow(view::Live::By(room))
+  .basis(view::Live::Is(Some(0.0)))
+  .min_width(view::Live::Is(Some(0.0)))
+  .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg + over, comma_tokens::space_xl, comma_tokens::space_lg)))
+  .lines_up(view::Live::Is(Some(along)))
+  .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("file_preview_document_table_row") + " \{row + 1} · " + msg("file_preview_document_table_column") + " \{column + 1}"))))
+  let picked = fn() -> Bool {
+    match area.get() { Some((top, left, bottom, right)) => row >= top && row <= bottom && column >= left && column <= right; None => false }
+  }
+  let _ = cell.ground(view::Live::By(fn() { let c = comma_ui::colors(); if picked() { comma_ui::alpha(c.bg_brand_solid, 0.1) } else if row == 0 && head_picked(area.get()) { c.markdown_bg_table } else { 0L } }))
+  if row > 0 {
+    let _ = cell.box(fn(line : view::View) -> Unit {
+      let _ = line.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(hair))).points(view::Live::Is(false)).ground(view::Live::By(fn() { if picked() { 0L } else { comma_ui::colors().markdown_border_table } }))
+    })
+  }
+  match has {
+    Some(c) => {
+      for i in c.from..<c.to {
+        if i == c.from {
+          let key = r.lines[i].key
+          e.cells.set(key, (cell, port))
+          let _ = cell.owns(fn() {
+            match e.cells.get(key) { Some((n, _)) if n.same(cell) => e.cells.remove(key); _ => () }
+          })
+        }
+        line_words(cell, e, r.lines[i], comma_tokens::type_small, if c.head { comma_tokens::weight_semibold } else { comma_tokens::weight_regular }, along~)
+      }
+    }
+    None => ()
+  }
+  // (`.selectedCell`: the writer's ground on a tenth, and the brand's over the words)
+  let _ = cell.box(fn(tint : view::View) -> Unit {
+    let _ = tint.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false)).ground(view::Live::By(fn() { if picked() { comma_ui::alpha(comma_ui::colors().fg_brand_primary, 0.12) } else { 0L } }))
+  })
+}
+
+// --- Its controls ------------------------------------------------------------------------------------------------
+
+fn table_controls(shown : TableShown, rows : Array[view::View], columns : Array[view::View], layer : comma_ui::Layer, e : DocEditing, r : comma_app_state::PageRow) -> Unit {
+  let wrap = shown.wrap
+  let held = signals::signal(0)
+  let row_open = signals::signal(false)
+  let column_open = signals::signal(false)
+  let there = fn() -> Option[(Int, Int)] {
+    let focused = match e.surface.v { Some(s) => s.focused(); None => false }
+    let _ = e.picked.get()
+    if !focused && !row_open.get() && !column_open.get() && held.get() == 0 {
+      return None
+    }
+    match e.ed.table_place() {
+      Some((t, row, column)) if t == r.at() && row < rows.length() && column < columns.length() => Some((row, column))
+      _ => None
+    }
+  }
+  let seen : signals::Signal[Option[(Int, Int)]] = signals::signal(signals::untracked(there))
+  wrap.reacts(there, fn(now) { seen.set(now) }, at_start=false)
+  let h = TableHand::{ e, r, layer, shown, rows, columns, place: fn() { seen.get() }, held, drag: signals::signal(None), row_open, column_open }
+  // (the row or the column a drag just moved is marked where it went, and the mark fades)
+  wrap.switch_by(fn() { e.landed.get() }, fn(slot : view::View, landed : Option[(Int, Bool, Int)]) -> Unit {
+    match landed {
+      Some((t, row, n)) if t == r.at() =>
+        match e.ed.table_place() {
+          Some((_, at_row, at_column)) => {
+            let gone = signals::signal(false)
+            slot.show(fn() { !gone.get() }, fn(mark : view::View) -> Unit {
+              let fade = comma_ui::Eased::new(1.0)
+              stands(mark, fn() { if row { shown.row(at_row) } else { shown.column(at_column) } })
+              let _ = mark
+              .points(view::Live::Is(false))
+              .radius(view::Live::Is(comma_tokens::radius_xs))
+              .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().fg_brand_primary, 0.1 * fade.shown(mark)) }))
+              mark.reacts(fn() { true }, fn(_ : Bool) { fade.go(mark, 0.0, comma_tokens::ms_toast_enter, comma_tokens::ease_smooth_out) })
+              let _ = ui::after(mark, comma_tokens::ms_toast_enter, fn() {
+                match signals::untracked(fn() { e.landed.get() }) { Some((_, _, m)) if m == n => e.landed.set(None); _ => () }
+                gone.set(true)
+              })
+            }, at_once=true)
+          }
+          None => ()
+        }
+      _ => ()
+    }
+  })
+  drag_marks(h)
+  let here = fn() { (h.place)() is Some(_) }
+  let row = fn() -> Int { match (h.place)() { Some((i, _)) => i; None => 0 } }
+  let column = fn() -> Int { match (h.place)() { Some((_, c)) => c; None => 0 } }
+  let long = comma_tokens::space_3xl
+  let short = comma_tokens::space_lg
+  // (six dots by the first row select the whole table)
+  if rows.length() > 0 {
+    wrap.show(here, fn(slot : view::View) -> Unit {
+      stands(slot, fn() { let (x, y, _, hi) = shown.row(0); (x - short - comma_tokens::space_xs, y, short, hi) })
+      table_press(slot, h, "DragHandleIcon", "file_preview_document_table_select", view::Side::Top, false, fn() {
+        if !e.held() {
+          let _ = e.ed.select_table(r.at(), e.now())
+          e.did(sight=false)
+          e.focus()
+        }
+      })
+    }, at_once=true)
+  }
+  // (the caret's row's handle, on the table's left edge)
+  wrap.switch_by(fn() { match (h.place)() { Some((i, _)) => i; None => -1 } }, fn(slot : view::View, i : Int) -> Unit {
+    if i >= 0 {
+      stands(slot, fn() { let (x, y, _, hi) = shown.row(i); (x - short / 2.0, y + (hi - long) / 2.0, short, long) })
+      table_handle(slot, h, true, row)
+    }
+  })
+  // (the caret's column's, on its top edge, while its middle is in the table's window)
+  let middle = fn() -> Double { let (x, _, w, _) = shown.column(column()); x + w / 2.0 }
+  wrap.show(fn() { here() && (match shown.now() { Some((pw, _, _, _)) => middle() >= 0.0 && middle() <= pw; None => false }) }, fn(slot : view::View) -> Unit {
+    stands(slot, fn() { (middle() - long / 2.0, -short / 2.0, long, short) })
+    table_handle(slot, h, false, column)
+  }, at_once=true)
+  // (a row more under it, and a column more at its end while the end is in its window)
+  let all = fn() -> (Double, Double, Double) { match shown.now() { Some((pw, w, hi, x)) => (if w - x < pw { w - x } else { pw }, hi, w - x); None => (0.0, 0.0, 0.0) } }
+  wrap.show(here, fn(slot : view::View) -> Unit {
+    stands(slot, fn() { let (w, hi, _) = all(); (0.0, hi + comma_tokens::space_xs, w, short) })
+    table_press(slot, h, "PlusSmallIcon", "file_preview_document_table_add_row", view::Side::Bottom, true, fn() { h.act(comma_app_state::TableAct::AddRow) })
+  }, at_once=true)
+  wrap.show(fn() { here() && (match shown.now() { Some((pw, w, _, x)) => w - x <= pw + 1.0; None => false }) }, fn(slot : view::View) -> Unit {
+    stands(slot, fn() { let (_, hi, end) = all(); (end + comma_tokens::space_xs, 0.0, short, hi) })
+    table_press(slot, h, "PlusSmallIcon", "file_preview_document_table_add_column", view::Side::Right, true, fn() { h.act(comma_app_state::TableAct::AddColumn) })
+  }, at_once=true)
+}
+
+// (`v` over its parent, at `at`: from its corner, and how big)
+fn stands(v : view::View, at : () -> (Double, Double, Double, Double)) -> Unit {
+  let _ = v
+  .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+  .offset(view::Live::By(fn() { (at().0, at().1) }))
+  .width(view::Live::By(fn() { Some(at().2) }))
+  .height(view::Live::By(fn() { Some(at().3) }))
+}
+
+// (a control that acts as it is pressed: a bar that adds to the table (`bar`, `.comma-document-table-add`) or the corner's
+// dots)
+fn table_press(slot : view::View, h : TableHand, icon : String, name : String, tip : view::Side, bar : Bool, press : () -> Unit) -> Unit {
+  let btn = comma_ui::plain_button_node(slot, fn() { msg(name) }, press, fn(b : view::View) -> Unit {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::css_button_state_easing)
+    let _ = b.grow(view::Live::Is(1.0)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    if bar {
+      let _ = b.ground(view::Live::By(fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_quaternary, hand.shown(b), c.bg_secondary) }))
+    }
+    as_drawn(b)
+    let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_lg, fn() { let c = comma_ui::colors(); comma_ui::mix(c.fg_secondary, hand.shown(b), c.fg_quaternary) })
+  }, hover_ground=false, radius=fn() { if bar { comma_tokens::radius_sm } else { comma_tokens::radius_xs } })
+  comma_ui::tooltip_node(h.layer, btn, fn() { msg(name) }, side=tip)
+}
+
+// (the caret's row's or column's handle: `at` which it is)
+fn table_handle(slot : view::View, h : TableHand, row : Bool, at : () -> Int) -> Unit {
+  let open = if row { h.row_open } else { h.column_open }
+  let me = if row { 1 } else { 2 }
+  let label = fn() { msg(if row { "file_preview_document_table_row" } else { "file_preview_document_table_column" }) }
+  // (the header row is not moved)
+  let movable = fn() -> Bool { !row || at() > 0 }
+  let show_menu = fn() { comma_ui::cause(fn() { open.set(true) }) }
+  let dragging = fn() -> Bool { (match h.drag.get() { Some(d) => d.row == row; None => false }) }
+  let long = comma_tokens::space_3xl
+  let short = comma_tokens::space_lg
+  let btn = comma_ui::plain_button_node(slot, label, show_menu, fn(b : view::View) -> Unit {
+    let on = comma_ui::eased_by(b, fn() { open.get() || comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::css_button_state_easing)
+    let pulled = comma_ui::eased_by(b, dragging, comma_tokens::ms_state_change, comma_tokens::css_button_state_easing)
+    let shade = fn(rest : Int64, lit : Int64, drag : Int64) -> Int64 { comma_ui::mix(drag, pulled.shown(b), comma_ui::mix(lit, on.shown(b), rest)) }
+    let _ = b
+    .width(view::Live::Is(Some(if row { short } else { long })))
+    .height(view::Live::Is(Some(if row { long } else { short })))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    // (the pill is short: a press a little off it is still the handle's)
+    .takes(fn(w : Double, hi : Double, _at : Double) { let off = comma_tokens::space_sm; [(-off, -off, w + off, hi + off)] })
+    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); shade(c.bg_primary, c.bg_secondary, c.fg_brand_primary) },
+      edge=fn() { let c = comma_ui::colors(); (comma_tokens::border_width_0_5, shade(c.border_primary, c.border_secondary, c.fg_brand_primary)) },
+      shadow=fn() {
+        let layers = comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs)
+        if !row {
+          return layers
+        }
+        // (the row's is the column's a quarter turned, its shadow too)
+        let out : Array[comma_tokens::ShadowLayer] = []
+        for l in layers {
+          out.push(comma_tokens::ShadowLayer::{ ..l, x: -l.y, y: l.x })
+        }
+        out
+      })
+    let dots = comma_ui::icon_node(b, ic("MoreHorizontalIcon"), comma_tokens::space_lg, fn() { let c = comma_ui::colors(); shade(c.fg_quaternary, c.fg_secondary, c.text_white) })
+    if row {
+      let _ = dots.turn(view::Live::Is(1.5707963267948966))
+    }
+  }, hover_ground=false, radius=fn() { comma_tokens::radius_full }, cursor=fn() { Some(if dragging() { view::Cursor::Grabbing } else { view::Cursor::Grab }) })
+  let start = signals::ref_new((0.0, 0.0))
+  let _ = btn.on_drag(fn(d : view::Drag) {
+    match d.kind {
+      view::DragIs::Down => {
+        start.v = (d.wx, d.wy)
+        h.held.set(me)
+      }
+      view::DragIs::Off => {
+        h.drag.set(None)
+        h.held.set(0)
+      }
+      view::DragIs::Moved | view::DragIs::Up => {
+        let dx = d.wx - start.v.0
+        let dy = d.wy - start.v.1
+        let was = signals::untracked(fn() { h.drag.get() })
+        // (DocumentTableControls `dragStart` = 4; once a drag, it stays one)
+        let pulls = signals::untracked(movable) && (was is Some(_) || dx * dx + dy * dy >= 16.0)
+        let from = signals::untracked(at)
+        if d.kind == view::DragIs::Moved {
+          if pulls {
+            let to = table_edge(h, row, from, d.wx, d.wy)
+            comma_ui::cause(fn() { h.drag.set(Some(to)) })
+          }
+          return
+        }
+        let edge = if pulls { Some(table_edge(h, row, from, d.wx, d.wy).edge) } else { None }
+        match edge {
+          None => comma_ui::cause(fn() {
+            h.held.set(0)
+            open.set(true)
+          })
+          Some(edge) => {
+            h.drag.set(None)
+            // (one place less where the edge is after its own)
+            let to = if edge > from { edge - 1 } else { edge }
+            if to == from {
+              h.e.focus()
+            } else {
+              let last = match signals::untracked(fn() { h.e.landed.get() }) { Some((_, _, n)) => n; None => 0 }
+              h.act(if row { comma_app_state::TableAct::MoveRow(from, to) } else { comma_app_state::TableAct::MoveColumn(from, to) })
+              comma_ui::cause(fn() { h.e.landed.set(Some((h.r.at(), row, last + 1))) })
+            }
+            h.held.set(0)
+          }
+        }
+      }
+    }
+  }, captures=true)
+  comma_ui::tooltip_node(h.layer, btn, label, side=if row { view::Side::Left } else { view::Side::Top },
+    supporting=fn() { if movable() { msg("file_preview_document_table_drag") } else { "" } },
+    disabled=fn() { open.get() || h.held.get() != 0 })
+  comma_ui::menu_node(h.layer, btn, open, fn() { if row { row_menu(h, at()) } else { column_menu(h, at()) } }, label=label(), width=comma_ui::tw(52.0), along=if row { view::Along::Start } else { view::Along::Middle }, back=fn() { h.e.focus() })
+}
+
+// (where a row or a column dragged to a point of the window would go: the edge between two of them it is nearest. No row
+// goes above the header)
+fn table_edge(h : TableHand, row : Bool, from : Int, x : Double, y : Double) -> TableDrag {
+  let spans = if row { h.rows } else { h.columns }
+  let (gx, gy, _, _) = h.shown.wrap.rect()
+  let (_, gh) = h.shown.grid.laid_size()
+  let mut edge = spans.length()
+  let mut at = 0.0
+  for i in 0..<spans.length() {
+    let (sx, sy, sw, sh) = spans[i].rect()
+    let (lo, size, p) = if row { (sy, sh, y) } else { (sx, sw, x) }
+    at = lo + size
+    if p < lo + size / 2.0 && (!row || i > 0) {
+      edge = i
+      at = lo
+      break
+    }
+  }
+  let (sx, _, sw, _) = spans[from].rect()
+  TableDrag::{ row, edge, at: at - (if row { gy } else { gx }), from: if row { signals::untracked(fn() { h.shown.row(from) }) } else { (sx - gx, 0.0, sw, gh) } }
+}
+
+// (while one is dragged: it is lifted off the table where it stands, and a line is at the edge it would go to
+// (`.comma-document-table-lift`, `-drop`))
+fn drag_marks(h : TableHand) -> Unit {
+  h.shown.wrap.show(fn() { h.drag.get() is Some(_) }, fn(slot : view::View) -> Unit {
+    let first = match signals::untracked(fn() { h.drag.get() }) { Some(d) => d; None => return }
+    let now = signals::ref_new(first)
+    let drag = fn() -> TableDrag {
+      match h.drag.get() { Some(d) => { now.v = d; d }; None => now.v }
+    }
+    stands(slot, fn() { match h.shown.now() { Some((pw, _, hi, _)) => (0.0, 0.0, pw, hi); None => (0.0, 0.0, 0.0, 0.0) } })
+    let _ = slot.points(view::Live::Is(false))
+    let come = comma_ui::Eased::new(0.0)
+    slot.reacts(fn() { true }, fn(_ : Bool) { come.go(slot, 1.0, comma_tokens::ms_reveal_item, comma_tokens::css_button_state_easing) })
+    let _ = slot.group_alpha(view::Live::By(fn() { come.shown(slot) }))
+    let (x, y, w, hi) = first.from
+    let _ = slot.box(fn(lift : view::View) -> Unit {
+      let _ = lift.over(view::Live::Is(true), edges=(Some(x), Some(y), None, None)).width(view::Live::Is(Some(w))).height(view::Live::Is(Some(hi)))
+      comma_ui::face(lift, fn() { comma_tokens::radius_xs }, fn() { comma_ui::alpha(comma_ui::colors().fg_brand_primary, 0.1) }, shadow=fn() {
+        let out = [comma_tokens::ShadowLayer::{ x: 0.0, y: 0.0, blur: 0.0, spread: comma_tokens::border_width_0_5, color: comma_ui::colors().fg_brand_primary }]
+        out.extend(comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg))
+        out
+      })
+    })
+    let _ = slot.box(fn(line : view::View) -> Unit {
+      let thick = comma_tokens::space_xxs
+      let at = comma_ui::Eased::new(first.at)
+      line.reacts(fn() { drag().at }, fn(to : Double) { at.go(line, to, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out) }, at_start=false)
+      let _ = line.radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().fg_brand_primary }))
+      let _ = if first.row {
+        line.over(view::Live::Is(true), edges=(Some(-thick / 2.0), Some(-thick / 2.0), Some(thick / 2.0), None)).height(view::Live::Is(Some(thick)))
+      } else {
+        line.over(view::Live::Is(true), edges=(Some(-thick / 2.0), Some(-thick / 2.0), None, Some(thick / 2.0))).width(view::Live::Is(Some(thick)))
+      }
+      let _ = line.offset(view::Live::By(fn() { let v = at.shown(line); if first.row { (0.0, v) } else { (v, 0.0) } }))
+    })
+  }, at_once=true)
+}
+
+// --- Its menus ---------------------------------------------------------------------------------------------------
+
+fn table_item(name : String, icon : String, press : () -> Unit, divided~ : Bool = false, disabled~ : Bool = false, danger~ : Bool = false, checked~ : Bool = false) -> comma_ui::MenuRow {
+  comma_ui::menu_item(msg("file_preview_document_table_" + name), press, icon=ic(icon), divided~, disabled~, danger~, mark=comma_ui::menu_mark_brand(), checked~)
+}
+
+// (the colours of a row's or a column's words, as a menu beside the menu)
+fn table_colors(choose : (Bool, String) -> Unit) -> comma_ui::MenuRow {
+  let width = comma_ui::tw(56.0)
+  comma_ui::menu_submenu(msg("file_preview_document_format_color"), color_rows(None, choose), icon=ic("ColorRollIcon"), sub_width=(width, width))
+}
+
+fn TableHand::delete_table(self : TableHand) -> Unit {
+  let e = self.e
+  if e.held() {
+    return
+  }
+  let _ = e.ed.delete_table(self.r.at(), e.now())
+  e.did()
+  e.focus()
+}
+
+fn column_menu(h : TableHand, c : Int) -> Array[comma_ui::MenuRow] {
+  let act = fn(a : comma_app_state::TableAct) -> () -> Unit { fn() { h.act(a) } }
+  let align = if c < h.r.cells[0].length() { h.r.cells[0][c].align } else { "" }
+  [
+    table_colors(fn(ground, color) { h.act(comma_app_state::TableAct::ColumnPaint(c, ground, color)) }),
+    table_item("insert_left", "ArrowLeftIcon", act(comma_app_state::TableAct::ColumnLeft(c)), divided=true),
+    table_item("insert_right", "ArrowRightIcon", act(comma_app_state::TableAct::ColumnRight(c))),
+    table_item("duplicate", "CopyIcon", act(comma_app_state::TableAct::ColumnDuplicate(c))),
+    table_item("clear", "CircleXIcon", act(comma_app_state::TableAct::ColumnClear(c))),
+    table_item("align_left", "AlignLeftIcon", act(comma_app_state::TableAct::ColumnAlign(c, "left")), divided=true, checked=align == "" || align == "left"),
+    table_item("align_center", "AlignCenterIcon", act(comma_app_state::TableAct::ColumnAlign(c, "center")), checked=align == "center"),
+    table_item("align_right", "AlignRightIcon", act(comma_app_state::TableAct::ColumnAlign(c, "right")), checked=align == "right"),
+    table_item("delete_column", "TrashCanIcon", act(comma_app_state::TableAct::ColumnDelete(c)), divided=true, danger=true, disabled=h.columns.length() == 1),
+    table_item("delete_table", "TrashCanIcon", fn() { h.delete_table() }, danger=true),
+  ]
+}
+
+fn row_menu(h : TableHand, r : Int) -> Array[comma_ui::MenuRow] {
+  let act = fn(a : comma_app_state::TableAct) -> () -> Unit { fn() { h.act(a) } }
+  [
+    table_colors(fn(ground, color) { h.act(comma_app_state::TableAct::RowPaint(r, ground, color)) }),
+    table_item("insert_above", "ArrowUpIcon", act(comma_app_state::TableAct::RowAbove(r)), divided=true, disabled=r == 0),
+    table_item("insert_below", "ArrowDownIcon", act(comma_app_state::TableAct::RowBelow(r))),
+    table_item("duplicate", "CopyIcon", act(comma_app_state::TableAct::RowDuplicate(r))),
+    table_item("clear", "CircleXIcon", act(comma_app_state::TableAct::RowClear(r))),
+    table_item("delete_row", "TrashCanIcon", act(comma_app_state::TableAct::RowDelete(r)), divided=true, danger=true, disabled=r == 0),
+    table_item("delete_table", "TrashCanIcon", fn() { h.delete_table() }, danger=true),
+  ]
+}

@@ -233,6 +233,7 @@ fn other_row(parent : view::View, m : comma_app_state::AppModel, id : String, mu
           max_lines=7,
           enter_sends=true,
           edited=fn(w : String) {
+            m.key_went_down()
             typed()
             m.act(comma_app_state::AppAction::CardType(id, comma_app_state::card_other, w))
             // (emptied words leave the Other answer chosen while it holds images: `followOther(words || images)`)
@@ -1060,6 +1061,7 @@ pub fn request_card(parent : view::View, m : comma_app_state::AppModel, c : comm
       let typed : Array[(String, ui::Field)] = []
       let version : signals::Signal[Int] = signals::signal(0)
       let bump = fn(_v : String) {
+        m.key_went_down()
         version.set(signals::untracked(fn() { version.get() }) + 1)
       }
       let local_ready = fn() -> Bool {
@@ -1134,7 +1136,7 @@ pub fn request_card(parent : view::View, m : comma_app_state::AppModel, c : comm
 
 // (the whole seconds the request has left (`useSecondsLeft`): -1 without a deadline. The moment it is counted from is
 // the host's clock as the card is made (`AppModel::ask_now`), moved on by the card's own timeline)
-fn ask_seconds(v : view::View, m : comma_app_state::AppModel, a : comma_app_state::AgentAsk) -> signals::Signal[Int] {
+pub fn ask_seconds(v : view::View, m : comma_app_state::AppModel, a : comma_app_state::AgentAsk) -> signals::Signal[Int] {
   let left = signals::signal(-1)
   let at = match a.expires_at {
     Some(at) => at
@@ -1266,7 +1268,7 @@ fn ask_foot(card : view::View, lead : (view::View) -> Unit, actions : (view::Vie
 
 // (how a request ended, as its receipt says it: its words, its note, its glyph ("" the check) and whether it gave the
 // Agent nothing (AccountRequestCard, LocationRequestCard, PhoneRequestCard, PluginRequestReceipt))
-fn ask_receipt_words(a : comma_app_state::AgentAsk, end : comma_app_state::AskEnd) -> (String, String, String, Bool) {
+pub fn ask_receipt_words(a : comma_app_state::AgentAsk, end : comma_app_state::AskEnd) -> (String, String, String, Bool) {
   let named = fn(key : String) { msg(key, args=[("name", a.name)]) }
   match end {
     comma_app_state::AskEnd::AskDone =>
@@ -1451,7 +1453,10 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
           ask_head(card, a, a.reason)
           let typed : Array[(String, ui::Field)] = []
           let version : signals::Signal[Int] = signals::signal(0)
-          let bump = fn(_v : String) { version.set(signals::untracked(fn() { version.get() }) + 1) }
+          let bump = fn(_v : String) {
+            m.key_went_down()
+            version.set(signals::untracked(fn() { version.get() }) + 1)
+          }
           let values = fn() -> Array[(String, String)] {
             let out : Array[(String, String)] = []
             for t in typed {
@@ -1591,11 +1596,6 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
           let browser = a.activity == "authorizing"
           let installing = a.activity == "installing" || a.activity == "scanning"
           ask_note(card, fn() { if decline_failed() { msg("agent_request_decline_failed") } else { "" } })
-          match a.scan {
-            // (an install by a scan: the link the member confirms in Lark or Feishu, PluginScanDialog's `url`)
-            Some((_step, url)) => ask_detail(card, [(msg("plugins_scan_open", args=[("name", a.name)]), url)])
-            None => ()
-          }
           ask_foot(card, fn(l : view::View) {
             if browser || a.activity == "verifying" {
               ask_status(l, msg("agent_request_waiting_browser"))
@@ -2024,7 +2024,7 @@ fn mac_app_icon_name(app : String) -> String {
   }
 }
 
-fn mac_app_display_name(app : String) -> String {
+pub fn mac_app_display_name(app : String) -> String {
   match app {
     "calendar" => msg("plugins_mac_app_calendar")
     "reminders" => msg("plugins_mac_app_reminders")
@@ -2252,7 +2252,7 @@ fn mac_format_day(raw : String) -> String {
   }
 }
 
-fn mac_format_datetime(raw : String) -> String {
+pub fn mac_format_datetime(raw : String) -> String {
   match parse_iso_date(raw) {
     Some((y, mo, d, h, mi, day_only)) =>
       if day_only {
@@ -2264,7 +2264,7 @@ fn mac_format_datetime(raw : String) -> String {
   }
 }
 
-fn mac_time_summary(item : comma_app_state::MacAppItemCard) -> String {
+pub fn mac_time_summary(item : comma_app_state::MacAppItemCard) -> String {
   if item.all_day {
     return mac_join_meta(mac_format_day(item.start), msg("chat_mac_item_all_day"))
   }
@@ -2356,12 +2356,12 @@ fn mac_app_item_card(parent : view::View, m : comma_app_state::AppModel, item : 
               .lines_up(view::Live::Is(Some(view::Along::Middle)))
               .lies_along(view::Live::Is(view::Lies::Middle))
               .ground(view::Live::By(fn() { if item.completed { comma_ui::colors().bg_popup_secondary } else { 0L } }))
-              .edge(view::Live::By(fn() { (comma_tokens::border_width_default * 2.0, accent()) }))
+              .edge(view::Live::By(fn() { (comma_ui::default_border_width(chk) * 2.0, accent()) }))
             if item.completed {
               let _ = chk.says(view::Live::Is(Some(view::said(view::Role::Image, label=msg("chat_mac_item_completed")))))
-              let inner_sz = comma_tokens::space_xl - comma_tokens::border_width_default * 8.0
+              let inner_sz = view::Live::By(fn() { Some(comma_tokens::space_xl - comma_ui::default_border_width(chk) * 8.0) })
               let _ = chk.box(fn(dot : view::View) -> Unit {
-                let _ = dot.width(view::Live::Is(Some(inner_sz))).height(view::Live::Is(Some(inner_sz))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(accent))
+                let _ = dot.width(inner_sz).height(inner_sz).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(accent))
               })
             }
           })
@@ -2428,13 +2428,28 @@ let send_to_key : signals::Signal[String] = signals::signal("")
 
 let send_to_serial : signals::Ref[Int] = signals::ref_new(0)
 
+// (one send per dialog and Task: the open dialog's own part of every send's key, a new one each time it opens, so a
+// message sent again after its answer was lost on the way is the same send; and how often who a new Task starts with, or
+// where, changed since: a start of its own each (ForwardToCollaborationDialog.tsx `key`, `startKey`))
+let send_to_dialog_key : signals::Ref[String] = signals::ref_new("")
+
+let send_to_scope : signals::Ref[Int] = signals::ref_new(0)
+
+// (the sends pressed, each one's outcome told once: a key sent again has another)
+let send_to_attempt : signals::Signal[Int] = signals::signal(0)
+
+// (the new Task started here whose message did not go in after it (`started`): its workspace, people, title, group and
+// Task; asked again with the same people, the message goes into it, never a second Task)
+let send_to_started : signals::Signal[Option[(String, Array[String], String, String, String)]] = signals::signal(None)
+
 // (the Task picked, by `group/task`, or `new` (send_to_new_key); "" none yet: the first once they are read)
 let send_to_picked : signals::Signal[String] = signals::signal("")
 
-// (New collaboration: the Team Workspace chosen ("" the first) and the people picked, by id)
+// (New collaboration: the Team Workspace chosen ("" the first) and the people picked, by id, with the workspace they
+// were picked in: another chosen, they are none of its People's, and are there again as theirs is chosen again)
 let send_to_workspace : signals::Signal[String] = signals::signal("")
 
-let send_to_people : signals::Signal[Array[String]] = signals::signal([])
+let send_to_people : signals::Signal[(String, Array[String])] = signals::signal(("", []))
 
 // (the message's files go with it, as the box says)
 let send_to_files : signals::Signal[Bool] = signals::signal(true)
@@ -2443,6 +2458,9 @@ let send_to_files : signals::Signal[Bool] = signals::signal(true)
 let send_to_title : signals::Ref[String] = signals::ref_new("")
 
 let send_to_target : signals::Ref[(String, String, String)] = signals::ref_new(("", "", ""))
+
+// (and whether it was New collaboration's: the people it starts with, [] else)
+let send_to_new_people : signals::Ref[Array[String]] = signals::ref_new([])
 
 let send_to_new_key : String = "new"
 
@@ -2470,9 +2488,15 @@ pub fn forward_failure(change : String) -> String {
 pub fn open_send_to(m : comma_app_state::AppModel, id : String) -> Unit {
   send_to_message.set(id)
   send_to_key.set("")
+  send_to_serial.v = send_to_serial.v + 1
+  // (the message's id its end only: a key is at most 128 characters with the Task's id after it)
+  let tail = if id.length() > 40 { id.slice(id.length() - 40, id.length()).to_string() } else { id }
+  send_to_dialog_key.v = "fwd_" + tail + "_" + signals::untracked(fn() { m.clock.get() }).to_string() + "_" + send_to_serial.v.to_string()
+  send_to_scope.v = 0
+  send_to_started.set(None)
   send_to_picked.set("")
   send_to_workspace.set("")
-  send_to_people.set([])
+  send_to_people.set(("", []))
   send_to_files.set(true)
   comma_ui::cause(fn() { send_to_open.set(true) })
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForwardTargets(id))))
@@ -2564,10 +2588,16 @@ fn loading_indicator_node(parent : view::View, label : () -> String) -> Unit {
   })
 }
 
+// (`${key}:${taskId}`.slice(0, 128): the open dialog's one send into `task`)
+fn forward_key(task : String) -> String {
+  comma_app_state::forward_key_in(send_to_dialog_key.v, task)
+}
+
 ///|
 /// Send to collaboration in `layer` (one per page that has messages).
 pub fn send_to_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> Unit {
   let sending = fn() { let k = send_to_key.get(); k != "" && m.change_of(k) == "sending" }
+  let scope_was : signals::Ref[(String, Array[String])] = signals::ref_new(("", []))
   let close = fn() { comma_ui::cause(fn() { send_to_open.set(false) }) }
   let teams = fn() { forward_team_workspaces(m) }
   let state = fn() { m.more.targets_state.get() }
@@ -2651,19 +2681,52 @@ pub fn send_to_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) ->
     }
   }
   let everyone = fn() -> Array[comma_app_state::PersonRow] { everyone_read().unwrap_or([]) }
+  let picked_people = fn() -> Array[String] {
+    match new_in() {
+      Some(w) if send_to_people.get().0 == w.id => send_to_people.get().1
+      _ => []
+    }
+  }
   let invited = fn() -> Array[String] {
     let ids : Array[String] = []
     for p in everyone() {
       ids.push(p.id)
     }
     let out : Array[String] = []
-    for id in send_to_people.get() {
+    for id in picked_people() {
       if ids.contains(id) {
         out.push(id)
       }
     }
     out
   }
+  // (`startedMatches`: a Task started here already with the people picked now, where it would start)
+  let started_here = fn() -> Option[(String, Array[String], String, String, String)] {
+    match (send_to_started.get(), new_in()) {
+      (Some(s), Some(w)) if s.0 == w.id && s.1 == invited() => Some(s)
+      _ => None
+    }
+  }
+  // (who a new Task starts with, and where: changed, its start is another, and one started before for other people of
+  // the same workspace is let go; while its People are read nothing is known to have changed)
+  let _ = layer.node().reacts(fn() -> Option[(String, Array[String])] {
+    match new_in() {
+      None => Some(("", []))
+      Some(w) => if everyone_read() is None { None } else { Some((w.id, invited())) }
+    }
+  }, fn(now : Option[(String, Array[String])]) {
+    match now {
+      Some((ws, people)) if scope_was.v != (ws, people) => {
+        scope_was.v = (ws, people)
+        send_to_scope.v = send_to_scope.v + 1
+        match signals::untracked(fn() { send_to_started.get() }) {
+          Some(s) if s.0 == ws && s.1 != people => send_to_started.set(None)
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }, at_start=false)
   let preview = fn() { forward_preview_of(m, send_to_message.get()) }
   let can_send = fn() {
     match new_in() {
@@ -2677,64 +2740,83 @@ pub fn send_to_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) ->
     }
     let id = signals::untracked(fn() { send_to_message.get() })
     let files = signals::untracked(fn() { send_to_files.get() })
-    send_to_serial.v = send_to_serial.v + 1
+    // (`forwardInto`: the message into a Task there is, the same send each time it is pressed for that Task)
+    let into = fn(title : String, group : String, task : String, ws : String) {
+      send_to_title.v = title
+      send_to_target.v = (group, task, ws)
+      let k = forward_key(task)
+      comma_ui::cause(fn() { send_to_key.set(k) })
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Forward(group, task, id, k, files))))
+    }
+    send_to_new_people.v = []
     match signals::untracked(new_in) {
       Some(w) => {
+        send_to_new_people.v = signals::untracked(invited)
+        match signals::untracked(started_here) {
+          Some((_, _, title, group, task)) => {
+            into(title, group, task, w.id)
+            send_to_attempt.set(signals::untracked(fn() { send_to_attempt.get() }) + 1)
+            return
+          }
+          None => ()
+        }
         let (words, fs) = signals::untracked(preview)
         // (a new Task's title: the message's first line with words, else its first file's name, 50 characters at most)
         let mut first = ""
         for line in words.split("\n") {
-          if first == "" && line.trim(" \t").to_string() != "" {
-            first = line.trim(" \t").to_string()
+          if first == "" {
+            first = comma_protocol::trim_es_whitespace(line.to_string())
           }
         }
         if first == "" && fs.length() > 0 {
-          first = fs[0]
+          first = comma_protocol::trim_es_whitespace(fs[0])
         }
         send_to_title.v = cut_chars(first, 50)
         send_to_target.v = ("", "", w.id)
-        let k = "new-" + signals::untracked(fn() { m.clock.get() }).to_string() + "-" + send_to_serial.v.to_string()
+        let k = send_to_dialog_key.v + "_new" + send_to_scope.v.to_string()
         comma_ui::cause(fn() { send_to_key.set(k) })
-        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForwardNew(w.id, signals::untracked(invited), id, k, files))))
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForwardNew(w.id, send_to_new_people.v, id, k, send_to_dialog_key.v, send_to_title.v, files))))
       }
       None =>
         match signals::untracked(target) {
-          Some(t) => {
-            send_to_title.v = t.title
-            send_to_target.v = (t.group, t.task, t.workspace)
-            let k = "forward-" + id + "-" + send_to_serial.v.to_string()
-            comma_ui::cause(fn() { send_to_key.set(k) })
-            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Forward(t.group, t.task, id, k, files))))
-          }
+          Some(t) => into(t.title, t.group, t.task, t.workspace)
           None => ()
         }
     }
+    // (told after the model has it sending: what an earlier press of the same send came to is not this one's)
+    send_to_attempt.set(signals::untracked(fn() { send_to_attempt.get() }) + 1)
   }
   // (what came of the send: sent, the dialog closes and a toast says where, with Open task; refused, a toast says why)
-  let told = signals::ref_new("")
-  let _ = layer.node().reacts(fn() { let k = send_to_key.get(); if k == "" { ("", "") } else { (k, m.change_of(k)) } }, fn(now : (String, String)) {
-    let (k, st) = now
-    if k == "" || told.v == k {
+  let told = signals::ref_new(signals::untracked(fn() { send_to_attempt.get() }))
+  let _ = layer.node().reacts(fn() { let k = send_to_key.get(); if k == "" { (0, "", "") } else { (send_to_attempt.get(), k, m.change_of(k)) } }, fn(now : (Int, String, String)) {
+    let (attempt, k, st) = now
+    if k == "" || told.v == attempt {
       return
     }
-    if st == "sent" {
-      told.v = k
-      let (g0, t0, ws) = send_to_target.v
-      let opened = m.change_of("opened:" + k)
-      let (g, t) = if g0 != "" { (g0, t0) } else {
-        let parts : Array[String] = []
-        for x in opened.split("/") {
-          parts.push(x.to_string())
-        }
-        if parts.length() == 2 { (parts[0], parts[1]) } else { ("", "") }
+    // (the Task it went into: the one picked, else the one started for it)
+    let (g0, t0, ws) = send_to_target.v
+    let (g, t) = if g0 != "" { (g0, t0) } else {
+      let parts : Array[String] = []
+      for x in signals::untracked(fn() { m.change_of("opened:" + k) }).split("/") {
+        parts.push(x.to_string())
       }
+      if parts.length() == 2 { (parts[0], parts[1]) } else { ("", "") }
+    }
+    if st == "sent" {
+      told.v = attempt
       let title = send_to_title.v
       close()
       let actions = if g != "" && t != "" { [("collab_forward_open", comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkTask(ws, g, t)))] } else { [] }
-      m.say("", said=if g0 == "" { "collab_forward_started_toast" } else { "collab_forward_sent_toast" }, said_args=[("title", title)], tone=comma_app_state::NoticeTone::NoticeDone, actions~)
+      m.say("", said=if send_to_new_people.v.length() > 0 { "collab_forward_started_toast" } else { "collab_forward_sent_toast" }, said_args=[("title", title)], tone=comma_app_state::NoticeTone::NoticeDone, actions~)
     } else if st.starts_with("failed:") {
-      told.v = k
-      m.say(forward_failure(st), tone=comma_app_state::NoticeTone::NoticeFailed)
+      told.v = attempt
+      if g0 == "" && g != "" {
+        // (its Task started, the message not in it: the next send goes there)
+        send_to_started.set(Some((ws, send_to_new_people.v, send_to_title.v, g, t)))
+      }
+      // (a start refused says why in words of its own (startFailure.ts), as the host read them)
+      let why = if g == "" { signals::untracked(fn() { m.change_of("why:" + k) }) } else { "" }
+      m.say(if why != "" { why } else { forward_failure(st) }, tone=comma_app_state::NoticeTone::NoticeFailed)
     }
   }, at_start=false)
   // (its menus (the Team Workspace's dropdown, PeoplePicker) float in a layer of its own inside the modal dialog, as
@@ -2816,24 +2898,18 @@ pub fn send_to_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) ->
         })
         let all = signals::untracked(teams)
         if all.length() > 1 {
-          let names : Array[String] = []
-          let mut at = 0
-          for i, w in all {
-            names.push(if w.name != "" { w.name } else { w.org_name })
-            if w.id == ws {
-              at = i
+          let _ = comma_ui::select_node(nw, menus, fn() {
+            let out : Array[comma_ui::SelectItem] = []
+            for w in all {
+              let team = w
+              out.push(comma_ui::select_item(w.id, if w.name != "" { w.name } else { w.org_name }, leading=fn(v : view::View) { workspace_face(v, m, fn() { Some(team) }, size=comma_ui::AvatarSize::AvatarCompact) }))
             }
-          }
-          let pick = signals::signal(at)
-          nw.reacts(fn() { pick.get() }, fn(i : Int) {
-            if i >= 0 && i < all.length() {
-              comma_ui::cause(fn() {
-                send_to_workspace.set(all[i].id)
-                send_to_people.set([])
-              })
+            out
+          }, fn() { ws }, fn(id : String) {
+            if id != ws {
+              comma_ui::cause(fn() { send_to_workspace.set(id) })
             }
-          }, at_start=false)
-          let _ = comma_ui::dropdown_node(nw, menus, names, pick, label=msg("collab_forward_new_workspace_label"), disabled=sending, size=comma_ui::ControlSize::ControlSm)
+          }, label=fn() { msg("collab_forward_new_workspace_label") }, label_shown=true, disabled=sending, rows=comma_ui::SelectRows::RowsSm)
         }
         let _ = nw.box(fn(who : view::View) -> Unit {
          let _ = who.gap(view::Live::Is(comma_tokens::space_sm))
@@ -2853,7 +2929,9 @@ pub fn send_to_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) ->
           }
           // (PeoplePicker: who is picked as their faces, a dashed plus, then what it says: "With Kai and Mo", else
           // Choose teammates; pressed, everyone in People to check or uncheck, the menu kept open)
-          forward_people_picker(sec, menus, m, people, fn() { send_to_people.get() }, fn() {
+          // (started already with the same people: who is in it is settled)
+          let settled = fn() { sending() || started_here() is Some(_) }
+          forward_people_picker(sec, menus, m, people, picked_people, fn() {
             let names : Array[String] = []
             for p in everyone() {
               if invited().contains(p.id) {
@@ -2862,10 +2940,10 @@ pub fn send_to_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) ->
             }
             if names.length() == 0 { msg("collab_forward_new_pick") } else { msg("people_together_with", args=[("names", list_words(names, locale() == comma_i18n::Locale::ZhCn))]) }
           }, fn(pid : String) {
-            if signals::untracked(sending) {
+            if signals::untracked(settled) {
               return
             }
-            let now = signals::untracked(fn() { send_to_people.get() })
+            let now = signals::untracked(picked_people)
             let next : Array[String] = []
             for x in now {
               if x != pid {
@@ -2876,8 +2954,8 @@ pub fn send_to_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) ->
               next.push(pid)
             }
             // (at once: the faces and words beside the plus are what was picked, not a motion of their own)
-            send_to_people.set(next)
-          }, sending)
+            send_to_people.set((ws, next))
+          }, settled)
          })
         })
       })

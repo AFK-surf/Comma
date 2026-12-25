@@ -43,7 +43,7 @@ object SelectableText {
         is MessageContent.Paragraph -> MarkdownSpans.spannable(block.text, palette)
         is MessageContent.Heading -> MarkdownSpans.spannable(block.text, palette).also { text ->
             text.span(TypefaceSpan(uiSansAt(UiSansSemiBold)))
-            HEADING_SCALE.getOrNull(block.level - 1)?.let { text.span(RelativeSizeSpan(it)) }
+            text.span(RelativeSizeSpan(ChatHeadings.of(block.level).scale))
         }
         is MessageContent.ListItem -> SpannableStringBuilder(LIST_INDENT.repeat(block.depth))
             .append(if (block.ordered) "${block.index}. " else "${BULLETS[block.depth % BULLETS.size]} ")
@@ -73,8 +73,6 @@ object SelectableText {
         if (isNotEmpty()) setSpan(what, 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
     }
 
-    /** The chat's heading sizes, relative to body text (docs/DESIGN.md §3.1). */
-    private val HEADING_SCALE = listOf(1.6f, 1.4f, 1.2f, 1.1f, 1.0f, 0.9f)
     private val BULLETS = listOf("•", "◦", "▪")
     private const val LIST_INDENT = "    "
 }

@@ -356,6 +356,7 @@ pub fn mount_dynamic_ui(slot : view::View, mount : comma_app::DynamicUiMount) ->
     return true
   }
   let _ = ui::native(slot, view, kept=true).fill().fills_across(view::Live::Is(true))
+  silent_once_closed(slot, view)
   let post = fn(message : json::Json) {
     if !gone[0] {
       view.script("globalThis.commaDynamicUiHost&&commaDynamicUiHost.post(" + dynamic_ui_js(comma_protocol::encode(message)) + ")")

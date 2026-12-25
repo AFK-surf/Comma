@@ -133,6 +133,7 @@ pub fn mount_html_preview(
     return false
   }
   let _ = slot.owns(fn() { page.close() })
+  silent_once_closed(slot, page)
   let has_corners = corners.0 > 0.0 || corners.1 > 0.0 || corners.2 > 0.0 || corners.3 > 0.0
   if has_corners {
     let _ = ui::native(slot, page, corners=fn() { corners }, kept=true).fill().fills_across(view::Live::Is(true))

@@ -50,6 +50,7 @@ test "Chinese shortcut recorder names its clear action in Chinese" {
   t.act(view::Role::Button, view::Action::Activate, label=sc_quick(m))
   t.run_for(100.0)
   m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyU", mods="ctrl+alt"), 0.0, false))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ShortcutKeyUp("KeyU")))
   t.run_for(200.0)
   t.act(view::Role::Button, view::Action::Activate, label=sc_quick(m))
   t.run_for(100.0)

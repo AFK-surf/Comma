@@ -46,6 +46,7 @@ test "loopback bridge: a plan's sign-in goes to the core's listener only where t
   r.settle()
   debug_assert(r.host.loop_closes.contains(second) && r.b.model.settings_feed.get().sign_in is None, "Cancel closes it")
   r.t.dispose()
+  r.b.assert_current()
 }
 
 test "loopback bridge: TokenDance's state reaches the page, its key never" {
@@ -62,4 +63,5 @@ test "loopback bridge: TokenDance's state reaches the page, its key never" {
   r.answer("POST", MS_WS + "/model-discovery", 503, "{\"error\":\"unavailable\"}")
   debug_assert(r.b.model.settings_feed.get().token_dance == "authorization_failed", "why it failed reaches the page")
   r.t.dispose()
+  r.b.assert_current()
 }

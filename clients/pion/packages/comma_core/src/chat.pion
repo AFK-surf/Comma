@@ -127,6 +127,7 @@ fn new_chat(group : String, conv : String) -> ChatState {
     awaited_since: 0L,
     awaiting_since: 0L,
     reply_timer: -1,
+    activity_timer: -1,
     reply_due: 0L,
     coverage: [],
     filling: false,
@@ -659,7 +660,8 @@ fn Core::decode_kept_sends_into(self : Core, c : ChatState, rows : Array[json::J
                     }
                   }
                 } else {
-                  let status = if files.length() > 0 { SendStatus::Failed("chat_upload_failed") } else { SendStatus::Failed(RESTARTED) }
+                  // (one taken from the Electron app waits for the person, however often this app starts: legacy_core.pion)
+                  let status = if files.length() > 0 { SendStatus::Failed("chat_upload_failed") } else if intent == EARLIER_APP { SendStatus::Failed(EARLIER_APP) } else { SendStatus::Failed(RESTARTED) }
                   c.sends.push(PendingSend::{ client_request_id: crid, text, status, created_at, message_type })
                   if files.length() > 0 {
                     self.live.held_files.set(crid, files)
@@ -757,7 +759,8 @@ fn Core::encode_kept_sends_rows(self : Core, c : ChatState) -> Array[json::Json]
       SendStatus::Accepted(_) => ()
       _ =>
         if !shown && self.live.card_answers.get(s.client_request_id).is_none() {
-          rows.push(encode_send_row(s.client_request_id, s.text, s.created_at, c.reply_for.get(s.client_request_id), self.live.held_files.get(s.client_request_id), message_type=s.message_type))
+          let intent = match s.status { SendStatus::Failed(why) if why == EARLIER_APP => EARLIER_APP; _ => "" }
+          rows.push(encode_send_row(s.client_request_id, s.text, s.created_at, c.reply_for.get(s.client_request_id), self.live.held_files.get(s.client_request_id), intent~, message_type=s.message_type))
         }
     }
   }
@@ -2145,7 +2148,9 @@ fn Core::send_text(self : Core, c : ChatState, conv : String, text : String, com
   self.note_send_made()
   c.sends.push(PendingSend::{ client_request_id: crid, text, status: SendStatus::Sending, created_at: self.now, message_type: None })
   self.await_reply(c, crid)
-  // Sending new input clears non-active participant error/stopped banners (`conversationChannel.ts`).
+  // Sending new input clears the last round's activity and non-active participant error/stopped banners
+  // (`conversationChannel.ts`).
+  self.clear_activity(c)
   match c.participant_status {
     Some(ps) if ps.state != "active" => c.participant_status = None
     _ => ()
@@ -3083,7 +3088,7 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
       // The reply landed: a fresh snapshot brings its canonical message, and the round's frame is done (a failed one
       // stays: the reply's failure is its only word).
       match c.activity {
-        Some(a) if a.status != "failed" => c.activity = None
+        Some(a) if !failed_activity(a) => self.clear_activity(c)
         _ => ()
       }
       self.restart_chat_stream(c)
@@ -3103,11 +3108,11 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
     if !self.accept_activity_cursor(c, a.producer_epoch, a.sequence, c.incarnation) { return }
     if a.status == "idle" {
       match c.activity {
-        Some(cur) if cur.response_key == a.response_key && comma_protocol::same_ordered_ids(cur.source_message_ids, a.source_message_ids) && cur.status != "failed" => c.activity = None
+        Some(cur) if cur.response_key == a.response_key && comma_protocol::same_ordered_ids(cur.source_message_ids, a.source_message_ids) && !failed_activity(cur) => self.clear_activity(c)
         _ => ()
       }
     } else {
-      c.activity = Some(a)
+      self.show_activity(c, a)
     }
     return
   }
@@ -3121,11 +3126,11 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
     return
   }
   if is_ev("participant_status_cleared") {
-    if ev.conversation_id == Some(c.conversation_id) && ev.reason == Some("owner_unavailable") {
-      match (c.participant_status, ev.participant_id) {
-        (Some(cur), Some(pid)) if cur.participant_id == pid => c.participant_status = None
-        _ => ()
-      }
+    // (`applyParticipantStatusClear`: whoever it names, its owner is gone: what it was doing and its status go)
+    if c.activity_cursor.snapshot_inc == c.incarnation && ev.conversation_id == Some(c.conversation_id) &&
+      ev.participant_id.unwrap_or("") != "" && ev.reason == Some("owner_unavailable") {
+      self.clear_activity(c)
+      c.participant_status = None
     }
     return
   }
@@ -3147,6 +3152,7 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
     Some(st) => c.activity_status = st
     None => ()
   }
+  self.settle_activity(c)
   self.note_awaiting(c)
   // Clear any prior refusal before releasing queued uploads or restored sends.
   c.error = None

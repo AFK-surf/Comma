@@ -195,6 +195,7 @@ int32_t comma_velo_take(const char *feed_json, const char *staged) {
   comma_velo_done(m, src);
   free(comma_velo_feed_text);
   comma_velo_feed_text = NULL;
+  // nosem: c.lang.security.double-free -- comma_velo_wide gave this pointer a new allocation after the free above
   free(comma_velo_staged);
   comma_velo_staged = NULL;
   return ok;

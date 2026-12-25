@@ -491,7 +491,7 @@ test "right sidebar P2-273: a participant's session history opens from the chat 
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")))
   let fx = effects_of(m)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("sessionHistoryEnabled", "true"))))
-  more_fed(m, comma_app_state::MoreFeed::TaskParticipants([comma_app_state::TaskParticipantRow::{ conversation: "t-q4", participant_id: "w-1", name: "Kai", actor_role: "worker", state: "active" }]))
+  more_fed(m, comma_app_state::MoreFeed::TaskParticipants([comma_app_state::TaskParticipantRow::{ conversation: "t-q4", participant_id: "w-1", name: "Kai", actor_role: "worker", state: "active", vendor: "" }]))
   let t = page(m)
   t.run_for(400.0)
   let open = msg("session_history_open", args=[("name", "Kai")])

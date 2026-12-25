@@ -1,0 +1,404 @@
+///| Settings' task requests: what waits for the person, who may ask them and whom they may ask, what they have asked, and
+///| the accounts and organizations linked.
+
+import "comma_app"
+import "comma_app_state"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (the one the core answers these pages' changes to)
+let requests_origin : String = "settings"
+
+fn request_do(m : comma_app_state::AppModel, c : comma_app_state::SettingsCmd) -> Unit {
+  set_do(m, comma_app_state::SettingsCmd::RequestFrom(requests_origin, c))
+}
+
+fn requests_busy(m : comma_app_state::AppModel) -> Bool {
+  m.settings_feed.get().request_busy_origins.contains(requests_origin)
+}
+
+///| Calls `done` with each of these pages' changes as it is answered, once.
+fn on_request_answer(v : view::View, m : comma_app_state::AppModel, done : (comma_app_state::RequestResultRow) -> Unit) -> Unit {
+  let answers = fn() { m.settings_feed.get().request_results }
+  let seen = ui::ref_new(0)
+  for r in signals::untracked(answers) {
+    if r.id > seen.v {
+      seen.v = r.id
+    }
+  }
+  v.reacts(answers, fn(rs : Array[comma_app_state::RequestResultRow]) {
+    for r in rs {
+      if r.id > seen.v {
+        seen.v = r.id
+        if r.origins.contains(requests_origin) {
+          done(r)
+        }
+      }
+    }
+  }, at_start=false)
+}
+
+fn say_done(phone : Phone, words : String) -> Unit {
+  phone.toast.show(mobile_ui::ToastKind::Success, fn() { words })
+}
+
+fn say_refused(phone : Phone, words : String) -> Unit {
+  phone.toast.show(mobile_ui::ToastKind::Failure, fn() { words }, ms=notice_ms)
+}
+
+fn requests_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let feed = fn() { m.settings_feed.get() }
+  let busy = fn() { requests_busy(m) }
+  let read = fn() { set_do(m, comma_app_state::SettingsCmd::OpenArea("task_requests")) }
+  on_request_answer(col, m, fn(r) {
+    if r.failed != "" {
+      say_refused(phone, comma_app::task_request_refusal_words(r.failed))
+    } else if r.key == "invite:create" {
+      match signals::untracked(fn() { feed().invite }) {
+        Some((url, _)) => {
+          ui::clipboard_set(url)
+          say_done(phone, comma_app::msg("task_requests_invite_copied"))
+        }
+        None => ()
+      }
+    }
+  })
+  // (a chat account's link opened from outside the app)
+  col.reacts(fn() { m.ui.pending_task_request_link.get() }, fn(pending : Option[String]) {
+    match pending {
+      Some(url) => {
+        m.ui.pending_task_request_link.set(None)
+        phone.push("chatlink:" + url)
+      }
+      None => ()
+    }
+  })
+  let _ = mobile_ui::GroupHeader(col, title=said("task_requests_incoming"))
+  col.switch_by(fn() { let f = feed(); (f.incoming_requests is Some(_), f.incoming_requests_failed) }, fn(s : view::View, k : (Bool, Bool)) -> Unit {
+    if !k.0 {
+      reading(s, if k.1 { comma_app::msg("task_requests_failed") } else { "" }, read)
+      return
+    }
+    let rows = fn() {
+      let out : Array[comma_app_state::IncomingRequestRow] = []
+      for r in feed().incoming_requests.unwrap_or([]) {
+        if r.status == "pending" {
+          out.push(r)
+        }
+      }
+      out
+    }
+    s.each(rows, fn(r : comma_app_state::IncomingRequestRow) -> String { r.id }, fn(row : view::View, r : signals::Signal[comma_app_state::IncomingRequestRow]) -> Unit {
+      let id = signals::untracked(fn() { r.get().id })
+      let _ = mobile_ui::ListRow(row, title=fn() { r.get().title }, subtitle=fn() { comma_app::msg("task_requests_from", args=[("name", comma_app::requests_person(r.get().sender, r.get().email))]) }, icon="inbox", on_press=fn() { phone.push("request:" + id) })
+    }, at_once=true)
+    s.show(fn() { rows().length() == 0 }, fn(e : view::View) -> Unit { nothing_yet(e, said("task_requests_incoming_empty")) }, at_once=true)
+  })
+  col.switch_by(fn() { m.workspace_team.get() || feed().team }, fn(s : view::View, team : Bool) -> Unit {
+    request_senders(s, phone, team, busy)
+    request_targets(s, phone, team, busy)
+  })
+  requests_sent(col, phone, busy)
+  requests_linked(col, phone, busy)
+}
+
+// Who may send the person requests, each with how theirs are taken.
+fn request_senders(s : view::View, phone : Phone, team : Bool, busy : () -> Bool) -> Unit {
+  let m = phone.model
+  let grants = fn() { m.settings_feed.get().grants }
+  let _ = mobile_ui::GroupHeader(s, title=said("task_requests_senders"))
+  s.each(fn() { grants().unwrap_or([]) }, fn(g : comma_app_state::GrantRow) -> String { g.id }, fn(row : view::View, g : signals::Signal[comma_app_state::GrantRow]) -> Unit {
+    let about = fn() {
+      let x = g.get()
+      if x.invited {
+        comma_app::msg("task_requests_invite_expires", args=[("date", if x.invite_expires_ms > 0L { comma_app::date_time_of(x.invite_expires_ms) } else { "" })])
+      } else {
+        let mode = comma_app::msg(if x.auto { "task_requests_mode_auto" } else { "task_requests_mode_review" })
+        comma_app::msg("phone_request_limits", args=[("mode", mode), ("daily", x.daily_limit.to_string())])
+      }
+    }
+    manage_row(row, phone, fn() { if g.get().invited { comma_app::msg("task_requests_open_invite") } else { g.get().name } }, about, said("task_requests_manage"), fn() {
+      let x = signals::untracked(fn() { g.get() })
+      let revoke = mobile_ui::MenuItem::new(comma_app::msg("task_requests_revoke"), icon="trash", destructive=true, on_press=fn() { request_do(m, comma_app_state::SettingsCmd::RevokeGrant(x.id)) })
+      if x.invited {
+        [mobile_ui::MenuItem::new(comma_app::msg("task_requests_copy_link"), icon="copy", on_press=fn() {
+          ui::clipboard_set(x.invite_url)
+          say_done(phone, comma_app::msg("task_requests_invite_copied"))
+        }), revoke]
+      } else if team {
+        [mobile_ui::MenuItem::new(comma_app::msg("people_block", args=[("name", x.name)]), icon="x-circle", destructive=true, on_press=fn() { request_do(m, comma_app_state::SettingsCmd::Block(x.person)) })]
+      } else {
+        [mobile_ui::MenuItem::new(comma_app::msg(if x.auto { "task_requests_switch_review" } else { "task_requests_switch_auto" }), icon=if x.auto { "eye" } else { "sparkles" }, on_press=fn() { request_do(m, comma_app_state::SettingsCmd::SetRequestMode(x.id, !x.auto)) }), revoke]
+      }
+    }, icon="user", disabled=fn() { busy() || (team && !g.get().invited && g.get().person == "") })
+  }, at_once=true)
+  s.show(fn() { match grants() { Some(g) => g.length() == 0; None => false } }, fn(e : view::View) -> Unit { nothing_yet(e, said("task_requests_senders_empty")) }, at_once=true)
+  if !team {
+    let _ = mobile_ui::PageInset(s, above=mobile_tokens::Spacing::Md.pt(), children=fn(p : view::View) -> Unit {
+      let _ = mobile_ui::Button(p, label=said("task_requests_create_invite"), kind=mobile_ui::ButtonKind::Secondary, fill=true, disabled=busy, on_press=fn() { request_do(m, comma_app_state::SettingsCmd::CreateInvite) })
+    })
+  }
+}
+
+// Whom the person may ask.
+fn request_targets(s : view::View, phone : Phone, team : Bool, busy : () -> Bool) -> Unit {
+  let m = phone.model
+  let feed = fn() { m.settings_feed.get() }
+  let _ = mobile_ui::GroupHeader(s, title=said("task_requests_targets"))
+  s.each(fn() { feed().targets }, fn(t : comma_app_state::TargetRow) -> String { t.grant }, fn(row : view::View, t : signals::Signal[comma_app_state::TargetRow]) -> Unit {
+    let title = fn() {
+      let x = t.get()
+      if x.workspace == "" || x.workspace == x.owner { x.owner } else if x.owner == "" { x.workspace } else { x.owner + ", " + x.workspace }
+    }
+    let _ = mobile_ui::SettingRow(row, title~, subtitle=fn() { comma_app::msg("task_requests_sent_today", args=[("count", t.get().sent_today.to_string()), ("limit", t.get().daily_limit.to_string())]) }, icon="user", control=fn(e) {
+      let _ = mobile_ui::Button(e, label=said("task_requests_send"), said_by=fn() { comma_app::msg("task_requests_send") + ": " + title() }, kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, disabled=busy, on_press=fn() {
+        let x = signals::untracked(fn() { t.get() })
+        phone.open_new_task()
+        m.act(comma_app_state::AppAction::NewTaskKind("request"))
+        m.act(comma_app_state::AppAction::NewTaskRecipient(x.grant, x.owner))
+      })
+    })
+  }, at_once=true)
+  s.show(fn() { feed().grants is Some(_) && feed().targets.length() == 0 }, fn(e : view::View) -> Unit { nothing_yet(e, said("task_requests_targets_empty")) }, at_once=true)
+  if !team {
+    let _ = mobile_ui::PageInset(s, above=mobile_tokens::Spacing::Md.pt(), children=fn(p : view::View) -> Unit {
+      let _ = mobile_ui::Button(p, label=said("task_requests_enter_invite"), kind=mobile_ui::ButtonKind::Secondary, fill=true, disabled=busy, on_press=fn() { phone.push("invite:") })
+    })
+  }
+}
+
+// What the person has asked of others, and of an organization's Swarms.
+fn requests_sent(col : view::View, phone : Phone, busy : () -> Bool) -> Unit {
+  let m = phone.model
+  let feed = fn() { m.settings_feed.get() }
+  let rows = fn() {
+    let out : Array[comma_app_state::SentRequestRow] = []
+    for r in feed().sent_requests.unwrap_or([]) {
+      if comma_app_state::sent_sender_status(r) != "archived" {
+        out.push(r)
+      }
+    }
+    out
+  }
+  let _ = mobile_ui::GroupHeader(col, title=said("task_requests_sent"))
+  col.show(fn() { feed().sent_requests is None }, fn(e : view::View) -> Unit { nothing_yet(e, said("common_loading")) }, at_once=true)
+  col.each(rows, fn(r : comma_app_state::SentRequestRow) -> String { r.id }, fn(row : view::View, r : signals::Signal[comma_app_state::SentRequestRow]) -> Unit {
+    let id = signals::untracked(fn() { r.get().id })
+    let change = fn(to : String) { request_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(id, to)) }
+    manage_row(row, phone, fn() { let x = r.get(); if x.title != "" { x.title } else { comma_app::msg("task_requests_sent_to", args=[("name", x.to)]) } }, fn() {
+      let x = r.get()
+      let state = comma_app::msg("phone_sent_to_state", args=[("name", x.to), ("status", comma_app::sent_status_words(x))])
+      let why = if x.decline_reason != "" { x.decline_reason } else { x.reply }
+      if why == "" { state } else { state + "\n" + why }
+    }, said("task_requests_manage"), fn() {
+      let x = signals::untracked(fn() { r.get() })
+      let stands = comma_app_state::sent_sender_status(x)
+      if x.status == "pending" {
+        return [mobile_ui::MenuItem::new(comma_app::msg("task_requests_withdraw"), icon="undo", on_press=fn() { request_do(m, comma_app_state::SettingsCmd::WithdrawSentRequest(id)) })]
+      }
+      let out : Array[mobile_ui::MenuItem] = []
+      if x.status == "accepted" && ["accepted", "replied", "cancelled"].contains(stands) {
+        out.push(mobile_ui::MenuItem::new(comma_app::msg("task_requests_mark_done"), icon="check-circle", on_press=fn() { change("complete") }))
+      }
+      if x.status == "accepted" && ["accepted", "replied", "completed"].contains(stands) {
+        out.push(mobile_ui::MenuItem::new(comma_app::msg("task_requests_cancel"), icon="x-circle", on_press=fn() { change("cancel") }))
+      }
+      out.push(mobile_ui::MenuItem::new(comma_app::msg("task_requests_archive"), icon="archive", on_press=fn() { change("archive") }))
+      if x.status != "withdrawn" {
+        out.push(mobile_ui::MenuItem::new(comma_app::msg("task_requests_delete"), icon="trash", destructive=true, on_press=fn() { request_do(m, comma_app_state::SettingsCmd::HideSentRequest(id)) }))
+      }
+      out
+    }, disabled=busy)
+  }, at_once=true)
+  col.each(fn() { feed().swarm_sent }, fn(r : comma_app_state::SwarmRow) -> String { r.id }, fn(row : view::View, r : signals::Signal[comma_app_state::SwarmRow]) -> Unit {
+    let id = signals::untracked(fn() { r.get().id })
+    let _ = mobile_ui::PushRow(row, title=fn() { r.get().title }, value=fn() { comma_app::swarm_status(r.get().status).0 }, on_push=fn() {
+      set_do(m, comma_app_state::SettingsCmd::SwarmDetail(id))
+      phone.push("swarm:" + id)
+    })
+  }, at_once=true)
+  col.show(fn() { feed().sent_requests is Some(_) && rows().length() == 0 && feed().swarm_sent.length() == 0 }, fn(e : view::View) -> Unit { nothing_yet(e, said("task_requests_sent_empty")) }, at_once=true)
+  more_button(col, fn() { feed().swarm_cursor != "" }, fn() { set_do(m, comma_app_state::SettingsCmd::MoreSwarmSent(signals::untracked(fn() { feed().swarm_cursor }))) })
+}
+
+// The organizations and chat accounts linked, and the person's own requests taken without asking.
+fn requests_linked(col : view::View, phone : Phone, busy : () -> Bool) -> Unit {
+  let m = phone.model
+  let feed = fn() { m.settings_feed.get() }
+  let unlink = fn(row : view::View, title : () -> String, about : () -> String, leading : Option[(view::View) -> Unit], go : () -> Unit) {
+    let _ = mobile_ui::ListRow(row, title~, subtitle=about, leading?=leading, trailing=fn(e) {
+      let _ = mobile_ui::Button(e, label=said("task_requests_unlink"), said_by=fn() { comma_app::msg("task_requests_unlink") + ": " + title() }, kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, disabled=busy, on_press=go)
+    })
+  }
+  col.show(fn() { feed().cft_links is Some(_) }, fn(g : view::View) -> Unit {
+    let _ = mobile_ui::GroupHeader(g, title=said("cft_link_organizations"))
+    let orgs = fn() { feed().cft_links.unwrap_or([]) }
+    g.each(orgs, fn(o : (String, String)) -> String { o.0 }, fn(row : view::View, o : signals::Signal[(String, String)]) -> Unit {
+      let id = signals::untracked(fn() { o.get().0 })
+      unlink(row, fn() { o.get().1 }, said("cft_link_linked"), None, fn() { request_do(m, comma_app_state::SettingsCmd::UnlinkCft(id)) })
+    }, at_once=true)
+    g.show(fn() { orgs().length() == 0 }, fn(e : view::View) -> Unit { nothing_yet(e, said("cft_link_empty")) }, at_once=true)
+    let _ = mobile_ui::LinkRow(g, title=said("cft_link_start"), on_open=fn() { open_link(phone, comma_app_state::web_base_of(signals::untracked(fn() { feed().channel })) + "/#/settings?category=task-requests") })
+  }, at_once=true)
+  let _ = mobile_ui::GroupHeader(col, title=said("task_requests_links"))
+  let links = fn() { feed().linked_accounts }
+  col.each(fn() { links().unwrap_or([]) }, fn(l : comma_app_state::LinkedAccountRow) -> String { l.id }, fn(row : view::View, l : signals::Signal[comma_app_state::LinkedAccountRow]) -> Unit {
+    let first = signals::untracked(fn() { l.get() })
+    let provider = comma_app::provider_label(first.provider)
+    let mark = if ["slack", "feishu", "lark"].contains(first.provider) { Some(fn(b : view::View) { ServiceMark(b, name=first.provider, side=mobile_tokens::g_24) }) } else { None }
+    unlink(row, fn() { let x = l.get(); if x.title != "" { x.title } else { provider } }, fn() {
+      let x = l.get()
+      if x.email != "" { x.email } else if x.workspace != "" { x.workspace } else { comma_app::msg("task_requests_link_account", args=[("provider", provider)]) }
+    }, mark, fn() { request_do(m, comma_app_state::SettingsCmd::Unlink(first.id)) })
+  }, at_once=true)
+  col.show(fn() { match links() { Some(l) => l.length() == 0; None => false } }, fn(e : view::View) -> Unit { nothing_yet(e, said("task_requests_links_empty")) }, at_once=true)
+  col.show(fn() { feed().own_auto is Some(_) }, fn(g : view::View) -> Unit {
+    told_toggle(g, said("phone_own_requests_auto"), said("task_requests_own_auto_description"), fn() { feed().own_auto.unwrap_or(false) }, fn(on) { request_do(m, comma_app_state::SettingsCmd::SetOwnAuto(on)) }, disabled=busy)
+  }, at_once=true)
+}
+
+///| A request that waits: who asks, what for, and taking it or not.
+fn request_page(v : view::View, phone : Phone, id : String) -> Unit {
+  let m = phone.model
+  let mut found : Option[comma_app_state::IncomingRequestRow] = None
+  for r in signals::untracked(fn() { m.settings_feed.get().incoming_requests.unwrap_or([]) }) {
+    if r.id == id {
+      found = Some(r)
+    }
+  }
+  let r = match found {
+    Some(r) => r
+    None => {
+      pushed_page(v, phone, said("task_requests"), fn(col : view::View) { empty_page(col, "inbox", said("task_requests_incoming_empty")) })
+      return
+    }
+  }
+  let busy = fn() { requests_busy(m) }
+  // (what is refused is said by Requests' page, under this one)
+  on_request_answer(v, m, fn(a) { if a.failed == "" && a.key == "task_request:" + id { let _ = phone.back() } })
+  form_page(v, phone, fn() { comma_app::msg("task_requests_from", args=[("name", comma_app::requests_person(r.sender, r.email))]) }, fn() { "" }, fn(p : view::View) {
+    let _ = mobile_ui::Body(p, text=fn() { r.title }, weight=mobile_tokens::w_semibold)
+    if r.content != "" && r.content != r.title {
+      gap(p, mobile_tokens::Spacing::Md)
+      let _ = mobile_ui::Body(p, text=fn() { r.content })
+    }
+    if r.created_ms > 0L {
+      gap(p, mobile_tokens::Spacing::Md)
+      let _ = mobile_ui::Footnote(p, text=fn() { comma_app::date_time_of(r.created_ms) })
+    }
+    gap(p, mobile_tokens::Spacing::X3l)
+    let _ = mobile_ui::Button(p, label=said("task_requests_accept"), fill=true, disabled=busy, on_press=fn() { request_do(m, comma_app_state::SettingsCmd::AcceptTaskRequest(id, "")) })
+    gap(p, mobile_tokens::Spacing::Md)
+    let _ = mobile_ui::Button(p, label=said("task_requests_decline"), kind=mobile_ui::ButtonKind::Secondary, fill=true, disabled=busy, on_press=fn() { request_do(m, comma_app_state::SettingsCmd::DeclineTaskRequest(id, "")) })
+  })
+}
+
+///| Someone's invite, by its link: whose it is as it is typed, then taken.
+fn invite_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let link = ui::Field::new()
+  let feed = fn() { m.settings_feed.get() }
+  let from = fn() { match feed().entered { Some(e) if e.kind == "invite" && e.ready => Some(e); _ => None } }
+  let _ = v.on_leaving(fn() { set_do(m, comma_app_state::SettingsCmd::ClearInvite) })
+  v.reacts(fn() { trimmed(link) }, fn(t : String) { set_do(m, if t == "" { comma_app_state::SettingsCmd::ClearInvite } else { comma_app_state::SettingsCmd::EnterInvite(t) }) }, at_start=false)
+  on_request_answer(v, m, fn(a) {
+    if a.failed == "" && a.key == "invite:accept" {
+      match a.invite {
+        Some((_, name, both)) => say_done(phone, comma_app::msg(if both { "task_requests_invite_accepted" } else { "task_requests_invite_accepted_one_way" }, args=[("name", name)]))
+        None => ()
+      }
+      let _ = phone.back()
+    }
+  })
+  let wrong = fn() {
+    match feed().failed {
+      Some(("invite:enter", code)) => Some(comma_app::msg(if code == "not_found" { "task_requests_invite_gone" } else { "task_requests_invite_unread" }))
+      _ =>
+        match feed().entered {
+          Some(e) if e.kind != "invite" => Some(comma_app::msg("task_requests_invite_unread"))
+          Some(e) if e.ready && e.own => Some(comma_app::msg("task_requests_invite_own"))
+          _ => None
+        }
+    }
+  }
+  form_page(v, phone, said("task_requests_enter_invite"), fn() { "" }, fn(p : view::View) {
+    named_field(p, field=link, label=said("task_requests_invite_link"), placeholder=fn() { "https://" }, error=wrong)
+    p.show(fn() { match from() { Some(e) => !e.own; None => false } }, fn(g : view::View) -> Unit {
+      gap(g, mobile_tokens::Spacing::Lg)
+      let _ = mobile_ui::Body(g, ink=mobile_ui::Ink::Secondary, text=fn() {
+        match from() {
+          Some(e) => {
+            let theirs = if e.workspace != "" { e.workspace } else { e.inviter }
+            match e.back {
+              Some((ours, auto)) => {
+                let own = if ours != "" { ours } else { comma_app::msg("task_requests_invite_your_workspace") }
+                comma_app::msg(if auto { "task_requests_invite_from_auto" } else { "task_requests_invite_from_review" }, args=[("name", e.inviter), ("workspace", theirs), ("own", own)])
+              }
+              None => comma_app::msg("task_requests_invite_from_one_way", args=[("name", e.inviter), ("workspace", theirs)])
+            }
+          }
+          None => ""
+        }
+      })
+    }, at_once=true)
+    gap(p, mobile_tokens::Spacing::Xl)
+    let _ = mobile_ui::Button(p, label=said("phone_accept_invite"), fill=true, loading=fn() { requests_busy(m) }, disabled=fn() { match from() { Some(e) => e.own; None => true } }, on_press=fn() { request_do(m, comma_app_state::SettingsCmd::AcceptEntered) })
+  })
+  focus_on(v, link)
+}
+
+///| A chat account linked by the link its app gave.
+fn chat_link_page(v : view::View, phone : Phone, link : String) -> Unit {
+  let m = phone.model
+  let account = fn() { match m.settings_feed.get().entered { Some(e) if e.kind == "link" && e.ready => Some(e); _ => None } }
+  set_do(m, comma_app_state::SettingsCmd::EnterInvite(link))
+  let _ = v.on_leaving(fn() { set_do(m, comma_app_state::SettingsCmd::ClearInvite) })
+  on_request_answer(v, m, fn(a) { if a.failed == "" && a.key == "invite:accept" { let _ = phone.back() } })
+  form_page(v, phone, said("task_requests_link_title"), fn() {
+    match account() {
+      Some(e) => comma_app::msg("task_requests_link_confirm", args=[("provider", comma_app::provider_label(e.provider)), ("name", e.account)])
+      None => if refusal(m, "invite:enter") != "" { comma_app::msg("task_requests_link_gone") } else { "" }
+    }
+  }, fn(p : view::View) {
+    let _ = mobile_ui::Button(p, label=said("task_requests_link_accept"), fill=true, loading=fn() { requests_busy(m) }, disabled=fn() { account() is None }, on_press=fn() { request_do(m, comma_app_state::SettingsCmd::AcceptEntered) })
+  })
+}
+
+///| What an organization's Swarm was asked, and what it reported.
+fn swarm_page(v : view::View, phone : Phone, id : String) -> Unit {
+  let m = phone.model
+  let read = fn(of : (comma_app_state::SwarmRow) -> String) -> String {
+    for r in m.settings_feed.get().swarm_sent {
+      if r.id == id {
+        return of(r)
+      }
+    }
+    ""
+  }
+  pushed_page(v, phone, fn() { read(fn(r) { r.title }) }, fn(col : view::View) {
+    let _ = mobile_ui::ValueRow(col, title=said("settings_inbound_api_column_status"), value=fn() { comma_app::swarm_status(read(fn(r) { r.status })).0 })
+    let _ = mobile_ui::ValueRow(col, title=said("team_settings_organization"), value=fn() { read(fn(r) { r.org }) })
+    let _ = mobile_ui::ValueRow(col, title=said("team_settings_name"), value=fn() { read(fn(r) { r.name }) })
+    let _ = mobile_ui::PageInset(col, above=mobile_tokens::Spacing::Lg.pt(), children=fn(p : view::View) -> Unit {
+      let _ = mobile_ui::Body(p, text=fn() { read(fn(r) { r.content }) })
+      p.show(fn() { read(fn(r) { r.status }) == "dispatch_uncertain" }, fn(g : view::View) -> Unit {
+        gap(g, mobile_tokens::Spacing::Lg)
+        let _ = mobile_ui::InlineNotice(g, text=said("cft_swarm_uncertain_detail"), tone=mobile_ui::NoticeTone::Warning)
+      }, at_once=true)
+      p.show(fn() { read(fn(r) { r.report }) != "" }, fn(g : view::View) -> Unit {
+        gap(g, mobile_tokens::Spacing::Xl)
+        let _ = mobile_ui::Body(g, text=said("cft_swarm_report"), weight=mobile_tokens::w_semibold)
+        gap(g, mobile_tokens::Spacing::Md)
+        let _ = mobile_ui::Body(g, text=fn() { read(fn(r) { r.report }) })
+      }, at_once=true)
+      p.show(fn() { read(fn(r) { r.dashboard }).starts_with("https://") }, fn(g : view::View) -> Unit {
+        gap(g, mobile_tokens::Spacing::Xl)
+        let _ = mobile_ui::Button(g, label=said("cft_swarm_open"), kind=mobile_ui::ButtonKind::Secondary, fill=true, on_press=fn() { open_link(phone, signals::untracked(fn() { read(fn(r) { r.dashboard }) })) })
+      }, at_once=true)
+    })
+  })
+}

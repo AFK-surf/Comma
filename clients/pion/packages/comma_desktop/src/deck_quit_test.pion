@@ -1,0 +1,34 @@
+// The desktop's quit and Home's deck: a card dismissed whose Undo still waits goes to the server as the quit begins
+// (HomeFirstPrinciples.tsx sends it on `pagehide`).
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_protocol"
+
+test "quit: Home's dismissed card still in its Undo window is sent as the quit begins" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () }, comma_app_state::Platform::MacOS, false))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(.TypeEmail("lin@example.com"))
+  b.act(.SubmitEmail)
+  b.act(.TypeCode("424242"))
+  b.act(.Navigate(comma_app_state::Route::Home))
+  b.act(.RefreshRecommendations)
+  let path = "/v1/comma/workspaces/ws_demo/recommendations/dismissals"
+  let reg = QuitRegistry::new()
+  install_deck_hook(reg, b)
+  b.act(.Surface(.DismissDeck("r-launch", "Answer Kai about the launch date")))
+  let sent = fn() {
+    let mut n = 0
+    for s in app.host.sent {
+      if s.req.method == "POST" && s.req.path == path {
+        n += 1
+      }
+    }
+    n
+  }
+  debug_assert(sent() == 0, "held for its Undo")
+  reg.stop_all()
+  debug_assert(sent() == 1, "sent as the quit begins")
+}

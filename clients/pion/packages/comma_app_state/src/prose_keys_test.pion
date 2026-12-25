@@ -1,0 +1,702 @@
+// The document editor's keys, held to what the other desktop client's editor does with them: each row was measured on it
+// (Tiptap 3 with DocumentEditor.tsx's extensions, on a Mac but where a test says otherwise): the page, what is typed or
+// pressed, and the page after it. `|` is the caret, two of them a selection; `k:` a key, `c:` a command of the toolbar,
+// `pt:` words pasted, `w:` a wait in milliseconds, `sel:` a place chosen; `⏎` a line's end in code; ` …` the key was left
+// to the page; `+[b]` the marks the next words will wear.
+
+import "utf16"
+
+struct RowRead {
+  s : Array[Char]
+  mut at : Int
+  carets : Array[Int]
+}
+
+fn RowRead::name(self : RowRead) -> String {
+  let sb = StringBuilder::new()
+  while self.at < self.s.length() && self.s[self.at] != '(' && self.s[self.at] != ')' && self.s[self.at] != ' ' {
+    // (a task's box has a space in it)
+    if self.s[self.at] == '[' {
+      while self.s[self.at] != ']' {
+        sb.write_char(self.s[self.at])
+        self.at += 1
+      }
+    }
+    sb.write_char(self.s[self.at])
+    self.at += 1
+  }
+  sb.to_string()
+}
+
+fn row_mark(name : String) -> PmMark {
+  match name {
+    "b" => pm_mark(PmMarkKind::PmBold)
+    "i" => pm_mark(PmMarkKind::PmItalic)
+    "s" => pm_mark(PmMarkKind::PmStrike)
+    "c" => pm_mark(PmMarkKind::PmCodeWords)
+    _ => pm_mark(PmMarkKind::PmLink, value=name.replace("a=", ""))
+  }
+}
+
+// (the nodes from here to the bracket that ends them, the first of them at `pos`)
+fn RowRead::nodes(self : RowRead, pos : Int) -> Array[PmNode] {
+  let out : Array[PmNode] = []
+  let mut at = pos
+  while self.at < self.s.length() && self.s[self.at] != ')' {
+    if self.s[self.at] == ' ' {
+      self.at += 1
+      continue
+    }
+    let name = self.name()
+    let (kind, num, word) = match name {
+      "p" => (PmKind::PmParagraph, -1, "")
+      "quote" => (PmKind::PmQuote, -1, "")
+      "ul" => (PmKind::PmBullets, -1, "")
+      "ol" => (PmKind::PmNumbers, 1, "")
+      "ol@3" => (PmKind::PmNumbers, 3, "")
+      "li" => (PmKind::PmItem, -1, "")
+      "tasks" => (PmKind::PmTasks, -1, "")
+      "task[x]" => (PmKind::PmTask, 1, "")
+      "task[ ]" => (PmKind::PmTask, 0, "")
+      "table" => (PmKind::PmTable, -1, "")
+      "tr" => (PmKind::PmRow, -1, "")
+      "th" => (PmKind::PmHead, -1, "")
+      "td" => (PmKind::PmCell, -1, "")
+      "hr" => (PmKind::PmRule, -1, "")
+      "raw" => (PmKind::PmRaw, -1, "$$")
+      "code" => (PmKind::PmCode, -1, "")
+      _ => (PmKind::PmHeading, name.code_unit_at(1) - 0x30, "")
+    }
+    let mut kids : Array[PmNode] = []
+    if self.at < self.s.length() && self.s[self.at] == '(' {
+      self.at += 1
+      kids = if kind.is_textblock() { self.words(at + 1) } else { self.nodes(at + 1) }
+      self.at += 1
+    }
+    let n = pm_node(kind, kids, num=num, word=word)
+    out.push(n)
+    at += n.node_size()
+  }
+  out
+}
+
+fn RowRead::words(self : RowRead, pos : Int) -> Array[PmNode] {
+  let out : Array[PmNode] = []
+  let mut marks : Array[PmMark] = []
+  let sb = StringBuilder::new()
+  let mut at = pos
+  let flush = fn(marks : Array[PmMark]) -> Unit {
+    let t = sb.to_string()
+    if t != "" {
+      out.push(pm_text(t, marks=marks))
+    }
+    sb.reset()
+  }
+  while self.s[self.at] != ')' {
+    let c = self.s[self.at]
+    self.at += 1
+    if c == '|' {
+      self.carets.push(at)
+    } else if c == '<' {
+      flush(marks)
+      let name = StringBuilder::new()
+      while self.s[self.at] != '>' {
+        name.write_char(self.s[self.at])
+        self.at += 1
+      }
+      self.at += 1
+      marks = if name.to_string() == "/" { [] } else { [row_mark(name.to_string())] }
+    } else {
+      sb.write_char(if c == '⏎' { '\n' } else { c })
+      at += 1
+    }
+  }
+  flush(marks)
+  out
+}
+
+fn row_page(row : String, mac : Bool) -> PmEditor {
+  let r = RowRead::{ s: utf16::scalars(row), at: 0, carets: [] }
+  let e = pm_editor(pm_node(PmKind::PmDoc, r.nodes(0)), mac=mac)
+  if r.carets.length() > 0 {
+    e.sel = e.doc.sel_between(r.carets[0], last_of(r.carets).unwrap_or(0))
+  }
+  e
+}
+
+fn mark_name(m : PmMark) -> String {
+  match m.kind {
+    PmMarkKind::PmBold => "b"
+    PmMarkKind::PmItalic => "i"
+    PmMarkKind::PmStrike => "s"
+    PmMarkKind::PmCodeWords => "c"
+    PmMarkKind::PmLink => "a=" + m.value
+    PmMarkKind::PmColor => "ink"
+    PmMarkKind::PmGround => "wash"
+  }
+}
+
+fn row_names(marks : Array[PmMark], links~ : Bool = true) -> String {
+  let out : Array[String] = []
+  for m in marks {
+    out.push(if links || m.kind != PmMarkKind::PmLink { mark_name(m) } else { "a" })
+  }
+  out.join(",")
+}
+
+fn PmNode::row_said(self : PmNode, pos : Int, sel : PmSel, sb : StringBuilder) -> Unit {
+  let one = sel.kind == PmSelKind::PmOne
+  let mark = fn(at : Int) -> String { if one { "" } else { (if at == sel.from() { "|" } else { "" }) + (if at == sel.to() && !sel.empty() { "|" } else { "" }) } }
+  let name = match self.kind {
+    PmKind::PmParagraph => "p"
+    PmKind::PmHeading => "h\{self.num}"
+    PmKind::PmCode => if self.word == "" { "code" } else { "code:" + self.word }
+    PmKind::PmQuote => "quote"
+    PmKind::PmBullets => "ul"
+    PmKind::PmNumbers => if self.num == 1 { "ol" } else { "ol@\{self.num}" }
+    PmKind::PmItem => "li"
+    PmKind::PmTasks => "tasks"
+    PmKind::PmTask => if self.num == 1 { "task[x]" } else { "task[ ]" }
+    PmKind::PmTable => "table"
+    PmKind::PmRow => "tr"
+    PmKind::PmHead => "th"
+    PmKind::PmCell => "td"
+    PmKind::PmRule => "hr"
+    PmKind::PmRaw => "raw"
+    PmKind::PmBreak => "br"
+    PmKind::PmKept => "rawi"
+    PmKind::PmDoc | PmKind::PmText => ""
+  }
+  if self.kind.is_leaf() {
+    sb.write_string(if one && sel.from() == pos { "«" + name + "»" } else { name })
+    return
+  }
+  sb.write_string(name + "(")
+  let mut at = pos + 1
+  for i, k in self.kids {
+    if self.kind.is_textblock() {
+      if k.kind == PmKind::PmText {
+        let t = StringBuilder::new()
+        let mut p = at
+        for c in utf16::scalars(k.word) {
+          t.write_string(mark(p))
+          t.write_char(if c == '\n' { '⏎' } else { c })
+          p += utf16::len(c.to_string())
+        }
+        sb.write_string(if k.marks.length() > 0 { "<" + row_names(k.marks) + ">" + t.to_string() + "</>" } else { t.to_string() })
+      } else {
+        sb.write_string(mark(at))
+        k.row_said(at, sel, sb)
+      }
+    } else {
+      if i > 0 {
+        sb.write_string(" ")
+      }
+      k.row_said(at, sel, sb)
+    }
+    at += k.node_size()
+  }
+  sb.write_string((if self.kind.is_textblock() { mark(at) } else { "" }) + ")")
+}
+
+fn PmEditor::row_said(self : PmEditor) -> String {
+  let sb = StringBuilder::new()
+  let mut at = 0
+  for i, k in self.doc.kids {
+    if i > 0 {
+      sb.write_string(" ")
+    }
+    k.row_said(at, self.sel, sb)
+    at += k.node_size()
+  }
+  match self.sel.kind {
+    PmSelKind::PmAll => sb.write_string(" {all}")
+    _ => ()
+  }
+  match self.stored {
+    Some(m) if m.length() > 0 => sb.write_string(" +[" + row_names(m, links=false) + "]")
+    _ => ()
+  }
+  sb.to_string()
+}
+
+fn PmEditor::row_command(self : PmEditor, name : String, now : Int) -> Bool {
+  self.run(now, fn(a) {
+    match name {
+      "setParagraph" => a.set_block(pm_node(PmKind::PmParagraph, []))
+      "setCodeBlock" => a.set_block(pm_node(PmKind::PmCode, []))
+      "setBlockquote" => a.wrap_in(pm_node(PmKind::PmQuote, []))
+      "setHorizontalRule" => a.put_rule()
+      "toggleBulletList" => a.toggle_list(pm_node(PmKind::PmBullets, []))
+      "toggleOrderedList" => a.toggle_list(pm_node(PmKind::PmNumbers, []))
+      _ => a.toggle_list(pm_node(PmKind::PmTasks, []))
+    }
+  })
+}
+
+// (the rows whose page is not what was measured, each with what it was)
+fn keys_differ(rows : String, mac~ : Bool) -> String {
+  let out : Array[String] = []
+  for line in rows.split("\n") {
+    let row = line.to_string().split(" ⇥ ")
+    if row.length() != 4 {
+      continue
+    }
+    let e = row_page(row[1].to_string(), mac)
+    let mut now = 1000
+    let mut left = false
+    let mut copied = ""
+    for piece in row[2].to_string().split("¦") {
+      let act = piece.to_string()
+      if act.starts_with("k:") {
+        left = !e.press(act.replace("k:", "").replace("Shift-Mod-", "Mod-Shift-"), now)
+      } else if act.starts_with("c:") {
+        left = !e.row_command(act.replace("c:", ""), now)
+      } else if act.starts_with("pt:") {
+        e.paste_words(utf16::str_replace_all(act.replace("pt:", ""), "⏎", "\n"), now)
+      } else if act.starts_with("w:") {
+        now += 600
+      } else if act.starts_with("sel:") {
+        e.select(pm_caret(3), now)
+      } else if act == "copy:" {
+        copied = utf16::str_replace_all(e.copied_words(), "\n", "\\n")
+      } else {
+        for c in utf16::scalars(act) {
+          e.type_words(c.to_string(), now)
+        }
+      }
+    }
+    let got = if copied != "" { copied } else { e.row_said() + (if left { " …" } else { "" }) }
+    if got != row[3].to_string() {
+      out.push(row[0].to_string() + ": " + row[1].to_string() + " [" + row[2].to_string() + "]\n  is     " + got + "\n  not    " + row[3].to_string())
+    }
+  }
+  out.join("\n")
+}
+
+test "Document editor keys: letters typed that make a line a heading, a list, a quote, code or a rule" {
+  let rows =
+    #|"# " in empty paragraph ⇥ p(|) ⇥ #  ⇥ h1(|) p()
+    #|"## " in empty paragraph ⇥ p(|) ⇥ ##  ⇥ h2(|) p()
+    #|"### " in empty paragraph ⇥ p(|) ⇥ ###  ⇥ h3(|) p()
+    #|"#### " in empty paragraph ⇥ p(|) ⇥ ####  ⇥ h4(|) p()
+    #|"##### " in empty paragraph ⇥ p(|) ⇥ #####  ⇥ h5(|) p()
+    #|"###### " in empty paragraph ⇥ p(|) ⇥ ######  ⇥ h6(|) p()
+    #|"####### " in empty paragraph ⇥ p(|) ⇥ #######  ⇥ p(####### |)
+    #|"- " in empty paragraph ⇥ p(|) ⇥ -  ⇥ ul(li(p(|))) p()
+    #|"* " in empty paragraph ⇥ p(|) ⇥ *  ⇥ ul(li(p(|))) p()
+    #|"+ " in empty paragraph ⇥ p(|) ⇥ +  ⇥ ul(li(p(|))) p()
+    #|"1. " in empty paragraph ⇥ p(|) ⇥ 1.  ⇥ ol(li(p(|))) p()
+    #|"3. " in empty paragraph ⇥ p(|) ⇥ 3.  ⇥ ol@3(li(p(|))) p()
+    #|"1) " in empty paragraph ⇥ p(|) ⇥ 1)  ⇥ p(1) |)
+    #|"> " in empty paragraph ⇥ p(|) ⇥ >  ⇥ quote(p(|)) p()
+    #|"[] " in empty paragraph ⇥ p(|) ⇥ []  ⇥ tasks(task[ ](p(|))) p()
+    #|"[ ] " in empty paragraph ⇥ p(|) ⇥ [ ]  ⇥ tasks(task[ ](p(|))) p()
+    #|"[x] " in empty paragraph ⇥ p(|) ⇥ [x]  ⇥ tasks(task[x](p(|))) p()
+    #|"[X] " in empty paragraph ⇥ p(|) ⇥ [X]  ⇥ p([X] |)
+    #|"``` " in empty paragraph ⇥ p(|) ⇥ ```  ⇥ code(|) p()
+    #|"```js " in empty paragraph ⇥ p(|) ⇥ ```js  ⇥ code:js(|) p()
+    #|"```JS " in empty paragraph ⇥ p(|) ⇥ ```JS  ⇥ p(```JS |)
+    #|"~~~ " in empty paragraph ⇥ p(|) ⇥ ~~~  ⇥ code(|) p()
+    #|"---" in empty paragraph ⇥ p(|) ⇥ --- ⇥ hr p(|)
+    #|"—-" in empty paragraph ⇥ p(|) ⇥ —- ⇥ hr p(|)
+    #|"*** " in empty paragraph ⇥ p(|) ⇥ ***  ⇥ hr p(|)
+    #|"___ " in empty paragraph ⇥ p(|) ⇥ ___  ⇥ hr p(|)
+    #|" - " in empty paragraph ⇥ p(|) ⇥  -  ⇥ ul(li(p(|))) p()
+    #|" > " in empty paragraph ⇥ p(|) ⇥  >  ⇥ quote(p(|)) p()
+    #|" 1. " in empty paragraph ⇥ p(|) ⇥  1.  ⇥ p( 1. |)
+    #|" # " in empty paragraph ⇥ p(|) ⇥  #  ⇥ p( # |)
+    #|``` + Enter ⇥ p(|) ⇥ ```¦k:Enter ⇥ code(|) p()
+    #|```js + Enter ⇥ p(|) ⇥ ```js¦k:Enter ⇥ code:js(|) p()
+    #|# at start of text ⇥ p(|abc) ⇥ #  ⇥ h1(|abc) p()
+    #|- at start of text ⇥ p(|abc) ⇥ -  ⇥ ul(li(p(|abc))) p()
+    #|# mid text ⇥ p(ab|c) ⇥ #  ⇥ p(ab# |c)
+  debug_assert(keys_differ(rows, mac=true) == "", keys_differ(rows, mac=true))
+}
+
+test "Document editor keys: the same typed in a heading" {
+  let rows =
+    #|- in a heading ⇥ h1(|abc) p() ⇥ -  ⇥ h1(- |abc) p()
+    #|> in a heading ⇥ h1(|abc) p() ⇥ >  ⇥ quote(h1(|abc)) p()
+    #|# in list item ⇥ ul(li(p(|abc))) p() ⇥ #  ⇥ ul(li(p(# |abc))) p()
+    #|- in list item ⇥ ul(li(p(|abc))) p() ⇥ -  ⇥ ul(li(p(- |abc))) p()
+    #|1. in bullet item ⇥ ul(li(p(|abc))) p() ⇥ 1.  ⇥ ul(li(p(1. |abc))) p()
+    #|[ ] in bullet item ⇥ ul(li(p(|abc))) p() ⇥ [ ]  ⇥ ul(li(p([ ] |abc))) p()
+    #|> in list item ⇥ ul(li(p(|abc))) p() ⇥ >  ⇥ ul(li(p(> |abc))) p()
+    #|--- in list item ⇥ ul(li(p(|))) p() ⇥ --- ⇥ ul(li(p() hr p(|))) p()
+    #|``` in list item ⇥ ul(li(p(|))) p() ⇥ ```  ⇥ ul(li(p(``` |))) p()
+    #|# in item's 2nd paragraph ⇥ ul(li(p(a) p(|abc))) p() ⇥ #  ⇥ ul(li(p(a) h1(|abc))) p()
+    #|- in item's 2nd paragraph ⇥ ul(li(p(a) p(|abc))) p() ⇥ -  ⇥ ul(li(p(a) ul(li(p(|abc))))) p()
+    #|# in quote ⇥ quote(p(|abc)) p() ⇥ #  ⇥ quote(h1(|abc)) p()
+    #|- in quote ⇥ quote(p(|abc)) p() ⇥ -  ⇥ quote(ul(li(p(|abc)))) p()
+    #|> in quote ⇥ quote(p(|abc)) p() ⇥ >  ⇥ quote(quote(p(|abc))) p()
+    #|# in table cell ⇥ table(tr(th(p(a))) tr(td(p(|b)))) p() ⇥ #  ⇥ table(tr(th(p(a))) tr(td(p(# |b)))) p()
+    #|- in table cell ⇥ table(tr(th(p(a))) tr(td(p(|b)))) p() ⇥ -  ⇥ table(tr(th(p(a))) tr(td(p(- |b)))) p()
+    #|# in code ⇥ code(|) p() ⇥ #  ⇥ code(# |) p()
+    #|- after a bullet list joins ⇥ ul(li(p(a))) p(|b) ⇥ -  ⇥ ul(li(p(a)) li(p(|b))) p()
+    #|2. after ordered list of 1 ⇥ ol(li(p(a))) p(|b) ⇥ 2.  ⇥ ol(li(p(a)) li(p(|b))) p()
+    #|5. after ordered list of 1 ⇥ ol(li(p(a))) p(|b) ⇥ 5.  ⇥ ol(li(p(a))) ol@5(li(p(|b))) p()
+    #|> after a quote joins ⇥ quote(p(a)) p(|b) ⇥ >  ⇥ quote(p(a) p(|b)) p()
+    #|[] after tasks joins ⇥ tasks(task[x](p(a))) p(|b) ⇥ []  ⇥ tasks(task[x](p(a))) tasks(task[ ](p(|b))) p()
+    #|- before a bullet list ⇥ p(|b) ul(li(p(a))) p() ⇥ -  ⇥ ul(li(p(|b))) ul(li(p(a))) p()
+    #|--- mid doc ⇥ p(a) p(|) p(b) ⇥ --- ⇥ p(a) hr p(|) p(b)
+    #|--- before text ⇥ p(|b) ⇥ --- ⇥ hr p(|b)
+    #|typed rule then Backspace undoes ⇥ p(|) ⇥ # ¦k:Backspace ⇥ p(# |)
+    #|typed - then Backspace ⇥ p(|) ⇥ - ¦k:Backspace ⇥ p(- |)
+    #|typed - x then Backspace native ⇥ p(|) ⇥ - x¦k:Backspace ⇥ ul(li(p(x|))) p() …
+    #|typed # then Mod-z ⇥ p(|) ⇥ # ¦k:Mod-z ⇥ p(# |)
+  debug_assert(keys_differ(rows, mac=true) == "", keys_differ(rows, mac=true))
+}
+
+test "Document editor keys: marks typed around words, and addresses that become links" {
+  let rows =
+    #|**ab** ⇥ p(|) ⇥ **ab** ⇥ p(<b>ab</>|)
+    #|__ab__ ⇥ p(|) ⇥ __ab__ ⇥ p(<b>ab</>|)
+    #|*ab* ⇥ p(|) ⇥ *ab* ⇥ p(<i>ab</>|)
+    #|_ab_ ⇥ p(|) ⇥ _ab_ ⇥ p(<i>ab</>|)
+    #|~~ab~~ ⇥ p(|) ⇥ ~~ab~~ ⇥ p(<s>ab</>|)
+    #|`ab` ⇥ p(|) ⇥ `ab` ⇥ p(<c>ab</>|)
+    #|x**ab** ⇥ p(|) ⇥ x**ab** ⇥ p(x**ab**|)
+    #|x*ab* ⇥ p(|) ⇥ x*ab* ⇥ p(x*ab*|)
+    #|x`ab` ⇥ p(|) ⇥ x`ab` ⇥ p(x<c>ab</>|)
+    #|x **ab** ⇥ p(|) ⇥ x **ab** ⇥ p(x <b>ab</>|)
+    #|中文**粗** ⇥ p(|) ⇥ 中文**粗** ⇥ p(中文**粗**|)
+    #|中文 **粗** ⇥ p(|) ⇥ 中文 **粗** ⇥ p(中文 <b>粗</>|)
+    #|** ab** ⇥ p(|) ⇥ ** ab** ⇥ p(<b> ab</>|)
+    #|**a b** ⇥ p(|) ⇥ **a b** ⇥ p(<b>a b</>|)
+    #|***ab*** ⇥ p(|) ⇥ ***ab*** ⇥ p(***ab***|)
+    #|** ** ⇥ p(|) ⇥ ** ** ⇥ p(** **|)
+    #|``ab`` ⇥ p(|) ⇥ ``ab`` ⇥ p(``ab``|)
+    #|[a](https://x.co) ⇥ p(|) ⇥ [a](https://x.co) ⇥ p([a](https://x.co)|)
+    #|~ab~ ⇥ p(|) ⇥ ~ab~ ⇥ p(~ab~|)
+    #|==ab== ⇥ p(|) ⇥ ==ab== ⇥ p(==ab==|)
+    #|$x$ ⇥ p(|) ⇥ $x$ ⇥ p($x$|)
+    #|-- ⇥ p(|) ⇥ -- ⇥ p(--|)
+    #|-> ⇥ p(|) ⇥ -> ⇥ p(->|)
+    #|(c) ⇥ p(|) ⇥ (c) ⇥ p((c)|)
+    #|typing goes on after **ab** ⇥ p(|) ⇥ **ab** c ⇥ p(<b>ab</> c|)
+    #|after `ab` ⇥ p(|) ⇥ `ab`c ⇥ p(<c>ab</>c|)
+    #|**ab** then Backspace ⇥ p(|) ⇥ **ab**¦k:Backspace ⇥ p(**ab**|)
+    #|in code block ⇥ code(|) p() ⇥ **ab** ⇥ code(**ab**|) p()
+    #|in heading ⇥ h1(|) p() ⇥ **ab** ⇥ h1(<b>ab</>|) p()
+    #|in cell ⇥ table(tr(th(p(a))) tr(td(p(|)))) p() ⇥ **ab** ⇥ table(tr(th(p(a))) tr(td(p(<b>ab</>|)))) p()
+    #|autolink space ⇥ p(|) ⇥ https://x.co  ⇥ p(<a=https://x.co>https://x.co</> |)
+    #|autolink bare domain ⇥ p(|) ⇥ see example.com  ⇥ p(see <a=http://example.com>example.com</> |)
+    #|autolink word ⇥ p(|) ⇥ localhost  ⇥ p(localhost |)
+    #|autolink enter ⇥ p(|) ⇥ https://x.co¦k:Enter ⇥ p(<a=https://x.co>https://x.co</>) p(|)
+    #|autolink www ⇥ p(|) ⇥ www.x.co  ⇥ p(<a=http://www.x.co>www.x.co</> |)
+    #|autolink mail ⇥ p(|) ⇥ lin@example.com  ⇥ p(<a=mailto:lin@example.com>lin@example.com</> |)
+    #|autolink cn punct ⇥ p(|) ⇥ https://x.co。  ⇥ p(<a=https://x.co。>https://x.co。</> |)
+    #|autolink paren ⇥ p(|) ⇥ (https://x.co)  ⇥ p((<a=https://x.co>https://x.co</>) |)
+    #|type at link end ⇥ p(<a=https://x.co>ab</>|) ⇥ c ⇥ p(<a=https://x.co>abc</>|)
+    #|type at bold end ⇥ p(<b>ab</>|) ⇥ c ⇥ p(<b>abc</>|)
+    #|space at link end ⇥ p(<a=https://x.co>ab</>|) ⇥  d ⇥ p(<a=https://x.co>ab</> d|)
+  debug_assert(keys_differ(rows, mac=true) == "", keys_differ(rows, mac=true))
+}
+
+test "Document editor keys: the shortcuts" {
+  let rows =
+    #|Mod-b on selection ⇥ p(a|bc|d) ⇥ k:Mod-b ⇥ p(a<b>|bc</>|d)
+    #|Mod-b at caret then type ⇥ p(a|b) ⇥ k:Mod-b¦X ⇥ p(a<b>X</>|b)
+    #|Mod-i on selection ⇥ p(a|bc|d) ⇥ k:Mod-i ⇥ p(a<i>|bc</>|d)
+    #|Mod-i at caret then type ⇥ p(a|b) ⇥ k:Mod-i¦X ⇥ p(a<i>X</>|b)
+    #|Mod-e on selection ⇥ p(a|bc|d) ⇥ k:Mod-e ⇥ p(a<c>|bc</>|d)
+    #|Mod-e at caret then type ⇥ p(a|b) ⇥ k:Mod-e¦X ⇥ p(a<c>X</>|b)
+    #|Mod-Shift-s on selection ⇥ p(a|bc|d) ⇥ k:Mod-Shift-s ⇥ p(a<s>|bc</>|d)
+    #|Mod-Shift-s at caret then type ⇥ p(a|b) ⇥ k:Mod-Shift-s¦X ⇥ p(a<s>X</>|b)
+    #|Mod-u on selection ⇥ p(a|bc|d) ⇥ k:Mod-u ⇥ p(a|bc|d) …
+    #|Mod-u at caret then type ⇥ p(a|b) ⇥ k:Mod-u¦X ⇥ p(aX|b) …
+    #|Mod-k on selection ⇥ p(a|bc|d) ⇥ k:Mod-k ⇥ p(a|bc|d) …
+    #|Mod-k at caret then type ⇥ p(a|b) ⇥ k:Mod-k¦X ⇥ p(aX|b) …
+    #|Mod-Shift-x on selection ⇥ p(a|bc|d) ⇥ k:Mod-Shift-x ⇥ p(a|bc|d) …
+    #|Mod-Shift-x at caret then type ⇥ p(a|b) ⇥ k:Mod-Shift-x¦X ⇥ p(aX|b) …
+    #|Mod-b off part ⇥ p(<b>a|b|c</>) ⇥ k:Mod-b ⇥ p(<b>a</>|b<b>|c</>)
+    #|Mod-b mixed ⇥ p(|a<b>b</>|) ⇥ k:Mod-b ⇥ p(<b>|ab</>|)
+    #|Mod-e over bold ⇥ p(<b>|ab</>|) ⇥ k:Mod-e ⇥ p(<c>|ab</>|)
+    #|Mod-b over code ⇥ p(<c>|ab</>|) ⇥ k:Mod-b ⇥ p(<c>|ab</>|) …
+    #|Mod-b across blocks ⇥ p(a|b) h1(c|d) p() ⇥ k:Mod-b ⇥ p(a<b>|b</>) h1(<b>c</>|d) p()
+    #|Mod-b in code block ⇥ code(|ab|) p() ⇥ k:Mod-b ⇥ code(|ab|) p() …
+    #|Mod-Alt-0 ⇥ p(a|b) ⇥ k:Mod-Alt-0 ⇥ p(a|b) …
+    #|Mod-Alt-1 ⇥ p(a|b) ⇥ k:Mod-Alt-1 ⇥ h1(a|b) p()
+    #|Mod-Alt-2 ⇥ p(a|b) ⇥ k:Mod-Alt-2 ⇥ h2(a|b) p()
+    #|Mod-Alt-3 ⇥ p(a|b) ⇥ k:Mod-Alt-3 ⇥ h3(a|b) p()
+    #|Mod-Alt-4 ⇥ p(a|b) ⇥ k:Mod-Alt-4 ⇥ h4(a|b) p()
+    #|Mod-Alt-5 ⇥ p(a|b) ⇥ k:Mod-Alt-5 ⇥ h5(a|b) p()
+    #|Mod-Alt-6 ⇥ p(a|b) ⇥ k:Mod-Alt-6 ⇥ h6(a|b) p()
+    #|Mod-Alt-1 on h1 ⇥ h1(a|b) p() ⇥ k:Mod-Alt-1 ⇥ p(a|b) p()
+    #|Mod-Alt-1 in list ⇥ ul(li(p(a|b))) p() ⇥ k:Mod-Alt-1 ⇥ h1(a|b) p()
+    #|Mod-Alt-1 in quote ⇥ quote(p(a|b)) p() ⇥ k:Mod-Alt-1 ⇥ quote(h1(a|b)) p()
+    #|Mod-Shift-7 ⇥ p(a|b) ⇥ k:Mod-Shift-7 ⇥ ol(li(p(a|b))) p()
+    #|Mod-Shift-7 in ul ⇥ ul(li(p(a|b)) li(p(c))) p() ⇥ k:Mod-Shift-7 ⇥ ol(li(p(a|b)) li(p(c))) p()
+    #|Mod-Shift-7 on heading ⇥ h1(a|b) p() ⇥ k:Mod-Shift-7 ⇥ ol(li(p(a|b))) p()
+    #|Mod-Shift-8 ⇥ p(a|b) ⇥ k:Mod-Shift-8 ⇥ ul(li(p(a|b))) p()
+    #|Mod-Shift-8 in ul ⇥ ul(li(p(a|b)) li(p(c))) p() ⇥ k:Mod-Shift-8 ⇥ p(a|b) ul(li(p(c))) p()
+    #|Mod-Shift-8 on heading ⇥ h1(a|b) p() ⇥ k:Mod-Shift-8 ⇥ ul(li(p(a|b))) p()
+    #|Mod-Shift-9 ⇥ p(a|b) ⇥ k:Mod-Shift-9 ⇥ tasks(task[ ](p(a|b))) p()
+    #|Mod-Shift-9 in ul ⇥ ul(li(p(a|b)) li(p(c))) p() ⇥ k:Mod-Shift-9 ⇥ tasks(task[ ](p(a|b)) task[ ](p(c))) p()
+    #|Mod-Shift-9 on heading ⇥ h1(a|b) p() ⇥ k:Mod-Shift-9 ⇥ tasks(task[ ](p(a|b))) p()
+    #|Mod-Shift-8 across ⇥ p(a|b) p(c|d) ⇥ k:Mod-Shift-8 ⇥ ul(li(p(a|b)) li(p(c|d))) p()
+    #|Mod-Shift-b ⇥ p(a|b) ⇥ k:Mod-Shift-b ⇥ quote(p(a|b)) p()
+    #|Mod-Shift-b in quote ⇥ quote(p(a|b)) p() ⇥ k:Mod-Shift-b ⇥ p(a|b) p()
+    #|Mod-Alt-c ⇥ p(a|b) ⇥ k:Mod-Alt-c ⇥ code(a|b) p()
+    #|Mod-Alt-c in code ⇥ code(a|b) p() ⇥ k:Mod-Alt-c ⇥ p(a|b) p()
+    #|Mod-a ⇥ p(a|b) p(c) ⇥ k:Mod-a ⇥ p(ab) p(c) {all}
+    #|Mod-z / Shift-Mod-z ⇥ p(|) ⇥ ab¦k:Mod-z¦k:Shift-Mod-z ⇥ p(ab|)
+    #|Mod-y ⇥ p(|) ⇥ ab¦k:Mod-z¦k:Mod-y ⇥ p(ab|)
+    #|Ctrl-a ⇥ p(x) p(a|b) p(y) ⇥ k:Ctrl-a ⇥ p(x) p(|ab) p(y)
+    #|Ctrl-e ⇥ p(x) p(a|b) p(y) ⇥ k:Ctrl-e ⇥ p(x) p(ab|) p(y)
+    #|Ctrl-h ⇥ p(x) p(a|b) p(y) ⇥ k:Ctrl-h ⇥ p(x) p(a|b) p(y) …
+    #|Ctrl-d ⇥ p(x) p(a|b) p(y) ⇥ k:Ctrl-d ⇥ p(x) p(a|b) p(y) …
+    #|Ctrl-h block start ⇥ p(x) p(|b) ⇥ k:Ctrl-h ⇥ p(x|b)
+    #|Ctrl-d block end ⇥ p(x|) p(b) ⇥ k:Ctrl-d ⇥ p(x|b)
+  debug_assert(keys_differ(rows, mac=true) == "", keys_differ(rows, mac=true))
+}
+
+test "Document editor keys: Enter" {
+  let rows =
+    #|mid paragraph ⇥ p(a|b) ⇥ k:Enter ⇥ p(a) p(|b)
+    #|end of paragraph ⇥ p(ab|) ⇥ k:Enter ⇥ p(ab) p(|)
+    #|start of paragraph ⇥ p(|ab) ⇥ k:Enter ⇥ p() p(|ab)
+    #|mid heading ⇥ h1(a|b) p() ⇥ k:Enter ⇥ h1(a) h1(|b) p()
+    #|end of heading ⇥ h1(ab|) p() ⇥ k:Enter ⇥ h1(ab) p(|) p()
+    #|start of heading ⇥ h1(|ab) p() ⇥ k:Enter ⇥ p() h1(|ab) p()
+    #|empty heading ⇥ h1(|) p() ⇥ k:Enter ⇥ h1() p(|) p()
+    #|selection ⇥ p(a|bc) p(d|e) ⇥ k:Enter ⇥ p(a) p(|e)
+    #|end of bold keeps bold ⇥ p(<b>ab</>|) ⇥ k:Enter¦c ⇥ p(<b>ab</>) p(<b>c</>|)
+    #|end of link ⇥ p(<a=https://x.co>ab</>|) ⇥ k:Enter¦c ⇥ p(<a=https://x.co>ab</>) p(c|)
+    #|item mid ⇥ ul(li(p(a|b))) p() ⇥ k:Enter ⇥ ul(li(p(a)) li(p(|b))) p()
+    #|item end ⇥ ul(li(p(ab|))) p() ⇥ k:Enter ⇥ ul(li(p(ab)) li(p(|))) p()
+    #|item start ⇥ ul(li(p(|ab))) p() ⇥ k:Enter ⇥ ul(li(p()) li(p(|ab))) p()
+    #|empty last item ⇥ ul(li(p(a)) li(p(|))) p() ⇥ k:Enter ⇥ ul(li(p(a))) p(|) p()
+    #|empty middle item ⇥ ul(li(p(a)) li(p(|)) li(p(b))) p() ⇥ k:Enter ⇥ ul(li(p(a))) p(|) ul(li(p(b))) p()
+    #|empty nested item ⇥ ul(li(p(a) ul(li(p(b)) li(p(|))))) p() ⇥ k:Enter ⇥ ul(li(p(a) ul(li(p(b)))) li(p(|))) p()
+    #|empty nested mid item ⇥ ul(li(p(a) ul(li(p(|)) li(p(b))))) p() ⇥ k:Enter ⇥ ul(li(p(a) p(|) ul(li(p(b))))) p()
+    #|item with sublist, end of text ⇥ ul(li(p(a|) ul(li(p(b))))) p() ⇥ k:Enter ⇥ ul(li(p(a)) li(p(|) ul(li(p(b))))) p()
+    #|done task end ⇥ tasks(task[x](p(a|))) p() ⇥ k:Enter ⇥ tasks(task[x](p(a)) task[ ](p(|))) p()
+    #|done task start ⇥ tasks(task[x](p(|a))) p() ⇥ k:Enter ⇥ tasks(task[ ](p()) task[x](p(|a))) p()
+    #|empty task ⇥ tasks(task[x](p(a)) task[ ](p(|))) p() ⇥ k:Enter ⇥ tasks(task[x](p(a))) p(|) p()
+    #|numbered ⇥ ol@3(li(p(a|))) p() ⇥ k:Enter ⇥ ol@3(li(p(a)) li(p(|))) p()
+    #|quote mid ⇥ quote(p(a|b)) p() ⇥ k:Enter ⇥ quote(p(a) p(|b)) p()
+    #|quote empty last ⇥ quote(p(a) p(|)) p() ⇥ k:Enter ⇥ quote(p(a)) p(|) p()
+    #|quote empty mid ⇥ quote(p(a) p(|) p(b)) p() ⇥ k:Enter ⇥ quote(p(a)) quote(p(|) p(b)) p()
+    #|quote empty only ⇥ quote(p(|)) p() ⇥ k:Enter ⇥ p(|) p()
+    #|code ⇥ code(a|b) p() ⇥ k:Enter ⇥ code(a⏎|b) p()
+    #|code triple ⇥ code(a|) p() ⇥ k:Enter¦k:Enter¦k:Enter ⇥ code(a) p(|) p()
+    #|cell ⇥ table(tr(th(p(a))) tr(td(p(b|c)))) p() ⇥ k:Enter ⇥ table(tr(th(p(a))) tr(td(p(b) p(|c)))) p()
+    #|Shift-Enter paragraph ⇥ p(a|b) ⇥ k:Shift-Enter ⇥ p(abr|b)
+    #|Shift-Enter heading ⇥ h1(a|b) p() ⇥ k:Shift-Enter ⇥ h1(abr|b) p()
+    #|Shift-Enter item ⇥ ul(li(p(a|b))) p() ⇥ k:Shift-Enter ⇥ ul(li(p(abr|b))) p()
+    #|Shift-Enter code ⇥ code(a|b) p(z) ⇥ k:Shift-Enter ⇥ code(ab) p(|) p(z)
+    #|Shift-Enter cell ⇥ table(tr(th(p(a))) tr(td(p(b|c)))) p() ⇥ k:Shift-Enter ⇥ table(tr(th(p(a))) tr(td(p(bbr|c)))) p()
+    #|Mod-Enter paragraph ⇥ p(a|b) ⇥ k:Mod-Enter ⇥ p(abr|b)
+    #|Mod-Enter heading ⇥ h1(a|b) p() ⇥ k:Mod-Enter ⇥ h1(abr|b) p()
+    #|Mod-Enter item ⇥ ul(li(p(a|b))) p() ⇥ k:Mod-Enter ⇥ ul(li(p(abr|b))) p()
+    #|Mod-Enter code ⇥ code(a|b) p(z) ⇥ k:Mod-Enter ⇥ code(ab) p(|) p(z)
+    #|Mod-Enter cell ⇥ table(tr(th(p(a))) tr(td(p(b|c)))) p() ⇥ k:Mod-Enter ⇥ table(tr(th(p(a))) tr(td(p(bbr|c)))) p()
+  debug_assert(keys_differ(rows, mac=true) == "", keys_differ(rows, mac=true))
+}
+
+test "Document editor keys: Backspace" {
+  let rows =
+    #|paragraph after paragraph ⇥ p(a) p(|b) ⇥ k:Backspace ⇥ p(a|b)
+    #|first paragraph ⇥ p(|b) ⇥ k:Backspace ⇥ p(|b) …
+    #|first heading with text ⇥ h1(|b) p() ⇥ k:Backspace ⇥ h1(|b) p() …
+    #|first empty heading ⇥ h1(|) p() ⇥ k:Backspace ⇥ p(|) p()
+    #|empty heading after p ⇥ p(a) h1(|) p() ⇥ k:Backspace ⇥ p(a|) p()
+    #|heading after p ⇥ p(a) h1(|b) p() ⇥ k:Backspace ⇥ p(a|b) p()
+    #|paragraph after heading ⇥ h1(a) p(|b) ⇥ k:Backspace ⇥ h1(a|b) p()
+    #|paragraph after empty heading ⇥ h1() p(|b) ⇥ k:Backspace ⇥ p(|b)
+    #|first item ⇥ ul(li(p(|a)) li(p(b))) p() ⇥ k:Backspace ⇥ p(|a) ul(li(p(b))) p()
+    #|second item ⇥ ul(li(p(a)) li(p(|b))) p() ⇥ k:Backspace ⇥ ul(li(p(a))) p(|b) p()
+    #|nested item ⇥ ul(li(p(a) ul(li(p(|b))))) p() ⇥ k:Backspace ⇥ ul(li(p(a)) li(p(|b))) p()
+    #|empty item ⇥ ul(li(p(a)) li(p(|))) p() ⇥ k:Backspace ⇥ ul(li(p(a))) p(|) p()
+    #|2nd paragraph of item ⇥ ul(li(p(a) p(|b))) p() ⇥ k:Backspace ⇥ ul(li(p(a|b))) p()
+    #|first task ⇥ tasks(task[x](p(|a))) p() ⇥ k:Backspace ⇥ p(|a) p()
+    #|second task ⇥ tasks(task[x](p(a)) task[ ](p(|b))) p() ⇥ k:Backspace ⇥ tasks(task[x](p(a))) p(|b) p()
+    #|paragraph after list ⇥ ul(li(p(a))) p(|b) ⇥ k:Backspace ⇥ ul(li(p(a|b))) p()
+    #|paragraph after nested list ⇥ ul(li(p(a) ul(li(p(c))))) p(|b) ⇥ k:Backspace ⇥ ul(li(p(a) ul(li(p(c|b))))) p()
+    #|paragraph after tasks ⇥ tasks(task[x](p(a))) p(|b) ⇥ k:Backspace ⇥ tasks(task[x](p(a|b))) p()
+    #|heading after list ⇥ ul(li(p(a))) h1(|b) p() ⇥ k:Backspace ⇥ ul(li(p(a|b))) p()
+    #|first of quote ⇥ quote(p(|a) p(b)) p() ⇥ k:Backspace ⇥ p(|a) quote(p(b)) p()
+    #|second of quote ⇥ quote(p(a) p(|b)) p() ⇥ k:Backspace ⇥ quote(p(a)) p(|b) p()
+    #|paragraph after quote ⇥ quote(p(a)) p(|b) ⇥ k:Backspace ⇥ quote(p(a|b)) p()
+    #|empty code ⇥ p(x) code(|) p() ⇥ k:Backspace ⇥ p(x) p(|) p()
+    #|code at doc start ⇥ code(|ab) p() ⇥ k:Backspace ⇥ p(|ab) p()
+    #|code after p ⇥ p(x) code(|ab) p() ⇥ k:Backspace ⇥ p(x|ab) p()
+    #|paragraph after code ⇥ code(x) p(|ab) ⇥ k:Backspace ⇥ code(x|ab) p()
+    #|paragraph after hr ⇥ p(x) hr p(|ab) ⇥ k:Backspace ⇥ p(x) p(|ab)
+    #|empty paragraph after hr ⇥ p(x) hr p(|) ⇥ k:Backspace ⇥ p(x) «hr» p()
+    #|paragraph after raw ⇥ raw p(|ab) ⇥ k:Backspace ⇥ p(|ab)
+    #|empty paragraph after table ⇥ table(tr(th(p(a))) tr(td(p(b)))) p(|) p(z) ⇥ k:Backspace ⇥ table(tr(th(p(a))) tr(td(p(b|)))) p(z)
+    #|first cell ⇥ table(tr(th(p(|a))) tr(td(p(b)))) p() ⇥ k:Backspace ⇥ table(tr(th(p(|a))) tr(td(p(b)))) p() …
+    #|second cell ⇥ table(tr(th(p(a)) th(p(c))) tr(td(p(|b)) td(p(d)))) p() ⇥ k:Backspace ⇥ table(tr(th(p(a)) th(p(c))) tr(td(p(|b)) td(p(d)))) p() …
+    #|selection across ⇥ p(a|b) h1(c|d) p() ⇥ k:Backspace ⇥ p(a|d) p()
+    #|selection item to paragraph ⇥ ul(li(p(a|b))) p(c|d) ⇥ k:Backspace ⇥ ul(li(p(a|d))) p()
+    #|selection whole of heading doc ⇥ h1(|ab|) p() ⇥ k:Backspace ⇥ h1(|) p()
+    #|selection over hr ⇥ p(a|) hr p(|b) ⇥ k:Backspace ⇥ p(a|b)
+    #|mid text ⇥ p(a|b) ⇥ k:Backspace ⇥ p(a|b) …
+    #|after hr twice ⇥ p(x) hr p(|ab) ⇥ k:Backspace¦k:Backspace ⇥ p(x|ab)
+    #|after table twice ⇥ table(tr(th(p(a))) tr(td(p(b)))) p(|ab) ⇥ k:Backspace¦k:Backspace ⇥ p(|ab)
+  debug_assert(keys_differ(rows, mac=true) == "", keys_differ(rows, mac=true))
+}
+
+test "Document editor keys: Delete" {
+  let rows =
+    #|end p, p next ⇥ p(a|) p(b) ⇥ k:Delete ⇥ p(a|b)
+    #|end p, h next ⇥ p(a|) h1(b) p() ⇥ k:Delete ⇥ p(a|b) p()
+    #|empty p, h next ⇥ p(|) h1(b) p() ⇥ k:Delete ⇥ h1(|b) p()
+    #|end p, list next ⇥ p(a|) ul(li(p(b)) li(p(c))) p() ⇥ k:Delete ⇥ p(a|) p(b) ul(li(p(c))) p()
+    #|end p, quote next ⇥ p(a|) quote(p(b)) p() ⇥ k:Delete ⇥ p(a|) p(b) p()
+    #|end p, hr next ⇥ p(a|) hr p(b) ⇥ k:Delete ⇥ p(a|) p(b)
+    #|end p, code next ⇥ p(a|) code(b) p() ⇥ k:Delete ⇥ p(a|b) p()
+    #|end item, item next ⇥ ul(li(p(a|)) li(p(b))) p() ⇥ k:Delete ⇥ ul(li(p(a|b))) p()
+    #|end item, sublist next ⇥ ul(li(p(a|) ul(li(p(b)) li(p(c))))) p() ⇥ k:Delete ⇥ ul(li(p(a|) p(b) ul(li(p(c))))) p()
+    #|end nested, outer next ⇥ ul(li(p(a) ul(li(p(b|)))) li(p(c))) p() ⇥ k:Delete ⇥ ul(li(p(a) ul(li(p(b|c))))) p()
+    #|end last item, p next ⇥ ul(li(p(a|))) p(b) ⇥ k:Delete ⇥ ul(li(p(a|)) li(p(b))) p()
+    #|end cell ⇥ table(tr(th(p(a|)) th(p(b))) tr(td(p(c)) td(p(d)))) p() ⇥ k:Delete ⇥ table(tr(th(p(a|)) th(p(b))) tr(td(p(c)) td(p(d)))) p() …
+    #|end of code ⇥ code(a|) p(b) ⇥ k:Delete ⇥ code(a|b) p()
+  debug_assert(keys_differ(rows, mac=true) == "", keys_differ(rows, mac=true))
+}
+
+test "Document editor keys: Tab and Shift-Tab" {
+  let rows =
+    #|Tab paragraph ⇥ p(a|b) ⇥ k:Tab ⇥ p(a|b) …
+    #|Tab paragraph start after list ⇥ ul(li(p(a))) p(|b) ⇥ k:Tab ⇥ ul(li(p(a) p(|b))) p()
+    #|Tab heading start after list ⇥ ul(li(p(a))) h1(|b) p() ⇥ k:Tab ⇥ ul(li(p(a) h1(|b))) p()
+    #|Tab first item ⇥ ul(li(p(a|)) li(p(b))) p() ⇥ k:Tab ⇥ ul(li(p(a|)) li(p(b))) p() …
+    #|Tab second item ⇥ ul(li(p(a)) li(p(b|))) p() ⇥ k:Tab ⇥ ul(li(p(a) ul(li(p(b|))))) p()
+    #|Tab second item with child ⇥ ul(li(p(a)) li(p(b|) ul(li(p(c))))) p() ⇥ k:Tab ⇥ ul(li(p(a) ul(li(p(b|) ul(li(p(c))))))) p()
+    #|Tab nested item ⇥ ul(li(p(a) ul(li(p(b|)) li(p(c))))) p() ⇥ k:Tab ⇥ ul(li(p(a) ul(li(p(b|)) li(p(c))))) p() …
+    #|Tab nested middle ⇥ ul(li(p(a) ul(li(p(x)) li(p(b|)) li(p(c))))) p() ⇥ k:Tab ⇥ ul(li(p(a) ul(li(p(x) ul(li(p(b|)))) li(p(c))))) p()
+    #|Tab two items selected ⇥ ul(li(p(a)) li(p(b|x)) li(p(c|))) p() ⇥ k:Tab ⇥ ul(li(p(a) ul(li(p(b|x)) li(p(c|))))) p()
+    #|Tab second task ⇥ tasks(task[x](p(a)) task[ ](p(b|))) p() ⇥ k:Tab ⇥ tasks(task[x](p(a) tasks(task[ ](p(b|))))) p()
+    #|Tab top item out ⇥ ul(li(p(a)) li(p(b|)) li(p(c))) p() ⇥ k:Tab ⇥ ul(li(p(a) ul(li(p(b|)))) li(p(c))) p()
+    #|Tab code ⇥ code(  a|b) p() ⇥ k:Tab ⇥ code(  a|b) p() …
+    #|Tab code lines ⇥ code(|a⏎b|) p() ⇥ k:Tab ⇥ code(|a⏎b|) p() …
+    #|Tab first cell ⇥ table(tr(th(p(a|)) th(p(b))) tr(td(p(c)) td(p(d)))) p() ⇥ k:Tab ⇥ table(tr(th(p(a)) th(p(|b|))) tr(td(p(c)) td(p(d)))) p()
+    #|Tab last cell ⇥ table(tr(th(p(a)) th(p(b))) tr(td(p(c)) td(p(d|)))) p() ⇥ k:Tab ⇥ table(tr(th(p(a)) th(p(b))) tr(td(p(c)) td(p(d))) tr(td(p(|)) td(p()))) p()
+    #|Tab quote ⇥ quote(p(a|)) p() ⇥ k:Tab ⇥ quote(p(a|)) p() …
+    #|Shift-Tab paragraph ⇥ p(a|b) ⇥ k:Shift-Tab ⇥ p(a|b) …
+    #|Shift-Tab paragraph start after list ⇥ ul(li(p(a))) p(|b) ⇥ k:Shift-Tab ⇥ ul(li(p(a))) p(|b) …
+    #|Shift-Tab heading start after list ⇥ ul(li(p(a))) h1(|b) p() ⇥ k:Shift-Tab ⇥ ul(li(p(a))) h1(|b) p() …
+    #|Shift-Tab first item ⇥ ul(li(p(a|)) li(p(b))) p() ⇥ k:Shift-Tab ⇥ p(a|) ul(li(p(b))) p()
+    #|Shift-Tab second item ⇥ ul(li(p(a)) li(p(b|))) p() ⇥ k:Shift-Tab ⇥ ul(li(p(a))) p(b|) p()
+    #|Shift-Tab second item with child ⇥ ul(li(p(a)) li(p(b|) ul(li(p(c))))) p() ⇥ k:Shift-Tab ⇥ ul(li(p(a))) p(b|) ul(li(p(c))) p()
+    #|Shift-Tab nested item ⇥ ul(li(p(a) ul(li(p(b|)) li(p(c))))) p() ⇥ k:Shift-Tab ⇥ ul(li(p(a)) li(p(b|) ul(li(p(c))))) p()
+    #|Shift-Tab nested middle ⇥ ul(li(p(a) ul(li(p(x)) li(p(b|)) li(p(c))))) p() ⇥ k:Shift-Tab ⇥ ul(li(p(a) ul(li(p(x)))) li(p(b|) ul(li(p(c))))) p()
+    #|Shift-Tab two items selected ⇥ ul(li(p(a)) li(p(b|x)) li(p(c|))) p() ⇥ k:Shift-Tab ⇥ ul(li(p(a))) p(b|x) p(c|) p()
+    #|Shift-Tab second task ⇥ tasks(task[x](p(a)) task[ ](p(b|))) p() ⇥ k:Shift-Tab ⇥ tasks(task[x](p(a))) p(b|) p()
+    #|Shift-Tab top item out ⇥ ul(li(p(a)) li(p(b|)) li(p(c))) p() ⇥ k:Shift-Tab ⇥ ul(li(p(a))) p(b|) ul(li(p(c))) p()
+    #|Shift-Tab code ⇥ code(  a|b) p() ⇥ k:Shift-Tab ⇥ code(  a|b) p() …
+    #|Shift-Tab code lines ⇥ code(|a⏎b|) p() ⇥ k:Shift-Tab ⇥ code(|a⏎b|) p() …
+    #|Shift-Tab first cell ⇥ table(tr(th(p(a|)) th(p(b))) tr(td(p(c)) td(p(d)))) p() ⇥ k:Shift-Tab ⇥ table(tr(th(p(a|)) th(p(b))) tr(td(p(c)) td(p(d)))) p() …
+    #|Shift-Tab last cell ⇥ table(tr(th(p(a)) th(p(b))) tr(td(p(c)) td(p(d|)))) p() ⇥ k:Shift-Tab ⇥ table(tr(th(p(a)) th(p(b))) tr(td(p(|c|)) td(p(d)))) p()
+    #|Shift-Tab quote ⇥ quote(p(a|)) p() ⇥ k:Shift-Tab ⇥ quote(p(a|)) p() …
+  debug_assert(keys_differ(rows, mac=true) == "", keys_differ(rows, mac=true))
+}
+
+test "Document editor keys: the arrow out of code" {
+  let rows =
+    #|Down at code end, last ⇥ code(ab|) p() ⇥ k:ArrowDown ⇥ code(ab) p(|)
+    #|Down at code end, p next ⇥ code(ab|) p(c) ⇥ k:ArrowDown ⇥ code(ab) p(|c)
+  debug_assert(keys_differ(rows, mac=true) == "", keys_differ(rows, mac=true))
+}
+
+test "Document editor keys: what the menu and the toolbar do to a line" {
+  let rows =
+    #|setParagraph in empty p ⇥ p(|) p(z) ⇥ c:setParagraph ⇥ p(|) p(z) …
+    #|setParagraph in text p ⇥ p(ab|c) p(z) ⇥ c:setParagraph ⇥ p(ab|c) p(z) …
+    #|setParagraph in item ⇥ ul(li(p(ab|c)) li(p(d))) p() ⇥ c:setParagraph ⇥ p(ab|c) ul(li(p(d))) p() …
+    #|setParagraph in h1 ⇥ h1(ab|c) p(z) ⇥ c:setParagraph ⇥ p(ab|c) p(z)
+    #|setParagraph in quote ⇥ quote(p(ab|c)) p(z) ⇥ c:setParagraph ⇥ p(ab|c) p(z) …
+    #|toggleBulletList in empty p ⇥ p(|) p(z) ⇥ c:toggleBulletList ⇥ ul(li(p(|))) p(z)
+    #|toggleBulletList in text p ⇥ p(ab|c) p(z) ⇥ c:toggleBulletList ⇥ ul(li(p(ab|c))) p(z)
+    #|toggleBulletList in item ⇥ ul(li(p(ab|c)) li(p(d))) p() ⇥ c:toggleBulletList ⇥ p(ab|c) ul(li(p(d))) p()
+    #|toggleBulletList in h1 ⇥ h1(ab|c) p(z) ⇥ c:toggleBulletList ⇥ ul(li(p(ab|c))) p(z)
+    #|toggleBulletList in quote ⇥ quote(p(ab|c)) p(z) ⇥ c:toggleBulletList ⇥ quote(ul(li(p(ab|c)))) p(z)
+    #|toggleOrderedList in empty p ⇥ p(|) p(z) ⇥ c:toggleOrderedList ⇥ ol(li(p(|))) p(z)
+    #|toggleOrderedList in text p ⇥ p(ab|c) p(z) ⇥ c:toggleOrderedList ⇥ ol(li(p(ab|c))) p(z)
+    #|toggleOrderedList in item ⇥ ul(li(p(ab|c)) li(p(d))) p() ⇥ c:toggleOrderedList ⇥ ol(li(p(ab|c)) li(p(d))) p()
+    #|toggleOrderedList in h1 ⇥ h1(ab|c) p(z) ⇥ c:toggleOrderedList ⇥ ol(li(p(ab|c))) p(z)
+    #|toggleOrderedList in quote ⇥ quote(p(ab|c)) p(z) ⇥ c:toggleOrderedList ⇥ quote(ol(li(p(ab|c)))) p(z)
+    #|toggleTaskList in empty p ⇥ p(|) p(z) ⇥ c:toggleTaskList ⇥ tasks(task[ ](p(|))) p(z)
+    #|toggleTaskList in text p ⇥ p(ab|c) p(z) ⇥ c:toggleTaskList ⇥ tasks(task[ ](p(ab|c))) p(z)
+    #|toggleTaskList in item ⇥ ul(li(p(ab|c)) li(p(d))) p() ⇥ c:toggleTaskList ⇥ tasks(task[ ](p(ab|c)) task[ ](p(d))) p()
+    #|toggleTaskList in h1 ⇥ h1(ab|c) p(z) ⇥ c:toggleTaskList ⇥ tasks(task[ ](p(ab|c))) p(z)
+    #|toggleTaskList in quote ⇥ quote(p(ab|c)) p(z) ⇥ c:toggleTaskList ⇥ quote(tasks(task[ ](p(ab|c)))) p(z)
+    #|setBlockquote in empty p ⇥ p(|) p(z) ⇥ c:setBlockquote ⇥ quote(p(|)) p(z)
+    #|setBlockquote in text p ⇥ p(ab|c) p(z) ⇥ c:setBlockquote ⇥ quote(p(ab|c)) p(z)
+    #|setBlockquote in item ⇥ ul(li(p(ab|c)) li(p(d))) p() ⇥ c:setBlockquote ⇥ ul(li(p(ab|c)) li(p(d))) p() …
+    #|setBlockquote in h1 ⇥ h1(ab|c) p(z) ⇥ c:setBlockquote ⇥ quote(h1(ab|c)) p(z)
+    #|setBlockquote in quote ⇥ quote(p(ab|c)) p(z) ⇥ c:setBlockquote ⇥ quote(quote(p(ab|c))) p(z)
+    #|setHorizontalRule in empty p ⇥ p(|) p(z) ⇥ c:setHorizontalRule ⇥ hr p(|z)
+    #|setHorizontalRule in text p ⇥ p(ab|c) p(z) ⇥ c:setHorizontalRule ⇥ p(ab) hr p(|c) p(z)
+    #|setHorizontalRule in item ⇥ ul(li(p(ab|c)) li(p(d))) p() ⇥ c:setHorizontalRule ⇥ ul(li(p(ab) hr p(|c)) li(p(d))) p()
+    #|setHorizontalRule in h1 ⇥ h1(ab|c) p(z) ⇥ c:setHorizontalRule ⇥ h1(ab) hr h1(|c) p(z)
+    #|setHorizontalRule in quote ⇥ quote(p(ab|c)) p(z) ⇥ c:setHorizontalRule ⇥ quote(p(ab) hr p(|c)) p(z)
+    #|setCodeBlock in empty p ⇥ p(|) p(z) ⇥ c:setCodeBlock ⇥ code(|) p(z)
+    #|setCodeBlock in text p ⇥ p(ab|c) p(z) ⇥ c:setCodeBlock ⇥ code(ab|c) p(z)
+    #|setCodeBlock in item ⇥ ul(li(p(ab|c)) li(p(d))) p() ⇥ c:setCodeBlock ⇥ code(ab|c) ul(li(p(d))) p()
+    #|setCodeBlock in h1 ⇥ h1(ab|c) p(z) ⇥ c:setCodeBlock ⇥ code(ab|c) p(z)
+    #|setCodeBlock in quote ⇥ quote(p(ab|c)) p(z) ⇥ c:setCodeBlock ⇥ quote(code(ab|c)) p(z)
+  debug_assert(keys_differ(rows, mac=true) == "", keys_differ(rows, mac=true))
+}
+
+test "Document editor keys: a line to write on after what ends the page" {
+  let rows =
+    #|doc ending in heading/list/hr gets a trailing paragraph on the first change ⇥ p(a|) h1(b) p() ⇥ c ⇥ p(ac|) h1(b) p()
+    #|code ⇥ p(a|) code(b) p() ⇥ c ⇥ p(ac|) code(b) p()
+  debug_assert(keys_differ(rows, mac=true) == "", keys_differ(rows, mac=true))
+}
+
+test "Document editor keys: away from a Mac, Control+A is all and Control+E is code" {
+  let rows =
+    #|Ctrl-a ⇥ p(x) p(a|b) p(y) ⇥ k:Mod-a ⇥ p(x) p(ab) p(y) {all}
+    #|Ctrl-e ⇥ p(x) p(a|b) p(y) ⇥ k:Mod-e ⇥ p(x) p(a|b) p(y) +[c]
+    #|Ctrl-h block start ⇥ p(x) p(|b) ⇥ k:Mod-h ⇥ p(x) p(|b) …
+    #|Ctrl-d block end ⇥ p(x|) p(b) ⇥ k:Mod-d ⇥ p(x|) p(b) …
+  debug_assert(keys_differ(rows, mac=false) == "", keys_differ(rows, mac=false))
+}
+
+test "Document editor keys: words pasted" {
+  let rows =
+    #|"one" ⇥ p(a|b) ⇥ pt:one ⇥ p(aone|b)
+    #|"one\ntwo" ⇥ p(a|b) ⇥ pt:one⏎two ⇥ p(aone) p(two|b)
+    #|"one\n\ntwo" ⇥ p(a|b) ⇥ pt:one⏎⏎two ⇥ p(aone) p(two|b)
+    #|"one\r\n\r\n\r\ntwo" ⇥ p(a|b) ⇥ pt:one⏎⏎⏎two ⇥ p(aone) p(two|b)
+    #|"# h\n- a\n- b" ⇥ p(a|b) ⇥ pt:# h⏎- a⏎- b ⇥ p(a# h) p(- a) p(- b|b)
+    #|"**b** and `c`" ⇥ p(a|b) ⇥ pt:**b** and `c` ⇥ p(a<b>b</> and <c>c</>|b)
+    #|"https://x.co" ⇥ p(a|b) ⇥ pt:https://x.co ⇥ p(a<a=https://x.co>https://x.co</>|b)
+    #|"see https://x.co now" ⇥ p(a|b) ⇥ pt:see https://x.co now ⇥ p(asee <a=https://x.co>https://x.co</> now|b)
+    #|"a|b" ⇥ p(a|b) ⇥ pt:a|b ⇥ p(aa|b|b)
+    #|url over selection ⇥ p(a|b|c) ⇥ pt:https://x.co ⇥ p(a<a=https://x.co>|b</>|c)
+    #|two lines in code ⇥ code(a|b) p() ⇥ pt:x⏎y ⇥ code(ax⏎y|b) p()
+    #|two lines in item ⇥ ul(li(p(a|b))) p() ⇥ pt:x⏎y ⇥ ul(li(p(ax) p(y|b))) p()
+    #|two lines in cell ⇥ table(tr(th(p(a))) tr(td(p(b|c)))) p() ⇥ pt:x⏎y ⇥ table(tr(th(p(a))) tr(td(p(bx) p(y|c)))) p()
+    #|two lines in heading ⇥ h1(a|b) p() ⇥ pt:x⏎y ⇥ h1(ax) p(y|b) p()
+  debug_assert(keys_differ(rows, mac=true) == "", keys_differ(rows, mac=true))
+}
+
+test "Document editor keys: one way back for the whole page, a pause apart" {
+  let rows =
+    #|type ab, wait 600ms, cd, undo ⇥ p(|) ⇥ ab¦w:600¦cd¦k:Mod-z ⇥ p(ab|)
+    #|ab cd at once, undo ⇥ p(|) ⇥ ab¦cd¦k:Mod-z ⇥ p(|)
+    #|type, bold, undo ⇥ p(|a|) ⇥ k:Mod-b¦k:Mod-z ⇥ p(|a|)
+    #|type, move, type, undo ⇥ p(|x) ⇥ a¦sel:3¦b¦k:Mod-z ⇥ p(ax|)
+    #|split undo ⇥ p(a|b) ⇥ k:Enter¦k:Mod-z ⇥ p(a|b)
+  debug_assert(keys_differ(rows, mac=true) == "", keys_differ(rows, mac=true))
+}
+
+test "Document editor keys: what is copied as plain words" {
+  let rows =
+    #|paragraphs ⇥ p(a|b) p(c|d) ⇥ copy: ⇥ b\n\nc
+    #|heading+list ⇥ h1(|ab) ul(li(p(c)) li(p(d|))) p() ⇥ copy: ⇥ ab\n\n\n\n\n\nc\n\n\n\nd
+    #|tasks ⇥ tasks(task[x](p(|a)) task[ ](p(b|))) p() ⇥ copy: ⇥ a\n\n\n\nb
+    #|quote ⇥ quote(p(|a) p(b|)) p() ⇥ copy: ⇥ a\n\nb
+    #|bold+link+code ⇥ p(<b>|a</><a=https://x.co>b</><c>c</>|) ⇥ copy: ⇥ abc
+    #|code ⇥ code(|x⏎y|) p() ⇥ copy: ⇥ x\ny
+    #|table ⇥ table(tr(th(p(|a)) th(p(b))) tr(td(p(c)) td(p(d|)))) p() ⇥ copy: ⇥ a\n\n\n\nb\n\n\n\n\n\nc\n\n\n\nd
+    #|over hr ⇥ p(|a) hr p(b|) ⇥ copy: ⇥ a\n\n\n\nb
+    #|numbered ⇥ ol@3(li(p(|a)) li(p(b|))) p() ⇥ copy: ⇥ a\n\n\n\nb
+  debug_assert(keys_differ(rows, mac=true) == "", keys_differ(rows, mac=true))
+}

@@ -394,6 +394,7 @@ test "Drive's spaces: the Not synced mark, no control itself, says so under the 
 
 test "Drive's spaces: gap-xxs between the rows, each its own ground, their names regular whether open or not" {
   let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[], route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  dg_sys_list(m, ["/Instructions.md"])
   let t = sep_page(m)
   let names : Array[String] = []
   for sp in m.drive_spaces.get() {
@@ -401,7 +402,6 @@ test "Drive's spaces: gap-xxs between the rows, each its own ground, their names
       names.push(sp.name)
     }
   }
-  names.push(msg("drive_system_files_space"))
   debug_assert(names.length() >= 2, "at least a space and System Files: \{names.length()}")
   let rail = t.get(view::Role::Group, label=msg("drive_spaces"))
   let rows : Array[(Double, Double, Double, Double)] = []

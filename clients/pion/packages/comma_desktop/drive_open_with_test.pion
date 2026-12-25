@@ -62,3 +62,34 @@ test "P2-197 open with: two Open in picks of one file open each app once, with i
   debug_assert(opens == ["first", "second"], "each once: " + opens.join(","))
   t.dispose()
 }
+
+test "a chat file's Open in: handed to the app, or shown in the file manager with none, and told whether it was taken" {
+  let t = ui::Tester::new(fn(_c : ui::Ctx) -> Unit {}, w=800.0, h=600.0)
+  let b = signed_in_bridge()
+  let got : Array[String] = []
+  let h = MoreHost::new(b, open_app=fn(p : String, app : String) { got.push(p + ">" + app); app != "gone" }, reveal=fn(p : String) { got.push(p + ">Finder"); true })
+  let key = "att:m1:0"
+  h.effect(comma_app_state::MoreCmd::OpenSavedFile(key, "/home/lin/Downloads/notes.md", "words"))
+  h.effect(comma_app_state::MoreCmd::OpenSavedFile(key, "/home/lin/Downloads/notes.md", ""))
+  debug_assert(got == ["/home/lin/Downloads/notes.md>words", "/home/lin/Downloads/notes.md>Finder"], got.join(", "))
+  debug_assert(b.model.file_open_of(key) == comma_app_state::FileOpen::OpenIdle, "taken")
+  h.effect(comma_app_state::MoreCmd::OpenSavedFile(key, "/home/lin/Downloads/notes.md", "gone"))
+  debug_assert(b.model.file_open_of(key) == comma_app_state::FileOpen::OpenFailed, "refused")
+  t.dispose()
+}
+
+test "P-664 open with: a System File is saved to Downloads and handed to the app, as Drive's other files are" {
+  let t = ui::Tester::new(fn(_c : ui::Ctx) -> Unit {}, w=800.0, h=600.0, env=[("INVAR_DOWNLOADS_DIR", "/home/lin/Downloads")])
+  let b = signed_in_bridge()
+  install_surfaces(b, [])
+  let opened : Array[(String, String)] = []
+  let h = MoreHost::new(b, open_app=fn(p : String, a : String) { opened.push((p, a)); true })
+  h.open_with("sys:/memory/notes.md", "editor.desktop")
+  for _ in 0..<4 {
+    t.draw()
+    tick_keeps()
+    h.tick()
+  }
+  debug_assert(opened == [("/home/lin/Downloads/notes.md", "editor.desktop")] && !h.waits(), "by its saved path: \{opened.length()}")
+  t.dispose()
+}

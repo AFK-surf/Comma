@@ -1,0 +1,134 @@
+// Settings on a narrow card (sidebar.css's `[data-layout="tabs"]`): a row stands its control under its words, as wide as
+// the row, its description never cut; a quota's bar runs to the row's edge; on a wider card only a row whose dropdown
+// has a fixed width does so, its section 500 wide at most (SettingsPanel.tsx's `@max-[500px]/settings-section`).
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn nr_near(a : Double, b : Double) -> Bool { a - b < 1.0 && b - a < 1.0 }
+
+fn nr_trigger(t : ui::Tester, title : String) -> (Double, Double, Double, Double) {
+  for n in t.all(view::Role::Button) {
+    if n.label.starts_with(title + ": ") { return n.rect }
+  }
+  debug_assert(false, "\{title}'s dropdown shown")
+  panic()
+}
+
+test "Appearance on a narrow card: a row's dropdown under its words, as wide as the row; on a wide one beside them" {
+  for w in [700.0, 1440.0] {
+    let (_m, t) = wf_open(comma_app_state::SettingsTab::Appearance, w)
+    for pair in [(msg("settings_theme"), msg("settings_theme_select")), (msg("settings_font_size"), msg("settings_font_size"))] {
+      let (title, label) = pair
+      let copy = wf_words(t, title)
+      let at = nr_trigger(t, label)
+      if w == 700.0 {
+        let seen = wf_seen(t)
+        debug_assert(at.1 >= copy.1 + copy.3 && nr_near(at.0, copy.0), "\{title}: under its words, from their start: \{wf_r(at)} / \{wf_r(copy)}")
+        debug_assert(nr_near(at.0 + at.2, seen.0 + seen.2 - (at.0 - seen.0)), "\{title}: the row's whole width: \{wf_r(at)} in \{wf_r(seen)}")
+        debug_assert(marks_in(t, (at.0 + at.2 - comma_ui::tw(10.0), at.1, comma_ui::tw(10.0), at.3)) == 1, "\{title}: its chevron at the row's end")
+      } else {
+        debug_assert(at.1 < copy.1 + copy.3 && at.0 > copy.0 + copy.2 && at.2 < 300.0, "\{title}: beside its words: \{wf_r(at)} / \{wf_r(copy)}")
+      }
+    }
+    t.dispose()
+  }
+}
+
+// (a row with a long description and a dropdown, in a section `w` wide)
+fn nr_row(w : Double, tabs : Bool, fixed : Bool) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  let long = "One line after another of what this setting does, said at length so that it runs on past two lines wherever it stands, and then goes on for a good while more, until nobody could take it for a short one, and only then ends."
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(card : view::View) -> Unit {
+      let _ = card.width(view::Live::Is(Some(w)))
+      settings_tabs_here.provide_is(card, tabs)
+      row(card, "Voice", long, fn(x : view::View) {
+        let _ = choice(x, layer, "Voice", fn() { [("a", "Nova")] }, fn() { "a" }, fn(_id : String) { () }, width=comma_ui::tw(64.0))
+      }, fixed~)
+    })
+  }, w=900.0, h=500.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(200.0)
+  t
+}
+
+// (how tall the drawn description is)
+fn nr_about(t : ui::Tester) -> Double {
+  let mut h = 0.0
+  for d in t.drawn() {
+    if d.words.starts_with("One line after") { h = d.h }
+  }
+  h
+}
+
+test "a settings row's fixed dropdown comes under its words in a section 500 wide, and is the row's width there; no other row's does" {
+  for c in [(500.0, true, true), (520.0, true, false), (480.0, false, false)] {
+    let t = nr_row(c.0, false, c.1)
+    let copy = wf_words(t, "Voice")
+    let at = nr_trigger(t, "Voice")
+    debug_assert((at.1 >= copy.1 + copy.3) == c.2, "\{c.0} wide: \{wf_r(at)} / \{wf_r(copy)}")
+    debug_assert(nr_near(at.2, if c.2 { c.0 - 2.0 * comma_tokens::space_xl } else { comma_ui::tw(64.0) }), "\{c.0} wide: its width \{at.2}")
+    debug_assert(nr_about(t) <= 2.0 * comma_tokens::type_small.line + 0.5, "\{c.0} wide: its description two lines at most")
+    t.dispose()
+  }
+}
+
+test "a settings row on a narrow card shows its whole description" {
+  let t = nr_row(480.0, true, false)
+  debug_assert(nr_about(t) > 2.0 * comma_tokens::type_small.line + 0.5, "every line of it: \{nr_about(t)}")
+  t.dispose()
+}
+
+test "a quota's bar runs to the row's edge on a narrow card, filled by its share" {
+  for tabs in [true, false] {
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.box(fn(r : view::View) -> Unit {
+        let _ = r.width(view::Live::Is(Some(400.0))).row(view::Live::Is(true))
+        settings_tabs_here.provide_is(r, tabs)
+        quota_bar(r, 50)
+      })
+    }, w=600.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(200.0)
+    let mut track = 0.0
+    let mut fill = 0.0
+    let mut end = 0.0
+    for d in t.drawn() {
+      if d.ground == comma_ui::colors().fg_senary { track = d.w }
+      if d.ground == comma_ui::colors().bg_brand_solid { fill = d.w }
+      if d.words != "" { end = d.x + d.w }
+    }
+    if tabs {
+      debug_assert(track > 200.0 && nr_near(end, 400.0), "to the edge: \{track}, its figure's end \{end}")
+    } else {
+      debug_assert(nr_near(track, comma_tokens::space_11xl), "its own width: \{track}")
+    }
+    debug_assert(nr_near(fill, track / 2.0), "half filled: \{fill} of \{track}")
+    t.dispose()
+  }
+}
+
+test "Model & API on a narrow card: an Agent's model under its words, its refusal under both; on a wide one beside them" {
+  for w in [700.0, 1440.0] {
+    let (m, t) = wf_open(comma_app_state::SettingsTab::Models, w)
+    let words = msg("settings_providers_signin_expired")
+    smr_load(m, t, smr_feed(profiles=[smr_plan(80)]))
+    smr_load(m, t, smr_feed(profiles=[smr_plan(80)], f=fn(x) { comma_app_state::SettingsFeed::{ ..x, busy: ["model:task"] } }))
+    smr_load(m, t, smr_feed(profiles=[smr_plan(80)], f=fn(x) { comma_app_state::SettingsFeed::{ ..x, failed: Some(("model:task", "authorization_expired")) } }))
+    let copy = wf_words(t, msg("settings_providers_worker_role"))
+    let at = t.get(view::Role::Button, label=msg("settings_providers_worker")).rect
+    let said = wf_words(t, words)
+    if w == 700.0 {
+      debug_assert(at.1 >= copy.1 + copy.3 && nr_near(at.0, copy.0), "under its words: \{wf_r(at)} / \{wf_r(copy)}")
+    } else {
+      debug_assert(at.1 < copy.1 + copy.3 && at.0 > copy.0 + copy.2, "beside its words: \{wf_r(at)} / \{wf_r(copy)}")
+    }
+    debug_assert(said.3 > 0.0 && said.1 >= at.1 + at.3 && nr_near(said.0, copy.0), "the refusal under both: \{wf_r(said)} / \{wf_r(at)}")
+    t.dispose()
+  }
+}

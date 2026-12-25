@@ -458,44 +458,6 @@ defmodule BridgeForTeams.SchedulesTest do
       assert {:error, :not_found} = Schedules.set_project_schedule_paused(project, "s-task", true)
       assert sent_updates() == []
     end
-
-    test "blocks resuming a schedule while its AI colleague is paused, but allows pausing", %{
-      org: org,
-      project: project,
-      agent: agent
-    } do
-      script({:ok, [schedule(agent, %{"id" => "s-mine", "status" => "paused"})]})
-
-      paused_project = %{project | operator_paused_at: SystemsClock.utc_now()}
-
-      assert {:error, :operator_paused} =
-               Schedules.set_project_schedule_paused(
-                 paused_project,
-                 "s-mine",
-                 false,
-                 actor_label: "lead@example.com"
-               )
-
-      assert sent_updates() == []
-
-      assert [attempt] =
-               Observability.list_audit_logs(org.id,
-                 action: "project_schedule.resumed",
-                 result: "failed"
-               )
-
-      assert attempt.reason_class == "operator_paused"
-
-      # Pausing a single schedule while the colleague is paused is still allowed.
-      assert {:ok, paused} =
-               Schedules.set_project_schedule_paused(paused_project, "s-mine", true)
-
-      assert paused["status"] == "paused"
-
-      # Once operator_paused_at is cleared, resuming works again.
-      assert {:ok, resumed} = Schedules.set_project_schedule_paused(project, "s-mine", false)
-      assert resumed["status"] == "active"
-    end
   end
 
   describe "describe_creators/3" do

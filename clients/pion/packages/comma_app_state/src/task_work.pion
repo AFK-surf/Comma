@@ -839,10 +839,10 @@ pub enum WorkFeed {
   Coding(Array[CodingTask])
   // (the folders of the Tasks together shown)
   Folders(Array[TaskFilesView])
-  // (the details of the Task whose conversation the sidebar shows)
-  SideDetail(Option[TaskDetail])
-  // (its conversation is read for the first time)
-  SideLoading(Bool)
+  // (the details of the Tasks whose conversations show beside the route's (`side_tasks`))
+  SideDetails(Array[TaskDetail])
+  // (those of them whose conversation is read for the first time)
+  SideLoading(Array[String])
   People(Array[TaskPeople])
   Links(Array[(String, LinkView)])
   Review(Option[ChangeReview])
@@ -857,8 +857,10 @@ pub struct TaskWork {
   me : signals::Signal[String]
   coding : signals::Signal[Array[CodingTask]]
   folders : signals::Signal[Array[TaskFilesView]]
-  side_detail : signals::Signal[Option[TaskDetail]]
-  side_loading : signals::Signal[Bool]
+  side_details : signals::Signal[Array[TaskDetail]]
+  side_loading : signals::Signal[Array[String]]
+  // The Tasks open in the Feed's columns, each with its Group, one for each column showing it (`FeedChat`).
+  feed_chats : signals::Signal[Array[(String, String)]]
   people : signals::Signal[Array[TaskPeople]]
   links : signals::Signal[Array[(String, LinkView)]]
   review : signals::Signal[Option[ChangeReview]]
@@ -876,8 +878,9 @@ fn TaskWork::new() -> TaskWork {
     me: signals::signal(""),
     coding: signals::signal([]),
     folders: signals::signal([]),
-    side_detail: signals::signal(None),
-    side_loading: signals::signal(false),
+    side_details: signals::signal([]),
+    side_loading: signals::signal([]),
+    feed_chats: signals::signal([]),
     people: signals::signal([]),
     links: signals::signal([]),
     review: signals::signal(None),
@@ -891,8 +894,9 @@ fn TaskWork::forget(self : TaskWork) -> Unit {
   self.me.set("")
   self.coding.set([])
   self.folders.set([])
-  self.side_detail.set(None)
-  self.side_loading.set(false)
+  self.side_details.set([])
+  self.side_loading.set([])
+  self.feed_chats.set([])
   self.people.set([])
   self.links.set([])
   self.review.set(None)
@@ -918,13 +922,14 @@ pub fn AppModel::coding_task(self : AppModel, task : String) -> Option[CodingTas
 }
 
 ///|
-/// Task `task`'s details beyond its listed self, where it is the one open or the one beside it.
+/// Task `task`'s details beyond its listed self, where it is the one open or one beside it.
 pub fn AppModel::task_detail_of(self : AppModel, task : String) -> Option[TaskDetail] {
-  for s in [self.more.task_detail, self.more.work.side_detail] {
-    match s.get() {
-      Some(d) if d.id == task => return Some(d)
-      _ => ()
-    }
+  match self.more.task_detail.get() {
+    Some(d) if d.id == task => return Some(d)
+    _ => ()
+  }
+  for d in self.more.work.side_details.get() {
+    if d.id == task { return Some(d) }
   }
   None
 }
@@ -996,16 +1001,16 @@ pub fn AppModel::task_file_row(self : AppModel, key : String) -> Option[TaskFile
       }
     }
   }
-  for s in [self.more.task_detail, self.more.work.side_detail] {
-    match s.get() {
-      Some(d) => {
-        for f in d.files {
-          if f.key == key {
-            return Some(f)
-          }
-        }
+  let details = self.more.work.side_details.get().copy()
+  match self.more.task_detail.get() {
+    Some(d) => details.insert(0, d)
+    None => ()
+  }
+  for d in details {
+    for f in d.files {
+      if f.key == key {
+        return Some(f)
       }
-      None => ()
     }
   }
   None
@@ -1055,8 +1060,8 @@ fn AppModel::work_fed(self : AppModel, f : WorkFeed) -> Array[Effect] {
     WorkFeed::Me(id) => if signals::untracked(fn() { w.me.get() }) != id { w.me.set(id) }
     WorkFeed::Coding(xs) => if signals::untracked(fn() { w.coding.get() }) != xs { w.coding.set(xs) }
     WorkFeed::Folders(xs) => if signals::untracked(fn() { w.folders.get() }) != xs { w.folders.set(xs) }
-    WorkFeed::SideDetail(x) => if signals::untracked(fn() { w.side_detail.get() }) != x { w.side_detail.set(x) }
-    WorkFeed::SideLoading(on) => if signals::untracked(fn() { w.side_loading.get() }) != on { w.side_loading.set(on) }
+    WorkFeed::SideDetails(xs) => if w.side_details.untracked() != xs { w.side_details.set(xs) }
+    WorkFeed::SideLoading(xs) => if w.side_loading.untracked() != xs { w.side_loading.set(xs) }
     WorkFeed::People(xs) => if signals::untracked(fn() { w.people.get() }) != xs { w.people.set(xs) }
     WorkFeed::Links(xs) => {
       if signals::untracked(fn() { w.links.get() }) != xs {
@@ -1240,11 +1245,13 @@ fn AppModel::work_ended(self : AppModel, e : WorkEnd) -> Array[Effect] {
       }
     "store_file" => {
       let id = int_of(e.key)
+      let failed = self.more.attach_failed.get(id).unwrap_or("task_panel_file_attach_failed")
+      self.more.attach_failed.remove(id)
       if e.ok {
         self.set_attachment(id, AttachStage::Attached(e.said("path")))
       } else {
         self.drop_attachment(id)
-        bad("task_panel_file_attach_failed", [], "")
+        bad(failed, [], "")
       }
     }
     _ => ()
@@ -1271,7 +1278,7 @@ fn AppModel::drop_attachment(self : AppModel, id : Int) -> Unit {
 /// A Task's file added to the message being written in `thread` by reference (TaskFileMenu.tsx `onAttachFile`): its
 /// tile stands in the composer at once; a Task together's is in its folder already, a message's attachment is put in the
 /// workspace's files first. One already there is not added twice.
-pub fn AppModel::attach_task_file(self : AppModel, thread : String, task : String, f : TaskFileRow) -> Unit {
+pub fn AppModel::attach_task_file(self : AppModel, thread : String, task : String, f : TaskFileRow, failed~ : String = "") -> Unit {
   for a in signals::untracked(fn() { self.attachments_for(thread) }) {
     if a.name == f.name && a.size == f.size {
       return
@@ -1283,6 +1290,9 @@ pub fn AppModel::attach_task_file(self : AppModel, thread : String, task : Strin
   now.push(Attachment::{ id, name: f.name, size: f.size, thread, stage: if here { AttachStage::Attached(f.key.slice(5, f.key.length())) } else { AttachStage::Attaching } })
   self.ui.attachments.set(now)
   if !here {
+    if failed != "" {
+      self.more.attach_failed.set(id, failed)
+    }
     self.ask_work(WorkCmd::StoreFile(id, task, f.message, f.index))
   }
 }

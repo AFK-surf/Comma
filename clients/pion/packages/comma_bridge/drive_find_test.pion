@@ -1,0 +1,64 @@
+// "Show in Drive" (useDriveFileReveal.ts) finding its file through the bridge: once Drive lists it, in its folder; a file
+// that is not there, a folder, another space's or a path no file can be at is said; nothing is said while Drive is read.
+
+import "comma_app_state"
+
+fn dfi_show(b : Bridge, space : String, path : String) -> Unit {
+  b.model.ui.notice.set(None)
+  b.model.ui.drive_reveal.set(None)
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ShowInDrive(space, path)))
+}
+
+fn dfi_failed(b : Bridge) -> Bool {
+  match b.model.ui.notice.get() {
+    Some(n) => n.said == "recording_reveal_failed" && n.tone == comma_app_state::NoticeTone::NoticeFailed && b.model.ui.drive_reveal.get() is None
+    None => false
+  }
+}
+
+fn dfi_found(b : Bridge) -> String {
+  match b.model.ui.drive_reveal.get() { Some((id, _)) => id; None => "" }
+}
+
+test "P-565 Show in Drive: the file is found once Drive is listed, its folder opened; anything else is said" {
+  let r = signed_in()
+  let b = r.b
+  dfi_show(b, "comma-drive", "reports/revenue.xlsx")
+  debug_assert(dfi_found(b) == "synch:comma-drive:reports/revenue.xlsx" && b.model.drive.get().path == ["reports"] && b.model.ui.notice.get() is None, "found: " + dfi_found(b))
+  debug_assert(b.model.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive) && b.model.drive.get().preview is None, "Drive, no preview")
+  for bad in ["reports/missing.md", "reports", "", "/reports/revenue.xlsx", "reports//revenue.xlsx", "reports/../smoke-brief.md"] {
+    dfi_show(b, "comma-drive", bad)
+    debug_assert(dfi_failed(b), "said: " + bad)
+  }
+  dfi_show(b, "s-other", "reports/revenue.xlsx")
+  debug_assert(dfi_failed(b), "no such space")
+  b.assert_current()
+}
+
+test "P-565 Show in Drive: while Drive is read nothing is said; it is found as the listing comes" {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let hold = Hold::{ on: false }
+  let ports = BridgePorts::{
+    ..app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false),
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      if !hold.on { app.settle() }
+    },
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  hold.on = true
+  dfi_show(b, "comma-drive", "reports/revenue.xlsx")
+  for _ in 0..<5 {
+    b.sync()
+  }
+  debug_assert(dfi_found(b) == "" && b.model.ui.notice.get() is None, "waited for")
+  hold.on = false
+  app.settle()
+  b.sync()
+  debug_assert(dfi_found(b) == "synch:comma-drive:reports/revenue.xlsx", "found as it came")
+}

@@ -1,0 +1,1464 @@
+// What a person does to the document editor's page, each as one function: the commands of Tiptap, prosemirror-commands
+// and prosemirror-schema-list the editor's keys, menus and toolbar run. A command adds to a change (`PmAct::tr`) and
+// says whether it did; where it stands on what was there before the change, it reads the snapshot (`doc`, `sel`,
+// `stored`), which moves on only as theirs does (`createChainableState`). See prose_node.pion for what this follows, and
+// its licence.
+
+///|
+/// A change a command adds to, and the document it reads.
+pub struct PmAct {
+  tr : PmTr
+  mut doc : PmNode
+  mut sel : PmSel
+  mut stored : Option[Array[PmMark]]
+  // (off: only whether it could)
+  on : Bool
+  // (what an input rule just did)
+  rule : Option[PmRule]
+}
+
+///|
+/// A command's hold on a change, as it stands.
+pub fn pm_act(tr : PmTr, on~ : Bool = true, rule~ : Option[PmRule] = None) -> PmAct {
+  PmAct::{ tr, doc: tr.doc, sel: tr.selection(), stored: tr.stored, on, rule }
+}
+
+// (the change, and the snapshot as the change now is (`state.tr`))
+fn PmAct::fresh(self : PmAct) -> PmTr {
+  self.doc = self.tr.doc
+  self.sel = self.tr.selection()
+  self.stored = self.tr.stored
+  self.tr
+}
+
+///|
+/// The next command of a chain: the same change, read as it now is.
+pub fn PmAct::next(self : PmAct) -> PmAct {
+  pm_act(self.tr, on=self.on, rule=self.rule)
+}
+
+fn PmAct::from(self : PmAct) -> PmPos { self.doc.resolve(self.sel.from()) }
+fn PmAct::to(self : PmAct) -> PmPos { self.doc.resolve(self.sel.to()) }
+fn PmAct::anchor(self : PmAct) -> PmPos { self.doc.resolve(self.sel.anchor) }
+fn PmAct::head(self : PmAct) -> PmPos { self.doc.resolve(self.sel.head) }
+
+fn PmAct::cursor(self : PmAct) -> Option[PmPos] {
+  if self.sel.kind == PmSelKind::PmWords && self.sel.empty() { Some(self.head()) } else { None }
+}
+
+// (the node that is selected, where it is one)
+fn PmAct::node(self : PmAct) -> Option[PmNode] {
+  if self.sel.kind == PmSelKind::PmOne { self.from().node_after() } else { None }
+}
+
+// (the marks a new line begins with: those chosen, or of the words before it; a link never goes on)
+fn PmAct::kept_marks(self : PmAct) -> Option[Array[PmMark]] {
+  match self.stored {
+    Some(m) => Some(without_mark_kind(m, PmMarkKind::PmLink))
+    None => if self.to().offset > 0 { Some(without_mark_kind(self.from().marks(), PmMarkKind::PmLink)) } else { None }
+  }
+}
+
+fn PmAct::keep_marks(self : PmAct, marks : Option[Array[PmMark]]) -> Unit {
+  match marks {
+    Some(m) => self.tr.ensure_marks(m)
+    None => ()
+  }
+}
+
+// --- What is there ------------------------------------------------------------------------------------------------
+
+///|
+/// Whether what is selected is in a node of `kind` (`isNodeActive`); `num` asks for that level too.
+pub fn PmAct::is_in(self : PmAct, kind : PmKind, num~ : Int = -1) -> Bool {
+  let from = self.sel.from()
+  let to = self.sel.to()
+  let mut n = 0
+  let mut found = false
+  self.doc.between(from, to, fn(node, pos, _parent, _index) {
+    if node.kind == kind && (num < 0 || node.num == num) {
+      found = true
+      let end = pos + node.node_size()
+      n += (if end < to { end } else { to }) - (if pos > from { pos } else { from })
+    }
+    true
+  })
+  if from == to { found } else { n >= to - from }
+}
+
+///|
+/// Whether the words selected, or the next ones, wear a mark of `kind` (`isMarkActive`).
+pub fn PmAct::wears(self : PmAct, kind : PmMarkKind) -> Bool {
+  if self.sel.empty() {
+    return pm_mark_in(match self.stored { Some(m) => m; None => self.from().marks() }, kind) is Some(_)
+  }
+  let mut all = 0
+  let mut on = 0
+  let mut shut = 0
+  for run in self.sel.runs() {
+    let (from, to) = run
+    self.doc.between(from, to, fn(node, pos, _parent, _index) {
+      if node.kind.is_textblock() && !node.kind.takes_marks() {
+        return false
+      }
+      if node.kind == PmKind::PmText || node.marks.length() > 0 {
+        let end = pos + node.node_size()
+        let n = (if end < to { end } else { to }) - (if pos > from { pos } else { from })
+        all += n
+        for m in node.marks {
+          if m.kind == kind {
+            on += n
+          } else if m.kind.shuts_out(kind) {
+            shut += n
+          }
+        }
+      }
+      true
+    })
+  }
+  all > 0 && (if on > 0 { on + shut } else { on }) >= all
+}
+
+// (the innermost node around what is selected that `fits`, and its depth (`findParentNode`))
+fn parent_where(at : PmPos, fits : (PmNode) -> Bool) -> Option[Int] {
+  let mut d = at.depth()
+  while d > 0 {
+    if fits(at.nodes[d]) {
+      return Some(d)
+    }
+    d -= 1
+  }
+  None
+}
+
+// --- Marks --------------------------------------------------------------------------------------------------------
+
+///|
+/// Puts a mark on what is selected, or on the next words; whether it can be there (`setMark`).
+pub fn PmAct::set_mark(self : PmAct, mark : PmMark) -> Bool {
+  let tr = self.tr
+  let sel = tr.selection()
+  if self.on {
+    if sel.empty() {
+      tr.store_mark(mark)
+    } else {
+      let runs : Array[(Int, Int)] = []
+      for run in sel.runs() {
+        let (from, to) = run
+        self.doc.between(from, to, fn(node, pos, _parent, _index) {
+          let end = pos + node.node_size()
+          runs.push((if pos > from { pos } else { from }, if end < to { end } else { to }))
+          false
+        })
+      }
+      for r in runs {
+        tr.add_mark(r.0, r.1, mark)
+      }
+    }
+  }
+  let now = tr.selection()
+  if now.kind == PmSelKind::PmWords && now.empty() {
+    let at = tr.doc.resolve(now.head)
+    let marks = match self.stored { Some(m) => m; None => at.marks() }
+    return at.parent().kind.takes_marks() && mark_fits(marks, mark.kind)
+  }
+  let mut fits = false
+  for run in now.runs() {
+    self.doc.between(run.0, run.1, fn(node, _pos, parent, _index) {
+      if !fits && node.kind.is_inline() {
+        fits = parent.kind.takes_marks() && mark_fits(node.marks, mark.kind)
+      }
+      !fits
+    })
+  }
+  fits
+}
+
+fn mark_fits(marks : Array[PmMark], kind : PmMarkKind) -> Bool {
+  if pm_mark_in(marks, kind) is Some(_) {
+    return true
+  }
+  for m in marks {
+    if m.kind.shuts_out(kind) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Takes the marks of a kind off what is selected, or off the next words; with `whole`, off all of the words that wear
+/// the one at the caret (`unsetMark`).
+pub fn PmAct::unset_mark(self : PmAct, kind : PmMarkKind, whole~ : Bool = false) -> Bool {
+  if !self.on {
+    return true
+  }
+  let sel = self.tr.selection()
+  let mut from = sel.from()
+  let mut to = sel.to()
+  if from == to && whole {
+    match mark_range(self.tr.doc.resolve(from), kind) {
+      Some((a, b)) => {
+        from = a
+        to = b
+      }
+      None => ()
+    }
+  }
+  if sel.kind == PmSelKind::PmCells {
+    for run in sel.runs() {
+      self.tr.remove_mark(run.0, run.1, kind)
+    }
+  } else {
+    self.tr.remove_mark(from, to, kind)
+  }
+  self.tr.unstore_mark(kind)
+  true
+}
+
+///|
+/// Turns a mark on or off (`toggleMark`).
+pub fn PmAct::toggle_mark(self : PmAct, kind : PmMarkKind) -> Bool {
+  if self.wears(kind) { self.unset_mark(kind) } else { self.set_mark(pm_mark(kind)) }
+}
+
+// (all of the words beside `at` that wear the same mark of a kind (`getMarkRange`))
+fn mark_range(at : PmPos, kind : PmMarkKind) -> Option[(Int, Int)] {
+  let kids = at.parent().kids
+  let has = fn(i : Int) -> Option[PmMark] { if i >= 0 && i < kids.length() { pm_mark_in(kids[i].marks, kind) } else { None } }
+  let index = at.index(at.depth())
+  let mut i = index
+  if has(i) is None {
+    // (the child before the place: the one it is in, where it is in one)
+    i = if at.text_offset() > 0 { index } else { index - 1 }
+  }
+  let mark = has(i)?
+  let mut from = i
+  let mut to = i + 1
+  while has(from - 1) == Some(mark) {
+    from -= 1
+  }
+  while has(to) == Some(mark) {
+    to += 1
+  }
+  let mut a = at.start(at.depth())
+  for k in 0..<from {
+    a += kids[k].node_size()
+  }
+  let mut b = a
+  for k in from..<to {
+    b += kids[k].node_size()
+  }
+  Some((a, b))
+}
+
+///|
+/// Selects all of the link what is selected is in (`extendMarkRange`).
+pub fn PmAct::select_link(self : PmAct) -> Bool {
+  let sel = self.tr.selection()
+  match mark_range(self.tr.doc.resolve(sel.from()), PmMarkKind::PmLink) {
+    Some((a, b)) if a <= sel.from() && b >= sel.to() => self.tr.select(pm_caret(a, head=b))
+    _ => ()
+  }
+  true
+}
+
+///|
+/// Links what is selected to an address, or takes its link off where there is none; an address no page may open is
+/// refused.
+pub fn PmAct::set_link(self : PmAct, address : String) -> Bool {
+  if address == "" {
+    self.tr.no_links = true
+    return self.unset_mark(PmMarkKind::PmLink, whole=true)
+  }
+  if !is_allowed_address(address) {
+    return false
+  }
+  self.tr.no_links = true
+  self.set_mark(pm_mark(PmMarkKind::PmLink, value=address))
+}
+
+// --- Taking away --------------------------------------------------------------------------------------------------
+
+///|
+/// Takes away what is selected; whether there was anything (`deleteSelection`).
+pub fn PmAct::delete_selection(self : PmAct) -> Bool {
+  if self.sel.empty() {
+    return false
+  }
+  if self.on {
+    let tr = self.fresh()
+    let marks = if self.sel.kind == PmSelKind::PmWords { self.from().marks_across() } else { None }
+    let start = tr.steps.length()
+    for run in self.sel.runs() {
+      tr.delete_range(tr.moved_from(start, run.0), tr.moved_from(start, run.1))
+    }
+    let left = tr.selection()
+    if !left.empty() {
+      tr.select(tr.doc.near(left.from()))
+    }
+    self.keep_marks(marks)
+  }
+  true
+}
+
+// (an empty block, and the last that is the same kind around it (`deleteCurrentNode`))
+fn PmAct::delete_current(self : PmAct) -> Bool {
+  let at = self.tr.doc.resolve(self.tr.selection().anchor)
+  let node = at.parent()
+  if node.size > 0 {
+    return false
+  }
+  match parent_where(at, fn(n) { n.kind == node.kind }) {
+    Some(d) => {
+      if self.on {
+        self.tr.delete(at.before(d), at.after(d))
+      }
+      true
+    }
+    None => false
+  }
+}
+
+fn cut_before(at : PmPos) -> Option[PmPos] {
+  if at.parent().kind.is_isolating() {
+    return None
+  }
+  let mut i = at.depth() - 1
+  while i >= 0 {
+    if at.index(i) > 0 {
+      return Some(at.doc().resolve(at.before(i + 1)))
+    }
+    if at.nodes[i].kind.is_isolating() {
+      return None
+    }
+    i -= 1
+  }
+  None
+}
+
+fn cut_after(at : PmPos) -> Option[PmPos] {
+  if at.parent().kind.is_isolating() {
+    return None
+  }
+  let mut i = at.depth() - 1
+  while i >= 0 {
+    if at.index(i) + 1 < at.nodes[i].kids.length() {
+      return Some(at.doc().resolve(at.after(i + 1)))
+    }
+    if at.nodes[i].kind.is_isolating() {
+      return None
+    }
+    i -= 1
+  }
+  None
+}
+
+fn textblock_at(node : PmNode, end : Bool, only~ : Bool = false) -> Bool {
+  let mut scan = Some(node)
+  while true {
+    match scan {
+      None => return false
+      Some(n) => {
+        if n.kind.is_textblock() {
+          return true
+        }
+        if only && n.kids.length() != 1 {
+          return false
+        }
+        scan = if end { n.last() } else { n.first() }
+      }
+    }
+  }
+  false
+}
+
+fn PmAct::join_backward(self : PmAct) -> Bool {
+  let at = match self.cursor() { Some(p) if p.offset == 0 => p; _ => return false }
+  let cut = match cut_before(at) {
+    Some(c) => c
+    None => return self.lift_range(at.block_range(at))
+  }
+  let before = match cut.node_before() { Some(n) => n; None => return false }
+  if self.delete_barrier(cut, -1) {
+    return true
+  }
+  if at.parent().size == 0 && (textblock_at(before, true) || before.kind.is_selectable()) {
+    let mut d = at.depth()
+    while true {
+      match replace_step(self.doc, at.before(d), at.after(d), pm_empty_slice) {
+        Some(s) if s.slice.size() < s.to - s.from => {
+          if self.on {
+            let tr = self.fresh()
+            tr.step(s)
+            tr.select(if textblock_at(before, true) {
+              match tr.doc.sel_from(tr.moved_from(0, cut.pos, side=-1), -1) { Some(x) => x; None => tr.selection() }
+            } else {
+              tr.doc.one_at(cut.pos - before.node_size())
+            })
+          }
+          return true
+        }
+        _ => ()
+      }
+      if d == 1 || at.nodes[d - 1].kids.length() > 1 {
+        break
+      }
+      d -= 1
+    }
+  }
+  if before.kind.is_leaf() && cut.depth() == at.depth() - 1 {
+    if self.on {
+      self.fresh().delete(cut.pos - before.node_size(), cut.pos)
+    }
+    return true
+  }
+  false
+}
+
+fn PmAct::join_forward(self : PmAct) -> Bool {
+  let at = match self.cursor() { Some(p) if p.offset == p.parent().size => p; _ => return false }
+  let cut = match cut_after(at) { Some(c) => c; None => return false }
+  let after = match cut.node_after() { Some(n) => n; None => return false }
+  if self.delete_barrier(cut, 1) {
+    return true
+  }
+  if at.parent().size == 0 && (textblock_at(after, false) || after.kind.is_selectable()) {
+    match replace_step(self.doc, at.before(at.depth()), at.after(at.depth()), pm_empty_slice) {
+      Some(s) if s.slice.size() < s.to - s.from => {
+        if self.on {
+          let tr = self.fresh()
+          tr.step(s)
+          let pos = tr.moved_from(0, cut.pos)
+          tr.select(if textblock_at(after, false) { match tr.doc.sel_from(pos, 1) { Some(x) => x; None => tr.selection() } } else { tr.doc.one_at(pos) })
+        }
+        return true
+      }
+      _ => ()
+    }
+  }
+  if after.kind.is_leaf() && cut.depth() == at.depth() - 1 {
+    if self.on {
+      self.fresh().delete(cut.pos, cut.pos + after.node_size())
+    }
+    return true
+  }
+  false
+}
+
+fn PmAct::select_backward(self : PmAct) -> Bool {
+  let head = self.head()
+  if !self.sel.empty() || (head.parent().kind.is_textblock() && head.offset > 0) {
+    return false
+  }
+  let cut = match if head.parent().kind.is_textblock() { cut_before(head) } else { Some(head) } { Some(c) => c; None => return false }
+  match cut.node_before() {
+    Some(n) if n.kind.is_selectable() => {
+      if self.on {
+        let tr = self.fresh()
+        tr.select(tr.doc.one_at(cut.pos - n.node_size()))
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn PmAct::select_forward(self : PmAct) -> Bool {
+  let head = self.head()
+  if !self.sel.empty() || (head.parent().kind.is_textblock() && head.offset < head.parent().size) {
+    return false
+  }
+  let cut = match if head.parent().kind.is_textblock() { cut_after(head) } else { Some(head) } { Some(c) => c; None => return false }
+  match cut.node_after() {
+    Some(n) if n.kind.is_selectable() => {
+      if self.on {
+        let tr = self.fresh()
+        tr.select(tr.doc.one_at(cut.pos))
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn PmAct::join_maybe_clear(self : PmAct, at : PmPos) -> Bool {
+  let (before, after) = match (at.node_before(), at.node_after()) { (Some(b), Some(a)) => (b, a); _ => return false }
+  let index = at.index(at.depth())
+  if !before.kind.joins(after.kind) {
+    return false
+  }
+  if before.size == 0 && at.parent().can_replace(index - 1, index, []) {
+    if self.on {
+      self.fresh().delete(at.pos - before.node_size(), at.pos)
+    }
+    return true
+  }
+  if !at.parent().can_replace(index, index + 1, []) || !(after.kind.is_textblock() || can_join(self.doc, at.pos)) {
+    return false
+  }
+  if self.on {
+    self.fresh().join(at.pos)
+  }
+  true
+}
+
+// (two blocks that a key at the edge between them brings together, where they can be at all (`deleteBarrier`))
+fn PmAct::delete_barrier(self : PmAct, cut : PmPos, way : Int) -> Bool {
+  let (before, after) = match (cut.node_before(), cut.node_after()) { (Some(b), Some(a)) => (b, a); _ => return false }
+  let isolated = before.kind.is_isolating() || after.kind.is_isolating()
+  if !isolated && self.join_maybe_clear(cut) {
+    return true
+  }
+  let index = cut.index(cut.depth())
+  let can_del = !isolated && cut.parent().can_replace(index, index + 1, [])
+  if can_del && !before.kind.is_leaf() {
+    let m = before.match_at(before.kids.length())
+    match m.wrapping(after.kind) {
+      Some(conn) => {
+        let ends = match m.step(if conn.length() > 0 { conn[0] } else { after.kind }) { Some(n) => n.may_end(); None => false }
+        if ends {
+          if self.on {
+            let end = cut.pos + after.node_size()
+            let wrap : Array[PmNode] = []
+            for k in conn {
+              wrap.push(pm_node(k, []))
+            }
+            let tr = self.fresh()
+            tr.step(around_step(cut.pos - 1, end, cut.pos, end, pm_slice([before.with_kids(nested(wrap))], open_start=1), conn.length()))
+            let at = tr.doc.resolve(end + 2 * conn.length())
+            match at.node_after() {
+              Some(n) if !tr.failed && n.kind == before.kind && can_join(tr.doc, at.pos) => tr.join(at.pos)
+              _ => ()
+            }
+          }
+          return true
+        }
+      }
+      None => ()
+    }
+  }
+  let range = if after.kind.is_isolating() || (way > 0 && isolated) {
+    None
+  } else {
+    match self.doc.sel_from(cut.pos, 1) {
+      Some(s) => self.doc.resolve(s.from()).block_range(self.doc.resolve(s.to()))
+      None => None
+    }
+  }
+  match range {
+    Some(r) =>
+      match lift_target(r) {
+        Some(t) if t >= cut.depth() => {
+          if self.on {
+            self.fresh().lift(r, t)
+          }
+          return true
+        }
+        _ => ()
+      }
+    None => ()
+  }
+  if can_del && textblock_at(after, false, only=true) && textblock_at(before, true) {
+    let mut at = before
+    let wrap = [at]
+    while !at.kind.is_textblock() {
+      at = match at.last() { Some(n) => n; None => return false }
+      wrap.push(at)
+    }
+    let mut words = after
+    let mut depth = 1
+    while !words.kind.is_textblock() {
+      words = match words.first() { Some(n) => n; None => return false }
+      depth += 1
+    }
+    if at.can_replace(at.kids.length(), at.kids.length(), words.kids) {
+      if self.on {
+        self.fresh().step(around_step(cut.pos - wrap.length(), cut.pos + after.node_size(), cut.pos + depth, cut.pos + after.node_size() - depth, pm_slice(nested(wrap), open_start=wrap.length()), 0))
+      }
+      return true
+    }
+  }
+  false
+}
+
+// (the words after a cut put at the end of the words before it, where nothing else is between them)
+fn PmAct::join_around(self : PmAct, cut : PmPos) -> Bool {
+  let (before, after) = match (cut.node_before(), cut.node_after()) { (Some(b), Some(a)) => (b, a); _ => return false }
+  let mut n = before
+  let mut from = cut.pos - 1
+  while !n.kind.is_textblock() {
+    if n.kind.is_isolating() {
+      return false
+    }
+    n = match n.last() { Some(k) => k; None => return false }
+    from -= 1
+  }
+  n = after
+  let mut to = cut.pos + 1
+  while !n.kind.is_textblock() {
+    if n.kind.is_isolating() {
+      return false
+    }
+    n = match n.first() { Some(k) => k; None => return false }
+    to += 1
+  }
+  match replace_step(self.doc, from, to, pm_empty_slice) {
+    Some(s) if s.from == from && !(s.op == PmOp::PmPut && s.slice.size() >= to - from) => {
+      if self.on {
+        let tr = self.fresh()
+        tr.step(s)
+        tr.select(pm_caret(from))
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn PmAct::join_words_backward(self : PmAct) -> Bool {
+  match self.cursor() {
+    Some(p) if p.offset == 0 => match cut_before(p) { Some(c) => self.join_around(c); None => false }
+    _ => false
+  }
+}
+
+fn PmAct::join_words_forward(self : PmAct) -> Bool {
+  match self.cursor() {
+    Some(p) if p.offset == p.parent().size => match cut_after(p) { Some(c) => self.join_around(c); None => false }
+    _ => false
+  }
+}
+
+///|
+/// Puts back what was typed in the place of what an input rule just made of it (`undoInputRule`).
+fn PmAct::undo_rule(self : PmAct) -> Bool {
+  match self.rule {
+    None => false
+    Some(r) => {
+      if self.on {
+        let tr = self.fresh()
+        let mut j = r.steps.length() - 1
+        while j >= 0 {
+          tr.step(r.steps[j].undone(r.docs[j]))
+          j -= 1
+        }
+        if r.words != "" {
+          tr.replace_with(r.from, r.to, [pm_text(r.words, marks=tr.doc.resolve(r.from).marks())])
+        } else {
+          tr.delete(r.from, r.to)
+        }
+      }
+      true
+    }
+  }
+}
+
+// --- Blocks -------------------------------------------------------------------------------------------------------
+
+fn PmAct::lift_range(self : PmAct, range : Option[PmRange]) -> Bool {
+  match range {
+    Some(r) =>
+      match lift_target(r) {
+        Some(t) => {
+          if self.on {
+            self.fresh().lift(r, t)
+          }
+          true
+        }
+        None => false
+      }
+    None => false
+  }
+}
+
+///|
+/// Lifts what is selected out of the `kind` it is in (`lift`).
+pub fn PmAct::lift_out(self : PmAct, kind : PmKind) -> Bool {
+  self.is_in(kind) && self.lift_range(self.from().block_range(self.to()))
+}
+
+///|
+/// Puts a block like `node` around what is selected (`wrapIn`).
+pub fn PmAct::wrap_in(self : PmAct, node : PmNode) -> Bool {
+  match self.from().block_range(self.to()) {
+    Some(r) =>
+      match find_wrapping(r, node) {
+        Some(w) => {
+          if self.on {
+            self.fresh().wrap(r, w)
+          }
+          true
+        }
+        None => false
+      }
+    None => false
+  }
+}
+
+///|
+/// Makes what is selected a quote, or takes it out of one.
+pub fn PmAct::toggle_quote(self : PmAct) -> Bool {
+  if self.is_in(PmKind::PmQuote) { self.lift_out(PmKind::PmQuote) } else { self.wrap_in(pm_node(PmKind::PmQuote, [])) }
+}
+
+// (whether a block selected could be made `like` that one (`setBlockType`))
+fn PmAct::can_be(self : PmAct, like : PmNode, anew : Bool) -> Bool {
+  let mut can = false
+  self.doc.between(self.sel.from(), self.sel.to(), fn(node, _pos, parent, index) {
+    if can {
+      return false
+    }
+    if node.kind.is_textblock() && (anew || !node.same_block(like)) {
+      can = node.kind == like.kind || parent.can_put(index, index + 1, like.kind)
+    }
+    true
+  })
+  can
+}
+
+///|
+/// Makes the blocks selected `like` that one, out of whatever they are in where they cannot be so there (`setNode`).
+pub fn PmAct::set_block(self : PmAct, like : PmNode) -> Bool {
+  // (a code block's language is asked for only of one block)
+  let anew = like.kind == PmKind::PmCode && !self.anchor().same_parent(self.head())
+  let block = if !anew && like.kind == PmKind::PmCode && self.anchor().parent().kind == PmKind::PmCode { pm_node(PmKind::PmCode, [], word=self.anchor().parent().word) } else { like }
+  let first = self.can_be(block, anew) || self.next().clear_blocks()
+  let two = self.next()
+  let second = two.can_be(block, anew)
+  if second && self.on {
+    let tr = two.fresh()
+    tr.set_blocks(two.sel.from(), two.sel.to(), block, anew=anew)
+  }
+  first && second
+}
+
+///|
+/// Makes the blocks selected `like` that one, or paragraphs where they are (`toggleNode`).
+pub fn PmAct::toggle_block(self : PmAct, like : PmNode) -> Bool {
+  if self.is_in(like.kind, num=if like.kind == PmKind::PmHeading { like.num } else { -1 }) { self.set_block(pm_node(PmKind::PmParagraph, [])) } else { self.set_block(like) }
+}
+
+///|
+/// Makes what is selected paragraphs in nothing else (`clearNodes`).
+pub fn PmAct::clear_blocks(self : PmAct) -> Bool {
+  if !self.on {
+    return true
+  }
+  let tr = self.tr
+  let sel = tr.selection()
+  let start = tr.steps.length()
+  let mut most = 1
+  tr.doc.between(sel.from(), sel.to(), fn(_node, pos, _parent, _index) {
+    let d = tr.doc.resolve(pos).depth() + 1
+    if d > most {
+      most = d
+    }
+    true
+  })
+  let mut sweep = 0
+  while sweep < most && !tr.failed {
+    let before = tr.doc
+    let since = tr.steps.length()
+    before.between(tr.moved_from(start, sel.from()), tr.moved_from(start, sel.to()), fn(node, pos, _parent, _index) {
+      if node.kind == PmKind::PmText {
+        return true
+      }
+      let from = tr.doc.resolve(tr.moved_from(since, pos))
+      let to = tr.doc.resolve(tr.moved_from(since, pos + node.node_size()))
+      let range = match from.block_range(to) { Some(r) => r; None => return true }
+      let target = lift_target(range)
+      if node.kind.is_textblock() {
+        match (from.parent().match_at(from.index(from.depth())).default_kind(), tr.doc.resolve(range.start()).node_after()) {
+          (Some(k), Some(n)) if !n.same_block(pm_node(k, [])) && k.holds(n.kids) => tr.set_markup(range.start(), pm_node(k, []))
+          _ => ()
+        }
+      }
+      match target {
+        Some(t) => tr.lift(range, t)
+        None => ()
+      }
+      true
+    })
+    if tr.doc.same(before) {
+      break
+    }
+    sweep += 1
+  }
+  true
+}
+
+fn PmAct::newline_in_code(self : PmAct) -> Bool {
+  let head = self.head()
+  if head.parent().kind != PmKind::PmCode || !head.same_parent(self.anchor()) {
+    return false
+  }
+  if self.on {
+    self.fresh().replace_selection_with(pm_text("\n"))
+  }
+  true
+}
+
+///|
+/// Goes on in a paragraph after the code block the caret is in (`exitCode`).
+pub fn PmAct::exit_code(self : PmAct) -> Bool {
+  let head = self.head()
+  if head.parent().kind != PmKind::PmCode || !head.same_parent(self.anchor()) {
+    return false
+  }
+  let d = head.depth()
+  let above = head.nodes[d - 1]
+  let after = head.index_after(d - 1)
+  match above.match_at(after).default_block() {
+    Some(k) if above.can_put(after, after, k) => {
+      if self.on {
+        let pos = head.after(d)
+        let tr = self.fresh()
+        tr.replace_with(pos, pos, [pm_filled(k)])
+        tr.select(tr.doc.near(pos))
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn PmAct::paragraph_near(self : PmAct) -> Bool {
+  let from = self.from()
+  let to = self.to()
+  if self.sel.kind == PmSelKind::PmAll || from.parent().kind.is_textblock() || to.parent().kind.is_textblock() {
+    return false
+  }
+  let k = match to.parent().match_at(to.index_after(to.depth())).default_block() { Some(k) => k; None => return false }
+  if self.on {
+    let side = if from.offset == 0 && to.index(to.depth()) < to.parent().kids.length() { from.pos } else { to.pos }
+    let tr = self.fresh()
+    tr.insert(side, [pm_filled(k)])
+    tr.select(pm_caret(side + 1))
+  }
+  true
+}
+
+fn PmAct::lift_empty(self : PmAct) -> Bool {
+  let at = match self.cursor() { Some(p) if p.parent().size == 0 => p; _ => return false }
+  let d = at.depth()
+  if d > 1 && at.after(d) != at.end(d - 1) && can_split(self.doc, at.before(d)) {
+    if self.on {
+      self.fresh().split(at.before(d))
+    }
+    return true
+  }
+  self.lift_range(at.block_range(at))
+}
+
+fn PmAct::split_block(self : PmAct) -> Bool {
+  let tr = self.tr
+  let sel = tr.selection()
+  let from = tr.doc.resolve(sel.from())
+  let to = tr.doc.resolve(sel.to())
+  if sel.kind == PmSelKind::PmOne && self.is_block_selected() {
+    if from.offset == 0 || !can_split(tr.doc, from.pos) {
+      return false
+    }
+    if self.on {
+      self.keep_marks(self.kept_marks())
+      tr.split(from.pos)
+    }
+    return true
+  }
+  if from.parent().kind.is_inline() {
+    return false
+  }
+  let d = from.depth()
+  let at_end = to.offset == to.parent().size
+  let next = if d == 0 { None } else { from.nodes[d - 1].match_at(from.index_after(d - 1)).default_block() }
+  let made : Array[Option[PmNode]] = match next { Some(k) => [Some(pm_node(k, []))]; None => [] }
+  let mut types : Array[Option[PmNode]] = if at_end { made } else { [] }
+  let gone = if sel.kind == PmSelKind::PmWords && !sel.empty() {
+    let t = pm_change(tr.doc, sel, None)
+    t.delete_selection()
+    Some(t)
+  } else {
+    None
+  }
+  let (doc, pos) = match gone { Some(t) => (t.doc, t.moved_from(0, from.pos)); None => (tr.doc, from.pos) }
+  let mut can = can_split(doc, pos, after=types)
+  if types.length() == 0 && !can && can_split(doc, pos, after=made) {
+    can = true
+    types = made
+  }
+  if self.on {
+    if can {
+      let start = tr.steps.length()
+      if sel.kind == PmSelKind::PmWords {
+        tr.delete_selection()
+      }
+      tr.split(tr.moved_from(start, from.pos), after=types)
+      match next {
+        Some(k) if !at_end && from.offset == 0 && from.parent().kind != k && !tr.failed => {
+          let first = tr.moved_from(start, from.before(d))
+          let at = tr.doc.resolve(first)
+          let i = at.index(at.depth())
+          if from.nodes[d - 1].can_put(i, i + 1, k) {
+            tr.set_markup(first, pm_node(k, []))
+          }
+        }
+        _ => ()
+      }
+    }
+    let marks = self.kept_marks()
+    ignore(self.fresh())
+    self.keep_marks(marks)
+  }
+  can
+}
+
+fn PmAct::is_block_selected(self : PmAct) -> Bool {
+  match self.node() { Some(n) => !n.kind.is_inline(); None => false }
+}
+
+// --- Lists --------------------------------------------------------------------------------------------------------
+
+fn last_kid(at : PmPos, d : Int) -> Bool {
+  at.index(d) == at.nodes[d].kids.length() - 1
+}
+
+///|
+/// A new item after the one the caret is in; out of a nested list from an empty last one (`splitListItem`).
+pub fn PmAct::split_item(self : PmAct, item : PmKind) -> Bool {
+  let from = self.from()
+  let to = self.to()
+  let d = from.depth()
+  if self.is_block_selected() || d < 2 || !from.same_parent(to) || from.nodes[d - 1].kind != item {
+    return false
+  }
+  let holder = from.nodes[d - 1]
+  let tr = self.tr
+  if from.parent().size == 0 && holder.kids.length() == from.index_after(d - 1) {
+    if d == 2 || d < 4 || from.nodes[d - 3].kind != item || !last_kid(from, d - 2) {
+      return false
+    }
+    if self.on {
+      let before = if from.index(d - 1) > 0 { 1 } else if from.index(d - 2) > 0 { 2 } else { 3 }
+      let mut wrap : Array[PmNode] = []
+      let mut e = d - before
+      while e >= d - 3 {
+        wrap = [from.nodes[e].with_kids(wrap)]
+        e -= 1
+      }
+      let after = if from.index_after(d - 2) < from.nodes[d - 2].kids.length() { 1 } else if from.index_after(d - 3) < from.nodes[d - 3].kids.length() { 2 } else { 3 }
+      wrap = pm_joined(wrap, [pm_filled(item)])
+      let start = from.before(d - (before - 1))
+      tr.replace(start, from.after(d - after), pm_slice(wrap, open_start=4 - before))
+      let mut sel = -1
+      tr.doc.between(start, tr.doc.size, fn(n, pos, _parent, _index) {
+        if sel >= 0 {
+          return false
+        }
+        if n.kind.is_textblock() && n.size == 0 {
+          sel = pos + 1
+        }
+        true
+      })
+      if sel >= 0 {
+        tr.select(tr.doc.near(sel))
+      }
+    }
+    return true
+  }
+  let next = if to.pos == from.end(d) { holder.match_at(0).default_kind() } else { None }
+  let at_start = from.offset == 0 && from.index(d - 1) == 0
+  let item_start = from.before(d - 1)
+  tr.delete(from.pos, to.pos)
+  let fresh_item = pm_node(item, [])
+  let second = Some(if at_start { holder.with_kids([]) } else { fresh_item })
+  let types : Array[Option[PmNode]] = match next { Some(k) => [second, Some(pm_node(k, []))]; None => [second] }
+  if !can_split(tr.doc, from.pos, depth=2) {
+    return false
+  }
+  if self.on {
+    let marks = self.kept_marks()
+    tr.split(from.pos, depth=2, after=types)
+    if at_start {
+      tr.set_markup(item_start, fresh_item)
+    }
+    self.keep_marks(marks)
+  }
+  true
+}
+
+// (the items selected, as a run in their list)
+fn PmAct::item_range(self : PmAct, item : PmKind) -> Option[PmRange] {
+  self.from().block_range(self.to(), fits=fn(n) { match n.first() { Some(k) => k.kind == item; None => false } })
+}
+
+///|
+/// Lifts the items selected into the list around theirs, or out of the last one (`liftListItem`).
+pub fn PmAct::lift_item(self : PmAct, item : PmKind) -> Bool {
+  let r = match self.item_range(item) { Some(r) => r; None => return false }
+  if !self.on {
+    return true
+  }
+  let tr = self.fresh()
+  if r.depth > 0 && r.from.nodes[r.depth - 1].kind == item {
+    let end = r.end()
+    let last = r.to.end(r.depth)
+    let mut range = r
+    if end < last {
+      let kind = r.parent().kids[r.last() - 1].kind
+      tr.step(around_step(end - 1, last, end, last, pm_slice([pm_node(kind, [r.parent().with_kids([])])], open_start=1), 1))
+      range = PmRange::{ from: tr.doc.resolve(r.from.pos), to: tr.doc.resolve(last), depth: r.depth }
+    }
+    let target = match lift_target(range) { Some(t) => t; None => return false }
+    tr.lift(range, target)
+    let after = tr.doc.resolve(tr.moved_from(0, end, side=-1) - 1)
+    match (after.node_before(), after.node_after()) {
+      (Some(a), Some(b)) if a.kind == b.kind && can_join(tr.doc, after.pos) => tr.join(after.pos)
+      _ => ()
+    }
+    return true
+  }
+  let list = r.parent()
+  let mut pos = r.end()
+  let mut i = r.last() - 1
+  while i > r.first() {
+    pos -= list.kids[i].node_size()
+    tr.delete(pos - 1, pos + 1)
+    i -= 1
+  }
+  let start = tr.doc.resolve(r.start())
+  let one = match start.node_after() { Some(n) => n; None => return false }
+  if tr.moved_from(0, r.end()) != r.start() + one.node_size() {
+    return false
+  }
+  let at_start = r.first() == 0
+  let at_end = r.last() == list.kids.length()
+  let d = start.depth()
+  let parent = start.nodes[d - 1]
+  let index = start.index(d - 1)
+  if !parent.can_replace(index + (if at_start { 0 } else { 1 }), index + 1, if at_end { one.kids } else { pm_joined(one.kids, [list]) }) {
+    return false
+  }
+  let a = start.pos
+  let b = a + one.node_size()
+  let bare = list.with_kids([])
+  let kids : Array[PmNode] = []
+  if !at_start {
+    kids.push(bare)
+  }
+  if !at_end {
+    kids.push(bare)
+  }
+  tr.step(around_step(a - (if at_start { 1 } else { 0 }), b + (if at_end { 1 } else { 0 }), a + 1, b - 1, pm_slice(kids, open_start=if at_start { 0 } else { 1 }, open_end=if at_end { 0 } else { 1 }), if at_start { 0 } else { 1 }, structure=false))
+  true
+}
+
+///|
+/// Puts the items selected in a list of their own in the item before them (`sinkListItem`).
+pub fn PmAct::sink_item(self : PmAct, item : PmKind) -> Bool {
+  let r = match self.item_range(item) { Some(r) => r; None => return false }
+  let i = r.first()
+  if i == 0 {
+    return false
+  }
+  let parent = r.parent()
+  let before = parent.kids[i - 1]
+  if before.kind != item {
+    return false
+  }
+  if self.on {
+    let deep = match before.last() { Some(n) if n.kind == parent.kind => n.last(); _ => None }
+    let inner = match deep { Some(n) => [pm_node(n.kind, [])]; None => [] }
+    let back = if deep is Some(_) { 3 } else { 1 }
+    let slice = pm_slice([pm_node(before.kind, [pm_node(parent.kind, inner)])], open_start=back)
+    let a = r.start()
+    let b = r.end()
+    self.fresh().step(around_step(a - back, b, a, b, slice, 1))
+  }
+  true
+}
+
+///|
+/// Puts what is selected in a list like `list` (`wrapInList`).
+pub fn PmAct::wrap_in_list(self : PmAct, list : PmNode) -> Bool {
+  let mut range = match self.from().block_range(self.to()) { Some(r) => r; None => return false }
+  let mut outer = range
+  let mut join = false
+  let d = range.depth
+  if d >= 2 && range.from.nodes[d - 1].kind.joins(list.kind) && range.first() == 0 {
+    if range.from.index(d - 1) == 0 {
+      return false
+    }
+    let at = self.doc.resolve(range.start() - 2)
+    outer = PmRange::{ from: at, to: at, depth: d }
+    if range.last() < range.parent().kids.length() {
+      range = PmRange::{ from: range.from, to: self.doc.resolve(range.to.end(d)), depth: d }
+    }
+    join = true
+  }
+  let wrap = match find_wrapping(outer, list, inner=Some(range)) { Some(w) => w; None => return false }
+  if !self.on {
+    return true
+  }
+  let tr = self.fresh()
+  let back = if join { 2 } else { 0 }
+  tr.step(around_step(range.start() - back, range.end(), range.start(), range.end(), pm_slice(nested(wrap)), wrap.length()))
+  let mut found = 0
+  for i, w in wrap {
+    if w.kind == list.kind {
+      found = i + 1
+    }
+  }
+  let depth = wrap.length() - found
+  let mut pos = range.start() + wrap.length() - back
+  for i in range.first()..<range.last() {
+    if i > range.first() && depth > 0 && can_split(tr.doc, pos, depth=depth) {
+      tr.split(pos, depth=depth)
+      pos += 2 * depth
+    }
+    pos += range.parent().kids[i].node_size()
+  }
+  true
+}
+
+// (the kind of the items of a kind of list)
+fn PmKind::item(self : PmKind) -> PmKind {
+  if self == PmKind::PmTasks { PmKind::PmTask } else { PmKind::PmItem }
+}
+
+// (what is selected in a list like it that is right beside it becomes one with it)
+fn PmAct::join_lists(self : PmAct, kind : PmKind) -> Unit {
+  let tr = self.tr
+  for way in [-1, 1] {
+    let at = tr.doc.resolve(tr.selection().from())
+    let d = match parent_where(at, fn(n) { n.kind == kind }) { Some(d) => d; None => return }
+    let list = at.nodes[d]
+    let pos = at.before(d)
+    let other = if way < 0 {
+      let p = tr.doc.resolve(if pos > 0 { pos - 1 } else { 0 })
+      if p.depth() + 1 < d { continue }
+      p.before(d)
+    } else {
+      at.after(d)
+    }
+    let edge = if way < 0 { pos } else { other }
+    match tr.doc.resolve(other).node_after() {
+      Some(n) if n.kind == list.kind && can_join(tr.doc, edge) && n.word == list.word => tr.join(edge)
+      _ => ()
+    }
+  }
+}
+
+///|
+/// Makes what is selected a list like `list`, one of another kind into it, or takes it out of it (`toggleList`).
+pub fn PmAct::toggle_list(self : PmAct, list : PmNode) -> Bool {
+  let kind = list.kind
+  let item = kind.item()
+  let from = self.from()
+  let range = match from.block_range(self.to()) { Some(r) => r; None => return false }
+  let all = self.sel.from() == 0 && self.sel.to() == self.doc.size
+  let whole = if all && self.doc.kids.length() == 1 && self.doc.kids[0].kind.is_list() { Some(self.doc.kids[0]) } else { None }
+  let around = parent_where(from, fn(n) { n.kind.is_list() })
+  let inside = match around { Some(d) => range.depth >= 1 && range.depth - d <= 1; None => false }
+  let current = match around { Some(d) => Some((from.nodes[d], from.before(d))); None => match whole { Some(n) => Some((n, 0)); None => None } }
+  match current {
+    Some((now, pos)) if inside || whole is Some(_) => {
+      if now.kind == kind {
+        if whole is Some(_) {
+          let one = self.next()
+          one.tr.select(one.tr.doc.sel_between(1, now.node_size() - 1))
+          return self.next().lift_item(item)
+        }
+        return self.lift_item(item)
+      }
+      let tr = self.tr
+      if kind.holds(now.kids) {
+        // (a list's own attributes start over)
+        tr.set_markup(pos, pm_node(kind, []))
+        self.join_lists(kind)
+        return true
+      }
+      let kids = match converted_items(now, kind, item) { Some(k) => k; None => return false }
+      if !kind.holds(kids) {
+        return false
+      }
+      let sel = tr.selection()
+      let a = tr.doc.resolve(sel.anchor)
+      let h = tr.doc.resolve(sel.head)
+      let new = list.with_kids(kids)
+      tr.replace_with(pos, pos + now.node_size(), [new])
+      if a.parent().kind.is_textblock() && h.parent().kind.is_textblock() {
+        match (node_place(new, a.parent()), node_place(new, h.parent())) {
+          (Some(x), Some(y)) => tr.select(pm_caret(pos + x + 2 + a.offset, head=pos + y + 2 + h.offset))
+          _ => ()
+        }
+      }
+      self.join_lists(kind)
+      return true
+    }
+    _ => ()
+  }
+  let one = self.next()
+  if !pm_act(self.tr, on=false).wrap_in_list(list) {
+    ignore(one.clear_blocks())
+  }
+  let did = self.next().wrap_in_list(list)
+  self.join_lists(kind)
+  did
+}
+
+// (where a node is in another, by its being the very same)
+fn node_place(root : PmNode, node : PmNode) -> Option[Int] {
+  let mut at = -1
+  root.between(0, root.size, fn(n, pos, _parent, _index) {
+    if physical_equal(n, node) {
+      at = pos
+      return false
+    }
+    true
+  })
+  if at < 0 { None } else { Some(at) }
+}
+
+// (the items of a list as items of another kind (`convertListItems`))
+fn converted_items(list : PmNode, kind : PmKind, item : PmKind) -> Option[Array[PmNode]] {
+  let out : Array[PmNode] = []
+  for source in list.kids {
+    let mut waiting : Array[PmNode] = []
+    for k in source.kids {
+      let more = waiting.copy()
+      if k.kind.is_list() {
+        let items = converted_items(k, kind, item)?
+        if !kind.holds(items) {
+          return None
+        }
+        more.push(pm_node(kind, items, num=if kind == PmKind::PmNumbers && k.kind == PmKind::PmNumbers { k.num } else { -1 }, word=if kind == PmKind::PmNumbers && k.kind == PmKind::PmNumbers { k.word } else { "" }))
+        if item.holds(more) {
+          waiting = more
+        } else {
+          if waiting.length() > 0 {
+            if !item.holds(waiting) {
+              return None
+            }
+            out.push(pm_node(item, waiting))
+            waiting = []
+          }
+          out.extend(items)
+        }
+      } else {
+        more.push(k)
+        if item.holds(more) {
+          waiting = more
+        } else {
+          if waiting.length() > 0 {
+            if !item.holds(waiting) {
+              return None
+            }
+            out.push(pm_node(item, waiting))
+          }
+          if !item.holds([k]) {
+            return None
+          }
+          waiting = [k]
+        }
+      }
+    }
+    if waiting.length() > 0 {
+      if !item.holds(waiting) {
+        return None
+      }
+      out.push(pm_node(item, waiting))
+    }
+  }
+  Some(out)
+}
+
+// --- Putting in ---------------------------------------------------------------------------------------------------
+
+///|
+/// Puts nodes in the place of what is selected; blocks in the place of an empty line (`insertContent`).
+pub fn PmAct::put(self : PmAct, nodes : Array[PmNode], at~ : Int = -1) -> Bool {
+  if !self.on {
+    return true
+  }
+  let tr = self.tr
+  let sel = tr.selection()
+  let mut from = if at >= 0 { at } else { sel.from() }
+  let mut to = if at >= 0 { at } else { sel.to() }
+  let mut words = true
+  let mut blocks = true
+  for n in nodes {
+    words = words && n.kind == PmKind::PmText && n.marks.length() == 0
+    blocks = blocks && !n.kind.is_inline()
+  }
+  if from == to && blocks {
+    let parent = tr.doc.resolve(from).parent()
+    if parent.kind.is_textblock() && parent.kind != PmKind::PmCode && parent.kids.length() == 0 {
+      from -= 1
+      to += 1
+    }
+  }
+  if words {
+    let sb = StringBuilder::new()
+    for n in nodes {
+      sb.write_string(n.word)
+    }
+    tr.insert_text(sb.to_string(), from, to)
+  } else {
+    let p = tr.doc.resolve(from)
+    if p.offset == 0 && p.parent().kind.is_textblock() && p.parent().size > 0 && blocks {
+      from = if from > 0 { from - 1 } else { 0 }
+    }
+    tr.replace_with(from, to, nodes)
+  }
+  tr.select_insertion_end(tr.steps.length() - 1, -1)
+  true
+}
+
+///|
+/// A line's end inside its block, or a way out of a code block (`setHardBreak`).
+pub fn PmAct::put_break(self : PmAct) -> Bool {
+  if self.exit_code() {
+    return true
+  }
+  if self.from().parent().kind.is_isolating() {
+    return false
+  }
+  let marks = self.kept_marks()
+  ignore(self.put([pm_node(PmKind::PmBreak, [])]))
+  self.keep_marks(marks)
+  true
+}
+
+///|
+/// A dividing line, and a line after it to go on in (`setHorizontalRule`).
+pub fn PmAct::put_rule(self : PmAct) -> Bool {
+  let from = self.from()
+  let one = self.sel.kind == PmSelKind::PmOne
+  let mut can = false
+  if one {
+    let i = from.index(from.depth())
+    can = from.parent().can_put(i, i + 1, PmKind::PmRule)
+  } else {
+    let mut d = from.depth()
+    while d >= 0 && !can {
+      can = from.nodes[d].match_at(from.index(d)).step(PmKind::PmRule) is Some(_)
+      d -= 1
+    }
+  }
+  if !can {
+    return false
+  }
+  ignore(self.put([pm_node(PmKind::PmRule, [])], at=if one { self.sel.to() } else { -1 }))
+  if self.on {
+    let tr = self.tr
+    let to = tr.doc.resolve(tr.selection().to())
+    match to.node_after() {
+      Some(n) => tr.select(if n.kind.is_textblock() { pm_caret(to.pos + 1) } else if !n.kind.is_inline() { tr.doc.one_at(to.pos) } else { pm_caret(to.pos) })
+      None => {
+        let end = to.end(to.depth())
+        tr.insert(end, [pm_node(PmKind::PmParagraph, [])])
+        tr.select(pm_caret(end + 1))
+      }
+    }
+  }
+  true
+}
+
+///|
+/// A table in the place of what is selected, its first row its heading (`insertTable`).
+pub fn PmAct::put_table(self : PmAct, rows : Int, columns : Int) -> Bool {
+  if self.on {
+    let kids : Array[PmNode] = []
+    for r in 0..<rows {
+      let cells : Array[PmNode] = []
+      for _c in 0..<columns {
+        cells.push(pm_filled(if r == 0 { PmKind::PmHead } else { PmKind::PmCell }))
+      }
+      kids.push(pm_node(PmKind::PmRow, cells))
+    }
+    let at = self.tr.selection().from() + 1
+    self.tr.replace_selection_with(pm_node(PmKind::PmTable, kids))
+    self.tr.select(self.tr.doc.near(at))
+  }
+  true
+}
+
+fn PmAct::select_side(self : PmAct, end : Bool) -> Bool {
+  let at = if end { self.to() } else { self.from() }
+  if !at.parent().kind.is_textblock() {
+    return false
+  }
+  if self.on {
+    self.fresh().select(pm_caret(if end { at.end(at.depth()) } else { at.start(at.depth()) }))
+  }
+  true
+}
+
+///|
+/// Selects all of the document.
+pub fn PmAct::select_all(self : PmAct) -> Bool {
+  if self.on {
+    let tr = self.fresh()
+    tr.select(tr.doc.all_of())
+  }
+  true
+}
+
+// --- Cells --------------------------------------------------------------------------------------------------------
+
+///|
+/// To the next cell of the table (or the one before), a row of its own made after the last one.
+pub fn PmAct::next_cell(self : PmAct, way : Int) -> Bool {
+  if self.to_cell(way) {
+    return true
+  }
+  let at = self.cell_of()
+  let d = match parent_where(at, fn(n) { n.kind == PmKind::PmHead || n.kind == PmKind::PmCell }) { Some(d) => d; None => return false }
+  if way < 0 {
+    return false
+  }
+  let cells : Array[PmNode] = []
+  let mut heads = true
+  for k in at.nodes[d - 1].kids {
+    heads = heads && k.kind == PmKind::PmHead
+  }
+  for k in at.nodes[d - 1].kids {
+    cells.push(pm_filled(if heads { PmKind::PmCell } else { k.kind }))
+  }
+  self.tr.insert(at.end(d - 2), [pm_node(PmKind::PmRow, cells)])
+  // (cells selected that were a whole column are one still, down to the row put in, and there is none after its last)
+  ignore(self.fresh())
+  ignore(self.to_cell(way))
+  true
+}
+
+// (a place in the cell the selection is in; of cells, in the last of them)
+fn PmAct::cell_of(self : PmAct) -> PmPos {
+  match self.sel.cells { Some(c) => self.doc.resolve((if c.anchor > c.head { c.anchor } else { c.head }) + 1); None => self.head() }
+}
+
+// (the words of the next cell selected, or of the one before; false where there is none (`goToNextCell`))
+fn PmAct::to_cell(self : PmAct, way : Int) -> Bool {
+  let at = self.cell_of()
+  let d = match parent_where(at, fn(n) { n.kind == PmKind::PmHead || n.kind == PmKind::PmCell }) { Some(d) => d; None => return false }
+  let table = at.nodes[d - 2]
+  let mut row = at.index(d - 2)
+  let mut cell = at.index(d - 1) + way
+  if cell < 0 || cell >= at.nodes[d - 1].kids.length() {
+    row += way
+    if row < 0 || row >= table.kids.length() {
+      return false
+    }
+    cell = if way < 0 { table.kids[row].kids.length() - 1 } else { 0 }
+  }
+  let mut pos = at.start(d - 2) + 1
+  for i in 0..<row {
+    pos += table.kids[i].node_size()
+  }
+  for i in 0..<cell {
+    pos += table.kids[row].kids[i].node_size()
+  }
+  self.tr.select(self.tr.doc.sel_between(pos, pos + table.kids[row].kids[cell].node_size()))
+  true
+}

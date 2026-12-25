@@ -118,7 +118,7 @@ pub fn gallery_page(root : view::View, open~ : GalleryOpen = GalleryOpen::Nothin
       let _ = input_field_node(r, ui::Field::new(), label="Email", hint="This is a hint text to help user.", placeholder="lin@example.com", width=280.0)
       let _ = input_field_node(r, ui::Field::new(), label="Email", placeholder="lin@example.com", width=280.0, disabled=fn() { true })
       let chosen = signals::signal(0)
-      let dd = dropdown_node(r, layer, ["Auto detect", "English", "Simplified Chinese"], chosen, size=ControlSize::ControlSm)
+      let dd = dropdown_node(r, layer, ["Auto detect", "English", "Simplified Chinese"], chosen, rows=SelectRows::RowsSm)
       if open == GalleryOpen::Dropdown {
         let _ = dd.ask_focus()
       }
@@ -140,7 +140,7 @@ pub fn gallery_page(root : view::View, open~ : GalleryOpen = GalleryOpen::Nothin
       menu_node(layer, menu_anchor, menu_open, fn() {
         [
           menu_item("Rename", fn() { () }, icon=comma_icons::outlined_edit_big),
-          menu_item("Pin", fn() { () }, checked=true),
+          menu_item("Pin", fn() { () }, checked=true, mark=MenuMark::MarkCheck),
           menu_item("Archive", fn() { () }),
           menu_item("Delete", fn() { () }, danger=true, divided=true),
         ]

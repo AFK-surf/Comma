@@ -654,82 +654,6 @@ fn ws_set_conn_timeouts(conn : Conn, read_ms : Int, write_ms : Int) -> Unit {
   }
 }
 
-fn ws_connect_tcp(w : World, host : String, port : Int, intr : comma_tls::Interrupt, deadline_us : Int64) -> Result[Int, String] {
-  if intr.fired() {
-    return Err("cancelled")
-  }
-  if deadline_us > 0L {
-    let rem = ws_remaining_ms(deadline_us)
-    if rem < 0 {
-      return Err("websocket connect timeout")
-    }
-    comma_tls::plain_connect_timeout(w, host, port, rem, intr)
-  } else {
-    comma_tls::plain_connect(w, host, port, intr)
-  }
-}
-
-fn ws_tunnel_through(
-  w : World,
-  fd : Int,
-  proxy : ProxyServer,
-  o : Origin,
-  intr : comma_tls::Interrupt,
-  deadline_us : Int64,
-) -> Result[Unit, String] {
-  if deadline_us > 0L {
-    let rem = ws_remaining_ms(deadline_us)
-    if rem < 0 {
-      return Err("websocket proxy tunnel timeout")
-    }
-    let _ = comma_tls::plain_set_read_timeout(fd, rem)
-    let _ = comma_tls::plain_set_write_timeout(fd, rem)
-  }
-  if tcp_write(w, fd, connect_request(proxy, o)) < 0 {
-    return Err("the proxy closed the connection")
-  }
-  let head = StringBuilder::new()
-  let mut seen = ""
-  while true {
-    if intr.fired() {
-      return Err("cancelled")
-    }
-    if deadline_us > 0L {
-      let rem = ws_remaining_ms(deadline_us)
-      if rem < 0 {
-        return Err("websocket proxy tunnel timeout")
-      }
-      let _ = comma_tls::plain_set_read_timeout(fd, rem)
-    }
-    let got = tcp_read(w, fd, 1)
-    if got.length() == 0 {
-      return Err(if deadline_us > 0L && ws_remaining_ms(deadline_us) < 0 {
-        "websocket proxy tunnel timeout"
-      } else {
-        "the proxy closed the connection before it answered CONNECT"
-      })
-    }
-    head.write_string(got)
-    seen = head.to_string()
-    if seen.ends_with("\r\n\r\n") {
-      break
-    }
-    if seen.length() > 16384 {
-      return Err("the proxy's answer to CONNECT is too large")
-    }
-  }
-  let line_end = seen.index_of("\r\n")
-  let parts = seen.slice(0, line_end).split(" ")
-  let status = if parts.length() >= 2 { parts[1].to_int().unwrap_or(0) } else { 0 }
-  if status >= 200 && status < 300 {
-    Ok(())
-  } else if status == 407 {
-    Err("the proxy asks for credentials (407)")
-  } else {
-    Err("the proxy refused the tunnel to " + o.host + " (" + status.to_string() + ")")
-  }
-}
-
 fn ws_fail_close(
   w : World,
   conn : Conn,
@@ -752,43 +676,20 @@ fn ws_fail_close(
 fn ws_conn_open(
   w : World,
   o : Origin,
-  proxy : Option[ProxyServer],
+  route : ImmArray[ProxyChoice],
   intr : comma_tls::Interrupt,
   deadline_us : Int64,
   verify_cert : Bool,
-) -> Result[(Conn, Bool, comma_tls::SockDeadline), String] {
+) -> Result[(Conn, Option[ProxyServer], comma_tls::SockDeadline), String] {
   if o.scheme != "https" && !is_loopback_host(o.host) {
     return Err("plain http is only for a loopback API, not " + o.host)
   }
-  let via = match proxy {
-    Some(p) =>
-      match ws_connect_tcp(w, p.host, p.port, intr, deadline_us) {
-        Ok(fd) => Some((p, fd))
-        Err(_) =>
-          if intr.fired() {
-            return Err("cancelled")
-          } else if deadline_us > 0L && ws_remaining_ms(deadline_us) < 0 {
-            return Err("websocket connect timeout")
-          } else {
-            None
-          }
-      }
-    None => None
-  }
-  let (fd, absolute) = match via {
-    Some((p, pfd)) =>
-      if o.scheme == "https" {
-        match ws_tunnel_through(w, pfd, p, o, intr, deadline_us) {
-          Ok(_) => (pfd, false)
-          Err(e) => {
-            comma_tls::plain_close(w, pfd, intr)
-            return Err(if intr.fired() { "cancelled" } else { e })
-          }
-        }
-      } else {
-        (pfd, true)
-      }
-    None => (ws_connect_tcp(w, o.host, o.port, intr, deadline_us)?, false)
+  let (fd, absolute) = match dial_route(w, o, route, deadline_us, intr) {
+    Ok(x) => x
+    Err(DialFail::Cancelled) => return Err("cancelled")
+    Err(DialFail::TimedOut) => return Err("websocket connect timeout")
+    Err(DialFail::TunnelTimedOut) => return Err("websocket proxy tunnel timeout")
+    Err(DialFail::Failed(e)) => return Err(e)
   }
   // Arm ONE active per-socket absolute deadline watchdog covering BOTH TLS handshake AND HTTP/1.1 101 upgrade
   // (including macOS Network.framework relay & read) until HTTP 101 finishes or error cleanup disarms before close.
@@ -806,12 +707,13 @@ fn ws_conn_open(
   }
   if o.scheme == "https" {
     let c = comma_tls::secure_over_with_deadline(w, fd, o.host, intr, dl, verify_cert~)?
-    Ok((Conn::Secure(c), false, dl))
+    Ok((Conn::Secure(c), None, dl))
   } else {
     Ok((Conn::Plain(fd, intr), absolute, dl))
   }
 }
 
+// (`route`: the ways to try, in place of what the settings say now)
 fn ws_connect_impl(
   w : World,
   url : String,
@@ -822,6 +724,7 @@ fn ws_connect_impl(
   write_timeout_ms : Int,
   max_message_bytes : Int,
   verify_cert : Bool,
+  route~ : Option[ImmArray[ProxyChoice]] = None,
 ) -> Result[WsConn, String] {
   let deadline_us = if connect_timeout_ms > 0 {
     clock_monotonic_us() + connect_timeout_ms.to_int64() * 1000L
@@ -832,26 +735,25 @@ fn ws_connect_impl(
   if !verify_cert && !is_loopback_host(ep.origin.host) {
     return Err("insecure test TLS is strictly limited to loopback hosts")
   }
-  let proxy = if is_loopback_name(ep.origin.host) {
-    None
-  } else {
-    current_proxy_settings(w).for_origin(ep.origin)
+  let ways = match route {
+    Some(r) => r
+    None => proxy_route(w, ep.origin, connect_timeout_ms)
   }
-  let (conn, absolute, dl) = ws_conn_open(w, ep.origin, proxy, intr, deadline_us, verify_cert)?
+  let (conn, absolute, dl) = ws_conn_open(w, ep.origin, ways, intr, deadline_us, verify_cert)?
   let key = ws_random_key()
   let want_accept = ws_accept_key(key)
-  let req_target = if absolute {
+  let req_target = if absolute is Some(_) {
     "http://" + ep.origin.host_header() + ep.target
   } else {
     ep.target
   }
-  let proxy_auth = match proxy {
-    Some(p) if absolute =>
+  let proxy_auth = match absolute {
+    Some(p) =>
       match p.authorization {
         Some(a) => "proxy-authorization: " + a + "\r\n"
         None => ""
       }
-    _ => ""
+    None => ""
   }
   let req = ws_handshake_request(ep.origin.host_header(), req_target, key, headers~, subprotocols~, proxy_auth~)
   if deadline_us > 0L {
@@ -917,7 +819,7 @@ fn ws_connect_impl(
 ///|
 // nosem: javascript.lang.security.detect-insecure-websocket -- a comment naming the scheme, no connection
 /// Opens a WebSocket connection to `url` (`wss://` or loopback `ws://`), completing the RFC 6455 HTTP/1.1 upgrade
-/// handshake under a single end-to-end `connect_timeout_ms` deadline covering DNS, address traversal, proxy CONNECT,
+/// handshake under a single end-to-end `connect_timeout_ms` deadline covering DNS, address traversal, a proxy and its tunnel,
 /// TLS handshake, and HTTP 101 upgrade.
 pub fn ws_connect(
   w : World,

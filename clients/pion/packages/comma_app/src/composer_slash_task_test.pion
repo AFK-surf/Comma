@@ -45,3 +45,152 @@ test "P0 `/` on a Task's page with no skills yet: Searching… while read, then 
   debug_assert(!shows(t, msg("ui_ai_menu_no_results")), "Escape closes it")
   t.dispose()
 }
+
+test "the menu still reading its rows keeps Enter and Tab: no unfinished words sent, none replaced; read with none found, both are the composer's again" {
+  // (a follow-up offered: Tab with the menu open put its words in the typed words' place)
+  let cases : Array[(String, comma_app_state::MoreFeed, comma_app_state::MoreFeed)] = [
+    ("/rele", comma_app_state::MoreFeed::Skills([], true), comma_app_state::MoreFeed::Skills([], false)),
+    ("see @zzz", comma_app_state::MoreFeed::MentionDrive(true, ""), comma_app_state::MoreFeed::MentionDrive(false, "")),
+  ]
+  for c in cases {
+    let (typed, reading, read) = c
+    let (m, t) = slash_task()
+    let fx = effects_of(m)
+    let sent = fn() -> Array[String] {
+      let out : Array[String] = []
+      for e in fx {
+        if e is comma_app_state::Effect::SendMessage(_, words) {
+          out.push(words)
+        }
+      }
+      out
+    }
+    m.act(comma_app_state::AppAction::SuggestionsLoaded("t-q4", "turn", [sug("x", "Ship")]))
+    more_fed(m, reading)
+    t.run_for(300.0)
+    t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+    t.type_text(typed)
+    t.run_for(400.0)
+    debug_assert(shows(t, msg("ui_ai_menu_searching")), typed + ": Searching…: \{joined(drawn_words(t))}")
+    t.key(ui::key_enter)
+    t.run_for(100.0)
+    debug_assert(sent().length() == 0 && t.field_words() == typed, typed + ": Enter sends nothing: \{sent().join(" | ")}")
+    t.key(ui::key_enter, mods=ui::mod_shift_key)
+    t.run_for(100.0)
+    debug_assert(t.field_words() == typed, typed + ": Shift+Enter is the menu's too")
+    t.key(ui::key_tab)
+    t.run_for(100.0)
+    debug_assert(sent().length() == 0 && t.field_words() == typed && shows(t, msg("ui_ai_menu_searching")), typed + ": Tab leaves the words: " + t.field_words())
+    more_fed(m, read)
+    t.run_for(300.0)
+    debug_assert(!shows(t, msg("ui_ai_menu_searching")), typed + ": read")
+    if typed.starts_with("/") {
+      t.key(ui::key_tab)
+      t.run_for(100.0)
+      // (the focus moved on, as Tab does; back in the words)
+      t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+      debug_assert(t.field_words() == typed, "No results: Tab never puts the follow-up in the words' place: " + t.field_words())
+      t.key(ui::key_enter)
+      t.run_for(100.0)
+      debug_assert(sent() == [typed], "No results: Enter sends the words: \{sent().join(" | ")}")
+    }
+    t.dispose()
+  }
+}
+
+test "Shift+Tab is the open menu's as Tab is: its row picked, nothing while it reads; with none found or no menu it moves the focus on, the follow-up never taken in" {
+  let shift_tab = fn(t : ui::Tester) {
+    t.key(ui::key_tab, mods=ui::mod_shift_key)
+    t.run_for(300.0)
+  }
+  // (whether the composer still has the focus: what is typed next lands in it)
+  let still_in = fn(t : ui::Tester) -> Bool {
+    let before = t.field_words()
+    t.type_text("~")
+    t.run_for(100.0)
+    t.field_words() == before + "~"
+  }
+  let open = fn(typed : String, skills : comma_app_state::MoreFeed) {
+    let (m, t) = slash_task()
+    m.act(comma_app_state::AppAction::SuggestionsLoaded("t-q4", "turn", [sug("x", "Ship")]))
+    more_fed(m, skills)
+    t.run_for(300.0)
+    t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+    t.type_text(typed)
+    t.run_for(400.0)
+    (m, t)
+  }
+  // (one row: picked)
+  let skill = comma_app_state::SkillRow::{ id: "agent-migration", name: "agent-migration", description: "Move an agent" }
+  let (_, t) = open("/agent", comma_app_state::MoreFeed::Skills([skill], false))
+  debug_assert(shows(t, msg("chat_skill_menu_group")), "the menu open on its one row")
+  shift_tab(t)
+  debug_assert(t.field_words().contains("agent-migration") && !shows(t, msg("chat_skill_menu_group")), "the row picked: " + t.field_words())
+  debug_assert(still_in(t), "the focus still in the words")
+  t.dispose()
+  // (still read: taken, nothing done; read with none found: the focus moves on)
+  let (m, t) = open("/rele", comma_app_state::MoreFeed::Skills([], true))
+  debug_assert(shows(t, msg("ui_ai_menu_searching")), "Searching…")
+  shift_tab(t)
+  debug_assert(t.field_words() == "/rele" && shows(t, msg("ui_ai_menu_searching")) && still_in(t), "taken while it reads: " + t.field_words())
+  more_fed(m, comma_app_state::MoreFeed::Skills([], false))
+  t.run_for(300.0)
+  let words = t.field_words()
+  shift_tab(t)
+  debug_assert(!still_in(t), "none found: the focus moved on")
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  debug_assert(t.field_words() == words, "none found: the words as they were: " + t.field_words())
+  t.dispose()
+  // (no menu, a follow-up offered: Tab's alone (Composer.tsx `!event.shiftKey`))
+  let (_, t) = open("", comma_app_state::MoreFeed::Skills([], false))
+  shift_tab(t)
+  debug_assert(!still_in(t), "no menu: the focus moved on")
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  debug_assert(t.field_words() == "", "the follow-up not taken in: " + t.field_words())
+  t.key(ui::key_tab)
+  t.run_for(300.0)
+  debug_assert(t.field_words() == "Ship please", "Tab takes it in: " + t.field_words())
+  t.dispose()
+}
+
+test "Shift+Tab in the `@` menu's Drive: its first file attached; with none there, the level's all the same" {
+  for n in [12, 0] {
+    let m = mention_home()
+    let rows : Array[comma_app_state::MentionRow] = []
+    for i in 0..<12 {
+      rows.push(comma_app_state::MentionRow::{ kind: comma_app_state::MentionKind::MentionFile, id: "f-\{i}", label: "brief-\{i}.md", detail: "Lin's Mac / docs" })
+    }
+    more_fed(m, comma_app_state::MoreFeed::Mentions(rows))
+    let fx = effects_of(m)
+    let t = page(m)
+    t.run_for(400.0)
+    t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+    t.type_text("@brief")
+    t.run_for(300.0)
+    t.click(view::Role::Button, label=msg("chat_menu_drive_view_more"))
+    t.run_for(300.0)
+    if n == 0 {
+      more_fed(m, comma_app_state::MoreFeed::Mentions([]))
+      t.run_for(300.0)
+    }
+    debug_assert(shows(t, "brief-11.md") == (n > 0), "\{n} files: \{joined(drawn_words(t))}")
+    t.key(ui::key_tab, mods=ui::mod_shift_key)
+    t.run_for(300.0)
+    let picked = composer_value(t)
+    let mut attached = ""
+    for e in fx {
+      if e is comma_app_state::Effect::More(comma_app_state::MoreCmd::AttachDriveFile(_, id, _)) {
+        attached = attached + id + " "
+      }
+    }
+    if n > 0 {
+      debug_assert(attached == "f-0 " && picked == "" && !shows(t, "brief-11.md"), "the first file attached in the words' place: \{attached}/ \{picked}")
+    } else {
+      debug_assert(attached == "" && picked == "@brief", "nothing to pick: \{attached}/ \{picked}")
+    }
+    t.type_text("~")
+    t.run_for(100.0)
+    debug_assert(t.field_words() == (if n > 0 { "~" } else { "brief~" }), "the focus in the composer's words again, or still in the level's search: " + t.field_words())
+    t.dispose()
+  }
+}

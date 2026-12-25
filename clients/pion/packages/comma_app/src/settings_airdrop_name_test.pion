@@ -1,0 +1,119 @@
+// Settings › General › AirDrop's name (useAirDropNameSetting.tsx): its row opens a dialog on the name in effect, saying
+// what clearing it does; Save only for a changed name of at most 64 characters, the reason under the field past them;
+// the account's own name typed back in, or nothing, follows the account again.
+
+import "comma_app_state"
+import "comma_i18n"
+import "signals"
+import "ui"
+import "view"
+
+fn airdrop_page(name : String) -> (comma_app_state::AppModel, ui::Tester, Array[String]) {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["airdrop"]))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("airDropName", name))))
+  let kept : Array[String] = []
+  m.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetPref("airDropName", v)) => kept.push(v)
+      _ => ()
+    }
+  })
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  let t = page(m)
+  t.run_for(800.0)
+  (m, t, kept)
+}
+
+fn airdrop_own(m : comma_app_state::AppModel) -> String {
+  let acc = signals::untracked(fn() { m.account.get() })
+  comma_app_state::airdrop_default_name(acc.name, acc.email)
+}
+
+fn airdrop_rename(t : ui::Tester, now : String) -> Unit {
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_airdrop_edit_name") + ": " + now)
+  t.run_for(500.0)
+}
+
+fn airdrop_write(t : ui::Tester, words : String) -> Unit {
+  t.act(view::Role::TextField, view::Action::SetText(words), label=msg("settings_airdrop_name"))
+  // (the line saying why comes and goes over a moment)
+  t.run_for(500.0)
+}
+
+fn airdrop_can_save(t : ui::Tester) -> Bool {
+  !t.get(view::Role::Button, label=msg("settings_profile_save")).disabled
+}
+
+test "Settings › AirDrop name: its row opens a dialog on the name in effect, over the row; Cancel and Escape change nothing" {
+  let (m, t, kept) = airdrop_page("Studio Mac")
+  let field = msg("settings_airdrop_name")
+  debug_assert(t.query(view::Role::TextField, label=field) is None, "no field in the row")
+  airdrop_rename(t, "Studio Mac")
+  let dialog = t.get(view::Role::Dialog, label=field)
+  debug_assert(t.get(view::Role::TextField, label=field, within=dialog).value == "Studio Mac", "the name in effect")
+  debug_assert(shows(t, msg("settings_airdrop_name_default_hint", args=[("name", airdrop_own(m))])), "what clearing it does")
+  debug_assert(!airdrop_can_save(t), "nothing changed")
+  airdrop_write(t, "Other")
+  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::Dialog, label=field) is None && kept.length() == 0, "cancelled")
+  airdrop_rename(t, "Studio Mac")
+  debug_assert(t.get(view::Role::TextField, label=field).value == "Studio Mac", "opened on the name in effect again")
+  t.key(ui::key_escape)
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::Dialog, label=field) is None && kept.length() == 0 && m.settings.get() == Some(comma_app_state::SettingsTab::General), "Escape closes the dialog alone")
+  t.dispose()
+}
+
+test "Settings › AirDrop name: saved by Save or Enter where it changed; cleared or the account's own, it follows the account" {
+  let (m, t, kept) = airdrop_page("")
+  let own = airdrop_own(m)
+  airdrop_rename(t, own)
+  debug_assert(!airdrop_can_save(t), "the account's own already")
+  airdrop_write(t, "")
+  debug_assert(!airdrop_can_save(t), "cleared: the account's own still")
+  airdrop_write(t, "  林的 Mac  ")
+  t.click(view::Role::Button, label=msg("settings_profile_save"))
+  t.run_for(500.0)
+  debug_assert(kept == ["林的 Mac"] && t.query(view::Role::Dialog, label=msg("settings_airdrop_name")) is None, "kept trimmed, closed: " + kept.join("|"))
+  airdrop_rename(t, "林的 Mac")
+  airdrop_write(t, own)
+  t.click(view::Role::TextField, label=msg("settings_airdrop_name"))
+  t.key(ui::key_enter)
+  t.run_for(500.0)
+  debug_assert(kept == ["林的 Mac", ""], "the account's own typed back in, by Enter: " + kept.join("|"))
+  debug_assert(t.query(view::Role::Button, label=msg("settings_airdrop_edit_name") + ": " + own) is Some(_), "the row says it")
+  t.dispose()
+}
+
+test "Settings › AirDrop name: 64 characters in any script are kept, 65 say why under the field and cannot be saved" {
+  let (_, t, kept) = airdrop_page("Studio Mac")
+  let long = msg("settings_airdrop_name_too_long")
+  let of = fn(n : Int) {
+    let b = StringBuilder::new()
+    for _i in 0..<n { b.write_string("林") }
+    b.to_string()
+  }
+  airdrop_rename(t, "Studio Mac")
+  airdrop_write(t, of(65))
+  debug_assert(shows(t, long) && !airdrop_can_save(t), "65: said, not savable")
+  let field = t.get(view::Role::TextField, label=msg("settings_airdrop_name")).rect
+  match t.find(long) {
+    Some((_, y)) => debug_assert(y > field.1 + field.3, "under the field")
+    None => debug_assert(false, "said")
+  }
+  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  t.run_for(500.0)
+  airdrop_rename(t, "Studio Mac")
+  debug_assert(!shows(t, long), "opened again: nothing said yet")
+  airdrop_write(t, of(65))
+  debug_assert(shows(t, long), "said again")
+  airdrop_write(t, of(64))
+  debug_assert(!shows(t, long) && airdrop_can_save(t), "64: fine")
+  t.click(view::Role::Button, label=msg("settings_profile_save"))
+  t.run_for(500.0)
+  debug_assert(kept == [of(64)], "kept whole")
+  t.dispose()
+}

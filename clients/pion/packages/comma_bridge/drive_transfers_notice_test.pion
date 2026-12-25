@@ -8,7 +8,7 @@ import "comma_core"
 fn dtn_notice(b : Bridge) -> comma_app_state::Notice {
   match b.model.ui.notice.get() {
     Some(n) => n
-    None => comma_app_state::Notice::{ serial: 0, title: "", title_zh: "", detail: "", detail_zh: "", tone: comma_app_state::NoticeTone::NoticeInfo, said: "", said_args: [], actions: [], tertiary: [], key: "", stays: false, said_detail: "", file_name: "", progress: None }
+    None => comma_app_state::Notice::{ serial: 0, title: "", title_zh: "", detail: "", detail_zh: "", tone: comma_app_state::NoticeTone::NoticeInfo, said: "", said_args: [], actions: [], tertiary: [], key: "", stays: false, said_detail: "", person: ("", ""), file_name: "", progress: None }
   }
 }
 
@@ -30,6 +30,7 @@ test "P1-215 Drive download: Downloading… as it starts, then Download complete
   debug_assert(done.said == "file_download_complete_title" && done.key == first.key && done.actions.length() == 2, "complete in its place, two buttons: \{done.said} \{done.actions.length()}")
   debug_assert(done.actions[0].1 == comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath("/home/lin/Downloads/a.png"))), "Reveal")
   comma_app::set_file_reader(None)
+  b.assert_current()
 }
 
 test "P1-215 Drive download: a file the core will not read (too_large) is said failed; several files said once, the panel opened" {
@@ -54,6 +55,7 @@ test "P1-215 Drive download: a file the core will not read (too_large) is said f
     debug_assert(n.said == "file_download_complete_title", "both saved: complete")
   }
   comma_app::set_file_reader(None)
+  b.assert_current()
 }
 
 test "P1-216 Drive: Try again (the model's RefreshDrive) reads the listing again through the core" {
@@ -85,6 +87,7 @@ test "P1-216 Drive: Try again (the model's RefreshDrive) reads the listing again
   b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RefreshDrive))
   debug_assert(count() == before + 1, "read again")
   debug_assert(!b.model.ui.drive_load.get().loading && b.model.ui.drive_load.get().error == "", "listed: neither loading nor failed")
+  b.assert_current()
 }
 
 test "Drive shown in a Standard workspace tells the desktop's node host, and leaving it or a Team Workspace tells it no longer (packages/core/src/drive/index.ts #show)" {
@@ -129,4 +132,5 @@ test "Drive shown in a Standard workspace tells the desktop's node host, and lea
   b.model.workspace_local_drive.set(false)
   b.local_drive_seen_from_model(comma_app_state::Route::Place(comma_app_state::Nav::Drive))
   debug_assert(told == [true, false, true, false], "a workspace without the grant never uses this device's node")
+  b.assert_current()
 }

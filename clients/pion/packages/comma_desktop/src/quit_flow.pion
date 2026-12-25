@@ -5,6 +5,7 @@
 
 import "hostapi"
 import "ui"
+import "updater"
 
 /// How long the quit waits for all registered services/workers, from entering it (a meeting's recording finished
 /// within its bound included); the process's end may take QUIT_EXIT_GRACE_MS more if no frame ends it. Velopack's
@@ -13,8 +14,8 @@ import "ui"
 pub let QUIT_LIMIT_MS : Int64 = 22000L
 /// After the quit's waiter has told the loop: how long the loop has to end the process before the waiter does.
 pub let QUIT_EXIT_GRACE_MS : Int = 3000
-/// How long the quit's waiter lets the loop's hand-over of a "Restart now" update to its installer run (the host reads
-/// the installer whole for its SHA-256, then starts it) before its last resort ends the process.
+/// How long the quit is held for a "Restart now" update to be handed to its installer (the host reads the installer
+/// whole for its SHA-256, then starts it, on a thread of its own); past it the quit ends as a plain one.
 pub let UPDATE_HAND_OVER_LIMIT_MS : Int64 = 60000L
 
 extern "C" fn _exit(code : Int) -> Unit
@@ -53,11 +54,12 @@ fn quit_wait_all(
 
 pub struct QuitFlow {
   mut quitting : Bool
+  mut stopped : Bool
   mut done : Bool
 }
 
 pub fn QuitFlow::new() -> QuitFlow {
-  QuitFlow::{ quitting: false, done: false }
+  QuitFlow::{ quitting: false, stopped: false, done: false }
 }
 
 pub fn QuitFlow::quitting(self : QuitFlow) -> Bool {
@@ -74,34 +76,40 @@ pub fn QuitFlow::begin(self : QuitFlow, enter : () -> Unit) -> Bool {
   true
 }
 
-/// A frame while quitting: `hide` every time; once `ready` (the services stopped or the time up), `end`, once.
-pub fn QuitFlow::frame(self : QuitFlow, ready : Bool, hide : () -> Unit, end : () -> Unit) -> Unit {
+/// A frame while quitting: `hide` every time; once `ready` (the services stopped or the time up), `stop`, once, then
+/// `end`, on each frame until it says true: the process ended.
+pub fn QuitFlow::frame(self : QuitFlow, ready : Bool, hide : () -> Unit, stop : () -> Unit, end : () -> Bool) -> Unit {
   if !self.quitting {
     return
   }
   hide()
-  if ready && !self.done {
+  if ready && !self.stopped {
+    self.stopped = true
+    stop()
+  }
+  if self.stopped && !self.done && end() {
     self.done = true
-    end()
   }
 }
 
 ///|
 /// A built-in update to apply as the quit ends (Windows' own installer, its "Restart now": the quit stops what runs
 /// beside the app first, as the tray's Quit does, and the installer starts after). Asked once with its version. The
-/// process's end is claimed once: by the loop's thread (its last frame, or the code after the loop), which then hands
-/// the update to the host and says when that call has returned (`handed`: returned, the installer started or refused);
-/// or by the quit's waiter, whose last resort ends the process without it (the update left for the next start). While
-/// the loop holds the end, the waiter waits for `handed` up to its own limit (main.pion's UPDATE_HAND_OVER_LIMIT_MS);
-/// past that it ends the process even inside the hand-over, the installer then maybe not started: a plain quit.
+/// process's end is claimed once: by the loop's thread (its last frames, or the code after the loop), which then asks
+/// the host to apply the update and holds the end while the host is at it (`installing`); or by the quit's waiter, whose
+/// last resort ends the process without it (the update left for the next start). The host works on a thread of its own:
+/// it ends this process itself once the installer has the update, and an exit before then takes the update back (put in
+/// place, the app not opened again). So the loop ends the process only where the host gave the update up (refused, or
+/// ready again), or where the waiter, UPDATE_HAND_OVER_LIMIT_MS on, gave up on the host (`give_up`): a plain quit.
 pub struct UpdateAtQuit {
   asked : Mutex[Array[String]]
   claimed : AtomicInt
-  handed : AtomicInt
+  applied : AtomicInt
+  over : AtomicInt
 }
 
 pub fn UpdateAtQuit::new() -> UpdateAtQuit {
-  UpdateAtQuit::{ asked: Mutex::new([]), claimed: AtomicInt::new(0), handed: AtomicInt::new(0) }
+  UpdateAtQuit::{ asked: Mutex::new([]), claimed: AtomicInt::new(0), applied: AtomicInt::new(0), over: AtomicInt::new(0) }
 }
 
 /// The update `version` applied as the quit ends; a later ask is not taken (the first stands).
@@ -128,19 +136,25 @@ fn UpdateAtQuit::asked_version(self : UpdateAtQuit) -> Option[String] {
   self.asked.with_lock(fn(xs : Array[String]) -> Option[String] { if xs.length() == 0 { None } else { Some(xs[0]) } })
 }
 
-/// The loop's end: `apply` given the asked version when this side claims the end first, then said handed over.
-pub fn UpdateAtQuit::apply_once(self : UpdateAtQuit, apply : (String) -> Unit) -> Unit {
+/// The loop's end, asked until it says true: the process may be ended. `apply` is given the asked version once, when this
+/// side claims the end first; while the host is `installing` it after that, false. At once true with no update asked.
+pub fn UpdateAtQuit::settle(self : UpdateAtQuit, apply : (String) -> Unit, installing : () -> Bool) -> Bool {
   match self.asked_version() {
     Some(v) => if self.claimed.fetch_add(1) == 0 {
+      self.applied.store(1)
       apply(v)
-      self.handed.store(1)
     }
-    None => ()
+    None => return true
   }
+  if self.applied.load() == 1 && self.over.load() == 0 && installing() {
+    return false
+  }
+  self.over.store(1)
+  true
 }
 
 /// The waiter's last resort: true when it may end the process now (no update asked, or it claimed the end first);
-/// false while the loop's side holds the end (`handed` says when its call has returned).
+/// false while the loop's side holds the end (`over` says when it no longer waits for the host).
 pub fn UpdateAtQuit::force_end_now(self : UpdateAtQuit) -> Bool {
   match self.asked_version() {
     Some(_) => self.claimed.fetch_add(1) == 0
@@ -148,9 +162,19 @@ pub fn UpdateAtQuit::force_end_now(self : UpdateAtQuit) -> Bool {
   }
 }
 
-/// The loop's side has handed the update to the host (its call returned).
-pub fn UpdateAtQuit::handed(self : UpdateAtQuit) -> Bool {
-  self.handed.load() == 1
+/// The loop's side no longer waits for the host: it gave the update up, or `give_up` was said.
+pub fn UpdateAtQuit::over(self : UpdateAtQuit) -> Bool {
+  self.over.load() == 1
+}
+
+/// The waiter's, past its limit: the loop is to end the process whatever the host is at.
+pub fn UpdateAtQuit::give_up(self : UpdateAtQuit) -> Unit {
+  self.over.store(1)
+}
+
+// (whether the host is putting an update in place: `update_apply`'s phase until it is refused, or this process ended)
+fn update_installing() -> Bool {
+  updater::parse_update_state(hostapi::update_state()).phase == updater::UpdatePhase::Installing
 }
 
 ///|
@@ -247,7 +271,8 @@ pub struct QuitWaiterHandle {
 
 /// Runs the quit waiter loop on its dedicated thread: waits for `QuitController::begin()` to send the deadline,
 /// waits for all registered `waiters` via `quit_wait_all`, sets `ready = 1`, wakes the render loop, waits the
-/// exit grace period (respecting any Windows "Restart now" updater hand-over), and triggers `force_exit()`.
+/// exit grace period (and, while the loop holds the end for a Windows "Restart now" update, up to `hand_over_limit_ms`
+/// more, then has the loop end the process as a plain quit), and triggers `force_exit()`.
 pub fn QuitWaiterHandle::run(
   self : QuitWaiterHandle,
   w : World,
@@ -269,8 +294,13 @@ pub fn QuitWaiterHandle::run(
       }
       if !self.update_at_quit.force_end_now() {
         let until = now_ms() + hand_over_limit_ms
-        while !self.update_at_quit.handed() && now_ms() < until {
+        while !self.update_at_quit.over() && now_ms() < until {
           sleep_fn(20)
+        }
+        if !self.update_at_quit.over() {
+          say("quit: the update not handed over within " + hand_over_limit_ms.to_string() + " ms; the app ends anyway")
+          self.update_at_quit.give_up()
+          wake()
         }
         if grace_ms > 0 {
           sleep_fn(grace_ms)
@@ -326,9 +356,22 @@ pub fn QuitController::begin(
   })
 }
 
-/// Render-loop frame hook while quitting: hides the window every frame and runs `finish_exit` once `ready`.
-pub fn QuitController::on_frame(self : QuitController, hide : () -> Unit, finish_exit : () -> Unit) -> Unit {
-  self.flow.frame(self.ready.load() == 1, hide, finish_exit)
+/// Render-loop frame hook while quitting: hides the window every frame; once `ready`, runs `stop`, then `finish_exit`,
+/// once each, a "Restart now" update asked for the end settled with the host between them (`settle_update`).
+pub fn QuitController::on_frame(self : QuitController, hide : () -> Unit, stop : () -> Unit, finish_exit : () -> Unit) -> Unit {
+  self.flow.frame(self.ready.load() == 1, hide, stop, fn() -> Bool {
+    if !self.settle_update() {
+      return false
+    }
+    finish_exit()
+    true
+  })
+}
+
+/// Whether the process may be ended now: the update asked for the quit's end applied by the host first
+/// (`UpdateAtQuit::settle`), and not still being put in place.
+pub fn QuitController::settle_update(self : QuitController) -> Bool {
+  self.update_at_quit.settle(fn(v : String) { hostapi::update_apply("Comma " + v) }, update_installing)
 }
 
 /// Registers the host before-quit callback (`hostapi::set_before_quit` by default) so system/host-initiated

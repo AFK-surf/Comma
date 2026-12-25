@@ -161,6 +161,36 @@ pub fn synch_mcp_list(
 }
 
 ///|
+/// The ids of every space the node knows of (`synch_spaces`), this device's and the others', through one `synch mcp`
+/// child as `synch_mcp_list`.
+pub fn synch_mcp_spaces(w : World, synch_bin : String, data_dir : String, timeout_ms : Int64, abort : AtomicInt) -> Result[Array[String], String] {
+  let mcp = match SynchMcp::open(w, synch_bin, data_dir, timeout_ms, abort) {
+    Ok(m) => m
+    Err(e) => return Err(e)
+  }
+  let no_args : Array[(String, json::Json)] = []
+  let r = mcp.tool(w, "synch_spaces", comma_protocol::jobj(no_args), timeout_ms, abort)
+  mcp.close(w, r is Ok(_) && abort.load() == 0)
+  match r {
+    Ok(v) =>
+      match v.get_array("spaces") {
+        Some(rows) => {
+          let ids : Array[String] = []
+          for row in rows {
+            match row.get_str("id") {
+              Some(id) => ids.push(id)
+              None => ()
+            }
+          }
+          Ok(ids)
+        }
+        None => Err("bad_response")
+      }
+    Err(e) => Err(e)
+  }
+}
+
+///|
 /// The files `synch_list` gave of `space_id` as Drive's rows (folders above them made, a Markdown or code file's text
 /// read where it is in this device's folder `root`), and of each file row its origin and content root by its id in
 /// `said`. A deleted path, a link and a socket are not rows.

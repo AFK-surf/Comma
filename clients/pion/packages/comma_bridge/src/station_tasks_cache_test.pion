@@ -110,4 +110,5 @@ test "P-465/P-466 bridge: cold-start AppModel.tasks shows cached station tasks b
   h.cmd(comma_core::CoreCmd::SelectWorkspace("ws_2"))
   stb_sync(h, sigs, b)
   debug_assert(stb_model_rows(b) == [("station:mac-2:20", "WS2 cached", comma_app_state::TaskState::NeedsReview)], "AppModel immediately shows ws_2 cached station task")
+  b.assert_current()
 }

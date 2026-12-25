@@ -1,0 +1,1324 @@
+// The document editor's page as one canvas (DocumentEditor.tsx's ProseMirror view, documentPreview.css): all of it is
+// one place to write in (`ui::DocSurface`), over a document (comma_app_state's prose_*.pion) that says what every key,
+// word and paste does to it, so a selection goes over any of its blocks and one undo is the whole page's. Here is what
+// joins the two: the canvas's places told as the document's and back (`PageView`), its keys by the names the document's
+// keys have, what a browser does where no key of the editor's took one, and the page's rows drawn: the space over
+// each, the quotes and lists it stands in, and its words with their marks.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "hostapi"
+import "signals"
+import "text"
+import "ui"
+import "utf16"
+import "view"
+
+// --- Places ------------------------------------------------------------------------------------------------------
+
+// (a block that is one thing, as the canvas counts it: one letter)
+let one_thing : String = "\u{FFFC}"
+
+fn canvas_words(n : comma_app_state::PmNode) -> String {
+  match n.kind {
+    comma_app_state::PmKind::PmRule | comma_app_state::PmKind::PmRaw => one_thing
+    _ => comma_app_state::page_line_words(n)
+  }
+}
+
+fn canvas_end(l : comma_app_state::PageLine) -> Int {
+  utf16::len(canvas_words(l.node))
+}
+
+// (the lines that show, in the page's order)
+fn DocEditing::line_keys(self : DocEditing) -> Array[String] {
+  let shown = self.order.get()
+  match self.keys_shown {
+    Some(k) => return k
+    None => ()
+  }
+  let out : Array[String] = []
+  for key in shown {
+    match self.view.row(key) {
+      Some(r) => { for l in r.lines { out.push(l.key) } }
+      None => ()
+    }
+  }
+  self.keys_shown = Some(out)
+  out
+}
+
+fn canvas_pos(at : (comma_app_state::PageLine, Int)) -> ui::DocPos {
+  ui::DocPos::new(at.0.key, at.1)
+}
+
+let cells_line : String = "cells"
+
+// (a selection of the document as the canvas draws it)
+fn DocEditing::picked_as(self : DocEditing, sel : comma_app_state::PmSel) -> Option[ui::DocSelection] {
+  // (a page that is read has no caret)
+  if self.reading && sel.empty() {
+    return None
+  }
+  let page = self.view
+  let ends = fn(a : Int, z : Int) -> Option[ui::DocSelection] {
+    match (page.spot(a), page.spot(z)) {
+      (Some(p), Some(q)) => Some(ui::DocSelection::range(canvas_pos(p), canvas_pos(q)))
+      _ => None
+    }
+  }
+  match sel.kind {
+    // (cells wear their own tint: a line the page has none of draws no selection and no caret, and is one all the same,
+    // so the keys, words and the clipboard come to it)
+    comma_app_state::PmSelKind::PmCells => Some(ui::DocSelection::range(ui::DocPos::new(cells_line, 0), ui::DocPos::new(cells_line, 1)))
+    comma_app_state::PmSelKind::PmWords => ends(sel.anchor, sel.head)
+    comma_app_state::PmSelKind::PmAll => {
+      let keys = page.order()
+      if keys.length() == 0 {
+        return None
+      }
+      let last = keys[keys.length() - 1]
+      let end = match page.line(last) { Some(l) => canvas_end(l); None => 0 }
+      Some(ui::DocSelection::range(ui::DocPos::new(keys[0], 0), ui::DocPos::new(last, end)))
+    }
+    comma_app_state::PmSelKind::PmOne => {
+      let from = sel.from()
+      let to = sel.to()
+      match page.spot(from) {
+        Some((l, _)) if l.at() == from && to == from + 1 => Some(ui::DocSelection::range(ui::DocPos::new(l.key, 0), ui::DocPos::new(l.key, 1)))
+        _ =>
+          if self.ed.doc.resolve(from).parent().kind.is_textblock() {
+            ends(from, to)
+          } else {
+            // (a list, a quote or a table, whole: all its words)
+            ends(self.ed.doc.near(from + 1).from(), self.ed.doc.near(to - 1, side=-1).to())
+          }
+      }
+    }
+  }
+}
+
+// (where a place of the canvas is drawn, in the window: the caret's own place asked for it)
+fn DocEditing::place_rect(self : DocEditing, at : ui::DocPos) -> Option[(Double, Double, Double, Double)] {
+  let s = self.surface.v?
+  let was = self.probe
+  self.probe = Some(ui::DocSelection::range(at, at))
+  let r = s.caret_rect()
+  self.probe = was
+  r
+}
+
+// (what is selected as a piece of the page, in the page's own terms: from where its first line starts to the foot of its
+// last; the toolbar and the question over it stand by it)
+fn picked_piece(e : DocEditing, page : view::View) -> Option[(Double, Double, Double, Double)] {
+  let sel = e.ed.sel
+  // (of cells, from the first of them to the last)
+  let mut from = sel.from()
+  let mut to = sel.to()
+  for run in sel.runs() {
+    if run.0 < from { from = run.0 }
+    if run.1 > to { to = run.1 }
+  }
+  let (a, z) = match (e.view.spot(from), e.view.spot(to)) { (Some(a), Some(z)) => (canvas_pos(a), canvas_pos(z)); _ => return None }
+  let (x, y, _, h) = e.place_rect(a)?
+  let (x1, y1, _, h1) = e.place_rect(z).unwrap_or((x, y, 0.0, h))
+  let (px, py, pw, _) = page.rect()
+  Some((x - px, y - py, if y1 > y { pw - (x - px) } else { x1 - x }, y1 + h1 - y))
+}
+
+// --- Keys --------------------------------------------------------------------------------------------------------
+
+// (how much a key takes away where the editor has no more to say of it, as a browser does)
+#derive(Eq)
+enum Erase {
+  EraseLetter
+  EraseWord
+  // (to the end of the line drawn)
+  EraseLine
+  EraseBlock
+}
+
+fn on_apple() -> Bool {
+  let keys = hostapi::keys_platform()
+  keys == 0 || keys == 1
+}
+
+// (a key by the name the document's keys have (`Mod-Shift-8`), and what it takes away: None for one it has no name for)
+fn key_said(code : Int, mods : Int) -> Option[(String, Option[(Int, Erase)])] {
+  let apple = on_apple()
+  let has = fn(m : Int) -> Bool { (mods & m) != 0 }
+  let main = if apple { has(ui::mod_cmd) } else { has(ui::mod_ctrl) }
+  let word = if apple { has(ui::mod_alt) } else { main }
+  let named = fn(name : String) -> String {
+    (if main { "Mod-" } else { "" }) + (if apple && has(ui::mod_ctrl) { "Ctrl-" } else { "" }) + (if has(ui::mod_alt) { "Alt-" } else { "" }) + (if has(ui::mod_shift_key) { "Shift-" } else { "" }) + name
+  }
+  let much = if word { Erase::EraseWord } else if main { Erase::EraseLine } else { Erase::EraseLetter }
+  // (the keys of the system's own: a word, a line or a paragraph back or on)
+  match code {
+    30 => return Some((if apple { "Alt-Backspace" } else { "Mod-Backspace" }, Some((-1, Erase::EraseWord))))
+    31 => return Some((if apple { "Alt-Delete" } else { "Mod-Delete" }, Some((1, Erase::EraseWord))))
+    32 | 34 => return Some(("Mod-Backspace", Some((-1, Erase::EraseLine))))
+    33 => return Some(("Mod-Delete", Some((1, Erase::EraseLine))))
+    35 => return Some(("Ctrl-k", Some((1, Erase::EraseBlock))))
+    _ => ()
+  }
+  if code == ui::key_enter {
+    return Some((named("Enter"), None))
+  }
+  if code == ui::key_code_backspace {
+    return Some((named("Backspace"), Some((-1, much))))
+  }
+  if code == ui::key_code_delete {
+    return Some((named("Delete"), Some((1, much))))
+  }
+  if code == ui::key_tab {
+    return Some((named("Tab"), None))
+  }
+  if code < 1000 || !(main || (apple && has(ui::mod_ctrl))) {
+    return None
+  }
+  let c = code - 1000
+  // (a letter by its small one, a digit by itself though Shift makes it a sign)
+  let c = match c { 0x26 => 0x37; 0x2A => 0x38; 0x28 => 0x39; _ => if c >= 0x41 && c <= 0x5A { c + 32 } else { c } }
+  if c < 0x21 || c > 0x7E {
+    return None
+  }
+  let letter = "\{c.unsafe_to_char()}"
+  // (Control-K takes the rest of the block away, as it does in every page of the system's)
+  Some((named(letter), if apple && letter == "k" && mods == ui::mod_ctrl { Some((1, Erase::EraseBlock)) } else { None }))
+}
+
+// (the place `off` of a line's words moved by what one key takes away; where the line drawn ends that way, as the page
+// says it)
+fn DocEditing::erase_to(self : DocEditing, l : comma_app_state::PageLine, off : Int, way : Int, much : Erase) -> Int {
+  let words = canvas_words(l.node)
+  let end = utf16::len(words)
+  let letter = fn(at : Int) -> Int { if way < 0 { text::prev_grapheme(words, at) } else { text::next_grapheme(words, at) } }
+  match much {
+    Erase::EraseLetter => letter(off)
+    Erase::EraseBlock => if way < 0 { 0 } else { end }
+    Erase::EraseWord => {
+      let blank = fn(at : Int) -> Bool { let c = utf16::code_unit_at(words, at).to_int(); c == 0x20 || c == 0x09 || c == 0xA0 || c == 0x3000 }
+      let mut at = off
+      if way < 0 {
+        while at > 0 && blank(at - 1) { at -= 1 }
+        if at > 0 { ui::word_at(words, at - 1).0 } else { 0 }
+      } else {
+        while at < end && blank(at) { at += 1 }
+        if at < end { ui::word_at(words, at).1 } else { end }
+      }
+    }
+    Erase::EraseLine => {
+      let at = match (self.surface.v, self.place_rect(ui::DocPos::new(l.key, off))) {
+        (Some(s), Some((_, y, _, h))) =>
+          match s.block_rect(l.key) {
+            Some((bx, _, bw, _)) => s.block_offset_at(l.key, if way < 0 { bx } else { bx + bw }, y + h / 2.0).unwrap_or(off)
+            None => off
+          }
+        _ => off
+      }
+      if (way < 0 && at < off) || (way > 0 && at > off) { at } else { letter(off) }
+    }
+  }
+}
+
+// (what a browser takes away for a key no part of the editor took: what is selected, else to where `erase_to` says; what
+// is kept as written whole)
+fn DocEditing::erase(self : DocEditing, way : Int, much : Erase) -> Unit {
+  let sel = self.ed.sel
+  if !sel.empty() {
+    self.ed.delete_words(sel.from(), sel.to(), self.now())
+    return
+  }
+  let (l, off) = match self.view.spot(sel.head) { Some(p) => p; None => return }
+  if (way < 0 && off == 0) || (way > 0 && off == canvas_end(l)) {
+    return
+  }
+  let mut at = l.place(self.erase_to(l, off, way, much))
+  if at == sel.head {
+    at = sel.head + way
+  }
+  if way < 0 { self.ed.delete_words(at, sel.head, self.now()) } else { self.ed.delete_words(sel.head, at, self.now()) }
+}
+
+// (a key that takes something away: the editor's, else as a browser does)
+fn DocEditing::take_away(self : DocEditing, name : String, way : Int, much : Erase) -> Unit {
+  let now = self.now()
+  if self.ed.press(name, now) {
+    return
+  }
+  let sel = self.ed.sel
+  let at_end = match self.view.spot(sel.head) { Some((l, off)) => if way < 0 { off == 0 } else { off == canvas_end(l) }; None => false }
+  if much != Erase::EraseLetter && sel.empty() && at_end {
+    // (nothing left of the block that way: the next one joins it)
+    let _ = self.ed.press(if way < 0 { "Backspace" } else { "Delete" }, now)
+    return
+  }
+  self.erase(way, much)
+}
+
+// (into a table by an arrow up or down: the cell of its last or first row under the caret, not its first of all)
+fn DocEditing::into_table(self : DocEditing, l : comma_app_state::PageLine, way : Int) -> Bool {
+  if l.row.cells.length() > 0 {
+    return false
+  }
+  let s = match self.surface.v { Some(s) => s; None => return false }
+  let keys = signals::untracked(fn() { self.order.get() })
+  let mut i = 0
+  while i < keys.length() && keys[i] != l.row.key { i += 1 }
+  let next = i + way
+  if i >= keys.length() || next < 0 || next >= keys.length() {
+    return false
+  }
+  let row = match self.view.row(keys[next]) { Some(r) if r.cells.length() > 0 => r; _ => return false }
+  let (x, _, _, _) = match s.caret_rect() { Some(r) => r; None => return false }
+  let cells = row.cells[if way > 0 { 0 } else { row.cells.length() - 1 }]
+  let mut into : Option[comma_app_state::PageLine] = None
+  for c in cells {
+    let line = row.lines[if way > 0 { c.from } else { c.to - 1 }]
+    match s.block_rect(line.key) {
+      Some((bx, _, _, _)) if into is None || bx <= x => into = Some(line)
+      _ => ()
+    }
+  }
+  match into {
+    Some(line) => {
+      let off = match s.block_rect(line.key) {
+        Some((_, y, _, h)) => s.block_offset_at(line.key, x, if way > 0 { y + 1.0 } else { y + h - 1.0 }).unwrap_or(0)
+        None => 0
+      }
+      self.ed.select(comma_app_state::pm_caret(line.place(off)), self.now())
+      true
+    }
+    None => false
+  }
+}
+
+// (an arrow alone or with Shift: the editor's, where one of its own things is beside the caret or a cell ends; false
+// where the caret goes on as in any words)
+fn DocEditing::arrow(self : DocEditing, code : Int, shift : Bool) -> Bool {
+  let way = if code == ui::key_code_left || code == ui::key_code_up { -1 } else { 1 }
+  let sel = self.ed.sel
+  let (l, off) = match self.view.spot(sel.head) { Some(p) => p; None => return false }
+  let end = canvas_end(l)
+  if code == ui::key_code_left || code == ui::key_code_right {
+    return self.ed.arrow_side(way, shift, if way < 0 { off == 0 } else { off >= end }, self.now())
+  }
+  let edge = match self.surface.v {
+    Some(s) =>
+      match (s.caret_rect(), s.block_rect(l.key)) {
+        (Some((_, y, _, h)), Some((_, by, _, bh))) => if way < 0 { y - by < h / 2.0 } else { by + bh - (y + h) < h / 2.0 }
+        _ => true
+      }
+    None => true
+  }
+  if self.ed.arrow_line(way, shift, edge, self.now()) {
+    return true
+  }
+  !shift && edge && sel.empty() && self.into_table(l, way)
+}
+
+// (a key pressed in the canvas; whether it was taken)
+fn DocEditing::key(self : DocEditing, code : Int, mods : Int) -> Bool {
+  self.keyed = false
+  // (read, the page's keys are the canvas's own: a selection made longer, copied; the rest is the window's)
+  if self.reading {
+    return false
+  }
+  let held = self.held()
+  if !held && self.slash_key(code, mods) {
+    return true
+  }
+  let bare = (mods & (ui::mod_cmd | ui::mod_ctrl | ui::mod_alt)) == 0
+  if bare && (code == ui::key_code_left || code == ui::key_code_right || code == ui::key_code_up || code == ui::key_code_down) {
+    self.keyed = true
+    if self.arrow(code, (mods & ui::mod_shift_key) != 0) {
+      self.did()
+      return true
+    }
+    return false
+  }
+  let (name, away) = match key_said(code, mods) {
+    Some(k) => k
+    None => {
+      self.keyed = true
+      return false
+    }
+  }
+  if held {
+    // (the page is being saved: nothing of it changes; what copies, or is the window's, goes on)
+    return away is Some(_) || name == "Mod-z" || name == "Mod-Shift-z" || name == "Mod-y" || code == ui::key_enter
+  }
+  match away {
+    Some((way, much)) => {
+      self.take_away(name, way, much)
+      self.did()
+      return true
+    }
+    None => ()
+  }
+  // (the clipboard's are the canvas's)
+  if name == "Mod-c" || name == "Mod-x" || name == "Mod-v" {
+    return false
+  }
+  let done = self.ed.press(name, self.now())
+  if done || code == ui::key_enter {
+    self.did()
+    return true
+  }
+  // (a move of the canvas's own)
+  self.keyed = true
+  false
+}
+
+// --- The pointer -------------------------------------------------------------------------------------------------
+
+// (a press of the pointer on the page (`handleMouseDown` of prosemirror-tables): which of the window's it is, the cell it
+// went down in (-1 none) and the place in the words, whether it selects cells, and how many came in a row)
+struct PagePress {
+  id : Int
+  cell : Int
+  place : Int
+  cells : Bool
+  count : Int
+  at : Double
+  x : Double
+  y : Double
+}
+
+let no_press : PagePress = PagePress::{ id: -1, cell: -1, place: -1, cells: false, count: 0, at: -1.0e9, x: 0.0, y: 0.0 }
+
+// (the cell of a table drawn at a point of the window: where it starts, and its lines)
+fn DocEditing::cell_under(self : DocEditing, x : Double, y : Double) -> Option[(Int, Array[comma_app_state::PageLine])] {
+  for key in signals::untracked(fn() { self.order.get() }) {
+    let r = match self.view.row(key) { Some(r) if r.cells.length() > 0 => r; _ => continue }
+    for row in r.cells {
+      for c in row {
+        let (v, port) = match (if c.from < c.to { self.cells.get(r.lines[c.from].key) } else { None }) { Some((v, p)) if v.alive() => (v, p); _ => continue }
+        let (cx, cy, cw, ch) = v.rect()
+        // (what its table's window does not show is not there)
+        let (px, _, pw, _) = port.rect()
+        if x >= cx && x < cx + cw && y >= cy && y < cy + ch && x >= px && x < px + pw {
+          let lines : Array[comma_app_state::PageLine] = []
+          for i in c.from..<c.to {
+            lines.push(r.lines[i])
+          }
+          return Some((lines[0].at() - 1, lines))
+        }
+      }
+    }
+  }
+  None
+}
+
+// (the place in a cell's words nearest a point of the window: a press beside a cell's words is that cell's)
+fn DocEditing::place_in(self : DocEditing, lines : Array[comma_app_state::PageLine], x : Double, y : Double) -> Int {
+  let mut best = lines[0]
+  for l in lines {
+    match self.surface.v {
+      Some(s) => match s.block_rect(l.key) { Some((_, top, _, _)) if top <= y => best = l; _ => () }
+      None => ()
+    }
+  }
+  let off = match self.surface.v {
+    Some(s) =>
+      match s.block_rect(best.key) {
+        Some((_, top, _, h)) => s.block_offset_at(best.key, x, if y < top { top + 1.0 } else if y > top + h { top + h - 1.0 } else { y }).unwrap_or(0)
+        None => 0
+      }
+    None => 0
+  }
+  best.place(off)
+}
+
+// (what the pointer selects, where that is not what the canvas has of it: cells, from the one it went down in once it
+// leaves it, the whole time after; with Shift from the one selected in; a third press in a row the cell; and in one cell
+// its own words. None: as the canvas has it)
+fn DocEditing::pressed_as(self : DocEditing, s : ui::DocSelection) -> Option[comma_app_state::PmSel] {
+  let page = self.page.v?
+  if !page.alive() || !signals::untracked(fn() { page.window_held() }) {
+    return None
+  }
+  let doc = self.ed.doc
+  let id = signals::untracked(fn() { page.window_downs() })
+  let fresh = id != self.press.id
+  let (x, y) = if fresh { signals::untracked(fn() { page.window_down_point() }) } else { page.tree.pointer_said() }
+  let under = self.cell_under(x, y)
+  let cell = match under { Some((at, _)) => at; None => -1 }
+  // (the cell the words at the pointer are in, where none is drawn right there)
+  // (past the edge of its table's window: the one shown at that edge)
+  let near = if cell >= 0 {
+    cell
+  } else {
+    let at = match self.view.line(s.focus.block) { Some(l) => doc.cell_around(l.place(s.focus.offset)); None => -1 }
+    let edge = match (if at >= 0 { self.cells.get(s.focus.block) } else { None }) {
+      Some((_, port)) => {
+        let (px, _, pw, _) = port.rect()
+        self.cell_under(if x < px { px + 1.0 } else if x >= px + pw { px + pw - 1.0 } else { x }, y)
+      }
+      None => None
+    }
+    match edge { Some((shown, _)) => shown; None => at }
+  }
+  let cells_to = fn(from : Int) -> Option[comma_app_state::PmSel] {
+    match doc.cells_between(from, near) {
+      Some(sel) => Some(sel)
+      // (outside its table: the cells it had, or the one it began in)
+      None => if self.ed.sel.cells is Some(_) && self.press.cells { Some(self.ed.sel) } else { doc.cells_between(from, from) }
+    }
+  }
+  if fresh {
+    let was = self.press
+    let at = ui::wall_ms()
+    // (the presses in a row, as the canvas counts them)
+    let again = at - was.at <= 400.0 && (x - was.x) * (x - was.x) + (y - was.y) * (y - was.y) <= 36.0
+    let count = if again && was.count < 3 { was.count + 1 } else { 1 }
+    let place = match under { Some((_, lines)) => self.place_in(lines, x, y); None => -1 }
+    self.press = PagePress::{ id, cell, place, cells: false, count, at, x, y }
+    if count == 2 {
+      self.kept_opened(s.focus.block)
+    }
+    let begun = fn(from : Int) -> Option[comma_app_state::PmSel] {
+      let sel = cells_to(from)
+      self.press = PagePress::{ ..self.press, cell: from, cells: true }
+      sel
+    }
+    match self.ed.sel.cells {
+      Some(c) if s.anchor.block == cells_line => return begun(c.anchor)
+      _ => ()
+    }
+    if count == 1 && s.anchor != s.focus {
+      // (with Shift, from where the selection began)
+      let from = doc.cell_around(self.ed.sel.anchor)
+      if from >= 0 && cell >= 0 && from != cell {
+        return begun(from)
+      }
+      return None
+    }
+    if count == 3 && cell >= 0 {
+      return doc.cells_between(cell, cell)
+    }
+    if count == 1 && place >= 0 {
+      return Some(comma_app_state::pm_caret(place))
+    }
+    return None
+  }
+  let press = self.press
+  if press.cell < 0 {
+    return None
+  }
+  if press.cells || cell != press.cell {
+    let sel = cells_to(press.cell)
+    self.press = PagePress::{ ..press, cells: true }
+    return sel
+  }
+  match under {
+    Some((_, lines)) if press.count == 1 => Some(doc.sel_between(press.place, self.place_in(lines, x, y)))
+    _ => if press.count == 3 { Some(self.ed.sel) } else { None }
+  }
+}
+
+// (the address of the link drawn at a point of the window, "" none)
+fn DocEditing::link_under(self : DocEditing, x : Double, y : Double) -> String {
+  let s = match self.surface.v { Some(s) => s; None => return "" }
+  for key in signals::untracked(fn() { self.line_keys() }) {
+    let (l, top, h) = match (self.view.line(key), s.block_rect(key)) {
+      (Some(l), Some((bx, by, bw, bh))) if x >= bx && x < bx + bw && y >= by && y < by + bh => (l, by, bh)
+      _ => continue
+    }
+    let _ = (top, h)
+    let off = match s.block_offset_at(key, x, y) { Some(o) => o; None => return "" }
+    let mut at = 0
+    for k in l.node.kids {
+      let size = match k.kind { comma_app_state::PmKind::PmText => k.size; _ => 1 }
+      match comma_app_state::pm_mark_in(k.marks, comma_app_state::PmMarkKind::PmLink) {
+        Some(m) if off >= at && off <= at + size => {
+          // (over a letter of it, not only nearest one: the letter before the place or after it)
+          for i in [off - 1, off] {
+            if i >= at && i < at + size {
+              match (self.place_rect(ui::DocPos::new(key, i)), self.place_rect(ui::DocPos::new(key, i + 1))) {
+                (Some((x0, y0, _, h0)), Some((x1, y1, _, _))) =>
+                  if y >= y0 && y < y0 + h0 && x >= x0 && (x < x1 || y1 > y0 + 1.0) {
+                    return m.value
+                  }
+                _ => ()
+              }
+            }
+          }
+        }
+        _ => ()
+      }
+      at += size
+    }
+    return ""
+  }
+  ""
+}
+
+// --- Words in, and out -------------------------------------------------------------------------------------------
+
+// (words an input method or a key put in: a letter of ASCII is a key's, which the page's marks are read from as it is
+// typed; anything else is put in whole, as an input method's)
+fn DocEditing::typed(self : DocEditing, words : String) -> Unit {
+  if words == "" || self.held() {
+    return
+  }
+  let now = self.now()
+  let ed = self.ed
+  let sel = ed.sel
+  let expected = match (self.view.spot(sel.from()), self.view.spot(sel.to())) {
+    (Some((l, a)), Some((k, z))) if l.key == k.key && !l.node.kind.is_leaf() => {
+      let was = canvas_words(l.node)
+      Some((l, utf16::slice(was, 0, a) + words + utf16::slice(was, z, utf16::len(was)), a + utf16::len(words)))
+    }
+    _ => None
+  }
+  let one = words.length() == 1
+  let within = match expected { Some((l, _, _)) => sel.kind == comma_app_state::PmSelKind::PmWords && sel.from() > l.at(); None => false }
+  if !one && within {
+    ed.compose()
+    ed.put_composed(words, sel.from(), sel.to(), now)
+    ed.composed(now)
+  } else {
+    ed.type_words(words, now)
+  }
+  self.did(canvas=true)
+  // (the system's own copy of the line is told anew only where the words did not go in as typed)
+  let same = match expected { Some((l, line, off)) => self.view.line(l.key) is Some(_) && canvas_words(l.node) == line && (match self.view.spot(ed.sel.head) { Some((k, at)) => k.key == l.key && at == off && ed.sel.empty(); None => false }); None => false }
+  if !same {
+    match self.surface.v { Some(s) => s.model_changed(); None => () }
+  }
+}
+
+// (what was copied from an editor last, and its words: pasted into one, it is that again)
+let doc_copied : signals::Ref[Option[(String, comma_app_state::PmSlice)]] = signals::ref_new(None)
+
+fn DocEditing::copied(self : DocEditing) -> (String, String) {
+  let slice = self.ed.copied_piece()
+  let words = self.ed.copied_words()
+  doc_copied.v = Some((words, slice))
+  // (words of one block come as they are, blocks as a page of their own)
+  let blocks = if slice.kids.length() > 0 && is_words_kind(slice.kids[0].kind) { [comma_app_state::pm_node(comma_app_state::PmKind::PmParagraph, slice.kids)] } else { slice.kids }
+  let page = comma_app_state::pm_node(comma_app_state::PmKind::PmDoc, blocks)
+  (words, document_html(comma_app_state::page_markdown("", page)))
+}
+
+fn is_words_kind(k : comma_app_state::PmKind) -> Bool {
+  k == comma_app_state::PmKind::PmText || k == comma_app_state::PmKind::PmBreak || k == comma_app_state::PmKind::PmKept
+}
+
+fn DocEditing::pasted(self : DocEditing, words : String, html : String, files : Array[(String, Bytes)]) -> Unit {
+  if self.held() {
+    return
+  }
+  if document_pictures.v is Some(_) && pictures_among(files).length() > 0 {
+    take_pictures(self, files)
+    return
+  }
+  if words == "" {
+    return
+  }
+  match doc_copied.v {
+    Some((said, slice)) if utf16::str_replace_all(said, "\r\n", "\n") == utf16::str_replace_all(words, "\r\n", "\n") => self.ed.paste(slice, words, self.now(), html=true, own=true)
+    _ => self.ed.paste_words(words, self.now(), html=html != "")
+  }
+  self.did()
+}
+
+// (the canvas of `e`'s page)
+fn doc_canvas(e : DocEditing) -> ui::DocSurface {
+  ui::DocSurface::new(ui::DocModel::new(
+    block_keys=fn() { e.line_keys() },
+    block_text=fn(key : String) { match e.view.line(key) { Some(l) => canvas_words(l.node); None => "" } },
+    selection=fn() {
+      let _ = e.picked.get()
+      match e.probe { Some(p) => Some(p); None => e.picked_as(e.ed.sel) }
+    },
+    on_select=fn(s : ui::DocSelection) {
+      let by_key = e.keyed
+      e.keyed = false
+      let sel = if by_key { None } else { e.pressed_as(s) }
+      let sel = match (sel, e.view.line(s.anchor.block), e.view.line(s.focus.block)) {
+        (Some(_), _, _) => sel
+        (None, Some(a), Some(z)) => Some(e.view.between(a, s.anchor.offset, z, s.focus.offset))
+        _ => None
+      }
+      match sel {
+        Some(sel) => {
+          e.ed.select(sel, e.now())
+          e.did(canvas=true, sight=by_key)
+        }
+        None => ()
+      }
+    },
+    on_insert=fn(words : String) { e.typed(words) },
+    on_delete=fn(how : ui::DocDelete) {
+      if e.held() {
+        return
+      }
+      match how {
+        ui::DocDelete::Selection => { let _ = e.ed.run(e.now(), fn(a) { a.delete_selection() }) }
+        ui::DocDelete::BackwardChar => e.take_away("Backspace", -1, Erase::EraseLetter)
+        ui::DocDelete::ForwardChar => e.take_away("Delete", 1, Erase::EraseLetter)
+        ui::DocDelete::BackwardWord => e.take_away(if on_apple() { "Alt-Backspace" } else { "Mod-Backspace" }, -1, Erase::EraseWord)
+        ui::DocDelete::ForwardWord => e.take_away(if on_apple() { "Alt-Delete" } else { "Mod-Delete" }, 1, Erase::EraseWord)
+        ui::DocDelete::BackwardLine => e.take_away("Mod-Backspace", -1, Erase::EraseLine)
+        ui::DocDelete::ForwardLine => e.take_away("Mod-Delete", 1, Erase::EraseLine)
+      }
+      e.did()
+    },
+    on_split=fn() {
+      if !e.held() {
+        let _ = e.ed.press("Enter", e.now())
+        e.did()
+      }
+    },
+    on_paste=fn(words : String, html : String, files : Array[(String, Bytes)]) { e.pasted(words, html, files) },
+    copy_text=fn(_s : ui::DocSelection) { e.copied() },
+    on_key=fn(code : Int, mods : Int) { e.key(code, mods) },
+    on_focus=fn(on : Bool) {
+      if !on {
+        e.write()
+      }
+    },
+  ))
+}
+
+// --- The page ----------------------------------------------------------------------------------------------------
+
+///|
+/// The document `e` as its editor in `parent` (DocumentEditor), over `layer` for its menus, the `/` menu and the toolbar
+/// over what is selected.
+/// `open_link` opens a link of it that is pressed.
+pub fn document_editor_node(parent : view::View, layer : comma_ui::Layer, e : DocEditing, open_link? : (String) -> Unit) -> Unit {
+  match open_link { Some(f) => e.open_link = f; None => () }
+  document_canvas_node(parent, Some(layer), e)
+}
+
+// (the page's canvas and its rows; a page that is read (`DocEditing.reading`) needs no layer)
+fn document_canvas_node(parent : view::View, layer : Option[comma_ui::Layer], e : DocEditing) -> Unit {
+  let _ = parent.box(fn(page : view::View) -> Unit {
+    if !e.reading {
+      let _ = page.says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("file_preview_document_editor")))))
+    }
+    e.page.v = Some(page)
+    let surface = doc_canvas(e)
+    e.surface.v = Some(surface)
+    // (the canvas tells no one what an input method composes: looked at before each frame)
+    let look = if e.reading { 0 } else { ui::on_before_frame(fn() { let now = surface.marked_text(); if now != signals::untracked(fn() { e.composed.get() }) { e.composed.set(now) } }) }
+    let _ = page.owns(fn() { ui::remove_before_frame(look) })
+    let _ = page.on_leaving(fn() {
+      // (edits made in the last moment before the page goes are written too)
+      e.write()
+      match e.page.v { Some(p) if p.same(page) => { e.page.v = None; e.surface.v = None }; _ => () }
+    })
+    // (pictures dropped on the page from outside it: each a block of its own after the block it was dropped on, kept as a
+    // file of the document where the host keeps them (`handleDrop`))
+    let _ = ui::files_onto(page, held=fn(_at) { () }, take=fn(x : Double, y : Double) {
+      if e.reading || document_pictures.v is None {
+        return None
+      }
+      let at = e.dropped_at(x, y)
+      Some(fn(pick : ui::Pick) {
+        let taken = signals::ref_new(false)
+        page.reacts(fn() { pick.files() is Some(_) }, fn(here : Bool) -> Unit {
+          if !here || taken.v {
+            return
+          }
+          match signals::untracked(fn() { pick.files() }) {
+            Some(got) => {
+              taken.v = true
+              take_pictures(e, dropped_files(got).0, at~)
+            }
+            None => ()
+          }
+        })
+      })
+    })
+    // (a press on a link opens it, as it is let go where it went down; one of two in a row selects its word
+    // (`handleClick`))
+    page.reacts(fn() { page.window_held() }, fn(down : Bool) -> Unit {
+      let press = e.press
+      if down || press.count != 1 || page.window_up_moved() || press.id != signals::untracked(fn() { page.window_downs() }) {
+        return
+      }
+      let href = e.link_under(press.x, press.y)
+      if href != "" {
+        (e.open_link)(href)
+      }
+    }, at_start=false)
+    match layer {
+      Some(l) if !e.reading => {
+        format_bar(page, l, e)
+        slash_menu(page, l, e)
+      }
+      _ => ()
+    }
+    let _ = page.box(fn(sheet : view::View) -> Unit {
+      // (`.comma-document-editor` min-height)
+      if !e.reading {
+        let _ = sheet.min_height(view::Live::Is(Some(comma_tokens::space_11xl)))
+      }
+      let _ = ui::doc_surface(sheet, surface, read_only=fn() { e.reading || e.saving.get() }, label=fn() { msg("file_preview_document_editor") })
+      if e.reading {
+        // (no field to write in: what is on it says itself, line by line)
+        let _ = sheet.says(view::Live::Is(Some(view::said(view::Role::Group, label=e.name))))
+      }
+      sheet.each(fn() { e.order.get() }, fn(key : String) { key }, fn(slot : view::View, item : signals::Signal[String]) -> Unit {
+        match e.view.row(signals::untracked(fn() { item.get() })) {
+          Some(row) =>
+            slot.switch_by(fn() {
+              let _ = row.told.get()
+              row_shape(row)
+            }, fn(v : view::View, _shape : String) -> Unit { page_row(v, layer, e, row) })
+          None => ()
+        }
+      }, at_once=true)
+    })
+    // (after the rows, which are made first: the caret's line brought into sight)
+    page.reacts(fn() { e.sight.get() }, fn(_n : Int) -> Unit {
+      match e.view.spot(e.ed.sel.head) {
+        Some((l, _)) =>
+          match e.nodes.get(l.key) {
+            Some(v) if v.alive() =>
+              v.tree.show_in_sight(v.id(), within=fn() {
+                match surface.caret_rect() {
+                  Some((_, y, _, h)) => { let (_, top, _, _) = v.rect(); Some((y - top, y - top + h)) }
+                  None => None
+                }
+              })
+            _ => ()
+          }
+        None => ()
+      }
+    }, at_start=false)
+  })
+}
+
+// (the place of the page nearest a point of the window)
+fn DocEditing::dropped_at(self : DocEditing, x : Double, y : Double) -> Int {
+  let s = match self.surface.v { Some(s) => s; None => return self.ed.sel.from() }
+  let mut best = self.ed.sel.from()
+  let mut away = -1.0
+  for key in signals::untracked(fn() { self.line_keys() }) {
+    match (s.block_rect(key), self.view.line(key)) {
+      (Some((_, top, _, h)), Some(l)) => {
+        let d = if y < top { top - y } else if y > top + h { y - top - h } else { 0.0 }
+        if away < 0.0 || d < away {
+          away = d
+          best = l.place(s.block_offset_at(key, x, y).unwrap_or(0))
+        }
+      }
+      _ => ()
+    }
+  }
+  best
+}
+
+// --- A row -------------------------------------------------------------------------------------------------------
+
+// (what a row is made as: made again as this changes, all else of it followed)
+fn row_shape(r : comma_app_state::PageRow) -> String {
+  let title = r.joint.above == comma_app_state::PmKind::PmDoc && r.rings.length() == 0 && r.node.kind == comma_app_state::PmKind::PmHeading && r.node.num == 1
+  let sb = StringBuilder::new()
+  sb.write_string(r.shape)
+  if title {
+    sb.write_string("^")
+  }
+  if r.cells.length() > 0 {
+    for l in r.lines {
+      sb.write_string(" " + l.key)
+    }
+  }
+  sb.to_string()
+}
+
+fn is_page_item(k : comma_app_state::PmKind) -> Bool {
+  k == comma_app_state::PmKind::PmItem || k == comma_app_state::PmKind::PmTask
+}
+
+///|
+/// The space over a row (`--comma-document-gap*`): a heading's by its level, near what it heads, items close, a dividing
+/// line's on both its sides; margins meeting, the larger.
+pub fn joint_gap(j : comma_app_state::PageJoint) -> Double {
+  let rule = comma_tokens::space_2xl
+  let heading = j.above == comma_app_state::PmKind::PmHeading
+  let base = if j.above == comma_app_state::PmKind::PmDoc {
+    0.0
+  } else if j.below == comma_app_state::PmKind::PmHeading {
+    match j.below_num { 1 => comma_tokens::space_4xl; 2 => comma_tokens::space_3xl + comma_tokens::space_xs; 3 => comma_tokens::space_2xl; _ => comma_tokens::space_xl }
+  } else if heading && j.title {
+    return comma_tokens::space_xl
+  } else if heading {
+    comma_tokens::space_md
+  } else if is_page_item(j.below) || (j.within == comma_app_state::PmKind::PmItem && j.below.is_list()) {
+    comma_tokens::space_xs
+  } else {
+    comma_tokens::space_lg
+  }
+  if (j.rule_above || j.rule_below) && base < rule { rule } else { base }
+}
+
+// (a row's words: their size and line, and their weight)
+fn row_type(r : comma_app_state::PageRow) -> (comma_tokens::TypeRole, Int) {
+  match r.node.kind {
+    comma_app_state::PmKind::PmHeading =>
+      match r.node.num {
+        // (the document's own first heading is the page's title)
+        1 => (comma_tokens::type_scale_display_xs, if row_shape(r).ends_with("^") { comma_tokens::weight_bold } else { comma_tokens::weight_semibold })
+        2 => (comma_tokens::type_scale_text_xl, comma_tokens::weight_semibold)
+        3 => (comma_tokens::type_scale_text_lg, comma_tokens::weight_semibold)
+        _ => (comma_tokens::type_scale_text_md, comma_tokens::weight_semibold)
+      }
+    comma_app_state::PmKind::PmCode => (comma_tokens::type_scale_text_sm, comma_tokens::weight_regular)
+    _ => (comma_tokens::type_scale_text_md, comma_tokens::weight_regular)
+  }
+}
+
+fn page_row(v : view::View, layer : Option[comma_ui::Layer], e : DocEditing, r : comma_app_state::PageRow) -> Unit {
+  // (pointed at though a press on its words is the whole canvas's: its handle shows as the pointer is over it, whose
+  // cursor stays the canvas's)
+  let _ = v.row(view::Live::Is(true)).points(view::Live::Is(true)).cursor(view::Live::Is(Some(view::Cursor::IBeam)))
+  let hov = row_hovered(v)
+  let gap = fn() -> Double {
+    let _ = r.told.get()
+    joint_gap(r.joint)
+  }
+  let (role, weight) = row_type(r)
+  let line = match r.node.kind { comma_app_state::PmKind::PmCode => comma_tokens::type_regular.line; _ => role.line }
+  match layer {
+    Some(l) if !e.reading => row_gutter(v, l, e, r, hov, gap, line)
+    _ => ()
+  }
+  for i in 0..<r.rings.length() {
+    row_ring(v, e, r, i, gap, line)
+  }
+  let _ = v.box(fn(c : view::View) -> Unit {
+    let _ = c.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::By(fn() { (0.0, gap(), 0.0, 0.0) }))
+    match r.node.kind {
+      comma_app_state::PmKind::PmTable => page_table(c, layer, e, r)
+      comma_app_state::PmKind::PmRule => rule_line(c, e, r.lines[0])
+      comma_app_state::PmKind::PmRaw => kept_block(c, layer, e, r.lines[0])
+      // (a diagram is drawn where it is read)
+      comma_app_state::PmKind::PmCode if e.reading && comma_ui::is_mermaid_info(r.node.word) => {
+        let _ = comma_ui::mermaid_node(c, comma_app_state::line_text(r.node), loc=locale())
+      }
+      comma_app_state::PmKind::PmCode => {
+        let _ = c.box(fn(code : view::View) -> Unit {
+          comma_ui::face(code, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().markdown_bg_table })
+          if e.reading { read_code_head(code, r) }
+          let _ = code.box(fn(pre : view::View) -> Unit {
+            let pad = comma_tokens::space_xl
+            let _ = pre.padding(view::Live::Is(if e.reading { (comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md) } else { (pad, pad, pad, pad) }))
+            line_words(pre, e, r.lines[0], role, weight, code?=if e.reading { Some(r.node.word) } else { None })
+          })
+        })
+      }
+      _ => line_words(c, e, r.lines[0], role, weight, done=is_done(r) && !e.reading)
+    }
+  })
+}
+
+// (over the code of a page that is read, always there: its language, and what copies it (MarkdownStream.tsx `figcaption`:
+// `min-h-5xl gap-lg px-lg py-xxs text-sm`))
+fn read_code_head(block : view::View, r : comma_app_state::PageRow) -> Unit {
+  let _ = block.box(fn(head : view::View) -> Unit {
+    let _ = head
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_lg))
+    .min_height(view::Live::Is(Some(comma_tokens::space_5xl)))
+    .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xxs, comma_tokens::space_lg, comma_tokens::space_xxs)))
+    let said = words_node(head, fn() { let _ = r.told.get(); r.node.word.trim(" ").to_string() }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+    let _ = said.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    let _ = as_drawn(code_block_copy_button(head, fn() { comma_app_state::line_text(r.lines[0].node) }, None))
+  })
+}
+
+// (a paragraph of a ticked task's own)
+fn is_done(r : comma_app_state::PageRow) -> Bool {
+  let n = r.rings.length()
+  n > 0 && r.node.kind == comma_app_state::PmKind::PmParagraph && r.rings[n - 1].kind == comma_app_state::PmKind::PmTasks && r.rings[n - 1].number == 1
+}
+
+// (what stands beside words is pressed only where it is drawn: a press at a line's very start is the words')
+fn as_drawn(v : view::View) -> Unit {
+  let _ = v.takes(fn(w : Double, h : Double, _at : Double) { [(0.0, 0.0, w, h)] })
+}
+
+// (a heading of the page's own, and whether its chevron is there now)
+struct HeadMark {
+  row : comma_app_state::PageRow
+  shown : signals::Signal[Bool]
+}
+
+fn DocEditing::head_marked(self : DocEditing, r : comma_app_state::PageRow) -> Bool {
+  let key = r.lines[0].key
+  if self.level == key || signals::untracked(fn() { self.folds.get() }).contains(r.at()) {
+    return true
+  }
+  match self.view.spot(self.ed.sel.from()) { Some((l, _)) => l.key == key; None => false }
+}
+
+fn DocEditing::heads_told(self : DocEditing) -> Unit {
+  for h in self.heads {
+    h.shown.set(self.head_marked(h.row))
+  }
+}
+
+// (the heading the pointer is level with, beside it in the page's margin too: none with the pointer off the page)
+fn DocEditing::pointer_level(self : DocEditing) -> Unit {
+  let all = match self.frame.v { Some(f) => f; None => match self.page.v { Some(p) => p; None => return } }
+  let mut level = ""
+  if all.alive() && signals::untracked(fn() { ui::pointing() == ui::Pointing::Mouse && all.pointed_in() }) {
+    let y = all.tree.pointer_said().1
+    for h in self.heads {
+      let key = h.row.lines[0].key
+      match self.nodes.get(key) {
+        Some(v) if v.alive() => {
+          let (_, top, _, tall) = v.rect()
+          if tall > 0.0 && y >= top && y <= top + tall {
+            level = key
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  if level != self.level {
+    self.level = level
+    self.heads_told()
+  }
+}
+
+// (a row's margin: its block's handle, seen as the pointer is over the row, and a heading's chevron)
+fn row_gutter(v : view::View, layer : comma_ui::Layer, e : DocEditing, r : comma_app_state::PageRow, hov : () -> Bool, gap : () -> Double, line : Double) -> Unit {
+  let _ = v.box(fn(side : view::View) -> Unit {
+    // (in the page's margin, a chevron `spacing-xxs` from the words (`.comma-document-fold`), so they stand where they are
+    // read)
+    let _ = side.over(view::Live::Is(true), edges=(Some(-comma_tokens::space_xl - comma_tokens::space_xxs), Some(0.0), None, None)).padding(view::Live::By(fn() { (0.0, gap(), 0.0, 0.0) }))
+    let _ = side.box(fn(g : view::View) -> Unit {
+      let _ = g.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(line))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      let open = signals::signal(false)
+      let foldable = fn() -> Bool {
+        // (asked of headings alone: a long page's other rows follow no edit made elsewhere)
+        if r.node.kind != comma_app_state::PmKind::PmHeading {
+          return false
+        }
+        let _ = e.shaped.get()
+        e.view.heads(r)
+      }
+      // (seen with the pointer over its block or while its menu is open, pressable always, as `opacity-0` is)
+      let seen = fn() { hov() || open.get() || ui::pointing() != ui::Pointing::Mouse }
+      let handle = headless::button(g, fn() { msg("file_preview_document_blocks") }, fn(_v : view::View) { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(h : view::View, _b : headless::Button) -> Unit {
+        let _ = h.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).cursor(view::Live::Is(Some(view::Cursor::Grab)))
+        // (a heading's chevron has the margin's own place, its handle to the left of it: the words stay in line)
+        .over(view::Live::Is(true))
+        .offset(view::Live::By(fn() { (if foldable() || r.node.kind == comma_app_state::PmKind::PmTable { -comma_tokens::space_xl - comma_tokens::space_xxs } else { 0.0 }, (line - comma_tokens::space_xl) / 2.0) }))
+        as_drawn(h)
+        let hh = row_hovered(h)
+        let _ = h.ground(view::Live::By(fn() { if hh() || open.get() { comma_ui::colors().bg_secondary_hover } else { 0L } }))
+        let _ = comma_ui::icon_node(h, ic("DragHandleIcon"), comma_tokens::space_lg, fn() { comma_ui::alpha(comma_ui::colors().fg_quaternary, if seen() || hh() || h.focus_within() { 1.0 } else { 0.0 }) })
+        comma_ui::ring_node(h, ink=comma_ui::focus_ink_gray())
+      })
+      comma_ui::menu_node(layer, handle, open, fn() { block_menu_rows(e, r) }, label=msg("file_preview_document_blocks"), width=comma_ui::tw(56.0))
+      if r.node.kind == comma_app_state::PmKind::PmHeading && r.rings.length() == 0 {
+        // (`SectionFolds`: there by the heading the pointer is level with, by the caret's, and by one folded)
+        let mark = HeadMark::{ row: r, shown: signals::signal(e.head_marked(r)) }
+        e.heads.push(mark)
+        let _ = v.owns(fn() {
+          for i in 0..<e.heads.length() {
+            if physical_equal(e.heads[i], mark) {
+              let _ = e.heads.remove(i)
+              break
+            }
+          }
+        })
+        let _ = v.on_pointer_moved(fn() { e.pointer_level() })
+        v.reacts(fn() { v.pointed_in() }, fn(_on : Bool) { e.pointer_level() }, at_start=false)
+        g.show(fn() { mark.shown.get() && foldable() }, fn(slot : view::View) -> Unit {
+          let folded = fn() -> Bool {
+            let _ = e.shaped.get()
+            e.folds.get().contains(r.at())
+          }
+          let label = fn() { if folded() { msg("file_preview_document_section_expand") } else { msg("file_preview_document_section_collapse") } }
+          let button = headless::button(slot, label, fn(_v : view::View) { e.toggle_section(r.at()) }, fn(h : view::View, _b : headless::Button) -> Unit {
+            let _ = h.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(line))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_xs)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+            as_drawn(h)
+            // (`color` over the state's change on `ease`, the arrow's turn on its own)
+            let over = comma_ui::eased_by(h, row_hovered(h), comma_tokens::ms_state_change, css_ease)
+            let quiet = comma_ui::eased_by(h, folded, comma_tokens::ms_state_change, css_ease)
+            let turned = comma_ui::eased_by(h, folded, if signals::untracked(fn() { ui::reduced_motion() }) { 0.0 } else { comma_tokens::ms_disclosure_turn }, comma_tokens::ease_smooth_out)
+            let arrow = comma_ui::icon_node(h, ic("ChevronDownSmallIcon"), comma_tokens::space_xl, fn() {
+              let c = comma_ui::colors()
+              comma_ui::mix(c.fg_secondary, over.shown(h), comma_ui::mix(c.fg_tertiary, quiet.shown(h), c.fg_quaternary))
+            })
+            let _ = arrow.turn(view::Live::By(fn() { -1.5707963267948966 * turned.shown(h) }))
+            comma_ui::ring_node(h, ink=comma_ui::focus_ink_gray())
+          })
+          comma_ui::tooltip_node(layer, button, label, side=view::Side::Top)
+        }, at_once=true)
+      }
+    })
+  })
+}
+
+// (a quote's bar or a list's column beside a row; the first row of an item has the item's mark. A column goes on over the
+// space above the row where what it is of began before it)
+fn row_ring(v : view::View, e : DocEditing, r : comma_app_state::PageRow, i : Int, gap : () -> Double, line : Double) -> Unit {
+  let ring = r.rings[i]
+  let now = fn() -> comma_app_state::PageRing {
+    let _ = r.told.get()
+    if i < r.rings.length() { r.rings[i] } else { ring }
+  }
+  let ink = fn() { comma_ui::colors().markdown_text_primary }
+  let _ = v.box(fn(c : view::View) -> Unit {
+    let _ = c.shrink(view::Live::Is(0.0)).fills_across(view::Live::Is(true)).padding(view::Live::By(fn() { (0.0, if ring.opens { gap() } else { 0.0 }, 0.0, 0.0) }))
+    match ring.kind {
+      comma_app_state::PmKind::PmQuote => {
+        let _ = c.width(view::Live::Is(Some(comma_tokens::space_xl))).box(fn(bar : view::View) -> Unit {
+          // (`--comma-document-quote-bar`: spacing-xxs × 1.5)
+          let _ = bar.width(view::Live::Is(Some(comma_tokens::space_xxs * 1.5))).grow(view::Live::Is(1.0)).ground(view::Live::By(ink))
+        })
+      }
+      comma_app_state::PmKind::PmTasks => {
+        // (`size-xl`, `mr-md` and a space before the words)
+        let _ = c.width(view::Live::Is(Some(comma_tokens::space_xl + comma_tokens::space_md + comma_tokens::space_xxs)))
+        if ring.opens {
+          let _ = c.box(fn(b : view::View) -> Unit {
+            let _ = b.height(view::Live::Is(Some(comma_tokens::type_regular.line))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let said = fn() { let _ = r.lines[0].told.get(); comma_app_state::line_text(r.lines[0].node) }
+            if e.reading {
+              // (`align-[-2px]`: as the browser stands it on the line)
+              let _ = b.lines_up(view::Live::Is(Some(view::Along::Start))).padding(view::Live::Is((0.0, comma_tokens::type_regular.line / 2.0 - 8.5, 0.0, 0.0)))
+              task_box_node(b, ring.number == 1, said, true)
+              return
+            }
+            let tick = comma_ui::check_node(b, fn() { now().number == 1 }, fn(on : Bool) {
+              if !e.held() {
+                let _ = e.ed.tick(r.lines[0].at(), on, e.now())
+                e.did(sight=false)
+              }
+            }, said, disabled=fn() { e.saving.get() })
+            as_drawn(tick)
+          })
+        }
+      }
+      _ => {
+        let _ = c.width(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_xxs)))
+        if ring.opens {
+          let _ = c.box(fn(b : view::View) -> Unit {
+            let _ = b.height(view::Live::Is(Some(line))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            if ring.kind == comma_app_state::PmKind::PmNumbers {
+              // (a mark outside its item ends a space short of the item's own edge)
+              number_node(b, fn() { "\{now().number}." }, comma_tokens::space_3xl - comma_tokens::space_xs, comma_tokens::type_regular, ink)
+            } else {
+              list_dot(b, ring.level, line, ink)
+            }
+          })
+        }
+      }
+    }
+  })
+}
+
+// (a dot of a list by how deep it is, as the browser draws it: a disc, a circle, then squares, 5 wide, 8 before the item,
+// its middle over the words' baseline)
+fn list_dot(b : view::View, level : Int, line : Double, ink : () -> Int64) -> Unit {
+  let side = 5.0
+  let _ = b.box(fn(d : view::View) -> Unit {
+    let _ = d.over(view::Live::Is(true), edges=(Some(comma_tokens::space_3xl - side - 8.0), Some(line - comma_tokens::type_scale_text_md.line + 10.5), None, None)).width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side)))
+    comma_ui::face(d, fn() { if level > 2 { 0.0 } else { comma_tokens::radius_full } }, fn() { if level == 2 { 0L } else { ink() } })
+    // (the browser draws its circle's line 1 thick on any screen, not Comma's hairline)
+    let _ = d.edge(view::Live::By(fn() { if level == 2 { (1.0, ink()) } else { (0.0, 0L) } }))
+  })
+}
+
+// --- A line ------------------------------------------------------------------------------------------------------
+
+// (a line's node known by its name, while it is there)
+fn DocEditing::holds(self : DocEditing, key : String, v : view::View) -> Unit {
+  self.nodes.set(key, v)
+  let _ = v.owns(fn() {
+    match self.nodes.get(key) { Some(n) if n.same(v) => self.nodes.remove(key); _ => () }
+  })
+}
+
+///|
+/// How a line's words look by their marks (documentPreview.css): bold, italic, struck, code in its face and colours, a
+/// link's ink under a line, a colour of the document's or its ground; what is kept as written in the code face; `code`:
+/// all of it; `done`: a ticked task's words, struck and quieter.
+fn line_sets(n : comma_app_state::PmNode, done~ : Bool = false) -> Array[ui::WordsSet] {
+  let c = comma_ui::colors()
+  let out : Array[ui::WordsSet] = []
+  let mut at = 0
+  let code = n.kind == comma_app_state::PmKind::PmCode
+  for k in n.kids {
+    let size = match k.kind { comma_app_state::PmKind::PmBreak => 1; _ => utf16::len(k.word) }
+    let mut weight = 0
+    let mut style = if code { hostapi::style_mono } else { 0 }
+    let mut color = if done { c.text_tertiary } else { 0L }
+    let mut ground = 0L
+    let mut strike = done
+    if k.kind == comma_app_state::PmKind::PmKept {
+      style = hostapi::style_mono
+      ground = c.bg_secondary
+    }
+    for m in k.marks {
+      match m.kind {
+        comma_app_state::PmMarkKind::PmBold => weight = comma_tokens::weight_bold
+        comma_app_state::PmMarkKind::PmItalic => style = style | hostapi::style_italic
+        comma_app_state::PmMarkKind::PmStrike => strike = true
+        comma_app_state::PmMarkKind::PmLink => {
+          style = style | ui::words_set_underline
+          color = c.markdown_text_link
+          weight = if weight == 0 { comma_tokens::weight_medium } else { weight }
+        }
+        comma_app_state::PmMarkKind::PmCodeWords => {
+          style = style | hostapi::style_mono
+          color = c.markdown_text_inline_code
+          ground = c.markdown_bg_inline_code
+        }
+        comma_app_state::PmMarkKind::PmColor => if m.value != "" { color = document_ink(m.value) }
+        comma_app_state::PmMarkKind::PmGround => if m.value != "" { ground = document_wash(m.value) }
+      }
+    }
+    if size > 0 && (weight != 0 || style != 0 || color != 0L || ground != 0L || strike) {
+      out.push(ui::WordsSet::{ from: at, to: at + size, weight, style, color, ground, strike, leads: false })
+    }
+    at += size
+  }
+  out
+}
+
+// (the colours of `code`, the words of a block in the language `info`, as a reply's code block has them)
+fn code_sets(code : String, info : String, by : Highlighter) -> Array[ui::WordsSet] {
+  let theme = if comma_ui::is_dark() { code_theme_dark } else { code_theme_light }
+  let out : Array[ui::WordsSet] = []
+  let mut at = 0
+  for i, line in by.lines(code, lang_of(info)) {
+    if i > 0 {
+      at += 1
+    }
+    for piece in line {
+      let (words, tok) = piece
+      let to = at + utf16::len(words)
+      if to > at {
+        out.push(ui::WordsSet::{ from: at, to, weight: 0, style: hostapi::style_mono, color: tok_color(tok, theme), ground: 0L, strike: false, leads: false })
+      }
+      at = to
+    }
+  }
+  out
+}
+
+// (how wide a table's line is on one line, what an input method composes in it too, and no wider than its cell)
+fn line_wide(v : view::View, cell : view::View, e : DocEditing, l : comma_app_state::PageLine, weight : Int) -> () -> Option[Double] {
+  let said = v.tracks(fn() {
+    let _ = l.told.get()
+    let runs = line_runs(l.node)
+    let composed = e.composed.get()
+    if composed != "" && (match e.view.spot(e.ed.sel.head) { Some((at, _)) => at.key == l.key; None => false }) {
+      runs.push(text::span(composed))
+    }
+    [[line_said(runs, weight)]]
+  }, fn() { -1.0 }, fn(extents : Array[Array[view::TrackExtent]], _room : Double) { let w = extents[0][0].whole.ceil(); ([w], w) })
+  fn() {
+    let w = (said.widths)().1
+    match cell.laid_size_told() {
+      Some((wide, _)) => { let room = wide - 2.0 * comma_tokens::space_xl; Some(if w < room { w } else { room }) }
+      None => Some(w)
+    }
+  }
+}
+
+// (a line's words in pieces, to be measured: each in the face and weight the canvas sets it in (`line_sets`))
+fn line_runs(n : comma_app_state::PmNode) -> Array[text::Run] {
+  let runs : Array[text::Run] = []
+  for k in n.kids {
+    let has = fn(mark : comma_app_state::PmMarkKind) -> Bool { comma_app_state::pm_mark_in(k.marks, mark) is Some(_) }
+    let words = if k.kind == comma_app_state::PmKind::PmText { k.word } else { canvas_words(comma_app_state::pm_node(comma_app_state::PmKind::PmParagraph, [k])) }
+    let weight = if has(comma_app_state::PmMarkKind::PmBold) { comma_tokens::weight_bold } else if has(comma_app_state::PmMarkKind::PmLink) { comma_tokens::weight_medium } else { 0 }
+    runs.push(text::span(words, weight~, italic=has(comma_app_state::PmMarkKind::PmItalic), mono=k.kind == comma_app_state::PmKind::PmKept || has(comma_app_state::PmMarkKind::PmCodeWords)))
+  }
+  runs
+}
+
+// (what a table's cell says, to be measured as the canvas sets it: at no tracking)
+fn line_said(runs : Array[text::Run], weight : Int) -> view::TrackCell {
+  if runs.length() == 0 {
+    return view::TrackCell::Wide(0.0)
+  }
+  let look = view::WordsLook::{ ..comma_ui::words_in(comma_tokens::type_small, weight~, wrap=true), tracking: view::Spacing::Ems(0.0) }
+  view::TrackCell::Said(runs, look, view::RunsLook::{ link: 0L, pressed: 0L, code_ink: 0L, code_ground: 0L, code_scale: 1.0, words: false, cjk: None, code_cjk: None })
+}
+
+// (a line of words, written in; `code`: a block of code to read, in this language's colours)
+fn line_words(parent : view::View, e : DocEditing, l : comma_app_state::PageLine, role : comma_tokens::TypeRole, weight : Int, done~ : Bool = false, along~ : view::Along = view::Along::Start, code? : String) -> Unit {
+  let lexed = Highlighter::new()
+  let _ = parent.box(fn(v : view::View) -> Unit {
+    e.holds(l.key, v)
+    let _ = v.fills_across(view::Live::Is(along == view::Along::Start)).min_width(view::Live::Is(Some(0.0)))
+    if along != view::Along::Start {
+      // (words in the middle or at the end are as wide as they are, where their cell puts them)
+      let _ = v.width(view::Live::By(line_wide(v, parent, e, l, weight)))
+    }
+    if e.reading {
+      let heading = l.node.kind == comma_app_state::PmKind::PmHeading
+      let _ = v.says(view::Live::Is(Some(view::said(if heading { view::Role::Heading } else { view::Role::Text }, label=comma_app_state::line_text(l.node)))))
+    }
+    match e.surface.v {
+      Some(s) => {
+        let _ = ui::doc_block(
+          v,
+          s,
+          l.key,
+          fn() { let _ = l.told.get(); canvas_words(l.node) },
+          sets=fn() {
+            let _ = l.told.get()
+            let sets = match code {
+              // (one a comparison marks keeps its marks)
+              Some(info) if l.node.kids.length() == 1 && l.node.kids[0].marks.length() == 0 => code_sets(l.node.kids[0].word, info, lexed)
+              _ => line_sets(l.node, done~)
+            }
+            match e.passage { Some(t) => passage_marks(sets, t, e, l); None => () }
+            sets
+          },
+          look=comma_ui::words_in(role, weight~, wrap=true),
+          font_size=fn() { role.size },
+          line=fn() { role.line },
+          placeholder=fn() {
+            let _ = l.told.get()
+            // (an empty line of the page's own the caret is in says how blocks are put in)
+            if e.reading || l.node.size > 0 || l.row.rings.length() > 0 || l.row.cells.length() > 0 || l.node.kind == comma_app_state::PmKind::PmCode {
+              return ""
+            }
+            let _ = e.picked.get()
+            let anchor = e.ed.sel.anchor
+            if anchor >= l.at() && anchor <= l.at() + 2 { msg("file_preview_document_editor_placeholder") } else { "" }
+          },
+          colors=fn() {
+            let c = comma_ui::colors()
+            (c.markdown_text_primary, c.text_quaternary, c.fg_brand_primary)
+          },
+        )
+      }
+      None => ()
+    }
+  })
+}
+
+// (a dividing line: a hair's breadth, selected by a press near it)
+fn rule_line(parent : view::View, e : DocEditing, l : comma_app_state::PageLine) -> Unit {
+  let _ = parent.box(fn(hr : view::View) -> Unit {
+    let _ = hr.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().markdown_border_table })).says(view::Live::Is(Some(view::said(view::Role::Separator, label=msg("file_preview_document_block_divider")))))
+    let _ = hr.box(fn(v : view::View) -> Unit {
+      let reach = comma_tokens::space_md
+      let _ = v.over(view::Live::Is(true), edges=(Some(0.0), Some(-reach), Some(0.0), Some(-reach))).points(view::Live::Is(true))
+      e.holds(l.key, v)
+      match e.surface.v { Some(s) => { let _ = ui::doc_atom(v, s, l.key, radius=comma_tokens::radius_xs) }; None => () }
+    })
+  })
+}

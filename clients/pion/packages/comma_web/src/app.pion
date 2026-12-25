@@ -651,20 +651,15 @@ pub struct WebRouter {
   pub mut last_rev : Int
   pub mut was_signed_in : Bool
   pub mut pending_shell : Option[ShellHash]
-  // A Drive locate request waiting for the core's Drive (space, path, whether its listing was seen loading, the ticks
-  // waited); one at a time, a newer one in its place.
-  pub mut pending_locate : Option[(String, String, Bool, Int)]
+  // A Drive locate request waiting for someone signed in (space, path); one at a time, a newer one in its place.
+  pub mut pending_locate : Option[(String, String)]
   // A Router thread's link taken: the address it came at and the address it leaves (its `thread`, `message` and
   // `focus` gone, its `workspace` kept). Whether it still waits is the model's alone (`rt.link`): written over the
   // address once (`replace`) as it is taken on Home; let go, the model's link with it, if the address moved meanwhile.
   pub mut pending_link_hash : Option[(String, String)]
 }
 
-///|
-/// The most frames a locate request waits for Drive's first listing to start before it is said to have failed.
-pub let drive_locate_wait_ticks : Int = 600
-
-// (a shell hash carried out: a Drive locate request kept till the core's Drive can answer it)
+// (a shell hash carried out: a Drive locate request kept till someone is signed in)
 fn WebRouter::apply(self : WebRouter, b : comma_bridge::Bridge, sh : ShellHash) -> Unit {
   match sh {
     // (a Router thread's link waits for this device's settings: whether threads are on decides what it opens)
@@ -689,48 +684,21 @@ fn WebRouter::apply(self : WebRouter, b : comma_bridge::Bridge, sh : ShellHash) 
   }
   apply_shell_hash(b, sh)
   match sh {
-    ShellHash::DriveLocate(space, file) => self.pending_locate = Some((space, file, false, 0))
+    ShellHash::DriveLocate(space, file) => self.pending_locate = Some((space, file))
     _ => ()
   }
 }
 
 ///|
-/// A Drive locate request answered once the core's Drive is listed (useDriveFileReveal): the file found by its path
-/// without listing the rest (`Core::drive_reveal`), its space chosen, its folder opened and its row chosen with its
-/// preview; a bad path, a space or a file not there said with a toast, never waited on past its listing.
+/// A Drive locate request told once someone is signed in (useDriveFileReveal): the bridge finds the file and opens its
+/// folder, or says it is not there (`Bridge::drive_find_step`).
 pub fn WebRouter::follow_locate(self : WebRouter, b : comma_bridge::Bridge) -> Unit {
-  let (space, file, seen, ticks) = match self.pending_locate {
-    Some(p) => p
-    None => return
-  }
-  if signals::untracked(fn() { b.model.route.get() }) == comma_app_state::Route::Login {
-    return
-  }
-  let d = b.ports.core.drive()
-  if d.loading {
-    self.pending_locate = Some((space, file, true, ticks + 1))
-    return
-  }
-  if !seen && d.files.length() == 0 && d.error == None && ticks < drive_locate_wait_ticks {
-    self.pending_locate = Some((space, file, false, ticks + 1))
-    return
-  }
-  self.pending_locate = None
-  match b.ports.core.drive_reveal(space, file) {
-    Ok(id) => {
-      let folder : Array[String] = []
-      let parts = file.split("/")
-      for i, part in parts {
-        if i < parts.length() - 1 {
-          folder.push(part.to_string())
-        }
-      }
-      b.act(comma_app_state::AppAction::OpenDriveSpace(space))
-      b.act(comma_app_state::AppAction::OpenDrivePath(folder))
-      b.act(comma_app_state::AppAction::PreviewFile(Some(id)))
+  match self.pending_locate {
+    Some((space, file)) if signals::untracked(fn() { b.model.route.get() }) != comma_app_state::Route::Login => {
+      self.pending_locate = None
+      b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ShowInDrive(space, file)))
     }
-    Err(_) =>
-      b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("recording_reveal_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
+    _ => ()
   }
 }
 

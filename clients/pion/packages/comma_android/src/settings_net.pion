@@ -1,0 +1,191 @@
+///| Settings' ways in: the keys outside services write to Comma with, the tailnet it is on, and what is still being
+///| tried out.
+
+import "comma_app"
+import "comma_app_state"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+// --- Router API keys --------------------------------------------------------------------------------------------------
+
+///| The keys outside services write to Comma with; the one just made shown over them until it is put away.
+fn api_keys_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let feed = fn() { m.more.channels.get() }
+  col.switch_by(fn() { feed().created }, fn(s : view::View, k : Option[comma_app_state::CreatedKey]) -> Unit {
+    match k {
+      None => ()
+      Some(x) => {
+        let _ = mobile_ui::PageInset(s, above=mobile_tokens::Spacing::Md.pt(), below=mobile_tokens::Spacing::Xl.pt(), children=fn(p : view::View) -> Unit {
+          let _ = mobile_ui::Body(p, text=fn() { x.name }, weight=mobile_tokens::w_semibold)
+          gap(p, mobile_tokens::Spacing::Xs)
+          let _ = mobile_ui::Body(p, text=said("settings_inbound_api_created_description"), ink=mobile_ui::Ink::Secondary)
+          gap(p, mobile_tokens::Spacing::Lg)
+          shown_once(p, phone, x.secret, if x.url == "" { x.secret } else { comma_app::router_key_example(x.secret, x.url) })
+          gap(p, mobile_tokens::Spacing::Lg)
+          let _ = mobile_ui::Button(p, label=said("settings_inbound_api_done"), kind=mobile_ui::ButtonKind::Secondary, fill=true, on_press=fn() { more_do(m, comma_app_state::MoreCmd::ForgetCreatedKey) })
+        })
+      }
+    }
+  })
+  trouble(col, fn() { if feed().keys is Some(_) { comma_app::inbound_error(feed()) } else { "" } })
+  let _ = mobile_ui::GroupHeader(col, title=said("settings_inbound_api_title"), on_add=fn() { phone.push("apikey:") })
+  col.switch_by(fn() { (feed().keys is Some(_), feed().keys_failed) }, fn(s : view::View, k : (Bool, Bool)) -> Unit {
+    if !k.0 {
+      reading(s, if k.1 { comma_app::msg("settings_inbound_api_error") } else { "" }, fn() { more_do(m, comma_app_state::MoreCmd::OpenChannel("inbound")) })
+      return
+    }
+    let keys = fn() { feed().keys.unwrap_or([]) }
+    s.each(keys, fn(x : comma_app_state::InboundKey) -> String { x.id }, fn(row : view::View, x : signals::Signal[comma_app_state::InboundKey]) -> Unit {
+      let id = signals::untracked(fn() { x.get().id })
+      manage_row(row, phone, fn() { x.get().name }, fn() {
+        let k = x.get()
+        let state = key_words(k.prefix, k.active)
+        if k.last_used_ms <= 0L { state } else { comma_app::msg("phone_key_used", args=[("key", state), ("date", comma_app::key_date(k.last_used_ms))]) }
+      }, said("settings_inbound_api_actions"), fn() {
+        let k = signals::untracked(fn() { x.get() })
+        [
+          mobile_ui::MenuItem::new(comma_app::msg("settings_inbound_api_rename"), icon="edit", on_press=fn() { phone.push("apikey:" + id) }),
+          mobile_ui::MenuItem::new(comma_app::msg(if k.active { "settings_inbound_api_disable" } else { "settings_inbound_api_enable" }), icon=if k.active { "pause" } else { "play" }, on_press=fn() { more_do(m, comma_app_state::MoreCmd::SetKeyActive(id, !k.active)) }),
+          mobile_ui::MenuItem::new(comma_app::msg("settings_inbound_api_delete"), icon="trash", destructive=true, on_press=fn() {
+            ask_first(phone, said("settings_inbound_api_delete_title"), fn() { comma_app::msg("settings_inbound_api_delete_description", args=[("name", k.name)]) }, said("settings_inbound_api_delete"), fn() { more_do(m, comma_app_state::MoreCmd::DeleteKey(id)) })
+          }),
+        ]
+      }, icon="key", disabled=fn() { m.more_busy("key:" + id) })
+    }, at_once=true)
+    s.show(fn() { keys().length() == 0 }, fn(e : view::View) -> Unit { nothing_yet(e, said("settings_inbound_api_none")) }, at_once=true)
+  })
+  about(col, said("settings_inbound_api_description"))
+}
+
+///| A key named: a new one (`id` is `""`), or another name for the one there.
+fn api_key_page(v : view::View, phone : Phone, id : String) -> Unit {
+  let m = phone.model
+  let was = signals::untracked(fn() {
+    let mut name = ""
+    for k in m.more.channels.get().keys.unwrap_or([]) {
+      if k.id == id {
+        name = k.name
+      }
+    }
+    name
+  })
+  let name = ui::Field::new(text=was)
+  form_page(v, phone, said(if id == "" { "settings_inbound_api_new" } else { "settings_inbound_api_rename" }), fn() { if id == "" { comma_app::msg("settings_inbound_api_new_description") } else { "" } }, fn(p : view::View) {
+    named_field(p, field=name, label=said("settings_inbound_api_name_label"), placeholder=said("settings_inbound_api_name_placeholder"))
+    gap(p, mobile_tokens::Spacing::Xl)
+    let _ = mobile_ui::Button(p, label=said(if id == "" { "settings_inbound_api_create" } else { "settings_profile_save" }), fill=true, disabled=fn() { trimmed(name) == "" || trimmed(name) == was || trimmed(name).length() > 80 }, on_press=fn() {
+      more_do(m, if id == "" { comma_app_state::MoreCmd::CreateKey(trimmed(name)) } else { comma_app_state::MoreCmd::RenameKey(id, trimmed(name)) })
+      let _ = phone.back()
+    })
+  })
+  focus_on(v, name)
+}
+
+// --- Tailscale --------------------------------------------------------------------------------------------------------
+
+fn tailscale_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let net = fn() { m.settings_net.get() }
+  let node = fn(read : (comma_app_state::TailnetNode) -> String) -> String { match net().tailnet { Some(t) => read(t); None => "" } }
+  let _ = mobile_ui::ValueRow(col, title=said("settings_tailscale"), value=fn() { comma_app::tailnet_badge(net()).0 }, icon="globe")
+  about(col, fn() { comma_app::tailnet_description(net()) })
+  col.show(fn() { node(fn(t) { t.node_name }) != "" }, fn(g : view::View) -> Unit { let _ = mobile_ui::ValueRow(g, title=said("settings_tailscale_node"), value=fn() { node(fn(t) { t.node_name }) }) }, at_once=true)
+  col.show(fn() { node(fn(t) { t.addresses.join(", ") }) != "" }, fn(g : view::View) -> Unit { let _ = mobile_ui::ValueRow(g, title=said("settings_tailscale_addresses"), value=fn() { node(fn(t) { t.addresses.join(", ") }) }) }, at_once=true)
+  let _ = mobile_ui::PageInset(col, above=mobile_tokens::Spacing::Md.pt(), children=fn(p : view::View) -> Unit {
+    let login = fn() { node(fn(t) { if t.state == "needs_login" { t.login_url } else { "" } }) }
+    p.show(fn() { login() != "" }, fn(g : view::View) -> Unit {
+      let _ = mobile_ui::Body(g, text=said("settings_tailscale_login_title"))
+      gap(g, mobile_tokens::Spacing::Lg)
+      let _ = mobile_ui::CodeBox(g, text=login, on_copy=fn() { copy_words(phone, signals::untracked(login)) })
+      gap(g, mobile_tokens::Spacing::Lg)
+      let _ = mobile_ui::Button(g, label=said("settings_tailscale_login_open"), fill=true, on_press=fn() { open_link(phone, signals::untracked(login)) })
+      gap(g, mobile_tokens::Spacing::Lg)
+    }, at_once=true)
+    // (a node on its way, or one not read, is asked again; else its settings, or connecting it)
+    p.switch_by(fn() { let n = net(); (n.tailnet_failed || (match n.tailnet { Some(t) => comma_app::tailnet_waiting(t.state); None => false }), n.tailnet is Some(_), match n.tailnet { Some(t) => t.enabled; None => false }) }, fn(b : view::View, k : (Bool, Bool, Bool)) -> Unit {
+      if k.0 {
+        let _ = mobile_ui::Button(b, label=said("settings_tailscale_refresh"), kind=mobile_ui::ButtonKind::Secondary, fill=true, loading=fn() { net().tailnet_busy }, on_press=fn() { more_do(m, comma_app_state::MoreCmd::RefreshChannel("tailnet")) })
+      } else if k.1 {
+        let _ = mobile_ui::Button(b, label=said(if k.2 { "settings_tailscale_settings" } else { "settings_tailscale_connect" }), kind=if k.2 { mobile_ui::ButtonKind::Secondary } else { mobile_ui::ButtonKind::Primary }, fill=true, on_press=fn() { phone.push("tailnet:") })
+      }
+      if k.2 {
+        gap(b, mobile_tokens::Spacing::Md)
+        let _ = mobile_ui::Button(b, label=said("settings_tailscale_disconnect"), kind=mobile_ui::ButtonKind::Destructive, fill=true, disabled=fn() { net().tailnet_busy }, on_press=fn() {
+          ask_first(phone, said("settings_tailscale_disconnect_title"), said("settings_tailscale_disconnect_body"), said("settings_tailscale_disconnect"), fn() { more_do(m, comma_app_state::MoreCmd::DisconnectTailnet) })
+        })
+      }
+    })
+  })
+  col.show(fn() { net().peers.length() > 0 }, fn(g : view::View) -> Unit {
+    let _ = mobile_ui::GroupHeader(g, title=said("settings_devices"))
+    g.each(fn() { net().peers }, fn(p : comma_app_state::TailnetPeerRow) -> String { p.name + p.dns_name }, fn(row : view::View, p : signals::Signal[comma_app_state::TailnetPeerRow]) -> Unit {
+      let _ = mobile_ui::ListRow(row, title=fn() { let x = p.get(); if x.dns_name != "" { x.dns_name } else { x.name } }, subtitle=fn() {
+        let words = p.get().ips.join(", ")
+        if words == "" { p.get().os } else { words }
+      }, trailing=fn(e) { let _ = mobile_ui::Tag(e, label=fn() { comma_app::msg(if p.get().online { "settings_tailscale_device_online" } else { "settings_tailscale_device_offline" }) }) })
+    }, at_once=true)
+  }, at_once=true)
+  about(col, fn() {
+    match net().tailnet {
+      Some(t) if t.enabled && t.state != "error" && t.tailnet != "" => {
+        let date = comma_app_state::long_date(comma_app_state::iso_ms(t.key_expiry), is_zh())
+        if date != "" { comma_app::msg("settings_tailscale_key_expiry", args=[("date", date)]) } else { comma_app::msg("settings_tailscale_key_never") }
+      }
+      _ => ""
+    }
+  })
+}
+
+///| How Comma's own node joins the tailnet.
+fn tailnet_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let net = fn() { m.settings_net.get() }
+  let (enabled, tags0, expected0, routes0) = match signals::untracked(net).tailnet {
+    Some(t) => (t.enabled, if t.enabled { t.tags } else { ["tag:comma-agent"] }, t.expected, t.accept_routes)
+    None => (false, ["tag:comma-agent"], "", false)
+  }
+  let tags = ui::Field::new(text=tags0.join(", "))
+  let expected = ui::Field::new(text=expected0)
+  let routes = signals::signal(routes0)
+  let sent = signals::signal(false)
+  // (left once the core has answered; what it refused is said here)
+  v.reacts(fn() { (net().tailnet_busy, net().tailnet_refused) }, fn(now : (Bool, Bool)) {
+    if sent.untracked() && !now.0 {
+      sent.set(false)
+      if !now.1 {
+        let _ = phone.back()
+      }
+    }
+  }, at_start=false)
+  form_page(v, phone, said("settings_tailscale_title"), said("settings_tailscale_description"), fn(p : view::View) {
+    named_field(p, field=tags, label=said("settings_tailscale_tags"), placeholder=fn() { "tag:comma-agent" }, error=fn() { if net().tailnet_refused { Some(comma_app::msg("settings_tailscale_save_failed")) } else { None } }, help=said("settings_tailscale_tags_hint"))
+    gap(p, mobile_tokens::Spacing::Xl)
+    named_field(p, field=expected, label=said("settings_tailscale_expected"), placeholder=fn() { "example.com" }, help=said("settings_tailscale_expected_hint"))
+    gap(p, mobile_tokens::Spacing::Xl)
+    let _ = mobile_ui::WellGroup(p, label=said("settings_tailscale_accept_routes"), children=fn(w : view::View) -> Unit { let _ = mobile_ui::ToggleRow(w, title=said("settings_tailscale_accept_routes"), on=fn() { routes.get() }, on_change=fn(on) { routes.set(on) }) })
+    gap(p, mobile_tokens::Spacing::Xl)
+    let _ = mobile_ui::Button(p, label=said(if enabled { "settings_tailscale_save" } else { "settings_tailscale_connect" }), fill=true, loading=fn() { net().tailnet_busy }, on_press=fn() {
+      sent.set(true)
+      more_do(m, comma_app_state::MoreCmd::ConnectTailnet(comma_app::tailnet_tags(tags.text()), routes.untracked(), trimmed(expected)))
+    })
+  })
+}
+
+// --- Being tried out --------------------------------------------------------------------------------------------------
+
+///| What is still being tried out, each off until the person turns it on; the switches that change nothing on a phone
+///| (session history, chat threads) are not shown.
+fn debug_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  pref_row(col, m, said("settings_debug_condensed_workspace"), key="condensedWorkspaceSettingsVisible", default=false)
+  about(col, said("settings_debug_condensed_workspace_description"))
+  col.show(fn() { m.user_id.get() != "" && !m.more.guest_session.get() }, fn(g : view::View) -> Unit {
+    let key = "proactivity_enabled"
+    trouble(g, fn() { if m.settings_failed(key) { comma_app::msg("settings_label_changes_failed") } else { "" } })
+    told_toggle(g, said("settings_debug_proactivity"), said("settings_debug_proactivity_description"), fn() { m.settings_feed.get().proactivity_enabled }, fn(on) { set_do(m, comma_app_state::SettingsCmd::SetDesktopFlag(key, on)) }, disabled=fn() { !m.settings_feed.get().desktop_flags_ready || m.settings_busy(key) })
+  }, at_once=true)
+}

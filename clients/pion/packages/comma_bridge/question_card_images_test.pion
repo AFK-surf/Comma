@@ -75,6 +75,7 @@ test "Question card images: an image pasted into the card uploads first, then th
   debug_assert(!b.contains("media_ids"), "no field the server does not read")
   debug_assert(m.card_state(card).answer == comma_app_state::CardAnswer::Picked(""), "answered")
   debug_assert(m.card_images("m-hq").items.length() == 0, "the card's images let go once it is answered")
+  r.b.assert_current()
 }
 
 test "Question card: a refused answer opens the card again with its Other words, and Send sends it again under the same request id" {
@@ -101,4 +102,5 @@ test "Question card: a refused answer opens the card again with its Other words,
     comma_core::CardState::Answered(a) => debug_assert(a.other == Some("Only the To decide page"), "the server's answer")
     _ => debug_assert(false, "answered in the core")
   }
+  r.b.assert_current()
 }

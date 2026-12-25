@@ -250,9 +250,23 @@ let gray_light_500_raw : Int64 = 0x7F8286FFL
 
 let gray_dark_500_raw : Int64 = 0x7E8187FFL
 
-let seeded_light : comma_tokens::Colors = comma_tokens::colors_for(false, seed_of(gray_light_500_raw, chroma=false))
+let seed_light : comma_tokens::Theme = seed_of(gray_light_500_raw, chroma=false)
 
-let seeded_dark : comma_tokens::Colors = comma_tokens::colors_for(true, seed_of(gray_dark_500_raw, chroma=true))
+let seed_dark : comma_tokens::Theme = seed_of(gray_dark_500_raw, chroma=true)
+
+let seeded_light : comma_tokens::Colors = comma_tokens::colors_for(false, seed_light)
+
+let seeded_dark : comma_tokens::Colors = comma_tokens::colors_for(true, seed_dark)
+
+///|
+/// The hue every neutral is drawn with now (`--comma-theme-h`), the default seeds' too: a neutral with no chroma does
+/// not show it, but keeps it where a colour is mixed with it in OKLCH.
+pub fn theme_hue() -> Double {
+  match theme_said.get() {
+    Some(t) => t.h
+    None => if is_dark() { seed_dark.h } else { seed_light.h }
+  }
+}
 
 ///|
 /// The theme sample drawn now (`set_theme`'s): None while Comma's default seeds draw it.
@@ -385,16 +399,31 @@ fn shadow_layers_to_drops(layers : Array[comma_tokens::ShadowLayer]) -> Array[pa
 let plain_button_face_host : signals::Ref[Option[(view::View, signals::Ref[Bool])]] = signals::ref_new(None)
 
 ///|
-/// Default border width for `v`: 0.5pt hairline on Retina (`pixel_scale >= 2.0`), 1.0pt on 1x displays
-/// (matching Web's `--border-width-default` media query).
-pub fn default_border_width(v : view::View) -> Double {
-  if v.pixel_scale() >= 2.0 {
-    comma_tokens::border_width_0_5
-  } else {
-    comma_tokens::border_width_default
-  }
+/// How thick a line said to be `w` is laid out and drawn on `v`'s screen: whole device pixels, one at least, as a
+/// browser lays out a border (`view::line_len`). Whatever adds a line's thickness to a height or an inset by hand adds
+/// this one; a box as thick as the line itself is laid out so by the view. Followed, as `pixel_scale` is.
+pub fn line_width(v : view::View, w : Double) -> Double {
+  view::line_len(w, v.pixel_scale())
 }
 
+///|
+/// Default border width for `v`: Web's `--border-width-default` (0.5px from 2x up, 1px under it) as its screen lays it
+/// out (`line_width`).
+pub fn default_border_width(v : view::View) -> Double {
+  line_width(v, if v.pixel_scale() >= 2.0 { comma_tokens::border_width_0_5 } else { comma_tokens::border_width_default })
+}
+
+///|
+/// The padding of `v` with the room its `border` takes (CSS `border` with `box-sizing: border-box` around content:
+/// `default_border_width` on every side, over the padding given; the edge itself is drawn inside the box).
+pub fn inside_border(v : view::View, left : Double, top : Double, right : Double, bottom : Double) -> view::Live[(Double, Double, Double, Double)] {
+  view::Live::By(fn() {
+    let w = default_border_width(v)
+    (left + w, top + w, right + w, bottom + w)
+  })
+}
+
+///|
 pub fn face(
   v : view::View,
   corner : () -> Double,
@@ -504,7 +533,7 @@ pub fn Eased::new(v : Double) -> Eased {
 /// Off to `to` over `ms` on `ease`, from where it is at `n`'s cause's moment; with motion reduced (the device's Reduce
 /// motion, or the system's) there at once (a millisecond: its end still told to what waits for it).
 pub fn Eased::go(self : Eased, n : view::View, to : Double, ms : Double, ease : comma_tokens::Bezier, delay~ : Double = 0.0) -> Unit {
-  let quick = ui::reduced_motion()
+  let quick = signals::untracked(fn() { ui::reduced_motion() })
   self.inner.go_by(n, to, motion::tween_to(duration=if quick { 1.0 } else { ms }, ease=curve(ease), delay=if quick { 0.0 } else { delay }))
 }
 
@@ -513,7 +542,7 @@ pub fn Eased::go(self : Eased, n : view::View, to : Double, ms : Double, ease : 
 /// `r` is a stiffness of (2π / r)², a damping of `d` a ratio of d / (2 √stiffness)), from where it is and as fast as it
 /// goes at `n`'s cause's moment, at rest within `threshold`; with motion reduced there at once (Eased::go's).
 pub fn Eased::spring(self : Eased, n : view::View, to : Double, stiffness : Double, ratio : Double, threshold~ : Double = 0.001, delay~ : Double = 0.0) -> Unit {
-  if ui::reduced_motion() {
+  if signals::untracked(fn() { ui::reduced_motion() }) {
     self.go(n, to, 1.0, comma_tokens::ease_smooth_out)
   } else {
     self.inner.go_by(n, to, motion::spring(ratio~, stiffness~, threshold~, delay~))
@@ -541,12 +570,22 @@ pub fn eased_by(n : view::View, on : () -> Bool, ms : Double, ease : comma_token
 }
 
 ///|
+/// `eased_by`'s look where it comes and goes its own ways, each how long and on what curve (a CSS state's transition and
+/// its rule's own).
+pub fn eased_ways(n : view::View, on : () -> Bool, comes : (Double, comma_tokens::Bezier), goes : (Double, comma_tokens::Bezier)) -> Eased {
+  let e = Eased::new(if signals::untracked(on) { 1.0 } else { 0.0 })
+  n.reacts(on, fn(now : Bool) { if now { e.go(n, 1.0, comes.0, comes.1) } else { e.go(n, 0.0, goes.0, goes.1) } }, at_start=false)
+  e
+}
+
+///|
 /// A press's scale on `v` (styles.css: `scale: var(--button-press-scale)` while held, travelling in over
 /// `--button-press-in-duration` on press-travel, back over `--button-press-out-duration` on press-recoil), `to` the
-/// held scale; none while not `on()`.
-pub fn press_scale(v : view::View, to : Double, on~ : () -> Bool = fn() { true }) -> Unit {
+/// held scale; none while not `on()`. `within`: held also by a press on what it holds (a split chip whose parts press it
+/// as one).
+pub fn press_scale(v : view::View, to : Double, on~ : () -> Bool = fn() { true }, within~ : Bool = false) -> Unit {
   let eased : signals::Ref[Option[Eased]] = signals::ref_new(None)
-  v.reacts(fn() { on() && v.pressed() && ui::pointing() != ui::Pointing::Mouse && !ui::reduced_motion() }, fn(held : Bool) -> Unit {
+  v.reacts(fn() { on() && (if within { v.pressed_in() } else { v.pressed() }) && ui::pointing() != ui::Pointing::Mouse && !ui::reduced_motion() }, fn(held : Bool) -> Unit {
     match eased.v {
       Some(e) =>
         if held {

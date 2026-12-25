@@ -7,19 +7,32 @@ test "quitting: a second launch's showing the window is undone on the next frame
   let ended = [0]
   let entered = [0]
   let hide = fn() { visible[0] = false }
-  let end = fn() { ended[0] = ended[0] + 1 }
+  let stopped = [0]
+  let stop = fn() { stopped[0] = stopped[0] + 1 }
+  // (the end not to be had on its first ask, as while an update is handed over)
+  let asked = [0]
+  let end = fn() -> Bool {
+    asked[0] = asked[0] + 1
+    if asked[0] == 1 { return false }
+    ended[0] = ended[0] + 1
+    true
+  }
   // (not quitting: a frame does nothing)
-  q.frame(true, hide, end)
-  debug_assert(visible[0] && ended[0] == 0, "not quitting: nothing")
+  q.frame(true, hide, stop, end)
+  debug_assert(visible[0] && stopped[0] == 0 && asked[0] == 0, "not quitting: nothing")
   debug_assert(q.begin(fn() { entered[0] = entered[0] + 1; visible[0] = false }), "entered")
   debug_assert(!q.begin(fn() { entered[0] = entered[0] + 1 }), "entered once")
   debug_assert(entered[0] == 1, "what entering does, once")
   // (a second launch: the host brings the window back before the app hears of it)
   visible[0] = true
-  q.frame(false, hide, end)
+  q.frame(false, hide, stop, end)
   debug_assert(!visible[0], "hidden again on the next frame")
-  debug_assert(ended[0] == 0, "not ready: no end")
-  q.frame(true, hide, end)
-  q.frame(true, hide, end)
-  debug_assert(ended[0] == 1, "ready: the end, once")
+  debug_assert(stopped[0] == 0 && asked[0] == 0, "not ready: no end")
+  q.frame(true, hide, stop, end)
+  debug_assert(stopped[0] == 1 && ended[0] == 0, "ready: stopped, the end held")
+  visible[0] = true
+  q.frame(true, hide, stop, end)
+  debug_assert(!visible[0], "hidden while the end is held")
+  q.frame(true, hide, stop, end)
+  debug_assert(stopped[0] == 1 && ended[0] == 1 && asked[0] == 2, "ready: stopped once, the end once")
 }

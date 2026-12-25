@@ -1,0 +1,130 @@
+///| Sign-in: Comma's mark and welcome over Google and an email address; then the code sent to that address in
+///| six cells, checked as the last is typed, with what was refused, Resend and another address under them.
+
+import "comma_app"
+import "comma_app_state"
+import "hostapi"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn login_coded(s : comma_app_state::LoginStage) -> Bool {
+  match s {
+    comma_app_state::LoginStage::Code(_, _) => true
+    _ => false
+  }
+}
+
+fn login_code(s : comma_app_state::LoginStage) -> (String, String) {
+  match s {
+    comma_app_state::LoginStage::Code(e, c) => (e, c)
+    _ => ("", "")
+  }
+}
+
+///| The sign-in screen for `m`.
+fn login_screen(root : view::View, m : comma_app_state::AppModel) -> Unit {
+  let _ = mobile_ui::Screen(root, children=fn(v : view::View) -> Unit {
+    let _ = v.says(view::Live::By(fn() { Some(view::said(view::Role::Form, label=comma_app::msg("auth_welcome_title"))) }))
+    let _ = mobile_ui::ScrollColumn(v, top=fn(p) { mobile_tokens::safe_top(p) + mobile_tokens::Spacing::X7l.pt() }, foot=page_tail, children=fn(col : view::View) -> Unit {
+      col.switch_by(fn() { login_coded(m.login.get()) }, fn(stage : view::View, coded : Bool) -> Unit {
+        if coded { login_code_stage(stage, m) } else { login_email_stage(stage, m) }
+      })
+    })
+  })
+}
+
+///| The mark over a heading and the line under it, centred.
+fn login_heading(col : view::View, title : () -> String, line : () -> String) -> Unit {
+  let _ = mobile_ui::PageInset(col, centered=true, children=fn(h : view::View) -> Unit {
+    let _ = CommaMark(h, side=mobile_tokens::Spacing::X6l.pt())
+    gap(h, mobile_tokens::Spacing::X3l)
+    let _ = mobile_ui::Title(h, text=title, level=2, lines=mobile_ui::Lines::Wrap, centered=true)
+    gap(h, mobile_tokens::Spacing::Md)
+    let _ = mobile_ui::Body(h, text=line, ink=mobile_ui::Ink::Secondary, centered=true)
+  })
+  gap(col, mobile_tokens::Spacing::X4l)
+}
+
+fn login_email_stage(col : view::View, m : comma_app_state::AppModel) -> Unit {
+  let field = ui::Field::new(text=signals::untracked(fn() { m.email.get() }))
+  // (what is typed is the model's address, however it came into the field)
+  col.reacts(fn() { field.text() }, fn(s : String) {
+    if s != signals::untracked(fn() { m.email.get() }) {
+      m.act(comma_app_state::AppAction::TypeEmail(s))
+    }
+  }, at_start=false)
+  let submit = fn() { m.act(comma_app_state::AppAction::SubmitEmail) }
+  let pending = fn() { m.login.get() == comma_app_state::LoginStage::GooglePending }
+  login_heading(col, said("auth_welcome_title"), said("auth_agent_subtitle"))
+  let _ = mobile_ui::PageInset(col, children=fn(g : view::View) -> Unit {
+    let _ = mobile_ui::Button(g, label=said("auth_sign_in_google"), kind=mobile_ui::ButtonKind::Secondary, fill=true, loading=pending, on_press=fn() {
+      m.act(comma_app_state::AppAction::ContinueWithGoogle)
+    }, figure=fn(slot : view::View, side : Double, _ink : mobile_ui::Ink) { let _ = GoogleMark(slot, side~) })
+    login_refusal(g, fn() {
+      match m.trouble.get() {
+        comma_app_state::LoginTrouble::GoogleRefused(w) => w
+        _ => ""
+      }
+    })
+    gap(g, mobile_tokens::Spacing::X3l)
+    let _ = mobile_ui::TextField(
+      g,
+      field~,
+      label=said("auth_email_label"),
+      placeholder=said("auth_email_address_placeholder"),
+      keyboard=hostapi::ime_action_email,
+      on_submit=submit,
+      error=fn() { if m.trouble.get() == comma_app_state::LoginTrouble::BadEmail { Some(comma_app::msg("auth_email_invalid")) } else { None } },
+    )
+    gap(g, mobile_tokens::Spacing::Xl)
+    let _ = mobile_ui::Button(g, label=said("auth_continue_email"), fill=true, on_press=submit, disabled=fn() { m.email.get().trim(" ").to_string() == "" })
+  })
+}
+
+///| What was refused, under what was pressed; nothing while nothing was.
+fn login_refusal(g : view::View, words : () -> String) -> Unit {
+  g.show(fn() { words() != "" }, fn(e : view::View) -> Unit {
+    gap(e, mobile_tokens::Spacing::Lg)
+    let _ = mobile_ui::InlineNotice(e, text=words, tone=mobile_ui::NoticeTone::Danger)
+  })
+}
+
+fn login_code_stage(col : view::View, m : comma_app_state::AppModel) -> Unit {
+  let field = ui::Field::new(text=signals::untracked(fn() { login_code(m.login.get()).1 }))
+  // (the field and the model's code are one: typed here, emptied there for another try)
+  col.reacts(fn() { field.text() }, fn(s : String) {
+    if s != signals::untracked(fn() { login_code(m.login.get()).1 }) {
+      m.act(comma_app_state::AppAction::TypeCode(s))
+    }
+  }, at_start=false)
+  col.reacts(fn() { login_code(m.login.get()).1 }, fn(code : String) {
+    if signals::untracked(fn() { field.text() }) != code {
+      field.set(code)
+    }
+  }, at_start=false)
+  let problem = fn() {
+    match m.trouble.get() {
+      comma_app_state::LoginTrouble::CodeRejected(words) => words
+      _ => ""
+    }
+  }
+  login_heading(col, said("auth_check_email_title"), fn() {
+    let to = login_code(m.login.get()).0
+    comma_app::msg("phone_login_code_sent", args=[("email", to)])
+  })
+  let _ = mobile_ui::PageInset(col, centered=true, children=fn(g : view::View) -> Unit {
+    let _ = mobile_ui::OTPField(g, field~, length=6, numeric=false, label=said("auth_verification_code_label"), error=fn() { problem() != "" })
+    login_refusal(g, problem)
+    g.show(fn() { problem() != "" }, fn(r : view::View) -> Unit {
+      gap(r, mobile_tokens::Spacing::Md)
+      let _ = mobile_ui::Button(r, label=said("auth_try_again"), kind=mobile_ui::ButtonKind::Tinted, size=mobile_ui::ButtonSize::M, on_press=fn() { m.act(comma_app_state::AppAction::RetryCode) })
+    })
+    gap(g, mobile_tokens::Spacing::X3l)
+    let _ = mobile_ui::Button(g, label=said("phone_resend_code"), kind=mobile_ui::ButtonKind::Text, size=mobile_ui::ButtonSize::M, on_press=fn() { m.act(comma_app_state::AppAction::ResendCode) })
+    let _ = mobile_ui::Button(g, label=said("auth_use_different_email"), kind=mobile_ui::ButtonKind::Text, size=mobile_ui::ButtonSize::M, on_press=fn() { m.act(comma_app_state::AppAction::UseDifferentEmail) })
+  })
+  focus_on(col, field)
+}

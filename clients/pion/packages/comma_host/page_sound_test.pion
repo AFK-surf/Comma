@@ -1,0 +1,101 @@
+// A page in the main window as that window is closed with the app going on (`silent_once_closed`): a Mini App, a
+// message's generated UI and an HTML preview, each silent then and heard again as the window is back; minimized,
+// hidden or covered it plays on, and one in a window of its own is left alone.
+
+import "comma_app"
+import "comma_app_state"
+import "hostapi"
+import "ui"
+import "view"
+
+// The app's own mute the host was last told of the one page there is ("" never told).
+fn ps_mute(t : ui::Tester) -> String {
+  let mut last = ""
+  for l in t.views() {
+    if l.starts_with("control ") {
+      if l.ends_with(" \{hostapi::view_op_browser_mute} \{(1.0).to_string()}") {
+        last = "silent"
+      } else if l.ends_with(" \{hostapi::view_op_browser_mute} \{(0.0).to_string()}") {
+        last = "heard"
+      }
+    }
+  }
+  last
+}
+
+fn ps_follows(what : String, mount : (view::View) -> Bool) -> Unit {
+  let mounted = [false]
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    // (under a branch, as the app's pages are)
+    root.show(fn() { true }, fn(slot : view::View) { mounted[0] = mount(slot) })
+  }, w=800.0, h=600.0)
+  t.frame()
+  debug_assert(mounted[0], "\{what}: mounted")
+  debug_assert(ps_mute(t) != "silent", "\{what}: heard at first")
+  // (minimized, hidden by the app or covered: the host says each the same, not shown)
+  t.set_window_state(0, false, false)
+  debug_assert(ps_mute(t) != "silent", "\{what}: out of sight, it plays on")
+  t.set_window_state(0, true, true)
+  // (closed, the app in the tray: silent at once, no frame drawn after)
+  t.set_window_state(0, false, false, put_away=true)
+  debug_assert(ps_mute(t) == "silent", "\{what}: the window closed, silent")
+  t.set_window_state(0, true, true)
+  debug_assert(ps_mute(t) == "heard", "\{what}: the window back, heard")
+  t.dispose()
+}
+
+test "page sound: the main window closed silences its Mini App, generated UI and HTML preview; minimized or hidden does not" {
+  let w = comma_app_state::UiWidget::{ id: "ui:m:0", message_id: "m", thread: "home", title: "", summary: "s", content_id: "c1", state_key: "k", payload_json: "{}", origin_task_id: "" }
+  ps_follows("HTML preview", fn(slot : view::View) { mount_html_preview(slot, "att:1", "<h1>hi</h1>".to_bytes()) })
+  ps_follows("generated UI", fn(slot : view::View) {
+    mount_dynamic_ui(slot, comma_app::DynamicUiMount::{ widget: w, saved: fn() { ("", "") }, scheme: fn() { "dark" }, locale: "en", time_zone: "", told: fn(_t : comma_app::DynamicUiTold) { () } })
+  })
+  // (the app running, as its page goes with it otherwise)
+  let b = signed_in()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  b.act(comma_app_state::AppAction::RunApp(Some("a-standup")))
+  debug_assert(b.mini_app_key("a-standup") is Some(_), "the app runs")
+  ps_follows("Mini App", fn(slot : view::View) { install_mini_app_host(b, windows=false).mount(slot, "a-standup") })
+}
+
+// (mounted only once the main window is closed: silent from its start, no change of the window's to tell it)
+fn ps_starts_silent(what : String, mount : (view::View) -> Bool) -> Unit {
+  let mounted = [false]
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    root.show(fn() { ui::window_put_away_of(0) }, fn(slot : view::View) { mounted[0] = mount(slot) })
+  }, w=800.0, h=600.0)
+  t.frame()
+  debug_assert(!mounted[0], "\{what}: not there yet")
+  t.set_window_state(0, false, false, put_away=true)
+  t.frame()
+  debug_assert(mounted[0], "\{what}: mounted with the window closed")
+  debug_assert(ps_mute(t) == "silent", "\{what}: silent from its start")
+  t.dispose()
+}
+
+test "page sound: a page mounted once the main window is closed starts silent" {
+  let w = comma_app_state::UiWidget::{ id: "ui:m:0", message_id: "m", thread: "home", title: "", summary: "s", content_id: "c1", state_key: "k", payload_json: "{}", origin_task_id: "" }
+  ps_starts_silent("HTML preview", fn(slot : view::View) { mount_html_preview(slot, "att:1", "<h1>hi</h1>".to_bytes()) })
+  ps_starts_silent("generated UI", fn(slot : view::View) {
+    mount_dynamic_ui(slot, comma_app::DynamicUiMount::{ widget: w, saved: fn() { ("", "") }, scheme: fn() { "dark" }, locale: "en", time_zone: "", told: fn(_t : comma_app::DynamicUiTold) { () } })
+  })
+}
+
+test "page sound: a page in a window of its own plays on as the main window closes" {
+  let mounted = [false]
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = root.fill() }, w=800.0, h=600.0, windows_beside=true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) { fn(root : view::View) {
+    let _ = root.fill()
+    mounted[0] = mount_html_preview(root, "att:1", "<h1>hi</h1>".to_bytes())
+  } })
+  let wid = ui::window_open_here("document:att:1")
+  t.draw()
+  t.frame()
+  debug_assert(wid > 0 && mounted[0], "its own window, its page there")
+  t.set_window_state(0, false, false, put_away=true)
+  debug_assert(ui::window_put_away_of(0) && ps_mute(t) != "silent", "the main window closed: it plays on")
+  ui::window_close_here(wid)
+  t.dispose()
+}

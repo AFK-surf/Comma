@@ -1,0 +1,68 @@
+///| Apps: the person's Mini Apps with what each is, and one running: its own page in the host's web view under a bar
+///| with Back and its menu, what it asks for said over it.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_phone"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "view"
+
+fn apps_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  pushed_page(v, phone, said("nav_apps"), fn(col : view::View) {
+    col.each(fn() { m.apps.get() }, fn(a : comma_app_state::MiniApp) -> String { a.id }, fn(row : view::View, a : signals::Signal[comma_app_state::MiniApp]) -> Unit {
+      let id = signals::untracked(fn() { a.get().id })
+      let _ = mobile_ui::ListRow(row, title=fn() { a.get().name }, subtitle=fn() { let app = a.get(); if app.state != "" { app.state } else { app.about } }, icon="layout-grid", on_press=fn() {
+        m.act(comma_app_state::AppAction::RunApp(Some(id)))
+      })
+    }, at_once=true)
+    col.show(fn() { m.apps.get().length() == 0 }, fn(e : view::View) -> Unit {
+      empty_page(e, "layout-grid", said("mini_apps_empty_title"), message=said("mini_apps_empty"))
+    }, at_once=true)
+  })
+}
+
+///| The Mini App `id` running.
+fn app_page(v : view::View, phone : Phone, id : String) -> Unit {
+  let m = phone.model
+  let _ = mobile_ui::screen(v)
+  let kept : signals::Signal[Option[comma_app_state::MiniApp]] = signals::signal(None)
+  v.reacts(fn() { comma_app_state::find_app(m.apps.get(), id) }, fn(a : Option[comma_app_state::MiniApp]) { if a != None { kept.set(a) } })
+  let name = fn() { match kept.get() { Some(a) => a.name; None => "" } }
+  // (the app's own page fills the window under the bar, to its foot)
+  let _ = mobile_ui::ScreenLayer(v, top=fn(p) { mobile_ui::nav_bar_room(p) }, foot=fn(_p) { 0.0 }, children=fn(slot : view::View) -> Unit {
+    comma_app::web_slot(slot, comma_app::WebSlot::MiniAppSlot(id), fn(ph : view::View) {
+      let _ = mobile_ui::EmptyState(ph, icon="layout-grid", title=name, message=said("mini_app_isolated_web_view"))
+    })
+  })
+  let more = anchor()
+  let _ = mobile_ui::NavBar(v, title=name, subtitle=fn() { match kept.get() { Some(a) => comma_phone::app_state_line(a); None => "" } }, leading=fn(l) { back_button(l, phone) }, trailing=fn(tr) {
+    more.v = Some(mobile_ui::IconButton(tr, icon="more-horizontal", label=said("phone_app_menu"), on_press=fn() {
+      menu_from(phone, more, fn() { [
+        mobile_ui::MenuItem::new(comma_app::msg("mini_app_reload"), icon="refresh", on_press=fn() { comma_app::reload_mini_app(m, id) }),
+        mobile_ui::MenuItem::new(comma_app::msg("phone_close_app"), icon="x-circle", destructive=true, on_press=fn() { let _ = phone.back() }),
+      ] })
+    }))
+  })
+}
+
+///| What a running app asks the person for (to share a place, to read something), over whatever is on the screen.
+fn follow_app_prompt(root : view::View, phone : Phone) -> Unit {
+  root.reacts(fn() { comma_app::app_host_prompt() }, fn(asked : Option[(String, String, String)]) {
+    match asked {
+      Some((title, words, allow)) =>
+        phone.dialog.show(title=fn() { title }, message=fn() { words }, show_close=false, cancel_label=said("mini_app_grant_deny"), actions=fn() { [
+          mobile_ui::DialogAction::new(allow, on_press=fn() { comma_app::answer_app_prompt(true) }),
+        ] })
+      None => phone.dialog.close()
+    }
+  }, at_start=false)
+  // (put away any other way, it is not allowed)
+  root.reacts(fn() { phone.dialog.is_open() }, fn(open : Bool) {
+    if !open && signals::untracked(fn() { comma_app::app_host_prompt() }) != None {
+      comma_app::answer_app_prompt(false)
+    }
+  }, at_start=false)
+}

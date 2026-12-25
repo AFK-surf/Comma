@@ -85,6 +85,7 @@ test "New task warm: the station the window opens on is asked for its runs befor
   t.run_shown(100.0)
   debug_assert(!t.get(view::Role::Button, label=comma_app::msg("common_create")).disabled && t.query(view::Role::Button, label="gpt-5") is Some(_), "said again: Create")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "New task warm: a Team Workspace's computers are not warmed; a workspace entered again is" {
@@ -105,6 +106,7 @@ test "New task warm: a Team Workspace's computers are not warmed; a workspace en
   t.run_shown(300.0)
   debug_assert(r.app.host.core.current_workspace() == Some("ws_demo") && asked(r, "GET", ws_demo_path + "/devices") == 1, "the personal workspace entered: its machines read")
   t.dispose()
+  r.b.assert_current()
 }
 
 // (Lab Mac online, as the server says it now)
@@ -161,6 +163,7 @@ test "New task warm: with the empty list kept from before, the list read again i
   t.run_shown(300.0)
   debug_assert(nt_target(r.b.model) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_lab")), "the window opens on it")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "New task warm: on the empty list kept from before, the window waits for the list read again: no cloud model, no Task, then the station it says online" {
@@ -178,6 +181,7 @@ test "New task warm: on the empty list kept from before, the window waits for th
   t.run_shown(300.0)
   debug_assert(nt_target(r.b.model) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_lab")), "the station online")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "New task warm: the computer kept, online as kept but offline as read again, gives way once to the one read online; then stays as the machines change, and reopens on it at once" {
@@ -202,6 +206,7 @@ test "New task warm: the computer kept, online as kept but offline as read again
   t.run_shown(16.0)
   debug_assert(r.b.model.new_task_place_now() != comma_app_state::NewTaskPlaceNow::PlaceWaiting, "reopened: settled at once, on the list read")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "New task warm: signed out while the warming's reads are out, its hold is let go at once" {
@@ -217,6 +222,7 @@ test "New task warm: signed out while the warming's reads are out, its hold is l
   t.run_shown(300.0)
   debug_assert(r.b.follow.warm_held == "" && r.app.host.core.station_list_view("ws_demo") is None, "let go with the account")
   t.dispose()
+  r.b.assert_current()
 }
 
 fn cold_run(previous : comma_core::FakeHost, user : String) -> Run {
@@ -297,6 +303,9 @@ test "B6 cold New Task shows the restored station and model before any response"
   for k in h.store.keys() {
     debug_assert(!k.starts_with("acct:u_demo:task_"), "task documents removed")
   }
+  prior.b.assert_current()
+  other.b.assert_current()
+  r.b.assert_current()
 }
 
 test "B6 R2 an offline station failure stops loading and cannot submit" {
@@ -324,6 +333,7 @@ test "B6 R2 an offline station failure stops loading and cannot submit" {
   debug_assert(c.station == "st_off" && c.failed == "machine_offline", "offline failure delivered")
   debug_assert(!c.loading, "offline failure stops the spinner")
   debug_assert(r.b.model.dispatch(comma_app_state::AppAction::NewTaskSubmit) == [], "offline station cannot submit")
+  r.b.assert_current()
 }
 
 test "B6 R2 a cached alternate is warmed when the preferred station goes offline" {
@@ -347,6 +357,8 @@ test "B6 R2 a cached alternate is warmed when the preferred station goes offline
   r.b.sync()
   r.b.sync()
   debug_assert(r.b.model.new_task.get() is None && warm_profiles_asked(r) == 2 && h.mesh_asks[1].1.station == "st_b", "one live overview of the cached alternate before opening")
+  prior.b.assert_current()
+  r.b.assert_current()
 }
 
 fn computer_draft_run() -> Run {

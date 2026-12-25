@@ -135,6 +135,7 @@ test "dictation: a 3 s recording is transcribed and its words go in at the compo
   debug_assert(value() == "你好", "the words at the caret: '\{value()}'")
   debug_assert(files_on_message(r) == 0, "no recording on the message (old behavior: Recording 1.wav attached)")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "dictation: a failed transcription says try again and leaves nothing; a cancelled dictation's recording is never sent" {
@@ -156,6 +157,7 @@ test "dictation: a failed transcription says try again and leaves nothing; a can
   let before = r.app.host.sent.length()
   debug_assert(!r.b.transcribe_dictation(dictation_wav(500)), "a cancelled dictation's recording is let go")
   debug_assert(r.app.host.sent.length() == before && files_on_message(r) == 0, "nothing sent, nothing attached")
+  r.b.assert_current()
 }
 
 fn transcript_event(words : String) -> String {
@@ -197,6 +199,7 @@ test "dictation: words of one given up never land in the next; the next one's ow
   dictation_answered(r, dictation_asked(r), "words of B")
   debug_assert(dictated().1 == "words of B" && dictated().0 == before.0 + 1, "B's words, once: " + dictated().1)
   debug_assert(dictation_of(r) == comma_app_state::Dictation::DictationIdle, "done")
+  r.b.assert_current()
 }
 
 // Old behavior: three given up held every slot (`DICTATIONS_IN_FLIGHT`) until they timed out: the fourth failed `busy`.
@@ -217,4 +220,5 @@ test "dictation: confirmed then given up again and again, the next one still goe
   debug_assert(r.b.transcribe_dictation(dictation_wav(200)), "the fifth sent")
   dictation_answered(r, dictation_asked(r), "fifth")
   debug_assert(signals::untracked(fn() { r.b.model.more.dictated.get() }).1 == "fifth", "its words")
+  r.b.assert_current()
 }

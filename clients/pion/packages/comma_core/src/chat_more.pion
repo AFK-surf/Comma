@@ -2230,7 +2230,24 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
 
 // --- Answers --------------------------------------------------------------------------------------------------------------
 
+// (what a person asked to be done and waits on: its answer is what became of it, whichever lease it went out under
+// (`Api.#send`): dropped with the lease, the asker would wait for ever)
+fn chatx_awaited(req : ChatXReq) -> Bool {
+  match req {
+    ChatXReq::Forward(_) | ChatXReq::Roster(_, true) | ChatXReq::Removed(_) | ChatXReq::Resend(_) | ChatXReq::Answer(_, _, _, _) => true
+    _ => false
+  }
+}
+
 fn Core::on_chatx_http(self : Core, gen : Int, epoch : Int, req : ChatXReq, r : HttpResult, timed_out : Bool) -> Unit {
+  if epoch == self.chatx.epoch && chatx_awaited(req) {
+    // (an epoch is an Account's: the same one now is the one it was asked in)
+    self.on_product_alive(RequestMark::{ gen, account: self.account_open }, r, timed_out, fn(v : json::Json) { self.on_chatx_answer(req, Ok(v)) }, fn(e : comma_protocol::ApiError) {
+      self.on_chatx_answer(req, Err((e.code, e.status.unwrap_or(0))))
+    })
+    self.bump_chatx()
+    return
+  }
   if gen != self.lease_gen() || epoch != self.chatx.epoch {
     // (a web picture's turn ends whatever became of what asked it)
     match req {

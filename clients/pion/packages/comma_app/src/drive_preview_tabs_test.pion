@@ -17,7 +17,7 @@ fn dpt_png(id : String, name : String) -> comma_app_state::DriveFile {
   comma_app_state::DriveFile::{ id, space: "s-smoke", path: [], name, folder: false, size: 4096L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindImage, body: "", mime: "" }
 }
 
-fn dpt_drive(files : Array[comma_app_state::DriveFile]) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+fn dpt_drive(files : Array[comma_app_state::DriveFile], rows_most~ : Int = 50) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
   let all = m.files.get().copy()
   for f in files {
@@ -25,7 +25,7 @@ fn dpt_drive(files : Array[comma_app_state::DriveFile]) -> (comma_app_state::App
   }
   m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), all))
   let fx = effects_of(m)
-  let t = page(m)
+  let t = page(m, rows_most~)
   t.run_for(400.0)
   (m, fx, t)
 }
@@ -69,26 +69,26 @@ test "P2-111 Drive preview: its left edge dragged 120 to the left makes it 560 w
 test "P2-196 Drive preview: a.md then b.png two tabs; a.md chosen again where it was scrolled; b.png closed shows a.md; + keeps a.md's tab" {
   let a = dpt_md("p-a", "a.md", 9000L, dpt_long_md(120))
   let b = dpt_png("p-b", "b.png")
-  let (m, _fx, t) = dpt_drive([a, b])
+  let (m, _fx, t) = dpt_drive([a, b], rows_most=0)
   m.act(comma_app_state::AppAction::PreviewFile(Some("p-a")))
   t.run_for(500.0)
   let area = t.get(view::Role::ScrollArea, label=msg("drive_preview_sidebar")).rect
   t.wheel(area.0 + area.2 / 2.0, area.1 + area.3 / 2.0, 600.0)
   t.run_for(500.0)
-  let scrolled = match t.drawn_of("Long notes") { Some((_x, y)) => y; None => 0.0 }
+  let scrolled = t.get(view::Role::Heading, label="Long notes").rect.1
   m.act(comma_app_state::AppAction::PreviewFile(Some("p-b")))
   t.run_for(500.0)
   // (old: b.png took a.md's place)
   debug_assert(t.query(view::Role::Tab, label="a.md") is Some(_) && t.query(view::Role::Tab, label="b.png") is Some(_), "two tabs")
   t.click(view::Role::Tab, label="a.md")
   t.run_for(500.0)
-  let back = match t.drawn_of("Long notes") { Some((_x, y)) => y; None => 0.0 }
+  let back = t.get(view::Role::Heading, label="Long notes").rect.1
   debug_assert(m.drive.get().preview == Some("p-a") && (back - scrolled).abs() <= 1.0, "a.md back where it was scrolled: \{scrolled} → \{back}")
   m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SelectTab("drive:p-b")))
   t.run_for(300.0)
   m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("drive:p-b")))
   t.run_for(500.0)
-  debug_assert(m.drive.get().preview == Some("p-a") && t.query(view::Role::Tab, label="b.png") is None && shows(t, "Long notes"), "a.md shown after b.png closed")
+  debug_assert(m.drive.get().preview == Some("p-a") && t.query(view::Role::Tab, label="b.png") is None && t.query(view::Role::Heading, label="Long notes") is Some(_), "a.md shown after b.png closed")
   // (old: + closed the preview)
   t.click(view::Role::Button, label=msg("chat_browser_new_tab"))
   t.run_for(500.0)
@@ -179,11 +179,11 @@ test "P2-317 Drive preview: a 600 KB Markdown file shows its first 256 KB said c
   bytes.set("p-big", Ok(text.to_string().to_bytes()))
   bytes.set("p-bad", Err("http_500"))
   set_file_reader(Some(fn(id : String) -> Option[Result[Bytes, String]] { bytes.get(id) }))
-  let (m, fx, t) = dpt_drive([big, slow, bad])
+  let (m, fx, t) = dpt_drive([big, slow, bad], rows_most=0)
   // (old: an empty panel: the listing carries no text past 512 KB)
   m.act(comma_app_state::AppAction::PreviewFile(Some("p-big")))
   t.run_for(500.0)
-  debug_assert(shows(t, "Big notes") && shows(t, msg("file_preview_text_truncated")), "its start, said cut short")
+  debug_assert(t.query(view::Role::Heading, label="Big notes") is Some(_) && shows(t, msg("file_preview_text_truncated")), "its start, said cut short")
   // (a read that hangs: loading)
   m.act(comma_app_state::AppAction::PreviewFile(Some("p-slow")))
   t.run_for(500.0)
@@ -205,7 +205,7 @@ test "P2-317 Drive preview: a 600 KB Markdown file shows its first 256 KB said c
   bytes.set("p-bad", Ok("# Fixed now".to_bytes()))
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FilesRead))
   t.run_for(400.0)
-  debug_assert(shows(t, "Fixed now") && !shows(t, msg("file_preview_failed")), "read: its words")
+  debug_assert(t.query(view::Role::Heading, label="Fixed now") is Some(_) && !shows(t, msg("file_preview_failed")), "read: its words")
   set_file_reader(None)
   t.dispose()
 }

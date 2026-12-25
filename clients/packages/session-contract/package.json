@@ -15,6 +15,6 @@
     "generate:schema:check": "node --experimental-strip-types ./scripts/generate-schema.mjs --check"
   },
   "dependencies": {
-    "zod": "^4.4.3"
+    "zod": "^4.6.7"
   }
 }

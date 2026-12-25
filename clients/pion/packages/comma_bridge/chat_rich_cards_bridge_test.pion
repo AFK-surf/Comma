@@ -113,6 +113,7 @@ test "E-22A bridge: real mini_app wire {version:1, app_version:3}, agent check, 
   debug_assert(pinned_header_sent, "pinned open sent x-comma-app-version: 3")
   r.b.mini_close("a1")
   debug_assert(r.b.mini.pinned.get("a1").is_none(), "mini_close cleared pinned version")
+  r.b.assert_current()
 }
 
 test "E-22A bridge: publish app version round-trip and non-hanging invalid guard" {
@@ -134,6 +135,7 @@ test "E-22A bridge: publish app version round-trip and non-hanging invalid guard
   // Invalid publish (empty group_id) settles immediately instead of hanging (P1-6).
   r.b.mini_publish_version("a-bad", "", "t-missing", 7L, 3L, "workspace")
   debug_assert(!r.b.mini.publishing.contains("a-bad"), "invalid publish settled immediately without hanging")
+  r.b.assert_current()
 }
 
 test "E-22A bridge: mac_app_item wire decoding (#RRGGBB) and native macOS openItem URL dispatch" {
@@ -179,6 +181,7 @@ test "E-22A bridge: mac_app_item wire decoding (#RRGGBB) and native macOS openIt
   debug_assert(opened_urls[0] == "file:///System/Applications/Calendar.app", "Calendar opens Calendar.app")
   debug_assert(opened_urls[1] == "x-apple-reminderkit://REMCDReminder/550e8400-e29b-41d4-a716-446655440000", "Reminders opens reminderkit URL")
   debug_assert(opened_urls[2].starts_with("maps://?q=Blue%20Bottle&ll="), "Maps opens maps:// URL with coords")
+  b.assert_current()
 }
 
 test "E-22A bridge: WatchCreditWarning auto-fetches billing summary/plans via FakeHost and surfaces warning + persisted dismissal" {
@@ -217,4 +220,5 @@ test "E-22A bridge: WatchCreditWarning auto-fetches billing summary/plans via Fa
   settle()
   debug_assert(b.model.credit_warning().is_none(), "DismissCreditWarning cleared active warning")
   debug_assert(host.store.get(comma_core::CREDIT_DISMISSED_KEY).is_some(), "dismissal persisted to account store")
+  b.assert_current()
 }

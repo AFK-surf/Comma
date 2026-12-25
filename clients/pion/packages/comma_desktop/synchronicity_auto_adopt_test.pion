@@ -86,7 +86,7 @@ test "synch auto: best effort skips failures, local deletion, conflicts and own 
 }
 
 test "synch auto: cancellation between status and adopt and stale completion" (w : World) {
-  for cmd in [SynchCmd::Hold("held"), SynchCmd::Close, SynchCmd::Seen(false), SynchCmd::SetSpacesSynced([("notes", false)].to_imm()), SynchCmd::RemoveSpace("notes")] {
+  for cmd in [SynchCmd::Hold("held"), SynchCmd::Close, SynchCmd::Seen(false), SynchCmd::SetSpacesSynced([("notes", false)].to_imm(), true, None), SynchCmd::RemoveSpace("notes")] {
     let st = SynchWorkerState::new()
     st.adopting = true
     let calls : Array[String] = []

@@ -75,6 +75,15 @@ defmodule SalixAgent.ImToolParamErgonomicsTest do
              }
            },
            %{
+             "name" => "slack.get_channel_history",
+             "safety" => "read",
+             "required_params" => ["channel"],
+             "parameters" => %{
+               "channel" => "Slack channel ID.",
+               "limit" => "Maximum messages."
+             }
+           },
+           %{
              "name" => "slack.get_user_info",
              "safety" => "read",
              "required_params" => ["user_id"],
@@ -337,6 +346,57 @@ defmodule SalixAgent.ImToolParamErgonomicsTest do
                "ts" => "1700000000.000200",
                "thread_ts" => "1700000000.000100"
              })
+
+    refute_received {:im_call, _, _, _}
+  end
+
+  test "Slack channel reads accept channel_id as channel, and still reject a missing channel and write aliases",
+       %{ctx: ctx} do
+    for {tool, args, params} <- [
+          {"get_channel_history", %{"channel_id" => "C123", "limit" => 5},
+           %{"channel" => "C123", "limit" => 5}},
+          {"get_thread_replies", %{"channel_id" => "C123", "ts" => "1700.1"},
+           %{"channel" => "C123", "ts" => "1700.1"}},
+          # An explicit channel wins and the extra key stays for validation to see.
+          {"get_channel_history", %{"channel" => "C999", "channel_id" => "C123"},
+           %{"channel" => "C999", "channel_id" => "C123"}}
+        ] do
+      assert [%{error: false, content: content}] =
+               SessionToolDispatch.execute(
+                 [
+                   %{
+                     id: "ch-ok",
+                     name: "im_api.slack.#{tool}",
+                     args: Map.put(args, "connect_id", "slack-1")
+                   }
+                 ],
+                 ctx
+               )
+
+      assert %{"ok" => true} = Jason.decode!(content)
+      api = "slack.#{tool}"
+      assert_received {:im_call, "slack", ^api, %{"params" => ^params}}
+    end
+
+    for {tool, args} <- [
+          {"get_channel_history", %{"limit" => 5}},
+          {"get_channel_history", %{"channel_id" => "  "}},
+          {"post_channel_message", %{"channel_id" => "C123", "text" => "hi"}}
+        ] do
+      assert [%{error: false, status: "guidance", content: content}] =
+               SessionToolDispatch.execute(
+                 [
+                   %{
+                     id: "ch-bad",
+                     name: "im_api.slack.#{tool}",
+                     args: Map.put(args, "connect_id", "slack-1")
+                   }
+                 ],
+                 ctx
+               )
+
+      assert %{"guidance_reason" => "invalid_params"} = Jason.decode!(content)
+    end
 
     refute_received {:im_call, _, _, _}
   end

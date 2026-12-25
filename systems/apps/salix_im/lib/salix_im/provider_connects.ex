@@ -3443,33 +3443,10 @@ defmodule SalixIM.ProviderConnects do
                metadata,
                replayed?: Keyword.get(opts, :command_replayed?, false)
              )
-           end),
-         :ok <- admit_while_paused(group, metadata, source_message_id) do
+           end) do
       deliver_router_provider_message(group_id, content, metadata, source_message_id, opts)
     end
   end
-
-  # A paused AI colleague hears no person: their own message is taken (the
-  # provider is answered, as for any ignored event) and dropped. The
-  # product's own notices (`provider_system`) and provider events in no one's
-  # name (a Slack channel made, the bot added) still reach the Router, and a
-  # `<salix-command>` is still run (it is intercepted before). Only a Group
-  # CFT marked an AI colleague's (`operator`) is asked, so any other Group
-  # reads nothing more here. A pause that cannot be read now asks the
-  # provider to deliver again instead of dropping a person's message.
-  defp admit_while_paused(%{"operator" => true} = group, metadata, source_message_id) do
-    if SalixIM.AgentDeliveryPayload.person_message?(metadata, trim(source_message_id)) do
-      case SalixIM.Ports.CmftVoice.swarm_paused?(group["group_id"]) do
-        {:ok, false} -> :ok
-        {:ok, true} -> {:error, {:ignored, :swarm_paused}}
-        {:error, _reason} -> {:error, :swarm_pause_unavailable}
-      end
-    else
-      :ok
-    end
-  end
-
-  defp admit_while_paused(_group, _metadata, _source_message_id), do: :ok
 
   defp deliver_router_provider_message(
          group_id,

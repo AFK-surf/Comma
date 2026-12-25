@@ -140,7 +140,7 @@ fn screen_picker(g : view::View, f : Frame, s : comma_app_state::ScreenTab, port
           let local = m.devices.get().local
           let heading = screen_computer_name(m, s.device) + (if local == s.device && local != "" { " · " + msg("remote_screen_this_computer") } else { "" })
           for row in choices() {
-            if row.id == "display" { rows.push(comma_ui::menu_item(screen_choice_name(row), fn() { if row.id != s.screen { show_in_tab(row.id) } }, checked=row.id == s.screen, section=heading, key=row.id)) }
+            if row.id == "display" { rows.push(comma_ui::menu_item(screen_choice_name(row), fn() { if row.id != s.screen { show_in_tab(row.id) } }, mark=comma_ui::MenuMark::MarkCheck, checked=row.id == s.screen, section=heading, key=row.id)) }
           }
           for d in lst.screens {
             let shown = d.id == s.screen && d.instance == cur
@@ -148,7 +148,7 @@ fn screen_picker(g : view::View, f : Frame, s : comma_app_state::ScreenTab, port
             let runs = if comma_app_state::screen_platform_of(d.id, d.phone) is Some(_) { msg("remote_screen_device_running") } else { "" }
             let runtime = comma_app_state::screen_title_part(d.title, 1)
             let note = if agent { msg("remote_screen_agent_using") } else if runtime != "" && runs != "" { runtime + " · " + runs } else { runtime + runs }
-            rows.push(comma_ui::menu_item(comma_app_state::screen_title_part(d.title, 0), fn() { if !shown { show_in_tab(d.id) } }, checked=shown, note~, section=heading, key=d.id + d.instance))
+            rows.push(comma_ui::menu_item(comma_app_state::screen_title_part(d.title, 0), fn() { if !shown { show_in_tab(d.id) } }, mark=comma_ui::MenuMark::MarkCheck, checked=shown, note~, section=heading, key=d.id + d.instance))
           }
           match read {
             Some(l) => {
@@ -164,7 +164,7 @@ fn screen_picker(g : view::View, f : Frame, s : comma_app_state::ScreenTab, port
                 rows.push(screen_models_menu(if of == comma_app_state::ScreenPlatform::ScreenIos { msg("remote_screen_simulators") } else { msg("remote_screen_emulators") }, made(shown), made(more), section=heading))
               }
               if l.phones is Some(_) {
-                rows.push(comma_ui::menu_item(msg("remote_screen_phones"), fn() { comma_ui::cause(fn() { phones_open.set(true) }) }, section=heading, key="phones"))
+                rows.push(comma_ui::menu_item(msg("remote_screen_phones"), fn() { comma_ui::cause(fn() { phones_open.set(true) }) }, mark=comma_ui::MenuMark::MarkCheck, section=heading, key="phones"))
               }
             }
             // (while its list is read: its heading alone, as a section with nothing in it yet)
@@ -173,7 +173,7 @@ fn screen_picker(g : view::View, f : Frame, s : comma_app_state::ScreenTab, port
         }
       }
       if rows.length() == 0 && listed.agent == Some(true) {
-        rows.push(comma_ui::menu_item(screen_title(s), fn() { () }, checked=true, note=msg("remote_screen_agent_using")))
+        rows.push(comma_ui::menu_item(screen_title(s), fn() { () }, mark=comma_ui::MenuMark::MarkCheck, checked=true, note=msg("remote_screen_agent_using")))
       }
       match current() {
         Some(row) if row.closable => {

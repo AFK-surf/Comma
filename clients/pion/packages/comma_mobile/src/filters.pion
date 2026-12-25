@@ -9,6 +9,7 @@
 // behind as they are made. The model holds one status and Unread only (`AppModel::inbox_status`,
 // `inbox_unread_only`), so Status is the one field and its options choose one status.
 
+import "comma_phone"
 import "comma_app"
 import "comma_app_state"
 import "comma_icons"
@@ -117,8 +118,8 @@ pub fn inbox_filter_sheet(parent : view::View, m : comma_app_state::AppModel, f 
           group(b, fn(rows : view::View) { field_row(rows, fn() { comma_ui::cause(fn() { f.status_open.set(true) }) }) })
         } else {
           // (a search: the fields whose names hold it, then each field's options that do, ready to check)
-          let needle = fold_case(q)
-          if fold_case(status_title()).contains(needle) {
+          let needle = comma_phone::fold_case(q)
+          if comma_phone::fold_case(status_title()).contains(needle) {
             caption(b, comma_app::en_zh("All filters", "全部筛选"))
             group(b, fn(rows : view::View) { field_row(rows, fn() { comma_ui::cause(fn() { f.status_open.set(true) }) }) })
           }
@@ -127,7 +128,7 @@ pub fn inbox_filter_sheet(parent : view::View, m : comma_app_state::AppModel, f 
             caption(b, status_title())
             group(b, fn(rows : view::View) { status_options(rows, m, hits) })
           }
-          if hits.length() == 0 && !fold_case(status_title()).contains(needle) {
+          if hits.length() == 0 && !comma_phone::fold_case(status_title()).contains(needle) {
             let _ = b.box(fn(e : view::View) -> Unit {
               let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_5xl, 0.0, 0.0)))
               let _ = comma_app::words_node(e, fn() { comma_app::en_zh("No filters found", "没有找到筛选条件") }, type_body, ink_tertiary)
@@ -143,7 +144,7 @@ pub fn inbox_filter_sheet(parent : view::View, m : comma_app_state::AppModel, f 
     let _ = sh.box(fn(body : view::View) -> Unit {
       let _ = body.padding(view::Live::Is((filter_margin, 0.0, filter_margin, comma_tokens::space_2xl)))
       caption(body, status_title())
-      body.switch_by(fn() { fold_case(f.option_query.get().trim(" ").to_string()) }, fn(b : view::View, q : String) -> Unit {
+      body.switch_by(fn() { comma_phone::fold_case(f.option_query.get().trim(" ").to_string()) }, fn(b : view::View, q : String) -> Unit {
         let shown = matching_states(q)
         if shown.length() == 0 {
           let _ = comma_app::words_node(b, fn() { comma_app::en_zh("No filters found", "没有找到筛选条件") }, type_body, ink_tertiary)
@@ -162,7 +163,7 @@ fn status_title() -> String {
 fn matching_states(needle : String) -> Array[comma_app_state::TaskState] {
   let out : Array[comma_app_state::TaskState] = []
   for s in comma_app_state::task_states() {
-    if needle == "" || fold_case(bucket_label(s)).contains(needle) {
+    if needle == "" || comma_phone::fold_case(comma_phone::bucket_label(s)).contains(needle) {
       out.push(s)
     }
   }
@@ -313,7 +314,7 @@ fn filter_checkbox(parent : view::View, on : () -> Bool) -> Unit {
 fn status_options(rows : view::View, m : comma_app_state::AppModel, states : Array[comma_app_state::TaskState]) -> Unit {
   for s in states {
     let st = s
-    let _ = option_row(rows, bucket_label(st), fn() { m.inbox_status() == Some(st) }, fn() {
+    let _ = option_row(rows, comma_phone::bucket_label(st), fn() { m.inbox_status() == Some(st) }, fn() {
       let now = signals::untracked(fn() { m.inbox_status() })
       m.act(comma_app_state::AppAction::SetInboxFilter(if now == Some(st) { None } else { Some(st) }))
     }, glyph=fn(gl : view::View) { let _ = comma_app::status_glyph_node(gl, st, option_glyph) })
@@ -342,7 +343,7 @@ fn applied_row(parent : view::View, m : comma_app_state::AppModel, open : () -> 
           Some(st) =>
             chip(w, fn(c : view::View) {
               let _ = comma_app::status_glyph_node(c, st, chip_glyph_side)
-              let _ = comma_app::words_node(c, fn() { bucket_label(st) }, type_subheadline, ink_primary, weight=weight_medium, max_lines=1)
+              let _ = comma_app::words_node(c, fn() { comma_phone::bucket_label(st) }, type_subheadline, ink_primary, weight=weight_medium, max_lines=1)
             })
           None => ()
         }

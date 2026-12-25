@@ -1,0 +1,481 @@
+// A document between its two shapes: the tree every reader makes of its Markdown (document_tree.pion) and the page the
+// editor works on (prose_node.pion), as documentEditorModel.ts `documentToEditor` and `editorToDocument` have it.
+
+import "utf16"
+
+// --- To the page ----------------------------------------------------------------------------------------------------
+
+///|
+/// The page of a document read as `nodes`: at least an empty paragraph. `read`: a page to read alone, where a task keeps
+/// its box in a list that also has items of another kind (a page that is edited has it as its words, `[x]`).
+pub fn editor_doc(nodes : Array[MdNode], read~ : Bool = false) -> PmNode {
+  let kids : Array[PmNode] = []
+  for n in nodes {
+    page_block(n, kids, read)
+  }
+  if kids.length() == 0 {
+    kids.push(pm_node(PmKind::PmParagraph, []))
+  }
+  pm_node(PmKind::PmDoc, kids)
+}
+
+// (the marks of a run in the order the editor keeps them; a code's own beside the others, as it was read)
+fn page_marks(m : EdMarks, code : Bool) -> Array[PmMark] {
+  let out : Array[PmMark] = []
+  let put = fn(on : Bool, mark : PmMark) -> Unit {
+    if on {
+      out.push(mark)
+    }
+  }
+  put(m.linked, pm_mark(PmMarkKind::PmLink, value=m.href, title=m.title))
+  put(m.bold, pm_mark(PmMarkKind::PmBold))
+  put(code, pm_mark(PmMarkKind::PmCodeWords))
+  put(m.italic, pm_mark(PmMarkKind::PmItalic))
+  put(m.strike, pm_mark(PmMarkKind::PmStrike))
+  put(m.color != "", pm_mark(PmMarkKind::PmColor, value=m.color))
+  put(m.ground != "", pm_mark(PmMarkKind::PmGround, value=m.ground))
+  out
+}
+
+fn page_words(nodes : Array[MdNode]) -> Array[PmNode] {
+  let runs : Array[(EdRun, EdMarks)] = []
+  editor_runs(nodes, no_marks(), runs)
+  let out : Array[PmNode] = []
+  for r in runs {
+    let marks = page_marks(r.1, r.0 is EdRun::EdCode(_))
+    pm_push(out, match r.0 {
+      EdRun::EdText(t) => pm_text(t, marks=marks)
+      EdRun::EdCode(t) => pm_text(t, marks=marks)
+      EdRun::EdKept(n) => pm_node(PmKind::PmKept, [], word=inline_markdown([n], false), marks~, held=[n])
+      EdRun::EdBreak => pm_node(PmKind::PmBreak, [])
+    })
+  }
+  out
+}
+
+fn page_line(nodes : Array[MdNode]) -> PmNode {
+  pm_node(PmKind::PmParagraph, page_words(nodes))
+}
+
+// (an item's blocks: the first of them is always a paragraph)
+fn page_item(kind : PmKind, blocks : Array[PmNode], done : Bool) -> PmNode {
+  let kids = if blocks.length() > 0 && blocks[0].kind == PmKind::PmParagraph { blocks } else { pm_joined([pm_node(PmKind::PmParagraph, [])], blocks) }
+  pm_node(kind, kids, num=if done { 1 } else { -1 })
+}
+
+fn page_kept(source : String, out : Array[PmNode]) -> Unit {
+  let t = trim_all(source, written=true)
+  if t != "" {
+    out.push(pm_node(PmKind::PmRaw, [], word=t))
+  }
+}
+
+fn page_list(start : Int, items : Array[Array[MdNode]], read : Bool) -> PmNode {
+  let tasks : Array[Option[(Bool, Array[MdNode])]] = []
+  let mut all = true
+  for item in items {
+    let task = task_words(item)
+    all = all && task is Some(_)
+    tasks.push(task)
+  }
+  let kids : Array[PmNode] = []
+  for i, item in items {
+    let (kind, done, blocks) = match tasks[i] {
+      Some((done, words)) if all || read => (PmKind::PmTask, done, [page_line(words)])
+      _ => (PmKind::PmItem, false, [])
+    }
+    for k in blocks.length()..<item.length() {
+      page_block(item[k], blocks, read)
+    }
+    kids.push(page_item(kind, blocks, done))
+  }
+  if all { pm_node(PmKind::PmTasks, kids) } else if start >= 0 { pm_node(PmKind::PmNumbers, kids, num=start) } else { pm_node(PmKind::PmBullets, kids) }
+}
+
+fn page_block(node : MdNode, out : Array[PmNode], read : Bool) -> Unit {
+  match node {
+    MdNode::MdText(t) => if trim_all(t, written=true) != "" { out.push(page_line([node])) }
+    MdNode::MdHeading(level, words) => out.push(pm_node(PmKind::PmHeading, page_words(words), num=if level < 1 { 1 } else if level > 6 { 6 } else { level }))
+    MdNode::MdWords(words) => {
+      let pictures = only_pictures(words)
+      if pictures == 0 {
+        out.push(page_line(words))
+        return
+      }
+      for w in words {
+        match w {
+          MdNode::MdImage(src, alt, title) if pictures == 1 && is_document_file(plain_address(src)) => {
+            out.push(pm_node(PmKind::PmRaw, [], word=picture_markdown(plain_address(src), alt, title)))
+            return
+          }
+          _ => ()
+        }
+      }
+      page_kept(block_markdown(node).join("\n\n"), out)
+    }
+    MdNode::MdList(start, items) => if items.length() > 0 { out.push(page_list(start, items, read)) }
+    MdNode::MdQuote(kids) => {
+      let blocks : Array[PmNode] = []
+      for k in kids {
+        page_block(k, blocks, read)
+      }
+      out.push(pm_node(PmKind::PmQuote, if blocks.length() > 0 { blocks } else { [pm_node(PmKind::PmParagraph, [])] }))
+    }
+    MdNode::MdFence(info, code) => {
+      let text = if code.ends_with("\n") { part(code, 0, code.length() - 1) } else { code }
+      out.push(pm_node(PmKind::PmCode, if text != "" { [pm_text(text)] } else { [] }, word=info))
+    }
+    MdNode::MdRule => out.push(pm_node(PmKind::PmRule, []))
+    MdNode::MdTable(rows) => {
+      let kids : Array[PmNode] = []
+      for r, row in rows {
+        let cells : Array[PmNode] = []
+        // (a cell past the header's is in no column of the page: the row holds it)
+        let past : Array[MdNode] = []
+        for c, cell in row {
+          if c >= rows[0].length() {
+            past.push(MdNode::MdWords(cell.words))
+            continue
+          }
+          cells.push(pm_node(if r == 0 { PmKind::PmHead } else { PmKind::PmCell }, [page_line(cell.words)], word=cell.align))
+        }
+        if cells.length() > 0 {
+          kids.push(pm_node(PmKind::PmRow, cells, word=blocks_markdown(past).join("\n"), held=past))
+        }
+      }
+      if kids.length() > 0 {
+        out.push(pm_node(PmKind::PmTable, kids))
+      }
+    }
+    MdNode::MdGroup(source, _) | MdNode::MdKeptBlock(source) => page_kept(source, out)
+    _ => {
+      let source = block_markdown(node).join("\n\n")
+      match picture_html(source) {
+        Some(p) => out.push(pm_node(PmKind::PmRaw, [], word=p))
+        None => page_kept(source, out)
+      }
+    }
+  }
+}
+
+// --- From the page --------------------------------------------------------------------------------------------------
+
+///|
+/// The page as a document's tree; an empty line of the page is no paragraph of the document.
+pub fn page_tree(kids : Array[PmNode]) -> Array[MdNode] {
+  let out : Array[MdNode] = []
+  for k in kids {
+    tree_block(k, out)
+  }
+  out
+}
+
+fn tree_words(kids : Array[PmNode]) -> Array[MdNode] {
+  let runs : Array[(EdRun, EdMarks)] = []
+  for k in kids {
+    let mut m = no_marks()
+    let mut code = false
+    for w in k.marks {
+      match w.kind {
+        PmMarkKind::PmLink => m = EdMarks::{ ..m, linked: true, href: w.value, title: w.title }
+        PmMarkKind::PmBold => m = EdMarks::{ ..m, bold: true }
+        PmMarkKind::PmItalic => m = EdMarks::{ ..m, italic: true }
+        PmMarkKind::PmStrike => m = EdMarks::{ ..m, strike: true }
+        PmMarkKind::PmColor => m = EdMarks::{ ..m, color: w.value }
+        PmMarkKind::PmGround => m = EdMarks::{ ..m, ground: w.value }
+        PmMarkKind::PmCodeWords => code = true
+      }
+    }
+    match k.kind {
+      PmKind::PmText => runs.push((if code { EdRun::EdCode(k.word) } else { EdRun::EdText(k.word) }, m))
+      PmKind::PmBreak => runs.push((EdRun::EdBreak, no_marks()))
+      PmKind::PmKept => runs.push((EdRun::EdKept(if k.held.length() > 0 { k.held[0] } else { MdNode::MdKept(k.word) }), m))
+      _ => ()
+    }
+  }
+  run_words(runs)
+}
+
+fn tree_task(item : PmNode) -> Array[MdNode] {
+  let words = [MdNode::MdBox(item.num == 1), MdNode::MdText(" ")]
+  let mut from = 0
+  if item.kids.length() > 0 && item.kids[0].kind == PmKind::PmParagraph {
+    words.extend(tree_words(item.kids[0].kids))
+    from = 1
+  }
+  let held = [MdNode::MdWords(words)]
+  for i in from..<item.kids.length() {
+    tree_block(item.kids[i], held)
+  }
+  held
+}
+
+fn tree_block(n : PmNode, out : Array[MdNode]) -> Unit {
+  match n.kind {
+    PmKind::PmParagraph => {
+      let words = tree_words(n.kids)
+      if words.length() > 0 {
+        out.push(MdNode::MdWords(words))
+      }
+    }
+    PmKind::PmHeading => out.push(MdNode::MdHeading(n.num, tree_words(n.kids)))
+    PmKind::PmCode => out.push(MdNode::MdFence(n.word, n.text_between(0, n.size) + "\n"))
+    PmKind::PmQuote => out.push(MdNode::MdQuote(page_tree(n.kids)))
+    PmKind::PmRule => out.push(MdNode::MdRule)
+    PmKind::PmBullets | PmKind::PmNumbers => {
+      let items : Array[Array[MdNode]] = []
+      for item in n.kids {
+        items.push(if item.kind == PmKind::PmTask { tree_task(item) } else { page_tree(item.kids) })
+      }
+      out.push(MdNode::MdList(if n.kind == PmKind::PmNumbers { n.num } else { -1 }, items))
+    }
+    PmKind::PmTasks => {
+      let items : Array[Array[MdNode]] = []
+      for item in n.kids {
+        items.push(tree_task(item))
+      }
+      out.push(MdNode::MdList(-1, items))
+    }
+    PmKind::PmTable => {
+      let rows : Array[Array[MdCell]] = []
+      for row in n.kids {
+        let cells : Array[MdCell] = []
+        for cell in row.kids {
+          let words : Array[MdNode] = []
+          for i, b in cell.kids {
+            if i > 0 {
+              words.push(MdNode::MdText(" "))
+            }
+            words.extend(tree_words(b.kids))
+          }
+          cells.push(MdCell::{ words, align: cell.word })
+        }
+        for n in row.held {
+          match n {
+            MdNode::MdWords(words) => cells.push(MdCell::{ words, align: "" })
+            _ => ()
+          }
+        }
+        rows.push(cells)
+      }
+      out.push(MdNode::MdTable(rows))
+    }
+    PmKind::PmRaw => if trim_all(n.word, written=true) != "" { out.push(MdNode::MdKeptBlock(trim_newlines(n.word))) }
+    _ => out.extend(page_tree(n.kids))
+  }
+}
+
+///|
+/// A document's front matter as written, and its page for the editor; `read`: to read alone (`editor_doc`), where a
+/// picture that is not drawn is what `named` says for its words, and HTML is what is between its tags.
+pub fn document_page(markdown : String, read~ : Bool = false, named~ : (String) -> String = fn(alt : String) -> String { alt }) -> (String, PmNode) {
+  let (front, page) = document_parts(markdown)
+  let nodes = document_tree(page)
+  (front, editor_doc(if read { blocks_read(nodes, named) } else { nodes }, read~))
+}
+
+fn is_own_picture(n : MdNode) -> Bool {
+  match n { MdNode::MdImage(src, _, _) => is_document_file(plain_address(src)); _ => false }
+}
+
+// (the document's own pictures in `n`, a picture or a link of nothing but pictures; none: there is anything else in it)
+fn own_pictures(n : MdNode) -> Array[MdNode] {
+  match n {
+    MdNode::MdImage(_, _, _) => if is_own_picture(n) { [n] } else { [] }
+    MdNode::MdLink(_, _, kids) if only_pictures(kids) > 0 => {
+      let out : Array[MdNode] = []
+      for k in kids {
+        if is_own_picture(k) { out.push(k) }
+      }
+      out
+    }
+    _ => []
+  }
+}
+
+// (a line's words to read: every picture in them is named, an address never loaded; HTML is what is between its tags; what
+// the editor has no mark for is as written, a highlight on its ground)
+fn words_read(words : Array[MdNode], named : (String) -> String) -> Array[MdNode] {
+  let out : Array[MdNode] = []
+  let marked = fn(by : String, kids : Array[MdNode]) -> Unit {
+    out.push(MdNode::MdText(by))
+    out.extend(words_read(kids, named))
+    out.push(MdNode::MdText(by))
+  }
+  for w in words {
+    match w {
+      MdNode::MdImage(_, alt, _) => out.push(MdNode::MdText(named(alt)))
+      MdNode::MdLink(href, title, kids) => out.push(MdNode::MdLink(href, title, words_read(kids, named)))
+      MdNode::MdSpan(MdMark::MarkHighlight, kids) => out.push(MdNode::MdElement("<mark data-color=\"yellow\">", words_read(kids, named), "</mark>"))
+      MdNode::MdSpan(MdMark::MarkInsert, kids) => marked("++", kids)
+      MdNode::MdSpan(MdMark::MarkSubscript, kids) => marked("~", kids)
+      MdNode::MdSpan(MdMark::MarkSuperscript, kids) => marked("^", kids)
+      MdNode::MdSpan(mark, kids) => out.push(MdNode::MdSpan(mark, words_read(kids, named)))
+      MdNode::MdColored(ground, name, kids) => out.push(MdNode::MdColored(ground, name, words_read(kids, named)))
+      MdNode::MdElement(open, kids, close) => {
+        let read = words_read(kids, named)
+        if color_of_tag(open) is Some(_) { out.push(MdNode::MdElement(open, read, close)) } else { out.extend(read) }
+      }
+      MdNode::MdTag(tag) => if tag_name(tag) == "br" { out.push(MdNode::MdBreak) }
+      MdNode::MdNote(id) => out.push(MdNode::MdText("[" + id + "]"))
+      MdNode::MdMath(tex) => out.push(MdNode::MdText("$" + tex + "$"))
+      _ => out.push(w)
+    }
+  }
+  out
+}
+
+// (a picture written as HTML, to be sized or set to a side: its address and its words)
+fn html_picture(html : String) -> Option[(String, String)] {
+  let said = fn(name : String) -> String {
+    let at = find_str(html, 0, " " + name + "=\"")
+    if at < 0 { return "" }
+    let from = at + name.length() + 3
+    let e = find_str(html, from, "\"")
+    if e < 0 { "" } else { part(html, from, e) }
+  }
+  if !html.starts_with("<p") || !(html.contains("<img ") || html.contains("<video ")) || said("src") == "" {
+    return None
+  }
+  Some((said("src"), said("alt")))
+}
+
+// (blocks to read: a picture of the document's own is drawn, as a block between the words before it and those after it;
+// any other is named; HTML of its own lines, which says nothing here, is left out)
+fn blocks_read(nodes : Array[MdNode], named : (String) -> String) -> Array[MdNode] {
+  let out : Array[MdNode] = []
+  for n in nodes {
+    match n {
+      MdNode::MdHeading(level, words) => out.push(MdNode::MdHeading(level, words_read(words, named)))
+      MdNode::MdWords(words) => {
+        let mut line : Array[MdNode] = []
+        let put = fn(l : Array[MdNode]) -> Unit {
+          let read = words_read(l, named)
+          for w in read {
+            let empty = match w { MdNode::MdText(t) => trim_all(t, written=true) == ""; MdNode::MdBreak => true; _ => false }
+            if !empty {
+              out.push(MdNode::MdWords(read))
+              return
+            }
+          }
+        }
+        for w in words {
+          let own = own_pictures(w)
+          if own.length() == 0 {
+            line.push(w)
+            continue
+          }
+          put(line)
+          line = []
+          for p in own {
+            out.push(MdNode::MdWords([p]))
+          }
+        }
+        put(line)
+      }
+      MdNode::MdList(start, items) => {
+        let read : Array[Array[MdNode]] = []
+        for i in items {
+          read.push(blocks_read(i, named))
+        }
+        out.push(MdNode::MdList(start, read))
+      }
+      MdNode::MdHtml(html) =>
+        match html_picture(html) {
+          Some((src, _)) if is_document_file(plain_address(src)) => out.push(n)
+          Some((_, alt)) => out.push(MdNode::MdWords([MdNode::MdText(named(alt))]))
+          None => ()
+        }
+      MdNode::MdQuote(kids) => out.push(MdNode::MdQuote(blocks_read(kids, named)))
+      MdNode::MdTable(rows) => {
+        let read : Array[Array[MdCell]] = []
+        for row in rows {
+          let cells : Array[MdCell] = []
+          for c in row {
+            cells.push(MdCell::{ ..c, words: words_read(c.words, named) })
+          }
+          read.push(cells)
+        }
+        out.push(MdNode::MdTable(read))
+      }
+      _ => out.push(n)
+    }
+  }
+  out
+}
+
+///|
+/// What was written of a page last, so that an edit writes only the blocks it changed: each block and its Markdown.
+pub struct PageWriting {
+  mut pieces : Array[(PmNode, Array[String])]
+}
+
+///|
+/// Nothing written yet.
+pub fn page_writing() -> PageWriting {
+  PageWriting::{ pieces: [] }
+}
+
+///|
+/// The Markdown of `doc` as every client writes it (`editorToDocument`), `front` before it as it was. `last` holds what
+/// was written before: the blocks that are still those are not written again.
+pub fn page_markdown(front : String, doc : PmNode, last~ : PageWriting = page_writing()) -> String {
+  let old = last.pieces
+  let kids = doc.kids
+  let mut head = 0
+  while head < old.length() && head < kids.length() && physical_equal(old[head].0, kids[head]) {
+    head += 1
+  }
+  let mut tail = 0
+  while tail < old.length() - head && tail < kids.length() - head && physical_equal(old[old.length() - 1 - tail].0, kids[kids.length() - 1 - tail]) {
+    tail += 1
+  }
+  let pieces : Array[(PmNode, Array[String])] = []
+  let out : Array[String] = []
+  // A second rule can turn even ordinary "Note: ..." prose into a
+  // metadata mapping after saving. Keep the opening rule unambiguous.
+  let mut rules = 0
+  for i, k in kids {
+    let piece = if i < head { old[i] } else if i >= kids.length() - tail { old[old.length() - (kids.length() - i)] } else { (k, blocks_markdown(page_tree([k]))) }
+    pieces.push(piece)
+    for md in piece.1 {
+      if md != "" {
+        rules += if md == "---" { 1 } else { 0 }
+        out.push(md)
+      }
+    }
+  }
+  last.pieces = pieces
+  if front == "" && rules > 1 && out[0] == "---" {
+    out[0] = "***"
+  }
+  front + (if out.length() > 0 { out.join("\n\n") + "\n" } else { "" })
+}
+
+///|
+/// What is selected as plain words, as another program is given it: an empty line before each block (`getTextBetween`).
+pub fn PmEditor::copied_words(self : PmEditor) -> String {
+  // (of cells, each one's in the table's order)
+  let runs = in_order(self.sel.runs())
+  let out : Array[String] = []
+  for r in runs {
+    out.push(self.words_between(r.0, r.1))
+  }
+  out.join("\n\n")
+}
+
+fn PmEditor::words_between(self : PmEditor, from : Int, to : Int) -> String {
+  let sb = StringBuilder::new()
+  self.doc.between(from, to, fn(n, pos, _parent, _index) {
+    if !n.kind.is_inline() && pos > from {
+      sb.write_string("\n\n")
+    }
+    match n.kind {
+      PmKind::PmText => sb.write_string(utf16::slice(n.word, if from > pos { from - pos } else { 0 }, if to - pos < n.size { to - pos } else { n.size }))
+      PmKind::PmBreak => sb.write_string("\n")
+      _ => ()
+    }
+    true
+  })
+  sb.to_string()
+}

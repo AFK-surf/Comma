@@ -1,0 +1,86 @@
+// Settings › Voice in the core (voice.ts): the line and the keys read and failing apart, a key's change done once the page
+// is read again, and the codes its pages tell apart by an answer's status.
+
+let VS_WS : String = "/v1/comma/workspaces/ws_1"
+
+let VS_LINE : String = "{\"lines\":[\"+15550100100\"],\"numbers\":[{\"e164\":\"+15550100200\",\"status\":\"locked\",\"pin_set\":true,\"verified_at\":1719950000000,\"pin_locked_until\":1719990000000}],\"preferences\":{\"voice\":{\"kind\":\"custom\"},\"router_calls\":true,\"custom_voice\":{\"name\":\"Warm\",\"description\":\"Calm\",\"sample_key\":\"sk_1\"}}}"
+
+fn vs_keys(name : String) -> String {
+  "{\"data\":[{\"key_id\":\"vk1\",\"name\":\"" + name + "\",\"prefix\":\"vk_\",\"status\":\"active\"}]}"
+}
+
+fn vs_open() -> FakeHost {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("voice")))
+  h
+}
+
+test "voice settings: a half that fails says so alone, until it is read" {
+  let h = vs_open()
+  let _ = h.respond("GET", VS_WS + "/integrations/voice", 500, "{}")
+  let _ = h.respond("GET", VS_WS + "/voice-api-keys", 200, vs_keys("Phone"))
+  let v = h.core.extra()
+  debug_assert(v.voice_line_error && !v.voice_keys_error && v.voice_line is None && v.voice_keys is Some(_), "the line failed, the keys read")
+  h.cmd(wx(ExtraCmd::Open("voice")))
+  debug_assert(h.core.extra().voice_line_error, "said until it is read")
+  let _ = h.respond("GET", VS_WS + "/integrations/voice", 200, VS_LINE)
+  let _ = h.respond("GET", VS_WS + "/voice-api-keys", 500, "{}")
+  let now = h.core.extra()
+  debug_assert(!now.voice_line_error && now.voice_keys_error && now.voice_keys is Some(_), "the keys kept through their failure")
+  guard now.voice_line is Some(l) else { debug_assert(false, "no line"); return }
+  debug_assert(l.custom_sample_key == "sk_1" && !l.numbers[0].verified && l.numbers[0].verified_at == 1719950000000.0 && l.numbers[0].pin_locked_until == 1719990000000.0, "its times and the sample's key")
+}
+
+test "voice settings: a key's change is done once the page is read again" {
+  let h = vs_open()
+  let _ = h.respond("GET", VS_WS + "/integrations/voice", 200, VS_LINE)
+  let _ = h.respond("GET", VS_WS + "/voice-api-keys", 200, vs_keys("Phone"))
+  h.cmd(wx(ExtraCmd::VoiceRenameKey("vk1", "  Desk  ")))
+  debug_assert(wx_body(h, "PATCH", VS_WS + "/voice-api-keys/vk1") == "{\"name\":\"Desk\"}", "its name alone")
+  let _ = h.respond("PATCH", VS_WS + "/voice-api-keys/vk1", 200, "{\"key_id\":\"vk1\",\"name\":\"Desk\",\"prefix\":\"vk_\",\"status\":\"active\"}")
+  let busy = fn() { h.core.extra().busy.contains("voicekey:name:vk1") }
+  debug_assert(busy(), "not before it is read again")
+  let _ = h.respond("GET", VS_WS + "/integrations/voice", 200, VS_LINE)
+  debug_assert(busy(), "nor with one half")
+  let _ = h.respond("GET", VS_WS + "/voice-api-keys", 200, vs_keys("Desk"))
+  debug_assert(!busy() && match h.core.extra().voice_keys { Some(ks) => ks[0].name == "Desk"; None => false }, "done with the new name there")
+  // (refused, it is done at once and the keys stay as they were)
+  h.cmd(wx(ExtraCmd::DeleteVoiceKey("vk1")))
+  let _ = h.respond("DELETE", VS_WS + "/voice-api-keys/vk1", 500, "{}")
+  let v = h.core.extra()
+  debug_assert(v.busy.length() == 0 && match v.failed { Some((k, _)) => k == "voicekey:vk1"; None => false } && match v.voice_keys { Some(ks) => ks.length() == 1; None => false }, "refused")
+}
+
+test "voice settings: a key changed while the page is being read waits for one more read" {
+  let h = vs_open()
+  let busy = fn() { h.core.extra().busy.contains("voicekey:name:vk1") }
+  h.cmd(wx(ExtraCmd::VoiceRenameKey("vk1", "Desk")))
+  let _ = h.respond("PATCH", VS_WS + "/voice-api-keys/vk1", 200, "{\"key_id\":\"vk1\",\"name\":\"Desk\",\"prefix\":\"vk_\",\"status\":\"active\"}")
+  // (what was asked before the change answers with the old name)
+  let _ = h.respond("GET", VS_WS + "/integrations/voice", 200, VS_LINE)
+  let _ = h.respond("GET", VS_WS + "/voice-api-keys", 200, vs_keys("Phone"))
+  debug_assert(busy(), "the read on its way does not end it")
+  debug_assert(h.respond("GET", VS_WS + "/integrations/voice", 200, VS_LINE), "the line read once more")
+  debug_assert(h.respond("GET", VS_WS + "/voice-api-keys", 200, vs_keys("Desk")), "the keys read once more")
+  debug_assert(!busy() && match h.core.extra().voice_keys { Some(ks) => ks[0].name == "Desk"; None => false }, "done with the new name there")
+  debug_assert(!h.respond("GET", VS_WS + "/voice-api-keys", 200, vs_keys("Desk")), "and no more")
+}
+
+test "voice settings: a PIN taken away is a row's change; what an answer's status says" {
+  let h = vs_open()
+  let _ = h.respond("GET", VS_WS + "/integrations/voice", 200, VS_LINE)
+  let _ = h.respond("GET", VS_WS + "/voice-api-keys", 200, vs_keys("Phone"))
+  let failed = fn() { h.core.extra().failed.unwrap_or(("", "")) }
+  h.cmd(wx(ExtraCmd::VoiceSetPin("+15550100200", "")))
+  let _ = h.respond("PUT", VS_WS + "/integrations/voice/pin", 500, "{}")
+  debug_assert(failed().0 == "voice:clear_pin:+15550100200", "a PIN taken away: \{failed().0}")
+  h.cmd(wx(ExtraCmd::VoiceSetPin("+15550100200", "1234")))
+  let _ = h.respond("PUT", VS_WS + "/integrations/voice/pin", 429, "{}")
+  debug_assert(failed() == ("voice:pin:+15550100200", "rate_limited"), "too many tries: \{failed().1}")
+  h.cmd(wx(ExtraCmd::VoiceVerifyStart("+15550100400", "+15550100100")))
+  let _ = h.respond("POST", VS_WS + "/integrations/voice/numbers/verify-start", 409, "{}")
+  debug_assert(failed() == ("voice:verify_start", "voice_number_in_use"), "another's number: \{failed().1}")
+  h.cmd(wx(ExtraCmd::VoicePreview("", "", "en")))
+  let _ = h.respond("POST", VS_WS + "/integrations/voice/preview", 402, "{}")
+  debug_assert(failed() == ("voice:preview", "billing"), "out of credits: \{failed().1}")
+}

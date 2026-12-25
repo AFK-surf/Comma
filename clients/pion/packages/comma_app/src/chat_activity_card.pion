@@ -204,15 +204,16 @@ pub fn activity_card_worker_failed(m : comma_app_state::AppModel, id : String) -
 }
 
 ///|
-/// Who works Task `id` as its participants' feed says (TaskParticipantRow): Some(Some(name)) its Worker, Some(None) the
-/// feed told with no Worker in it ("No Worker yet"), None nothing told of it yet.
-pub fn activity_card_worker(m : comma_app_state::AppModel, id : String) -> Option[Option[String]] {
+/// Who works Task `id` as its participants' feed says (TaskParticipantRow): Some(Some((name, vendor))) its Worker and the
+/// maker of its model ("" not told), Some(None) the feed told with no Worker in it ("No Worker yet"), None nothing told
+/// of it yet.
+pub fn activity_card_worker(m : comma_app_state::AppModel, id : String) -> Option[Option[(String, String)]] {
   let mut told = false
   for p in m.more.task_participants.get() {
     if p.conversation == id {
       told = true
       if p.actor_role == "worker" {
-        return Some(Some(p.name))
+        return Some(Some((p.name, p.vendor)))
       }
     }
   }
@@ -228,6 +229,16 @@ fn activity_card_step(m : comma_app_state::AppModel, id : String) -> String {
     }
   }
   step
+}
+
+// (when that step started (0 not said) and whether its Worker works now)
+fn activity_card_mark(m : comma_app_state::AppModel, id : String) -> (Int64, Bool) {
+  for s in m.more.task_step_marks.get() {
+    if s.0 == id {
+      return (s.1, s.2)
+    }
+  }
+  (0L, false)
 }
 
 ///|
@@ -332,20 +343,20 @@ fn activity_card_row(body : view::View, m : comma_app_state::AppModel, t : comma
     // (`.comma-chat-activity-card-who`: the 18 avatar, `sm`, the Worker's name text-sm text-tertiary)
     let _ = row.box(fn(who : view::View) -> Unit {
       let _ = who.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
-      who.switch_by(fn() { activity_card_worker(m, t.id) }, fn(w : view::View, worker : Option[Option[String]]) -> Unit {
+      who.switch_by(fn() { activity_card_worker(m, t.id) }, fn(w : view::View, worker : Option[Option[(String, String)]]) -> Unit {
         let _ = w.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
-        let _ = w.box(fn(a : view::View) -> Unit {
-          let _ = a.width(view::Live::Is(Some(18.0))).height(view::Live::Is(Some(18.0))).shrink(view::Live::Is(0.0)).clips(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-          comma_ui::face(a, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_tertiary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
-          match worker {
-            Some(Some(_)) => {
-              let _ = comma_ui::product_mark_node(a, side=(18.0 - comma_tokens::border_width_0_5 * 2.0) * 0.85, ink=fn() { comma_tokens::palette_gray_true_500 }, label="")
-            }
-            _ => ()
-          }
-        })
         match worker {
-          Some(Some(name)) => {
+          // (WorkerModelMark: its model's maker, Comma's own where it is not told)
+          Some(Some((_, vendor))) => model_mark(w, vendor, side=18.0)
+          _ => {
+            let _ = w.box(fn(a : view::View) -> Unit {
+              let _ = a.width(view::Live::Is(Some(18.0))).height(view::Live::Is(Some(18.0))).shrink(view::Live::Is(0.0))
+              comma_ui::face(a, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_tertiary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
+            })
+          }
+        }
+        match worker {
+          Some(Some((name, _))) => {
             let _ = words_node(w, fn() { name }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
           }
           Some(None) => {
@@ -362,11 +373,25 @@ fn activity_card_row(body : view::View, m : comma_app_state::AppModel, t : comma
     let _ = row.box(fn(s : view::View) -> Unit {
       let _ = s.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0))).margin(view::Live::Is((0.0, comma_tokens::space_xs - comma_tokens::space_xxs, 0.0, 0.0)))
       let _ = s.box(fn(line : view::View) -> Unit {
-        let _ = line.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        let _ = words_node(line, fn() {
-          let step = activity_card_step(m, t.id)
-          if step != "" { step } else { status_of(t.state).label(locale()) }
-        }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+        let _ = line.row(view::Live::Is(true)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        // (StepLine: when the step started, `HH:mm`, tabular, 6 before its words; the Task's status has none)
+        let at = line.memo(fn() { if activity_card_step(m, t.id) == "" { 0L } else { activity_card_mark(m, t.id).0 } })
+        line.show(fn() { at() > 0L }, fn(tm : view::View) -> Unit {
+          let _ = tm.shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 0.0, 6.0, 0.0)))
+          let _ = words_node(tm, fn() { comma_app_state::clock_time(at(), true) }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1, tabular=true)
+        })
+        // (the words shine from text-quaternary to text-secondary while the Worker works)
+        let working = line.memo(fn() { activity_card_step(m, t.id) != "" && activity_card_mark(m, t.id).1 })
+        let _ = line.box(fn(ws : view::View) -> Unit {
+          let _ = ws
+          .shrink(view::Live::Is(1.0))
+          .min_width(view::Live::Is(Some(0.0)))
+          .words(view::Live::By(fn() {
+            let step = activity_card_step(m, t.id)
+            if step != "" { step } else { status_of(t.state).label(locale()) }
+          }), look=comma_ui::words_in(comma_tokens::type_small, max_lines=1))
+          .ink(view::Live::By(fn() { let c = comma_ui::colors(); shine_ink(ws, working, still=c.text_quaternary, lit=c.text_secondary) }))
+        })
       })
       let _ = comma_ui::icon_node(s, ic("ChevronRightSmallIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_tertiary })
     })

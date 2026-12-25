@@ -1,0 +1,541 @@
+// The dropdown as a person meets it (Dropdown.tsx, select-primitives.tsx): its list over its trigger with the chosen
+// option's words where the trigger's stand; a long one kept to its height and scrolled; what an option may show; the
+// trigger's own keys and typing. And how a menu's rows show the one chosen (Menu.tsx `selectionIndicator`).
+
+import "comma_icons"
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+// (where `words` are drawn and seen, the last of them: their left edge and their middle)
+fn slt_words(t : ui::Tester, words : String) -> Option[(Double, Double)] {
+  let mut at : Option[(Double, Double)] = None
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.5 {
+      at = Some((d.x, d.y + d.h / 2.0))
+    }
+  }
+  at
+}
+
+fn slt_near(a : Option[(Double, Double)], b : Option[(Double, Double)]) -> Bool {
+  match (a, b) {
+    (Some((x, y)), Some((u, v))) => (x - u).abs() <= 0.5 && (y - v).abs() <= 0.5
+    _ => false
+  }
+}
+
+fn slt_letter(t : ui::Tester, c : Char) -> Unit {
+  t.key(ui::key_of_char(c))
+  t.run_shown(50.0)
+}
+
+fn slt_numbers(n : Int) -> Array[SelectItem] {
+  let out : Array[SelectItem] = []
+  for i in 0..<n {
+    out.push(select_item(i.to_string(), "Choice " + i.to_string()))
+  }
+  out
+}
+
+test "dropdown: its list opens over it, the option chosen where the trigger's words stood, the trigger out of sight; closed, it is back" {
+  let chosen = signals::signal("s")
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(v : view::View) { let _ = v.height(view::Live::Is(Some(200.0))) })
+    let _ = select_node(p, layer, fn() { [select_item("l", "Light"), select_item("d", "Dark"), select_item("s", "System"), select_item("x", "Sepia")] }, fn() { chosen.get() }, fn(id : String) { chosen.set(id) }, label=fn() { "Theme" }, width=240.0)
+  })
+  let trigger = t.get(view::Role::Button, label="Theme: System").rect
+  let before = slt_words(t, "System")
+  debug_assert((before.unwrap_or((0.0, 0.0)).0 - trigger.0 - 14.0).abs() <= 0.5, "no room kept before the words: \{before.unwrap_or((0.0, 0.0)).0 - trigger.0}")
+  t.tap(trigger.0 + 20.0, trigger.1 + 10.0)
+  t.run_shown(16.0)
+  debug_assert(slt_near(slt_words(t, "System"), before), "the chosen one's words in the trigger's place, at once")
+  let list = t.get(view::Role::Listbox, label="Theme").rect
+  debug_assert((list.0 - trigger.0).abs() <= 0.5 && list.2 >= trigger.2 - 0.5 && list.1 < trigger.1 && list.1 + list.3 > trigger.1 + trigger.3, "over the trigger, as wide at least")
+  let mut seen = 0
+  for d in t.drawn() {
+    if d.words == "System" && d.alpha > 0.0 { seen += 1 }
+  }
+  debug_assert(seen == 1, "the trigger's own words are not seen: \{seen}")
+  t.click(view::Role::Option, label="Dark")
+  t.run_shown(400.0)
+  debug_assert(chosen.get() == "d" && t.query(view::Role::Listbox, label="Theme") is None, "chosen and closed")
+  debug_assert(slt_words(t, "Dark") is Some(_), "the trigger is back, saying it")
+  t.dispose()
+}
+
+test "dropdown: a mouse opens it as it goes down, and letting go, over its trigger's place or another option, chooses and closes nothing; a finger opens it by a whole tap" {
+  let chosen = signals::signal("s")
+  let picks = signals::ref_new(0)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(v : view::View) { let _ = v.height(view::Live::Is(Some(200.0))) })
+    let _ = select_node(p, layer, fn() { [select_item("l", "Light"), select_item("d", "Dark"), select_item("s", "System")] }, fn() { chosen.get() }, fn(id : String) { picks.v += 1; chosen.set(id) }, label=fn() { "Theme" }, width=240.0)
+  })
+  let trigger = t.get(view::Role::Button, label="Theme: System").rect
+  let (x, y) = (trigger.0 + 40.0, trigger.1 + 10.0)
+  let opened = fn() { t.query(view::Role::Listbox, label="Theme") is Some(_) }
+  t.touch(0, x, y)
+  t.run_shown(16.0)
+  debug_assert(opened(), "open while still down")
+  t.touch(2, x, y)
+  t.run_shown(300.0)
+  debug_assert(opened() && picks.v == 0, "let go where it went down")
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  debug_assert(!opened(), "closed")
+  t.touch(0, x, y)
+  t.run_shown(300.0)
+  let dark = slt_words(t, "Dark").unwrap_or((0.0, 0.0))
+  t.touch(1, dark.0 + 5.0, dark.1)
+  t.touch(2, dark.0 + 5.0, dark.1)
+  t.run_shown(300.0)
+  debug_assert(opened() && picks.v == 0 && chosen.get() == "s", "let go over another option")
+  t.tap(dark.0 + 5.0, dark.1)
+  t.run_shown(300.0)
+  debug_assert(!opened() && chosen.get() == "d", "an option by a press of its own")
+  // (the release swallowed once only: the next press by the keys opens it)
+  t.key(ui::key_enter)
+  t.run_shown(300.0)
+  debug_assert(opened(), "Enter")
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  t.touch_raw(0, 1, x, y, 5000.0)
+  t.run_shown(16.0)
+  debug_assert(!opened(), "a finger down")
+  t.touch_raw(2, 1, x, y, 5060.0)
+  t.run_shown(300.0)
+  debug_assert(opened(), "a finger's tap")
+}
+
+test "dropdown: what a press on its trigger does instead of opening it is done once a press, by mouse, finger and key" {
+  let done = signals::ref_new(0)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = select_node(p, layer, fn() { [select_item("l", "Light"), select_item("c", "Custom")] }, fn() { "c" }, fn(_id : String) { () }, label=fn() { "Theme" }, width=240.0, press=fn() { done.v += 1; true })
+  })
+  let trigger = t.get(view::Role::Button, label="Theme: Custom").rect
+  let (x, y) = (trigger.0 + 40.0, trigger.1 + 10.0)
+  t.touch(0, x, y)
+  t.run_shown(16.0)
+  t.touch(2, x, y)
+  t.run_shown(300.0)
+  debug_assert(done.v == 1, "by mouse: \{done.v}")
+  t.touch_raw(0, 1, x, y, 5000.0)
+  t.run_shown(16.0)
+  t.touch_raw(2, 1, x, y, 5060.0)
+  t.run_shown(300.0)
+  debug_assert(done.v == 2, "by finger: \{done.v}")
+  t.tab()
+  t.key(ui::key_enter)
+  t.run_shown(300.0)
+  debug_assert(done.v == 3 && t.query(view::Role::Listbox, label="Theme") is None, "by key: \{done.v}")
+  t.dispose()
+}
+
+test "dropdown: a long list stays in the window, no taller than 320 (sm) or 384 (md), opens at the option chosen, and its last option can be reached and chosen" {
+  for sm in [true, false] {
+    let chosen = signals::signal("30")
+    let t = layered(fn(p : view::View, layer : Layer) {
+      let _ = p.box(fn(v : view::View) { let _ = v.height(view::Live::Is(Some(200.0))) })
+      let _ = select_node(p, layer, fn() { slt_numbers(60) }, fn() { chosen.get() }, fn(id : String) { chosen.set(id) }, label=fn() { "Branch" }, width=240.0, rows=if sm { SelectRows::RowsSm } else { SelectRows::RowsMd })
+    })
+    let before = slt_words(t, "Choice 30")
+    t.click(view::Role::Button, label="Branch: Choice 30")
+    t.run_shown(100.0)
+    debug_assert(slt_near(slt_words(t, "Choice 30"), before), "scrolled so that the chosen one's words are in the trigger's place")
+    let (x, y, w, h) = t.get(view::Role::Listbox, label="Branch").rect
+    let most = if sm { 320.0 } else { 384.0 }
+    debug_assert(y >= 0.0 && y + h <= 700.0 && h <= most + 0.5 && h > most / 2.0, "in the window: \{y}+\{h}")
+    let shown = fn(words : String) -> Bool {
+      match slt_words(t, words) { Some((_, wy)) => wy > y && wy < y + h; None => false }
+    }
+    debug_assert(shown("Choice 30") && !shown("Choice 59"), "the chosen one in view, not the last")
+    for _ in 0..<30 {
+      t.wheel(x + w / 2.0, y + h / 2.0, 120.0)
+      t.run_shown(50.0)
+    }
+    t.run_shown(300.0)
+    match slt_words(t, "Choice 59") {
+      Some((wx, wy)) => {
+        debug_assert(wy < 700.0, "in the window")
+        t.tap(wx + 4.0, wy)
+      }
+      None => debug_assert(false, "the last one drawn")
+    }
+    t.run_shown(400.0)
+    debug_assert(chosen.get() == "59", "the last one chosen: \{chosen.get()}")
+    t.dispose()
+  }
+}
+
+test "dropdown: the trigger's keys: ↓ opens it on the option chosen, → and ← change it, and letters choose one that begins with them; in the list the arrows stop at its ends" {
+  let chosen = signals::signal("")
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = select_node(p, layer, fn() { [select_item("a", "Apple"), select_item("b", "Banana", disabled=true), select_item("c", "Cherry"), select_item("d", "Citron")] }, fn() { chosen.get() }, fn(id : String) { chosen.set(id) }, label=fn() { "Fruit" }, placeholder=fn() { "Pick one" }, width=240.0)
+  })
+  debug_assert(t.query(view::Role::Button, label="Fruit: Pick one") is Some(_), "read out with its placeholder")
+  t.tab()
+  t.key(ui::key_code_right)
+  debug_assert(chosen.get() == "a", "→ the first: \{chosen.get()}")
+  t.key(ui::key_code_right)
+  debug_assert(chosen.get() == "c", "→ past the one that cannot be chosen: \{chosen.get()}")
+  t.key(ui::key_code_left)
+  t.key(ui::key_code_left)
+  debug_assert(chosen.get() == "a", "← back, no further than the first: \{chosen.get()}")
+  slt_letter(t, 'c')
+  debug_assert(chosen.get() == "c", "c: \{chosen.get()}")
+  slt_letter(t, 'i')
+  debug_assert(chosen.get() == "d", "ci: \{chosen.get()}")
+  debug_assert(t.query(view::Role::Listbox, label="Fruit") is None, "all of it closed")
+  t.key(ui::key_code_down)
+  t.run_shown(100.0)
+  debug_assert(t.get(view::Role::Option, label="Citron").focused, "open on the one chosen")
+  t.key(ui::key_code_down)
+  t.run_shown(50.0)
+  debug_assert(t.get(view::Role::Option, label="Citron").focused, "never round the end")
+  t.run_shown(1200.0)
+  slt_letter(t, 'a')
+  debug_assert(t.get(view::Role::Option, label="Apple").focused, "a letter goes to it")
+  t.key(ui::key_enter)
+  t.run_shown(400.0)
+  debug_assert(chosen.get() == "a" && t.query(view::Role::Listbox, label="Fruit") is None, "Enter chooses")
+  t.dispose()
+}
+
+test "dropdown: an option's second line, heading, icon, separator and being unavailable; the row while more load; the name over it" {
+  let chosen = signals::signal("")
+  let loading = signals::signal(true)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = select_node(p, layer, fn() {
+      [
+        select_item("m", "Main", subtitle="The branch all start from", group="Branches", leading=fn(v : view::View) { text_node(v, fn() { "◆" }) }),
+        select_item("r", "Release", group="Branches", disabled=true),
+        select_item("t", "v1.0", group="Tags", divided=true),
+      ]
+    }, fn() { chosen.get() }, fn(id : String) { chosen.set(id) }, label=fn() { "Version" }, label_shown=true, placeholder=fn() { "Pick one" }, width=240.0, loading=fn() { if loading.get() { Some("Loading more") } else { None } })
+  })
+  let (tx, ty, _, _) = t.get(view::Role::Button, label="Version: Pick one").rect
+  match slt_words(t, "Version") {
+    Some((x, y)) => debug_assert((x - tx).abs() <= 0.5 && y < ty, "its name over it")
+    None => debug_assert(false, "its name shown")
+  }
+  t.click(view::Role::Button, label="Version: Pick one")
+  t.run_shown(100.0)
+  for words in ["The branch all start from", "Branches", "Tags", "Loading more", "◆"] {
+    debug_assert(slt_words(t, words) is Some(_), "\{words} shown")
+  }
+  debug_assert(t.all(view::Role::Separator).length() == 1, "a line before v1.0")
+  let (rx, ry, rw, rh) = t.get(view::Role::Option, label="Release").rect
+  t.tap(rx + rw / 2.0, ry + rh / 2.0)
+  t.run_shown(300.0)
+  debug_assert(chosen.get() == "" && t.query(view::Role::Listbox, label="Version") is Some(_), "an unavailable one is not chosen")
+  loading.set(false)
+  t.run_shown(100.0)
+  debug_assert(slt_words(t, "Loading more") is None, "loaded")
+  t.click(view::Role::Option, label="Main")
+  t.run_shown(400.0)
+  debug_assert(chosen.get() == "m", "chosen")
+  match (slt_words(t, "◆"), slt_words(t, "Main")) {
+    (Some((ax, ay)), Some((bx, by))) => debug_assert(ax < bx && (ay - by).abs() <= 2.0 && ax > tx, "its icon before its name on the trigger")
+    _ => debug_assert(false, "its icon and name on the trigger")
+  }
+  t.dispose()
+}
+
+test "dropdown: under what covers the window's top (`provide_overlay_safe_top`) its list never goes" {
+  let t = layered(fn(p : view::View, layer : Layer) {
+    provide_overlay_safe_top(p, 44.0)
+    let _ = select_node(p, layer, fn() { slt_numbers(8) }, fn() { "7" }, fn(_id : String) { () }, label=fn() { "Size" }, width=240.0)
+  })
+  t.click(view::Role::Button, label="Size: Choice 7")
+  t.run_shown(100.0)
+  let (_, y, _, _) = t.get(view::Role::Listbox, label="Size").rect
+  debug_assert(y >= 43.5, "44 from the top: \{y}")
+  t.dispose()
+}
+
+test "menu: the row chosen shows its check before its icon in the row's own ink, every row of the choice keeping its place; at the end only where asked; none where not" {
+  let open = signals::signal(true)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "Zoom" }, fn() { open.set(true) })
+    menu_node(layer, a, open, fn() {
+      [
+        menu_item("Fit", fn() { () }, checked=true, mark=MenuMark::MarkCheck),
+        menu_item("Full", fn() { () }, mark=MenuMark::MarkCheck),
+        menu_item("End", fn() { () }, checked=true, mark=menu_mark_brand()),
+        menu_item("Rest", fn() { () }, mark=menu_mark_brand()),
+        menu_item("Small", fn() { () }, checked=true, mark=menu_mark_end(12.0)),
+        menu_item("Other", fn() { () }, mark=menu_mark_end(12.0)),
+        menu_item("Bare", fn() { () }, checked=true),
+        menu_submenu("More", [menu_item("Deep", fn() { () }, checked=true)], mark=MenuMark::MarkCheck),
+      ]
+    })
+  })
+  t.run_shown(400.0)
+  // (the check's place in `label`'s row: how far from the row's start, how wide and its ink; those seen alone)
+  let checks = fn(label : String, role : view::Role) -> Array[(Double, Double, Int64)] {
+    let (x, y, w, h) = t.get(role, label~).rect
+    let out : Array[(Double, Double, Int64)] = []
+    for d in t.drawn() {
+      if d.alpha > 0.5 && d.tint != 0L && d.x >= x && d.x < x + w && d.y >= y && d.y + d.h <= y + h + 0.5 {
+        out.push((d.x - x, d.w, d.tint))
+      }
+    }
+    out
+  }
+  let words = fn(label : String) -> Double { slt_words(t, label).unwrap_or((0.0, 0.0)).0 }
+  debug_assert((words("Fit") - words("Full")).abs() <= 0.5 && words("Fit") - words("Bare") >= 21.5, "the choice's words start level, after the check's place: \{words("Fit") - words("Bare")}")
+  debug_assert(t.query(view::Role::MenuItemCheckbox, label="Bare") is Some(_), "read out as chosen all the same")
+  let fit = checks("Fit", view::Role::MenuItemCheckbox)
+  let end = checks("End", view::Role::MenuItemCheckbox)
+  debug_assert(fit.length() == 1 && (fit[0].0 - 8.0).abs() <= 1.0 && (fit[0].1 - 14.0).abs() <= 1.0, "Fit's check at its start, 14 wide: \{fit.length()}")
+  debug_assert(fit[0].2 == colors().text_secondary && end[0].2 == colors().fg_brand_primary, "in the row's ink; End's in the brand's")
+  debug_assert(checks("Full", view::Role::MenuItem).length() == 0 && checks("Bare", view::Role::MenuItemCheckbox).length() == 0, "none on the others")
+  debug_assert(end.length() == 1 && end[0].0 > 100.0 && (end[0].1 - 16.0).abs() <= 1.0, "End's at its end, 16 wide: \{end.length()}")
+  let small = checks("Small", view::Role::MenuItemCheckbox)
+  debug_assert(small.length() == 1 && small[0].0 > 100.0 && small[0].2 == colors().text_quaternary, "Small's at its end, in the quiet ink: \{small.length()}")
+  debug_assert(checks("Rest", view::Role::MenuItem).length() == 0 && checks("Other", view::Role::MenuItem).length() == 0, "at the end of the row chosen alone")
+  debug_assert(checks("More", view::Role::MenuItem).length() == 2, "a submenu holding the one chosen is checked too, its arrow at its end")
+  t.dispose()
+}
+
+test "menu: a row that opens a submenu says what is chosen in it beside its arrow, after its note, no wider than 144; its arrow is 16" {
+  let open = signals::signal(true)
+  let long = "A model with a name far longer than its place"
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let anchor = p.box(fn(v : view::View) { let _ = v.width(view::Live::Is(Some(80.0))).height(view::Live::Is(Some(20.0))) })
+    menu_node(layer, anchor, open, fn() { [
+      menu_submenu("Opus", [menu_item("Low", fn() { () }, checked=true)], mark=MenuMark::MarkCheck, note="Default", shortcut="low"),
+      menu_submenu("Codex", [menu_item(long, fn() { () })], shortcut=long),
+    ] }, label="Model", width=480.0)
+  })
+  t.run_shown(300.0)
+  let of = fn(words : String) { let mut r = (0.0, 0.0, 0.0, 0.0); for d in t.drawn() { if d.words == words { r = (d.x, d.y, d.w, d.h) } }; r }
+  let (note, low) = (of("Default"), of("low"))
+  debug_assert(note.2 > 0.0 && low.2 > 0.0 && note.0 + note.2 <= low.0, "the note, then what is chosen")
+  let row = t.get(view::Role::MenuItem, label="Opus").rect
+  let end = row.0 + row.2 - comma_tokens::space_md
+  debug_assert((low.0 + low.2 - (end - 16.0 - comma_tokens::space_xs)).abs() <= 1.0, "beside a 16 arrow: \{low.0 + low.2} \{end}")
+  let mut widest = 0.0
+  for d in t.drawn() { if d.words != "" && d.words != "Codex" && d.y > row.1 + row.3 && d.w > widest { widest = d.w } }
+  debug_assert(widest > 100.0 && widest <= 144.5, "cut at 144: \{widest}")
+}
+
+fn slt_fruit() -> Array[SelectItem] {
+  [select_item("a", "Apple"), select_item("b", "Banana", disabled=true), select_item("c", "Cherry"), select_item("d", "Citron")]
+}
+
+test "dropdown: near the window's foot its list stays in the window" {
+  let chosen = signals::signal("a")
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(v : view::View) { let _ = v.height(view::Live::Is(Some(560.0))) })
+    let _ = select_node(p, layer, slt_fruit, fn() { chosen.get() }, fn(id : String) { chosen.set(id) }, label=fn() { "Fruit" }, width=240.0)
+  })
+  let trigger = t.get(view::Role::Button, label="Fruit: Apple").rect
+  t.tap(trigger.0 + 20.0, trigger.1 + 10.0)
+  t.run_shown(100.0)
+  let l = t.get(view::Role::Listbox, label="Fruit").rect
+  let win = ui::window_size_now()
+  debug_assert(l.1 >= 0.0 && l.1 + l.3 <= win.1 + 0.5 && l.3 >= trigger.3, "trigger \{trigger.1}+\{trigger.3} list \{l.1}+\{l.3} window \{win.1}")
+  // (cut there, it is scrolled to its end)
+  t.wheel(l.0 + 40.0, l.1 + 40.0, 200.0)
+  t.run_shown(300.0)
+  t.click(view::Role::Option, label="Citron")
+  t.run_shown(400.0)
+  debug_assert(chosen.get() == "d", "the last can be chosen there: \{chosen.get()}")
+  t.dispose()
+}
+
+test "dropdown: at the window's top with the last chosen its list stays in the window" {
+  let chosen = signals::signal("d")
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = select_node(p, layer, slt_fruit, fn() { chosen.get() }, fn(id : String) { chosen.set(id) }, label=fn() { "Fruit" }, width=240.0)
+  })
+  let trigger = t.get(view::Role::Button, label="Fruit: Citron").rect
+  t.tap(trigger.0 + 20.0, trigger.1 + 10.0)
+  t.run_shown(100.0)
+  let l = t.get(view::Role::Listbox, label="Fruit").rect
+  debug_assert(l.1 >= 0.0 && l.3 > 100.0, "trigger \{trigger.1}+\{trigger.3} list \{l.1}+\{l.3}")
+  t.click(view::Role::Option, label="Apple")
+  t.run_shown(400.0)
+  debug_assert(chosen.get() == "a", "the first can be chosen there: \{chosen.get()}")
+  t.dispose()
+}
+
+test "dropdown: Escape closes it, nothing chosen, the keys back on the trigger; Enter and Space open it" {
+  let chosen = signals::signal("c")
+  let picks = signals::ref_new(0)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = select_node(p, layer, slt_fruit, fn() { chosen.get() }, fn(id : String) { picks.v += 1; chosen.set(id) }, label=fn() { "Fruit" }, width=240.0)
+  })
+  t.tab()
+  t.key(ui::key_enter)
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Listbox, label="Fruit") is Some(_), "Enter opens")
+  debug_assert(t.get(view::Role::Option, label="Cherry").focused, "on the one chosen")
+  t.key(ui::key_code_up)
+  t.run_shown(50.0)
+  debug_assert(t.get(view::Role::Option, label="Apple").focused, "up skips the unavailable one")
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Listbox, label="Fruit") is None && chosen.get() == "c" && picks.v == 0, "Escape: closed, nothing chosen \{picks.v}")
+  debug_assert(t.get(view::Role::Button, label="Fruit: Cherry").focused, "the keys back on the trigger")
+  t.key(ui::key_space)
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Listbox, label="Fruit") is Some(_), "Space opens")
+  t.dispose()
+}
+
+test "dropdown: a press outside closes it and presses nothing under it; an unavailable option takes no press" {
+  let chosen = signals::signal("c")
+  let pressed = signals::ref_new(0)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = select_node(p, layer, slt_fruit, fn() { chosen.get() }, fn(id : String) { chosen.set(id) }, label=fn() { "Fruit" }, width=240.0)
+    let _ = p.box(fn(v : view::View) { let _ = v.height(view::Live::Is(Some(300.0))) })
+    let _ = p.box(fn(v : view::View) { let _ = v.height(view::Live::Is(Some(40.0))).width(view::Live::Is(Some(200.0))).says(view::Live::Is(Some(view::said(view::Role::Button, label="Under")))).on_press(fn() { pressed.v += 1 }) })
+  })
+  t.click(view::Role::Button, label="Fruit: Cherry")
+  t.run_shown(100.0)
+  t.click(view::Role::Option, label="Banana")
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Listbox, label="Fruit") is Some(_) && chosen.get() == "c", "Banana cannot be chosen: \{chosen.get()}")
+  t.tap(50.0, 420.0)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Listbox, label="Fruit") is None, "closed by the press outside")
+  debug_assert(pressed.v == 0, "what was under it was pressed \{pressed.v}")
+  t.tap(50.0, 420.0)
+  t.run_shown(100.0)
+  debug_assert(pressed.v == 1, "and is pressed once it is closed: \{pressed.v}")
+  t.dispose()
+}
+
+test "dropdown: an unavailable dropdown opens by neither press nor key" {
+  let chosen = signals::signal("c")
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = select_node(p, layer, slt_fruit, fn() { chosen.get() }, fn(id : String) { chosen.set(id) }, label=fn() { "Fruit" }, width=240.0, disabled=fn() { true })
+  })
+  let trigger = t.get(view::Role::Button, label="Fruit: Cherry").rect
+  t.tap(trigger.0 + 20.0, trigger.1 + 10.0)
+  t.run_shown(100.0)
+  t.tab()
+  t.key(ui::key_code_down)
+  t.key(ui::key_code_right)
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Listbox, label="Fruit") is None && chosen.get() == "c", "opened or changed: \{chosen.get()}")
+  t.dispose()
+}
+
+// (what is drawn with an ink of its own in the open option `label`: how far from its start, its ink, how far seen)
+fn slt_glyphs(t : ui::Tester, label : String) -> Array[(Double, Int64, Double)] {
+  let (x, y, w, h) = t.get(view::Role::Option, label~).rect
+  let out : Array[(Double, Int64, Double)] = []
+  for d in t.drawn() {
+    if d.words == "" && d.tint != 0L && d.alpha > 0.05 && d.x >= x && d.x + d.w <= x + w + 0.5 && d.y >= y - 0.5 && d.y + d.h <= y + h + 0.5 {
+      out.push((d.x - x, d.tint, d.alpha))
+    }
+  }
+  out
+}
+
+test "dropdown: the option chosen alone has a tick, at its row's end in the brand's ink; one that cannot be chosen is half seen" {
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = select_node(p, layer, slt_fruit, fn() { "c" }, fn(_id : String) { () }, label=fn() { "Fruit" }, width=240.0)
+  })
+  t.click(view::Role::Button, label="Fruit: Cherry")
+  t.run_shown(300.0)
+  let tick = slt_glyphs(t, "Cherry")
+  debug_assert(tick.length() == 1 && tick[0].0 > 160.0 && tick[0].1 == colors().fg_brand_primary, "its tick: \{tick.length()}")
+  for label in ["Apple", "Banana", "Citron"] {
+    debug_assert(slt_glyphs(t, label).length() == 0, "\{label} has none")
+  }
+  let seen = fn(words : String) -> Double { let mut a = 0.0; for d in t.drawn() { if d.words == words { a = d.alpha } }; a }
+  debug_assert((seen("Banana") - comma_tokens::opacity_disabled).abs() <= 0.01 && seen("Apple") > 0.99, "Banana half seen: \{seen("Banana")} \{seen("Apple")}")
+  t.dispose()
+}
+
+test "dropdown: rows past the tallest a list is: the one chosen in its middle, 24 hours with the last chosen too, seen and holding the keys" {
+  let chosen = signals::signal("30")
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(v : view::View) { let _ = v.height(view::Live::Is(Some(200.0))) })
+    let _ = select_node(p, layer, fn() { slt_numbers(60) }, fn() { chosen.get() }, fn(id : String) { chosen.set(id) }, label=fn() { "Branch" }, width=240.0, rows=SelectRows::RowsSm)
+  })
+  t.click(view::Role::Button, label="Branch: Choice 30")
+  t.run_shown(100.0)
+  let (_, y, _, h) = t.get(view::Role::Listbox, label="Branch").rect
+  let (_, ry, _, rh) = t.get(view::Role::Option, label="Choice 30").rect
+  debug_assert((ry + rh / 2.0 - (y + h / 2.0)).abs() <= 1.0, "in the middle: \{ry + rh / 2.0} of \{y}+\{h}")
+  t.dispose()
+  // (Settings' delivery time at 23:00)
+  for top in [0.0, 200.0, 560.0] {
+    let hour = signals::signal("23")
+    let t = layered(fn(p : view::View, layer : Layer) {
+      let _ = p.box(fn(v : view::View) { let _ = v.height(view::Live::Is(Some(top))) })
+      let _ = select_node(p, layer, fn() {
+        let out : Array[SelectItem] = []
+        for i in 0..<24 { out.push(select_item(i.to_string(), (if i < 10 { "0" } else { "" }) + i.to_string() + ":00")) }
+        out
+      }, fn() { hour.get() }, fn(id : String) { hour.set(id) }, label=fn() { "Delivery time" }, rows=SelectRows::RowsSm)
+    })
+    t.click(view::Role::Button, label="Delivery time: 23:00")
+    t.run_shown(100.0)
+    let (_, y, _, h) = t.get(view::Role::Listbox, label="Delivery time").rect
+    let last = t.get(view::Role::Option, label="23:00")
+    debug_assert(last.focused && last.rect.1 >= y && last.rect.1 + last.rect.3 <= y + h + 0.5 && y + h <= 700.0, "23:00 in view at \{top}: \{last.rect.1} of \{y}+\{h}")
+    t.key(ui::key_code_up)
+    t.run_shown(50.0)
+    debug_assert(t.get(view::Role::Option, label="22:00").focused, "the keys go on from it")
+    t.dispose()
+  }
+}
+
+test "dropdown: a list held at the window's top scrolls as soon as the foot of the row chosen would be past the window's" {
+  // (24 rows of 36 in a window of 700, the trigger's middle at 400, the rows' padding 4: held at the top, the row chosen
+  // falls where it is among them)
+  let at = fn(row : Int) -> SelectPlace { select_place(382.0, 36.0, 4.0 + 36.0 * row.to_double(), 36.0, 872.0, 2000.0, 700.0, 0.0, 0.0) }
+  debug_assert(at(17).top == 0.0 && at(17).scrolled == 0.0, "its foot at 652, seen where it falls: \{at(17).scrolled}")
+  // (the row's foot at 698, past the window's less the list's own edge; its middle, at 680, not)
+  let past = select_place(382.0, 36.0, 662.0, 36.0, 872.0, 2000.0, 700.0, 0.0, 0.0)
+  debug_assert(past.top == 0.0 && past.scrolled == 280.0, "its foot past the window's, its middle not: \{past.scrolled}")
+}
+
+test "dropdown: letters typed one after another in the open list go to the option that begins with them all" {
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = select_node(p, layer, slt_fruit, fn() { "a" }, fn(_id : String) { () }, label=fn() { "Fruit" }, width=240.0)
+  })
+  t.click(view::Role::Button, label="Fruit: Apple")
+  t.run_shown(100.0)
+  slt_letter(t, 'c')
+  debug_assert(t.get(view::Role::Option, label="Cherry").focused, "c")
+  slt_letter(t, 'i')
+  debug_assert(t.get(view::Role::Option, label="Citron").focused, "ci")
+  t.dispose()
+}
+
+test "dropdown: nothing chosen and no words for it: it asks to choose; one not among its options the same" {
+  let chosen = signals::signal("")
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = select_node(p, layer, slt_fruit, fn() { chosen.get() }, fn(id : String) { chosen.set(id) }, label=fn() { "Fruit" }, width=240.0)
+    let _ = dropdown_node(p, layer, ["One", "Two"], signals::signal(-1), label="Number")
+  })
+  for _ in 0..<2 {
+    debug_assert(t.query(view::Role::Button, label="Fruit: Select option") is Some(_) && slt_words(t, "Select option") is Some(_), "said and shown")
+    chosen.set("gone")
+    t.run_shown(50.0)
+  }
+  debug_assert(t.query(view::Role::Button, label="Number: Select option") is Some(_), "of plain words too")
+  t.dispose()
+}
+
+test "dropdown: a narrow list is as wide as its trigger, a longer label cut; else as wide as its labels" {
+  let long = "acme-design/a-repository-with-a-name-far-longer-than-the-dropdown-it-is-chosen-in"
+  for narrow in [true, false] {
+    let t = layered(fn(p : view::View, layer : Layer) {
+      let _ = select_node(p, layer, fn() { [select_item("s", "acme/web"), select_item("l", long)] }, fn() { "s" }, fn(_id : String) { () }, label=fn() { "Repository" }, width=240.0, narrow=fn() { narrow })
+    })
+    t.click(view::Role::Button, label="Repository: acme/web")
+    t.run_shown(100.0)
+    let (_, _, w, _) = t.get(view::Role::Listbox, label="Repository").rect
+    debug_assert(if narrow { (w - 240.0).abs() <= 1.5 } else { w > 300.0 }, "\{narrow}: \{w}")
+    t.dispose()
+  }
+}

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # secret_android.c on the runner's JDK: compiled with warnings as errors against the JDK's jni.h and libjvm, then run
-# (test/secret_android_jdk.c: seal, open, a new IV each write, a changed byte and damage refused, a plain file sealed in
-# place). JAVA_HOME (or JAVA_HOME_17_X64) names the JDK.
+# (test/secret_android_jdk.c: seal, open, a new IV each write, a changed byte and damage told from a
+# Keystore or a file that cannot be read now, a key gone bad renewed, a plain file sealed in place). JAVA_HOME (or JAVA_HOME_17_X64) names the JDK.
 set -euo pipefail
 J="${JAVA_HOME_17_X64:-${JAVA_HOME:-}}"
 if [ ! -f "$J/include/jni.h" ]; then

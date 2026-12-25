@@ -94,7 +94,7 @@ pub struct BridgeAnalytics {
   mut claim_ended_seen : Int
   // The shown conversations followed, by surface (home, route, rail), and what they were last looked at under.
   convs : Map[String, ConvObserver]
-  mut convs_seen : (Int, Int, Int, String, Option[comma_app_state::Route])
+  mut convs_seen : (Int, Int, Int, String, Array[(String, String)], Option[comma_app_state::Route])
 }
 
 ///|
@@ -132,7 +132,7 @@ pub fn BridgeAnalytics::new() -> BridgeAnalytics {
     claim_asked_seen: 0,
     claim_ended_seen: 0,
     convs: Map::new(),
-    convs_seen: (-1, -1, -1, "", None),
+    convs_seen: (-1, -1, -1, "", [], None),
   }
 }
 
@@ -276,15 +276,15 @@ fn Bridge::analytics_follow(self : Bridge) -> Unit {
 }
 
 // (the conversations shown, each as experience.ts's observer of its surface: Home's Router chat on Home, the route's
-// conversation, the Task the Chat Sidebar shows; looked at again only where something they are made of changed)
+// conversation, the Task the Chat Sidebar shows and those open in the Feed's columns; looked at again only where something they are made of changed)
 fn Bridge::analytics_conversations(self : Bridge) -> Unit {
   let a = self.analytics
   let core = self.ports.core
   let m = self.model
-  let (route, side) = signals::untracked(fn() { (m.route.get(), m.side_task()) })
+  let (route, side, sides) = signals::untracked(fn() { (m.route.get(), m.side_task(), m.side_tasks()) })
   let (_, user, seen_session) = signals::untracked(fn() { self.analytics_session_now() })
   let gen = seen_session.0
-  let seen = (core.version_chats(), core.version_home(), gen, side, Some(route))
+  let seen = (core.version_chats(), core.version_home(), gen, side, sides, Some(route))
   if seen == a.convs_seen {
     return
   }
@@ -311,20 +311,33 @@ fn Bridge::analytics_conversations(self : Bridge) -> Unit {
   }
   let route_view = if route_conv != "" { core.chat_view(route_conv) } else { None }
   let side_view = if side != "" { core.chat_view(side) } else { None }
-  self.analytics_conversation("home", route == comma_app_state::Route::Home, home_view, user, turn_of(home_view), link_of(home_view))
-  self.analytics_conversation("route", route_conv != "", route_view, user, turn_of(route_view), link_of(route_view))
-  self.analytics_conversation("rail", side != "", side_view, user, turn_of(side_view), link_of(side_view))
+  self.analytics_conversation("home", "home", route == comma_app_state::Route::Home, home_view, user, turn_of(home_view), link_of(home_view))
+  self.analytics_conversation("route", "route", route_conv != "", route_view, user, turn_of(route_view), link_of(route_view))
+  self.analytics_conversation("rail", "rail", side != "", side_view, user, turn_of(side_view), link_of(side_view))
+  // (a Task open in a column of the Feed is a `rail` of its own (FeedColumnTaskChat.tsx), gone with it)
+  let feed : Array[String] = []
+  for x in m.more.work.feed_chats.untracked() {
+    let key = "feed:" + x.0
+    if !feed.contains(key) {
+      feed.push(key)
+      let v = core.chat_view(x.0)
+      self.analytics_conversation("rail", key, true, v, user, turn_of(v), link_of(v))
+    }
+  }
+  for key in a.convs.keys() {
+    if key.starts_with("feed:") && !feed.contains(key) { a.convs.remove(key) }
+  }
 }
 
 // (experience.ts `createConversationAnalytics(surface)` for one look at its state)
-fn Bridge::analytics_conversation(self : Bridge, surface : String, visible : Bool, view : Option[comma_core::ChatView], user : Option[String], turn : Option[String], connection : String) -> Unit {
+fn Bridge::analytics_conversation(self : Bridge, surface : String, key : String, visible : Bool, view : Option[comma_core::ChatView], user : Option[String], turn : Option[String], connection : String) -> Unit {
   let a = self.analytics
   let now = (a.since_start)()
-  let o = match a.convs.get(surface) {
+  let o = match a.convs.get(key) {
     Some(o) => o
     None => {
       let o = ConvObserver::new(user, now)
-      a.convs.set(surface, o)
+      a.convs.set(key, o)
       o
     }
   }
@@ -632,7 +645,7 @@ fn Bridge::analytics_note(self : Bridge, name : String, props : Array[(String, j
 fn Bridge::analytics_send_asked(self : Bridge, thread : String) -> Option[AnalyticsSendWait] {
   match self.analytics.reporter {
     Some(r) => {
-      let surface = analytics_surface(thread, signals::untracked(fn() { self.model.side_task() }))
+      let surface = analytics_surface(thread, signals::untracked(fn() { self.model.side_tasks() }))
       let attempt = r.send_requested(surface, (self.analytics.since_start)())
       self.analytics_flush()
       let made_before = self.ports.core.sends_made()
@@ -647,12 +660,13 @@ fn Bridge::analytics_send_asked(self : Bridge, thread : String) -> Option[Analyt
 /// Where a submission on `thread` was made (client.ts `ChatSurface`): `home` for Home's Router chat; `rail` for the Task
 /// the Chat Sidebar shows (`side_task`, ChatSidebar.tsx's `variant="rail"`); else `route`, the conversation the route
 /// shows.
-pub fn analytics_surface(thread : String, side_task : String) -> String {
+pub fn analytics_surface(thread : String, beside : Array[(String, String)]) -> String {
   if thread == "home" {
     "home"
-  } else if side_task != "" && thread == side_task {
-    "rail"
   } else {
+    for x in beside {
+      if x.0 == thread { return "rail" }
+    }
     "route"
   }
 }

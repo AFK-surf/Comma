@@ -477,6 +477,7 @@ fn Core::send_after_uploads(self : Core, thread : String, text : String, files :
       match self.chats.get(cv) {
         Some(c) => {
           // Consume reply target and clear non-active participant status just like `Core::send`.
+          self.clear_activity(c)
           match c.participant_status {
             Some(ps) if ps.state != "active" => c.participant_status = None
             _ => ()

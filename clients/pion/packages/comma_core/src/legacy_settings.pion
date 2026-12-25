@@ -29,6 +29,12 @@ pub let LEGACY_SETTINGS_DONE : String = "legacySettingsImported"
 /// The store key the record that the import was done is kept under, written only in the import's own batch.
 pub let LEGACY_SETTINGS_DONE_KEY : String = "comma.legacy-settings-done"
 
+///|
+/// What that record says once all this build takes was taken. An import by a build that did not take Settings › Proactive
+/// suggestions yet left another word there ("true"): the next start takes those keys alone (`legacy_later`), where this
+/// app does not hold them, and nothing else again.
+pub let LEGACY_SETTINGS_DONE_ALL : String = "2"
+
 // (the introduction's accounts, one a line: joined, never replaced)
 let legacy_joined_pref : String = "onboardingCompletedUserIds"
 
@@ -38,6 +44,7 @@ let legacy_switches : Array[String] = [
   "reducedMotion", "windowTranslucency", "usageAnalyticsEnabled", "requestSound", "meetingHideRecorder",
   "meetingSmartSummary", "sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible",
   "peopleEnabled", "personalMeetingBotEnabled", "slashNewTaskRemember", "quickControlComputerEnabled",
+  "proactivitySensorEnabled", "proactivityFileLocalMatchEnabled", "proactivityFileCloudRankEnabled",
   "quickControlComputerDryRun", "quickControlComputerUnrestricted", "voiceLabsEnabled", "routerProfileNoticeSeen", "routerThreadsEnabled", "showThreadRepliesInMain",
 ]
 
@@ -46,6 +53,29 @@ let legacy_words : Array[String] = [
   "appShortcuts", "openCommaShortcut", "pointToAskShortcut", "quickChatShortcut", "defaultHomeView", "meetingStartRecording", legacy_joined_pref,
   "railOrder", "computerMesh", "quickControlComputerShortcut",
 ]
+
+// (the ones that hold a list: a JSON array of strings)
+let legacy_lists : Array[String] = ["proactivityDocRoots", "proactivityBlockedApps", "proactivityBlockedWindows"]
+
+// (what a build that did not take them yet left out (`LEGACY_SETTINGS_DONE_ALL`))
+fn legacy_later(k : String) -> Bool {
+  k.starts_with("proactivity")
+}
+
+fn legacy_list_text(x : String) -> Bool {
+  match json::parse(x) {
+    Ok(json::Json::Array(xs)) => {
+      for v in xs {
+        match v {
+          json::Json::Str(_) => ()
+          _ => return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
 
 fn legacy_lines(s : String) -> Array[String] {
   let out : Array[String] = []
@@ -84,6 +114,7 @@ fn legacy_entry(text : String) -> Option[(Bool, Array[(String, String)], Option[
                 if legacy_switches.contains(k) && (x == "true" || x == "false") {
                   prefs.push((k, x))
                 } else if (k == quick_engine && (x == "live_control" || x == "skydive")) ||
+                    (legacy_lists.contains(k) && legacy_list_text(x)) ||
                     (k == "quickControlComputerReasoning" && ["low", "medium", "high"].contains(x)) ||
                     (legacy_words.contains(k) && (k != "computerMesh" || x == "off" || x == "salix")) {
                   prefs.push((k, x))
@@ -146,9 +177,11 @@ fn Core::legacy_settings_start(self : Core, entries : Array[(String, String)]) -
   let mut entry : Option[String] = None
   let mut settings_text : Option[String] = None
   let mut done = false
+  let mut done_all = false
   for e in entries {
     if e.0 == LEGACY_SETTINGS_DONE_KEY {
       done = true
+      done_all = e.1 == LEGACY_SETTINGS_DONE_ALL
     } else if e.0 == LEGACY_SETTINGS_ENTRY {
       entry = Some(e.1)
     } else if e.0 == SETTINGS_KEY {
@@ -161,6 +194,10 @@ fn Core::legacy_settings_start(self : Core, entries : Array[(String, String)]) -
   if done {
     self.extra.prefs.set(LEGACY_SETTINGS_DONE, "true")
     self.bump_extra()
+    match entry {
+      Some(t) if !done_all => self.legacy_settings_later(t)
+      _ => ()
+    }
     return
   }
   let text = match entry {
@@ -249,7 +286,35 @@ fn Core::legacy_settings_start(self : Core, entries : Array[(String, String)]) -
     None => ()
   }
   // (the record, in this batch alone: done only where all of it is kept)
-  ops.push(StoreOp::Put(LEGACY_SETTINGS_DONE_KEY, "true"))
+  ops.push(StoreOp::Put(LEGACY_SETTINGS_DONE_KEY, LEGACY_SETTINGS_DONE_ALL))
+  self.legacy_keep = Some(self.keep_batch(ops))
+  self.bump_extra()
+}
+
+// (the import done by an earlier build: only the keys it left out, only where they are surely not kept, with the record
+// in the same batch; where what is kept or the entry cannot be known, nothing, and the next start tries again)
+fn Core::legacy_settings_later(self : Core, text : String) -> Unit {
+  let prefs = match legacy_entry(text) {
+    Some(x) => x.1
+    None => return
+  }
+  if self.prefs_text() is None {
+    return
+  }
+  let mut added = false
+  for kv in prefs {
+    if legacy_later(kv.0) && self.fill_pref_if_absent(kv.0, kv.1) {
+      added = true
+    }
+  }
+  let ops : Array[StoreOp] = []
+  if added {
+    match self.prefs_text() {
+      Some(t) => ops.push(StoreOp::Put(PREFS_KEY, t))
+      None => return
+    }
+  }
+  ops.push(StoreOp::Put(LEGACY_SETTINGS_DONE_KEY, LEGACY_SETTINGS_DONE_ALL))
   self.legacy_keep = Some(self.keep_batch(ops))
   self.bump_extra()
 }

@@ -92,6 +92,7 @@ test "P-462 bridge: non-sidebar chat hover projects preview, revalidates without
   debug_assert(h.respond("GET", path, 404, "{\"error\":\"not_found\"}"), "404")
   ctw_sync(h, s, b)
   debug_assert(b.model.link_view(href) == Some(comma_app_state::LinkView::LinkGone), "404 revokes to LinkGone")
+  b.assert_current()
 }
 
 test "P-462 bridge: CloseLink stops in-flight read and open sidebar tab stays visible past 5m TTL and survives 65-link eviction" {
@@ -112,7 +113,7 @@ test "P-462 bridge: CloseLink stops in-flight read and open sidebar tab stays vi
 
   // Sidebar tab stays visible past 5m TTL; closing the tab sends StopLink and clears expired cache.
   let h_tab = "https://mail.google.com/mail/u/0/#inbox/tab"
-  b.model.sidebar.tabs.set([comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: h_tab, title: "Mail" })])
+  b.model.sidebar.tabs.set([comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: h_tab, source: "", title: "Mail" })])
   b.model.ask_work(comma_app_state::WorkCmd::ReadLink(h_tab, "", false))
   debug_assert(h.respond("GET", path, 200, lpb_mail(h_tab, "OpenTab")), "tab 200")
   ctw_sync(h, s, b)
@@ -144,7 +145,7 @@ test "P-462 bridge: CloseLink stops in-flight read and open sidebar tab stays vi
 
   // Closed fresh preview that later expires must project LinkLoading (never stale body) when tab reopens before ReadLink.
   let h_exp = "https://mail.google.com/mail/u/0/#inbox/reopen_exp"
-  b.model.sidebar.tabs.set([comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: h_exp, title: "Mail" })])
+  b.model.sidebar.tabs.set([comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: h_exp, source: "", title: "Mail" })])
   b.model.ask_work(comma_app_state::WorkCmd::ReadLink(h_exp, "", false))
   debug_assert(h.respond("GET", path, 200, lpb_mail(h_exp, "OldTitle")), "fresh 200")
   ctw_sync(h, s, b)
@@ -153,7 +154,7 @@ test "P-462 bridge: CloseLink stops in-flight read and open sidebar tab stays vi
   h.advance(300001L)
   // Step core clock to h.now() without sending ReadLink for h_exp (no timers fire during h.advance).
   h.cmd(comma_core::CoreCmd::TaskWork(comma_core::TaskWorkCmd::StopLink("https://unused.example/", "")))
-  b.model.sidebar.tabs.set([comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: h_exp, title: "Mail" })])
+  b.model.sidebar.tabs.set([comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: h_exp, source: "", title: "Mail" })])
   ctw_sync(h, s, b)
   debug_assert(h.core.link_tab(h_exp, "") is None, "expired closed entry returns None")
   debug_assert(b.model.link_view(h_exp) == Some(comma_app_state::LinkView::LinkLoading), "reopened expired tab projects LinkLoading before ReadLink")
@@ -163,6 +164,7 @@ test "P-462 bridge: CloseLink stops in-flight read and open sidebar tab stays vi
     comma_app_state::SideTab::Link(lt) => debug_assert(lt.href == h_exp && lt.title == "Mail", "reopened expired tab keeps neutral title instead of OldTitle")
     _ => debug_assert(false, "expected reopened expired link tab")
   }
+  b.assert_current()
 }
 
 fn lpb_sign_in(h : comma_core::FakeHost, s : comma_core::CoreSignals, b : Bridge, user : String, email : String, bearer : String) -> Unit {
@@ -181,7 +183,7 @@ test "P-462 bridge: shared href keeps reading until both sidebar and hover close
   let (h, s, b) = lpb_boot()
   let path = "/v1/comma/workspaces/ws_1/recommendations/link-preview"
   let shared = "https://mail.google.com/mail/u/0/#inbox/shared"
-  let tab = comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: shared, title: "Shared" })
+  let tab = comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: shared, source: "", title: "Shared" })
 
   // 1. Sidebar first, then hover, then close sidebar while revalidation is in flight: hover keeps it alive.
   b.model.sidebar.tabs.set([tab])
@@ -230,12 +232,12 @@ test "P-462 bridge: shared href keeps reading until both sidebar and hover close
   let href_h = "https://mail.google.com/mail/u/0/#inbox/u2_hover"
   // Save href_a into sidebar.kept under conv_u2, then open href_cur on Home plus hover href_h.
   b2.model.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("conv_u2")))
-  b2.model.sidebar.tabs.set([comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: href_a, title: "A" })])
+  b2.model.sidebar.tabs.set([comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: href_a, source: "", title: "A" })])
   b2.model.ask_work(comma_app_state::WorkCmd::ReadLink(href_a, "", false))
   debug_assert(h2.respond("GET", path, 200, lpb_mail(href_a, "U2Private")), "u2_tab 200")
   ctw_sync(h2, s2, b2)
   b2.model.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
-  b2.model.sidebar.tabs.set([comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: href_cur, title: "Cur" })])
+  b2.model.sidebar.tabs.set([comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: href_cur, source: "", title: "Cur" })])
   b2.model.ask_work(comma_app_state::WorkCmd::ReadLink(href_cur, "", false))
   b2.model.ask_work(comma_app_state::WorkCmd::HoverLink(href_h, ""))
   let mut ans = 0
@@ -259,6 +261,8 @@ test "P-462 bridge: shared href keeps reading until both sidebar and hover close
   debug_assert(b2.model.sidebar.tabs.get().length() == 0, "sidebar.tabs cleared on SwitchAccount")
   b2.model.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("conv_u2")))
   debug_assert(b2.model.sidebar.tabs.get().length() == 0, "sidebar.kept cleared on SwitchAccount (no stale U2Private restored)")
+  b.assert_current()
+  b2.assert_current()
 }
 
 test "P-462 bridge: pure-hover and running stillfail SwitchAccount clear state with zero GETs" {
@@ -290,7 +294,7 @@ test "P-462 bridge: pure-hover and running stillfail SwitchAccount clear state w
   lpb_sign_in(h2, s2, b2, "u_2", "kai@example.com", "tok_2")
   let sf = "https://still.fail/o/acme/station-1/run-1"
   let sf_json = "{\"kind\":\"stillfail_chat\",\"href\":\"" + sf + "\",\"title\":\"U2RunTitle\",\"stationName\":\"station-1\",\"status\":\"running\",\"note\":\"\",\"offline\":false,\"messages\":[{\"seq\":1,\"authorKind\":\"agent\",\"text\":\"Working\",\"createdAt\":1720000000000}]}"
-  b2.model.sidebar.tabs.set([comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "stillfail", href: sf, title: "Run" })])
+  b2.model.sidebar.tabs.set([comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "stillfail", href: sf, source: "", title: "Run" })])
   b2.model.ask_work(comma_app_state::WorkCmd::ReadLink(sf, "", false))
   debug_assert(h2.respond("GET", path, 200, sf_json), "stillfail running 200")
   ctw_sync(h2, s2, b2)
@@ -307,4 +311,22 @@ test "P-462 bridge: pure-hover and running stillfail SwitchAccount clear state w
   debug_assert(b2.model.sidebar.tabs.get().length() == 0, "stillfail sidebar tab cleared on SwitchAccount")
   debug_assert(h2.core.link_tab(sf, "") is None && b2.model.link_view(sf) is None, "stillfail preview cleared under u_1")
   debug_assert(lpb_count(h2, path) == before_sf, "no stillfail GETs after SwitchAccount across poll interval")
+  b.assert_current()
+  b2.assert_current()
+}
+
+test "link tab: a page read through the connection its card came from is shown, and let go when its tab is closed" {
+  let (h, s, b) = lpb_boot()
+  let href = "https://mail.google.com/mail/u/0/#inbox/card"
+  let path = "/v1/comma/workspaces/ws_1/recommendations/link-preview"
+  b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenLinkFrom(href, "conn_b")))
+  b.model.ask_work(comma_app_state::WorkCmd::ReadLink(href, "conn_b", false))
+  ctw_sync(h, s, b)
+  debug_assert(h.respond("GET", path, 200, lpb_mail(href, "Quote")), "read")
+  ctw_sync(h, s, b)
+  let title = lpb_mail_title(b.model.link_view(href))
+  debug_assert(title == "Quote", "shown: " + title)
+  b.model.sidebar.tabs.set([])
+  ctw_sync(h, s, b)
+  debug_assert(b.model.link_view(href) is None, "let go with its tab")
 }

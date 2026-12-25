@@ -10,7 +10,8 @@ import "signals"
 import "ui"
 import "view"
 
-fn page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0, reset_locale~ : Bool = true) -> ui::Tester {
+// (`rows_most`: how many rows of a scroller may be out of sight, 0 any: a document is made whole, as the editor's page is)
+fn page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0, reset_locale~ : Bool = true, scale~ : Double = 2.0, rows_most~ : Int = 50) -> ui::Tester {
   if reset_locale {
     set_locale(comma_i18n::Locale::En)
   }
@@ -18,7 +19,7 @@ fn page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0
   // Align Invar's global `hand.pointing` signal with desktop Mouse before mounting 120-row trees so shard-first
   // tests do not trip a one-time startup transition from Finger -> Mouse on frame 1.
   ui::set_pointing(None)
-  ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=w, h=h, theme=comma_ui::ui_theme, platform=0)
+  ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=w, h=h, scale~, theme=comma_ui::ui_theme, platform=0, scroll_each_limit=rows_most)
 }
 
 fn drawn_words(t : ui::Tester) -> Array[String] {
@@ -72,7 +73,8 @@ test "Home: the empty chat, greeting rail and the task panel's running popover (
   let t = page(m)
   t.run_for(800.0)
   debug_assert(shows(t, msg("chat_empty_title")), "the empty chat's words")
-  debug_assert(!shows(t, "To decide") && !shows(t, "Running"), "Home keeps two-column layout without permanently docked To decide rail: \{joined(drawn_words(t))}")
+  // (the line under the greeting names the decisions, once; no rail of them beside the chat)
+  debug_assert(hb_times(drawn_words(t), "To decide") == 1 && !shows(t, "Running"), "Home keeps two-column layout without permanently docked To decide rail: \{joined(drawn_words(t))}")
   // (the Tasks Router Chat made run in the task panel's "N running" popover: ChatTaskDock's, never the workspace's)
   debug_assert(!shows(t, "2 in progress"), "nothing made here yet: nothing running in its dock")
   m.act(comma_app_state::AppAction::ChatLoaded("home", [comma_app_state::Message::{ id: "m-made", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::TaskCard("t-q4"), comma_app_state::Part::TaskCard("t-trip")] }]))
@@ -81,16 +83,47 @@ test "Home: the empty chat, greeting rail and the task panel's running popover (
   t.run_for(400.0)
   debug_assert(shows(t, "整理 Q4 季度报告"), "the running popover lists in-progress tasks: \{joined(drawn_words(t))}")
   // (the row in the popover, not the Task's card in the thread above it)
-  let (px, py, pw, ph) = t.get(view::Role::Region, label=msg("chat_dock_active_title")).rect
-  for d in t.drawn() {
-    if d.words == "整理 Q4 季度报告" && d.x >= px && d.y >= py && d.x < px + pw && d.y < py + ph {
-      t.tap(d.x + d.w / 2.0, d.y + d.h / 2.0)
-      break
+  let press_row = fn() {
+    let (px, py, pw, ph) = t.get(view::Role::Region, label=msg("chat_dock_active_title")).rect
+    for d in t.drawn() {
+      if d.words == "整理 Q4 季度报告" && d.x >= px && d.y >= py && d.x < px + pw && d.y < py + ph {
+        t.tap(d.x + d.w / 2.0, d.y + d.h / 2.0)
+        break
+      }
     }
+    t.run_for(400.0)
   }
-  t.run_for(400.0)
-  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")), "tapping a running task in the popover opens it")
+  let home = m.route.get()
+  press_row()
+  debug_assert(m.route.get() == home && t.query(view::Role::Button, label=msg("chat_task_open")) is Some(_), "tapping a running task in the popover opens it beside Home: \{joined(drawn_words(t))}")
+  if t.query(view::Role::Region, label=msg("chat_dock_active_title")) is None {
+    t.tap_text("2 in progress")
+    t.run_for(400.0)
+  }
+  t.hold_mods(ui::mod_cmd)
+  press_row()
+  t.hold_mods(0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")), "with Cmd held, its own page")
   t.dispose()
+}
+
+test "Chat: a Task named in a message opens beside it, with Cmd or Ctrl on its own page" {
+  for mods in [0, ui::mod_cmd, ui::mod_ctrl] {
+    let m = comma_app_state::AppModel::new(chat=[comma_app_state::Message::{ id: "m-named", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::TaskMention("Please check ", "t-smoke", " soon")] }])
+    let t = page(m)
+    t.run_for(300.0)
+    let home = m.route.get()
+    t.hold_mods(mods)
+    t.tap_text("冒烟任务")
+    t.hold_mods(0)
+    t.run_for(400.0)
+    if mods == 0 {
+      debug_assert(m.route.get() == home && t.query(view::Role::Button, label=msg("chat_task_open")) is Some(_), "beside the chat")
+    } else {
+      debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), "its own page (\{mods})")
+    }
+    t.dispose()
+  }
 }
 
 test "Chat: bubbles, code, table and chips on the fixture chat" {
@@ -268,7 +301,7 @@ test "Drive, Plugins, Apps, People: their lists, a preview, a plugin's page, an 
     }
   }
   debug_assert(saw_loaded, "Drive preview body reacts when file content arrives: \{joined(drawn_words(t))}")
-  debug_assert(m.drive.get().preview == Some("f-greet") && shows(t, msg("drive_preview_meta_path")) && shows(t, "ts"), "the code previewed")
+  debug_assert(m.drive.get().preview == Some("f-greet") && shows(t, msg("drive_preview_meta_path")) && shows(t, "1"), "the code previewed, its line numbered")
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
   t.run_for(300.0)
   debug_assert(shows(t, "Slack") && shows(t, "Feishu / Lark") && shows(t, msg("plugins_installed")) && shows(t, "GitHub"), "Plugins: \{joined(drawn_words(t))}")
@@ -558,4 +591,11 @@ test "route_page: retained route switching preserves active-only visibility, 0-F
   t.run_shown(300.0)
   debug_assert(!shows(t, "Release Checklist"), "sign-out to Login unmounts retained pages")
   t.dispose()
+}
+
+// (the pointer over the newest toast, in the window's corner: the stack open, every toast's words shown)
+fn toasts_opened(t : ui::Tester, w : Double, h : Double) -> Unit {
+  let inset = comma_tokens::toast_viewport_inset
+  t.move_to(w - inset - 20.0, h - inset - 20.0)
+  t.run_for(400.0)
 }

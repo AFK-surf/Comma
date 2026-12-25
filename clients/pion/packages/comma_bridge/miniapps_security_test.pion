@@ -37,6 +37,7 @@ test "mini apps security: init filters capabilities & grants by host_runs, injec
   }
   // Unknown session key returns empty string.
   debug_assert(r.b.mini_app_init("unknown-key", true, fn(_c : String) { true }) == "", "unknown key empty")
+  r.b.assert_current()
 }
 
 test "mini apps bounds: invalid/oversized invoke rejected before storing; concurrent prompts asked in turn" {
@@ -91,6 +92,8 @@ test "mini apps bounds: invalid/oversized invoke rejected before storing; concur
   let denied = r2.b.mini_app_take(key2)
   debug_assert(denied.length() == 1 && denied[0].0 == "d1" && denied[0].1.get_str("code") == Some("denied"), "denied answer emitted")
   debug_assert(r2.b.mini.calls.length() == 0, "denied NeedsGrant removed from r.calls")
+  r.b.assert_current()
+  r2.b.assert_current()
 }
 
 test "mini apps lifecycle: close cleans calls & prompt, sign-out clears calls & windowed, reload guard, status words" {
@@ -121,4 +124,5 @@ test "mini apps lifecycle: close cleans calls & prompt, sign-out clears calls & 
   let unavail = failed_words("not_found")
   let generic = failed_words("server_500")
   debug_assert(paused != "" && unavail != "" && generic != "" && paused != generic && unavail != generic, "distinct failure words")
+  r.b.assert_current()
 }

@@ -782,7 +782,7 @@ fn smoke_http_file(w : World, dir : String, mark : (String) -> Unit, failures : 
   let port = tcp_local_port(w, lfd)
   let stop = AtomicInt::new(0)
   let init_reqs : Array[(String, String, String)] = []
-  let reqs : Mutex[Array[(String, String, String)]] = Mutex::new(init_reqs)
+  let reqs : Mutex[Array[(String, String, String)]] = Mutex::new(move init_reqs)
   let calls : Channel[comma_net::NetEvent] = Channel::new(0)
   let answers : Channel[(Int, Int, String)] = Channel::new(0)
   let ready : Channel[Bool] = Channel::new(1)
@@ -929,7 +929,7 @@ fn smoke_chat_large_upload_and_fit_path(w : World, dir : String, mark : (String)
   let port = tcp_local_port(w, lfd)
   let stop = AtomicInt::new(0)
   let init_parts : Array[(Int, String)] = []
-  let parts_log : Mutex[Array[(Int, String)]] = Mutex::new(init_parts)
+  let parts_log : Mutex[Array[(Int, String)]] = Mutex::new(move init_parts)
   let calls : Channel[comma_net::NetEvent] = Channel::new(0)
   let answers : Channel[(Int, Int, String)] = Channel::new(0)
   let ready : Channel[Bool] = Channel::new(1)
@@ -1686,7 +1686,7 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
 
   // 2. Daemon disconnect fail-closed: SetSpacesSynced, KeepVersion, RetrySync MUST fail closed without mutating state!
   let _ = fs_write(w, data_dir + "/offline", "1")
-  synch_worker_step(w, st, SynchCmd::SetSpacesSynced([(SYNCH_DEFAULT_SPACE, false)].to_imm()), emit)
+  synch_worker_step(w, st, SynchCmd::SetSpacesSynced([(SYNCH_DEFAULT_SPACE, false)].to_imm(), true, None), emit)
   let synced_still_true = st.spaces.length() > 0 && st.spaces[0].3 == true
   synch_worker_step(w, st, SynchCmd::KeepVersion("synch:comma-drive:conflict.md", "key:studio-peer"), emit)
   let keep_recorded_fail = st.history.length() > 0 &&
@@ -1791,16 +1791,16 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
       write_fail_still_unresolved = true
     }
   }
-  synch_worker_step(w, st_cold, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, [].to_imm(), [link_drop_src].to_imm()), emit)
+  synch_worker_step(w, st_cold, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, ImmArray::new(), [link_drop_src].to_imm()), emit)
   let symlink_target_blocked = fs_read(w, outside_dir + "/secret.txt").unwrap_or("") == "outside-secret"
   // R4-2: Dropping file `notes` when directory `local_root/notes` already exists MUST create regular file `notes (1)` and leave `notes/` empty!
   let _ = fs_mkdir_p(w, local_root + "/notes")
-  synch_worker_step(w, st_cold, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, [].to_imm(), [dir_conflict_src].to_imm()), emit)
+  synch_worker_step(w, st_cold, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, ImmArray::new(), [dir_conflict_src].to_imm()), emit)
   let dir_collision_ok = fs_is_dir(w, local_root + "/notes") &&
     fs_list_dir(w, local_root + "/notes").length() == 0 &&
     !fs_is_dir(w, local_root + "/notes (1)") &&
     fs_read(w, local_root + "/notes (1)").unwrap_or("") == "file-named-like-dir\n"
-  synch_worker_step(w, st_cold, SynchCmd::NewFolder(SYNCH_DEFAULT_SPACE, [].to_imm(), "docs"), emit)
+  let _ = fs_mkdir_p(w, local_root + "/docs")
   // Force `source scan` failure during first drop -> history MUST record SyncFailed (`scan_failed`, unresolved)
   let _ = fs_write(w, data_dir + "/fail_scan", "1")
   synch_worker_step(w, st_cold, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, ["docs"].to_imm(), [drop_src1].to_imm()), emit)
@@ -1851,7 +1851,7 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
   let reused_without_readd = !custom_cli_log.contains("source add comma-drive") && !custom_cli_log.contains("source rm comma-drive")
   let loc_custom = signals::untracked(fn() { m.ui.drive_local.get() })
   let root_reused_ok = st_custom.local_root == custom_pub && loc_custom.local_sync_root == custom_pub && host.local_root == custom_pub
-  synch_worker_step(w, st_custom, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, [].to_imm(), [drop_src1].to_imm()), emit)
+  synch_worker_step(w, st_custom, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, ImmArray::new(), [drop_src1].to_imm()), emit)
   let drop_in_custom_ok = fs_read(w, custom_pub + "/dropped-note.txt").unwrap_or("") == "original-drop-v1\n" &&
     !fs_exists(w, local_root + "/dropped-note.txt")
   if !reused_without_readd || !root_reused_ok || !drop_in_custom_ok {
@@ -1876,7 +1876,7 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
   }
   let mut api_drop_failed_notice = false
   let notices_before = notices.length()
-  synch_worker_step(w, st_api, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, [].to_imm(), [drop_src1].to_imm()), emit)
+  synch_worker_step(w, st_api, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, ImmArray::new(), [drop_src1].to_imm()), emit)
   if notices.length() > notices_before && !notices[notices.length() - 1].0 {
     api_drop_failed_notice = true
   }
@@ -1965,7 +1965,7 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
       Some(fs) => { for f in fs { if f.name == "seed.txt" { saw_seed = true } } }
       None => ()
     }
-    synch_worker_step(w, rst1, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, [].to_imm(), [rdrop1].to_imm()), fn(_) { () })
+    synch_worker_step(w, rst1, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, ImmArray::new(), [rdrop1].to_imm()), fn(_) { () })
     let mut saw_rdrop1 = false
     match rst1.listed_files_for(SYNCH_DEFAULT_SPACE) {
       Some(fs) => { for f in fs { if f.name == "rdrop1.txt" { saw_rdrop1 = true } } }
@@ -2001,7 +2001,7 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
       Some(fs) => { for f in fs { if f.name == "custom-seed.txt" { saw_custom_seed = true } } }
       None => ()
     }
-    synch_worker_step(w, rst2, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, [].to_imm(), [rdrop2].to_imm()), fn(_) { () })
+    synch_worker_step(w, rst2, SynchCmd::ImportPaths(SYNCH_DEFAULT_SPACE, ImmArray::new(), [rdrop2].to_imm()), fn(_) { () })
     let rdrop2_in_custom = fs_exists(w, custom2 + "/rdrop2.txt") && !fs_exists(w, def2 + "/rdrop2.txt")
     let _ = synch_cli_exec(w, real_bin, d2, ["daemon", "stop"])
     if rst2.node_status != "ready" || rst2.local_root != custom2 || !saw_custom_seed || !rdrop2_in_custom {

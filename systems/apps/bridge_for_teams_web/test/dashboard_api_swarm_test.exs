@@ -553,80 +553,6 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
                SystemsRuntime.get_env(:bridge_for_teams_core, :test_schedules)
     end
 
-    test "projects active schedules as paused and blocks resume while AI colleague is paused", %{
-      conn: conn,
-      org: org,
-      project: project
-    } do
-      {:ok, agent} = create_agent(project, "router")
-      with_client(SchedulesClient)
-
-      run_at = 1_900_000_000_000
-
-      put_schedules([
-        %{
-          "id" => "sched-active",
-          "agent_id" => agent.salix_agent_id,
-          "prompt" => "self-created reminder",
-          "interval_minutes" => 60,
-          "status" => "active",
-          "next_fire_at" => run_at,
-          "created_at" => 1_700_000_000_000,
-          "last_run" => nil
-        },
-        %{
-          "id" => "sched-archived",
-          "agent_id" => agent.salix_agent_id,
-          "prompt" => "archived reminder",
-          "interval_minutes" => 60,
-          "status" => "paused",
-          "paused_by" => "archive",
-          "next_fire_at" => nil,
-          "created_at" => 1_700_000_000_001,
-          "last_run" => nil
-        }
-      ])
-
-      {:ok, paused_project} =
-        project
-        |> Ecto.Changeset.change(operator_paused_at: SystemsClock.utc_now())
-        |> BridgeForTeams.Repo.update()
-
-      paused_list =
-        conn |> get(swarm_path(org, paused_project, "/schedules")) |> json_response(200) |> data()
-
-      by_id = Map.new(paused_list["schedules"], &{&1["id"], &1})
-      assert by_id["sched-active"]["status"] == "paused"
-      assert by_id["sched-active"]["next_run_at"] == nil
-      assert by_id["sched-archived"]["status"] == "archived"
-
-      assert %{"error" => %{"code" => "operator_paused"}} =
-               conn
-               |> post(swarm_path(org, paused_project, "/schedules/sched-active/resume"))
-               |> json_response(409)
-
-      # Pausing an individual schedule still works while operator is paused.
-      assert conn
-             |> post(swarm_path(org, paused_project, "/schedules/sched-active/pause"))
-             |> json_response(200)
-
-      # Clearing operator_paused_at restores active display and allows resume.
-      {:ok, resumed_project} =
-        paused_project
-        |> Ecto.Changeset.change(operator_paused_at: nil)
-        |> BridgeForTeams.Repo.update()
-
-      assert %{"schedules" => schedules} =
-               conn
-               |> post(swarm_path(org, resumed_project, "/schedules/sched-active/resume"))
-               |> json_response(200)
-               |> data()
-
-      resumed_by_id = Map.new(schedules, &{&1["id"], &1})
-      assert resumed_by_id["sched-active"]["status"] == "active"
-      assert resumed_by_id["sched-active"]["next_run_at"] != nil
-    end
-
     test "a member reads others' private reminders only as theirs; an admin reads them all", %{
       conn: conn,
       org: org,
@@ -1826,6 +1752,25 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
 
       assert {:ok, %{status: "archived", archived_at: %DateTime{}}} =
                Projects.get_project(project.id)
+    end
+
+    test "archiving waits until every schedule is deleted", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      with_client(SchedulesClient)
+      put_schedules([task_schedule(project)])
+
+      assert %{"error" => %{"code" => "archive_blocked", "message" => message}} =
+               conn |> post(swarm_path(org, project, "/archive")) |> json_response(409)
+
+      assert message =~ "Delete every schedule"
+      assert {:ok, %{status: "active"}} = Projects.get_project(project.id)
+
+      put_schedules([])
+      conn |> post(swarm_path(org, project, "/archive")) |> json_response(200)
+      assert {:ok, %{status: "archived"}} = Projects.get_project(project.id)
     end
 
     test "refuses to archive when Salix cannot confirm the swarm is quiet", %{

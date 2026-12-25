@@ -150,9 +150,7 @@ pub fn analytics_request(origin : Origin, path : String, body : String) -> Resul
 /// again. The end of each tagged one that waited is said here; the one under way's by the sender.
 pub fn AnalyticsSends::stop(self : AnalyticsSends, gen : Int, events : Channel[NetEvent]) -> Unit {
   self.generation.store(gen)
-  let mut dropped : Array[AnalyticsItem] = []
-  self.queue.with_lock(fn(q : AnalyticsQueue) -> Unit { dropped = q.clear() })
-  say_tagged_dropped(dropped, events)
+  say_tagged_dropped(self.queue.with_lock(fn(q : AnalyticsQueue) -> ImmArray[AnalyticsItem] { q.clear().to_imm() }), events)
   self.current.with_lock(fn(all : Array[comma_tls::Interrupt]) -> Unit {
     for i in all {
       i.fire()
@@ -161,7 +159,7 @@ pub fn AnalyticsSends::stop(self : AnalyticsSends, gen : Int, events : Channel[N
 }
 
 // (the ends of the tagged among `dropped`: whoever waits for one must hear it)
-fn say_tagged_dropped(dropped : Array[AnalyticsItem], events : Channel[NetEvent]) -> Unit {
+fn say_tagged_dropped(dropped : ImmArray[AnalyticsItem], events : Channel[NetEvent]) -> Unit {
   for it in dropped {
     if it.tag > 0 {
       let _ = events.send(NetEvent::AnalyticsDone(it.gen, it.tag, 0))
@@ -184,9 +182,9 @@ pub fn AnalyticsSends::enqueue(self : AnalyticsSends, w : World, s : Scope, gen 
     return
   }
   let mut start = false
-  let mut dropped : Array[AnalyticsItem] = []
+  let mut dropped : ImmArray[AnalyticsItem] = []
   self.queue.with_lock(fn(q : AnalyticsQueue) -> Unit {
-    dropped = q.push(AnalyticsItem::{ gen, tag, origin, request, queued_us: clock_monotonic_us() })
+    dropped = q.push(AnalyticsItem::{ gen, tag, origin, request, queued_us: clock_monotonic_us() }).to_imm()
     if !q.running {
       q.running = true
       start = true
@@ -213,7 +211,7 @@ fn AnalyticsSends::drain(self : AnalyticsSends, w : World, events : Channel[NetE
         q.running = false
       }
     })
-    say_tagged_dropped(stale, events)
+    say_tagged_dropped(stale.to_imm(), events)
     match next {
       None => return
       Some(it) => {

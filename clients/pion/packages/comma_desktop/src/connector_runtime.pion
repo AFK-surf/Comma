@@ -39,17 +39,17 @@ pub fn proxy_query_url(server_url : String) -> String {
 ///|
 /// The proxy the station dials Salix's `server` through (`#stationProxy` with `stationProxy`, system-proxy.ts), as the
 /// app's own requests take one (`comma_net::current_proxy_settings`: the environment's, else the system's): the HTTP
-/// proxy an HTTPS or WSS request to it goes through, as its origin (`http://host:port`); None: direct. Not followed, so
-/// the station dials directly as the app's own requests then do: a proxy reached over HTTPS itself, SOCKS, a proxy
-/// script (PAC). A proxy's user and password are never written, so one that asks for them may refuse the station.
+/// proxy an HTTPS or WSS request to it goes through, as its origin (`http://host:port`); None: direct. A proxy script's
+/// answer is in `settings` already (`comma_net::proxy_settings_at`). A SOCKS proxy or one reached over HTTPS itself is
+/// not given: the station tunnels with CONNECT alone, so it dials directly there, as Electron's does. A proxy's user and password are never written, so one that asks for them may refuse the station.
 pub fn connector_proxy(settings : comma_net::ProxySettings, server : String) -> Option[String] {
   let origin = match comma_net::parse_origin(proxy_query_url(server)) {
     Ok(o) => o
     Err(_) => return None
   }
   match settings.for_origin(origin) {
-    Some(p) => Some("http://" + (if p.host.contains(":") { "[" + p.host + "]" } else { p.host }) + ":" + p.port.to_string())
-    None => None
+    Some(p) if p.kind is comma_net::ProxyKind::Http => Some("http://" + (if p.host.contains(":") { "[" + p.host + "]" } else { p.host }) + ":" + p.port.to_string())
+    _ => None
   }
 }
 

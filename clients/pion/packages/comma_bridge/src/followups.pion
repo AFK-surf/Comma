@@ -64,10 +64,8 @@ struct FollowLink {
   // The open Task's and Home's Router chat's settled turns whose suggestions the core is asked for.
   sug_task : SugSlot
   sug_home : SugSlot
-  // The open Task and the revision its needs-review dot was last read at here, and the one its conversation was last
-  // asked to be read at.
-  mut review_seen : (String, Double)
-  mut review_asked : (String, Double, Double)
+  // For each Task shown: the revision its dot was last read at, and the (row, read) revisions last asked again for.
+  reviews : Map[String, (Double, (Double, Double))]
   mut recs_open : Bool
   // The empty Router chat's onboarding tasks (router_onboarding.pion): the topic shown (workspace, locale; "" none),
   // the core's version read and what the model was told.
@@ -89,7 +87,9 @@ struct FollowLink {
   // What the Tasks' cards wear and their Workers' steps, the list's read as last told, and the drops not saved as
   // last counted.
   mut meta_seen : Array[comma_app_state::TaskMeta]
+  mut bans_seen : Option[Array[(String, String)]]
   mut steps_seen : Array[(String, String)]
+  mut marks_seen : Array[(String, Int64, Bool)]
   mut active_workers_seen : Array[String]
   // The Workers last asked to be followed, under the lease generation they were asked in.
   mut asks_seen : (Int, Array[comma_core::WorkerAsk])
@@ -147,8 +147,7 @@ fn FollowLink::new() -> FollowLink {
   FollowLink::{
     sug_task: SugSlot::new(),
     sug_home: SugSlot::new(),
-    review_seen: ("", -1.0),
-    review_asked: ("", -1.0, -1.0),
+    reviews: Map::new(),
     recs_open: false,
     obt_shown: ("", ""),
     obt_ver: -1,
@@ -166,7 +165,9 @@ fn FollowLink::new() -> FollowLink {
     bot_joined_seq_seen: 0,
     paging_seen: comma_app_state::TaskPaging::{ has_more: false, loading_more: false },
     meta_seen: [],
+    bans_seen: None,
     steps_seen: [],
+    marks_seen: [],
     active_workers_seen: [],
     asks_seen: (-1, []),
     focus_asks_seen: (-1, []),
@@ -207,8 +208,7 @@ fn FollowLink::new() -> FollowLink {
 fn FollowLink::forget(self : FollowLink) -> Unit {
   self.sug_task.forget()
   self.sug_home.forget()
-  self.review_seen = ("", -1.0)
-  self.review_asked = ("", -1.0, -1.0)
+  self.reviews.clear()
   self.recs_open = false
   // (the core forgets what an account was shown: the next sync shows the topic now wanted afresh; what the model holds
   // is told again)
@@ -225,7 +225,9 @@ fn FollowLink::forget(self : FollowLink) -> Unit {
   self.bot_joined_seq_seen = 0
   self.paging_seen = comma_app_state::TaskPaging::{ has_more: false, loading_more: false }
   self.meta_seen = []
+  self.bans_seen = None
   self.steps_seen = []
+  self.marks_seen = []
   self.active_workers_seen = []
   self.asks_seen = (-1, [])
   self.focus_asks_seen = (-1, [])
@@ -376,6 +378,42 @@ fn Bridge::follow_suggestions(self : Bridge, slot : SugSlot, thread : String, co
   }
 }
 
+// Task `id`'s needs-review dot read once its conversation shows at the list's revision, and again as it updates while it
+// shows (useMarkLoadedTaskReviewSeen.ts: `renderedRevision >= projectionUpdatedAt`), however and wherever it was opened
+// (the Tasks page, Home's dock, a link, the Chat Sidebar, a column of the Feed). A list newer than the conversation
+// read reads the conversation again, once per revision (the Task-list invalidation's exact read); the dot stays until
+// it comes.
+fn Bridge::review_shown(self : Bridge, id : String) -> Unit {
+  let core = self.ports.core
+  let f = self.follow
+  // (a Task a still.fail station hosts is no Salix conversation: nothing is read of it here)
+  match core.chat_view(id) {
+    Some(v) if v.history_known && !comma_protocol::is_station_hosted_task_id(id) => ()
+    _ => return
+  }
+  for t in self.tasks_seen {
+    if t.id == id {
+      let row = t.updated_at.unwrap_or(0.0)
+      let (seen, asked) = f.reviews.get(id).unwrap_or((-1.0, (-1.0, -1.0)))
+      match core.task_read_revision(id) {
+        Some(read) if read >= row =>
+          if row != seen {
+            f.reviews.set(id, (row, asked))
+            (self.ports.dispatch)(comma_core::CoreCmd::MarkTaskReviewSeen(id))
+          }
+        read => {
+          // (asked again once a read under way comes back older than the row: a new read revision, a new ask)
+          let ask = (row, read.unwrap_or(-1.0))
+          if ask != asked {
+            f.reviews.set(id, (seen, ask))
+            (self.ports.dispatch)(comma_core::CoreCmd::TaskWork(comma_core::TaskWorkCmd::ReadTask(id)))
+          }
+        }
+      }
+    }
+  }
+}
+
 fn Bridge::followups_from_core(self : Bridge) -> Unit {
   let s = self.ports.signals
   let core = self.ports.core
@@ -407,38 +445,16 @@ fn Bridge::followups_from_core(self : Bridge) -> Unit {
     f.loading_seen = loading
     self.model_do(comma_app_state::AppAction::ChatLoading(loading))
   }
-  // The open Task's needs-review dot read once its conversation shows at the list's revision, and again as it updates
-  // while it shows (useMarkLoadedTaskReviewSeen.ts: `renderedRevision >= projectionUpdatedAt`), however it was opened
-  // (the Tasks page, Home's dock, a link). A list newer than the conversation read reads the conversation again, once
-  // per revision (the Task-list invalidation's exact read); the dot stays until it comes.
-  match view {
-    Some(v) =>
-    // (a Task a still.fail station hosts is no Salix conversation: nothing is read of it here)
-    if v.history_known && !comma_protocol::is_station_hosted_task_id(self.open_conv) {
-      for t in self.tasks_seen {
-        if t.id == self.open_conv {
-          let row = t.updated_at.unwrap_or(0.0)
-          match core.task_read_revision(t.id) {
-            Some(read) if read >= row => {
-              let mark = (t.id, row)
-              if mark != f.review_seen {
-                f.review_seen = mark
-                send(comma_core::CoreCmd::MarkTaskReviewSeen(t.id))
-              }
-            }
-            read => {
-              // (asked again once a read under way comes back older than the row: a new read revision, a new ask)
-              let ask = (t.id, row, read.unwrap_or(-1.0))
-              if ask != f.review_asked {
-                f.review_asked = ask
-                send(comma_core::CoreCmd::TaskWork(comma_core::TaskWorkCmd::ReadTask(t.id)))
-              }
-            }
-          }
-        }
-      }
-    }
-    None => ()
+  // The open Task's needs-review dot, and those of the Tasks beside it (the sidebar's, the Feed's columns').
+  let shown = if self.open_conv == "" { [] } else { [self.open_conv] }
+  for c in self.wire.work.sides {
+    if !shown.contains(c.task) { shown.push(c.task) }
+  }
+  for id in f.reviews.keys() {
+    if !shown.contains(id) { f.reviews.remove(id) }
+  }
+  for id in shown {
+    self.review_shown(id)
   }
   // Tasks' paging and the tasks the facets let through. (How the list's read went is told before the paging: a page
   // that failed is known failed as its reading ends, so nothing asks for it again by itself.)
@@ -1265,12 +1281,53 @@ fn exact_connection(e : comma_protocol::RecommendationEnvelope, id : String) -> 
   ""
 }
 
+fn routine_origin(v : Option[comma_protocol::RecommendationOrigin]) -> comma_app_state::RoutineOrigin {
+  match v {
+    Some(o) => comma_app_state::RoutineOrigin::{
+      author: o.author.unwrap_or(""),
+      avatar_ref: o.author_avatar_ref.unwrap_or(""),
+      channel: o.channel.unwrap_or(""),
+      relationship: o.relationship.unwrap_or(""),
+      subject: o.subject.unwrap_or(""),
+      occurred_at: o.occurred_at.unwrap_or(-1L),
+    }
+    None => comma_app_state::routine_origin_none
+  }
+}
+
+// The connection the page a row's action opens is read with (homeReviewModels.ts `actionSourceId`): the one its links to
+// that same address name; where they name none, or the row has no link, the card's; else "" (not known).
+fn action_connection(e : comma_protocol::RecommendationEnvelope, it : comma_protocol::RecommendationItem, card_conn : String) -> String {
+  let href = match it.action {
+    Some(a) if a.kind == "open_url" => a.href.unwrap_or("")
+    _ => return ""
+  }
+  let mut named = ""
+  let mut linked = false
+  for l in it.links {
+    if l.0 != href {
+      continue
+    }
+    linked = true
+    let id = exact_connection(e, l.1)
+    if id == "" || id == named {
+      continue
+    }
+    if named != "" {
+      return ""
+    }
+    named = id
+  }
+  if named != "" { named } else if linked || it.links.length() == 0 { card_conn } else { "" }
+}
+
 // A row's link as the deck reads it (homeReviewModels.ts buildHomeReviewItems): the source it names (its link's
 // `sourceId`, else the card's only source, by connection or app), the exact connection, the link's address, label,
 // quote as plain text, origin and brief.
 fn routine_detail(e : comma_protocol::RecommendationEnvelope, c : comma_protocol::RecommendationCard, it : comma_protocol::RecommendationItem) -> comma_app_state::RoutineDetail {
   let card_source = if c.source_ids.length() == 1 { e.source_of(c.source_ids[0]) } else { None }
   let card_conn = if c.source_ids.length() == 1 { exact_connection(e, c.source_ids[0]) } else { "" }
+  let action_connection_id = action_connection(e, it, card_conn)
   match it.link {
     Some(l) => {
       let sid = l.source_id.unwrap_or("")
@@ -1284,20 +1341,11 @@ fn routine_detail(e : comma_protocol::RecommendationEnvelope, c : comma_protocol
         app_id: match source { Some(s) => s.app_id; None => "" },
         source_name: match source { Some(s) => s.app_name; None => "" },
         connection_id: conn,
+        action_connection_id,
         link_href: l.href,
         link_label: l.label,
         quote: comma_protocol::quote_plain_text(l.quote),
-        origin: match l.origin {
-          Some(o) => comma_app_state::RoutineOrigin::{
-            author: o.author.unwrap_or(""),
-            avatar_ref: o.author_avatar_ref.unwrap_or(""),
-            channel: o.channel.unwrap_or(""),
-            relationship: o.relationship.unwrap_or(""),
-            subject: o.subject.unwrap_or(""),
-            occurred_at: o.occurred_at.unwrap_or(-1L),
-          }
-          None => comma_app_state::routine_origin_none
-        },
+        origin: routine_origin(l.origin),
         brief: match l.brief {
           Some(b) => {
             let options : Array[comma_app_state::RoutineBriefOption] = []
@@ -1312,10 +1360,34 @@ fn routine_detail(e : comma_protocol::RecommendationEnvelope, c : comma_protocol
     }
     None =>
     match card_source {
-      Some(s) => comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, app_id: s.app_id, source_name: s.app_name, connection_id: card_conn }
+      Some(s) => comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, app_id: s.app_id, source_name: s.app_name, connection_id: card_conn, action_connection_id }
       None => comma_app_state::routine_detail_none
     }
   }
+}
+
+// The links in the briefing's summary, each with the app of the source it names.
+fn summary_links_of(e : comma_protocol::RecommendationEnvelope) -> Array[comma_app_state::SummaryLink] {
+  let out : Array[comma_app_state::SummaryLink] = []
+  let links = match e.snapshot { Some(s) => s.summary_links; None => [] }
+  for x in links {
+    let l = x.link
+    let source_id = l.source_id.unwrap_or("")
+    let (app_id, app_name) = match e.source_of(source_id) { Some(a) => (a.app_id, a.app_name); None => ("", "") }
+    out.push(comma_app_state::SummaryLink::{
+      index: x.index,
+      label: l.label,
+      href: l.href,
+      objective: l.objective.unwrap_or(""),
+      source_id,
+      app_id,
+      app_name,
+      origin: routine_origin(l.origin),
+      before: x.before,
+      after: x.after,
+    })
+  }
+  out
 }
 
 pub fn routines_feed(v : comma_core::RecommendationsView) -> comma_app_state::RoutinesFeed {
@@ -1353,8 +1425,12 @@ pub fn routines_feed(v : comma_core::RecommendationsView) -> comma_app_state::Ro
   }
   // (the sources the briefing reads, as the envelope's settings name them: HomeDailyReminders.tsx `connectedSources`)
   let sources : Array[comma_app_state::RoutineSource] = []
+  let known_sources : Array[comma_app_state::RoutineSource] = []
   match v.envelope {
     Some(e) => {
+      for x in e.sources {
+        known_sources.push(comma_app_state::RoutineSource::{ connection_id: x.connection_id, app_id: x.app_id, app_name: x.app_name })
+      }
       for s in e.settings.sources {
         if s.enabled {
           // (its app's id from the envelope's sources by connection: `recommendationSourceSchema`'s `appId`)
@@ -1382,6 +1458,8 @@ pub fn routines_feed(v : comma_core::RecommendationsView) -> comma_app_state::Ro
     discovering: v.discovering,
     refreshing: v.refreshing,
     sources,
+    known_sources,
+    summary_links: match v.envelope { Some(e) => summary_links_of(e); None => [] },
   }
 }
 
@@ -1402,8 +1480,17 @@ fn Bridge::task_cards_from_core(self : Bridge, tv : comma_core::TasksView) -> Un
   if self.tasks_ver != f.meta_ver {
     f.meta_ver = self.tasks_ver
     let metas : Array[comma_app_state::TaskMeta] = []
+    let bans : Array[(String, String)] = []
     for t in self.tasks_seen {
       metas.push(task_meta(t))
+      let (allowed, why) = comma_protocol::task_archive_availability(t)
+      if !allowed {
+        bans.push((t.id, if why == comma_app_state::archive_not_finished { why } else { "unavailable" }))
+      }
+    }
+    if f.bans_seen != Some(bans) {
+      f.bans_seen = Some(bans)
+      self.fed(comma_app_state::MoreFeed::TaskArchiveBans(bans))
     }
     if metas != f.meta_seen {
       f.meta_seen = metas
@@ -1461,12 +1548,18 @@ fn Bridge::task_cards_from_core(self : Bridge, tv : comma_core::TasksView) -> Un
     (self.ports.dispatch)(comma_core::CoreCmd::FollowFocus(focus_asks.to_imm()))
   }
   let steps : Array[(String, String)] = []
+  let marks : Array[(String, Int64, Bool)] = []
   for x in core.worker_steps() {
     steps.push((x.0, worker_step_words(x.1)))
+    marks.push((x.0, x.1.at, x.1.working))
   }
   if steps != f.steps_seen {
     f.steps_seen = steps
     self.fed(comma_app_state::MoreFeed::TaskSteps(steps))
+  }
+  if marks != f.marks_seen {
+    f.marks_seen = marks
+    self.fed(comma_app_state::MoreFeed::TaskStepMarks(marks))
   }
   let active_workers = core.active_worker_tasks()
   if active_workers != f.active_workers_seen {

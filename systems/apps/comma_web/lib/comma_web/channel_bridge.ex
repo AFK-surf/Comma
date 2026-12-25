@@ -223,6 +223,8 @@ defmodule CommaWeb.ChannelBridge do
                role: "worker",
                cft_session_id: session_id,
                name: record["name"] || agent_id,
+               purpose: record["purpose"],
+               inspector_policy: record["inspector_policy"],
                thread_key: thread_key(ctx.project_id, "worker", agent_id, session_id)
              }}
         end
@@ -316,6 +318,10 @@ defmodule CommaWeb.ChannelBridge do
         "pre_deliveries",
         json_safe(payload[:pre_deliveries] || payload["pre_deliveries"])
       )
+      |> put_present(
+        "project_knowledge",
+        cmft_workspace_decisions(project_ctx, group_id, identity)
+      )
 
     frame = %{
       "type" => "channel_inbound",
@@ -347,6 +353,35 @@ defmodule CommaWeb.ChannelBridge do
 
   defp put_worker_retention(metadata, _role, _retention, _trusted_attachments, _attachments),
     do: metadata
+
+  defp cmft_workspace_decisions(project_ctx, group_id, %{role: role, agent_id: agent_id} = id)
+       when role in ["router", "worker"] do
+    tid = Map.get(project_ctx, :salix_tenant_id) || Map.get(project_ctx, :tenant_id)
+
+    {policies, _} =
+      SalixAgent.PolicyDecoder.resolve_agent_policies(
+        %{agent_id: agent_id, tenant_id: tid, group_id: group_id, purpose: id[:purpose]},
+        group: {:ok, %{"project_kind" => "standard"}}
+      )
+
+    ctx =
+      Map.merge(policies, %{
+        role: role,
+        agent_id: agent_id,
+        tenant_id: tid,
+        group_id: group_id,
+        recommendation_policy:
+          if(id[:purpose] == "comma_recommendation", do: :restricted, else: :ordinary),
+        inspector_policy: id[:inspector_policy]
+      })
+
+    case SalixAgent.Tools.WorkspaceKnowledge.resolve_read_project_id(ctx) do
+      {:ok, pid} -> SalixAgent.WorkspaceDecisionsContext.cmft_render(pid)
+      _ -> nil
+    end
+  end
+
+  defp cmft_workspace_decisions(_project_ctx, _group_id, _identity), do: nil
 
   @doc """
   Sends one v2 frame to the first target that takes it. A target that

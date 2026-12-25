@@ -101,7 +101,7 @@ pub fn sign_in_checks(world : World, failures : Array[String]) -> Unit {
   io_println("sign-in loopback: the core's listener over 127.0.0.1, a browser coming back, TokenDance's exchange")
   let sfd = tcp_listen(world, "127.0.0.1", 0)
   let none : Array[String] = []
-  let t = LbStandIn::{ fd: sfd, port: tcp_local_port(world, sfd), answer: Mutex::new(["{\"key\":\"td-e2e-secret\"}"]), bodies: Mutex::new(none), stop: AtomicInt::new(0) }
+  let t = LbStandIn::{ fd: sfd, port: tcp_local_port(world, sfd), answer: Mutex::new(["{\"key\":\"td-e2e-secret\"}"]), bodies: Mutex::new(move none), stop: AtomicInt::new(0) }
   let calls : Channel[comma_net::NetEvent] = Channel::new(0)
   let got : Channel[comma_net::NetEvent] = Channel::new(0)
   let seen : Array[comma_net::NetEvent] = []
@@ -239,7 +239,7 @@ pub fn sign_in_checks(world : World, failures : Array[String]) -> Unit {
       None => check(world, false, "the plan's listener opened", failures)
     }
     // 5. TokenDance through the core: its page, the browser's return, the key exchanged with the PKCE pair.
-    let run_token_dance = fn(answer : String) -> (comma_core::FakeHost, Array[comma_net::NetEvent]) {
+    let run_token_dance = fn(s : Scope, answer : String) -> (comma_core::FakeHost, Array[comma_net::NetEvent]) {
       t.answer.with_lock(fn(a : Array[String]) -> Unit { a[0] = answer })
       let h = lb_core()
       // (each run's core numbers its sign-ins from the start again: what the last run saw is put away)
@@ -289,7 +289,7 @@ pub fn sign_in_checks(world : World, failures : Array[String]) -> Unit {
       }
       (h, mine)
     }
-    let (h, evs) = run_token_dance("{\"key\":\"td-e2e-secret\"}")
+    let (h, evs) = run_token_dance(s, "{\"key\":\"td-e2e-secret\"}")
     let mut sent = ""
     t.bodies.with_lock(fn(xs : Array[String]) -> Unit { if xs.length() > 0 { sent = xs[xs.length() - 1] } })
     let mut verifier = "?"
@@ -321,7 +321,7 @@ pub fn sign_in_checks(world : World, failures : Array[String]) -> Unit {
       big.write_string("k")
     }
     big.write_string("\"}")
-    let (h2, _) = run_token_dance(big.to_string())
+    let (h2, _) = run_token_dance(s, big.to_string())
     check(world, h2.core.extra().token_dance == "authorization_failed" && !h2.has_request("POST", "/v1/comma/workspaces/ws_1/model-discovery"), "an exchange's answer over 16 KiB: refused, nothing listed", failures)
     calls.send(comma_net::NetEvent::Quit)
     t.stop.store(1)

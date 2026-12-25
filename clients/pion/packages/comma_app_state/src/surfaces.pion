@@ -9,6 +9,7 @@
 // Workspace", with Lin, Kai and Mia.
 
 import "comma_protocol"
+import "ecma_string"
 import "text"
 
 ///|
@@ -66,7 +67,7 @@ pub fn inbox_rows(tasks : Array[TaskItem], filter : Option[TaskState]) -> Array[
 
 ///|
 /// The Inbox filter's sections (filters/InboxFilterMenu.tsx): the Task's status, who its request came from, the
-/// platform it was asked on, and its Loop's trigger type.
+/// platform it was asked on, its Loop's trigger type, and its Loop's trigger rule (one alone, as on the Tasks page).
 pub let inbox_by_status : String = "status"
 
 ///|
@@ -77,6 +78,9 @@ pub let inbox_by_platform : String = "platform"
 
 ///|
 pub let inbox_by_schedule : String = "schedule"
+
+///|
+pub let inbox_by_loop_rule : String = "loopRule"
 
 ///|
 /// The Platform filter's choice for a Task whose origin is not said or not known (inboxFilters.ts INBOX_NO_PLATFORM),
@@ -149,12 +153,15 @@ pub fn inbox_keys(section : String, t : TaskItem, meta : Option[TaskMeta]) -> Ar
   if section == inbox_by_status {
     return [t.state.id()]
   }
-  let (origin, on_station, sender, repeats) = match meta {
-    Some(x) => (if task_origin_keys.contains(x.origin) { x.origin } else { "" }, x.runs_on is Some(_), x.requested_by, x.repeats)
-    None => ("", false, "", None)
+  let (origin, on_station, repeats) = match meta {
+    Some(x) => (if task_origin_keys.contains(x.origin) { x.origin } else { "" }, x.runs_on is Some(_), x.repeats)
+    None => ("", false, None)
   }
   if section == inbox_by_request {
-    [if origin == "task_request" { "from:name:" + sender } else { inbox_not_request }]
+    match meta {
+      Some(x) if origin == "task_request" => [task_request_key(x)]
+      _ => [inbox_not_request]
+    }
   } else if section == inbox_by_platform {
     if on_station {
       if origin != "" && origin != "comma" && origin != "monoid" && origin != "task_request" { [origin, "monoid"] } else { ["monoid"] }
@@ -165,6 +172,12 @@ pub fn inbox_keys(section : String, t : TaskItem, meta : Option[TaskMeta]) -> Ar
     }
   } else if section == inbox_by_schedule {
     [match repeats { Some(l) => loop_trigger(l.cadence); None => "not_scheduled" }]
+  } else if section == inbox_by_loop_rule {
+    // (a Task with no rule is under none: a rule chosen hides it)
+    match repeats {
+      Some(l) => { let k = task_loop_rule_key(l); if k == "" { [] } else { [k] } }
+      None => []
+    }
   } else {
     []
   }
@@ -810,11 +823,12 @@ pub fn palette_groups(
   found~ : Option[PaletteFound] = None,
   task_groups~ : Array[(String, String)] = [],
   current_group~ : String = "",
+  on~ : (Shortcut) -> Bool = fn(_s : Shortcut) { true },
 ) -> Array[PaletteGroup] {
   let q = comma_protocol::trim_es_whitespace(query)
   let actions : Array[PaletteEntry] = []
   for a in palette_actions() {
-    if q == "" || title_matches(q, [title(a), english(a)]) {
+    if on(a) && (q == "" || title_matches(q, [title(a), english(a)])) {
       actions.push(PaletteEntry::PaletteAction(a))
     }
   }
@@ -853,7 +867,7 @@ pub fn palette_groups(
       }
       if q != "" {
         for f in files {
-          if !f.folder && title_matches(q, [f.name]) {
+          if !f.folder && f.space != drive_system_space && title_matches(q, [f.name]) {
             file_rows.push(PaletteEntry::PaletteFile(f.id))
           }
         }
@@ -1524,6 +1538,16 @@ pub fn fixture_files() -> Array[DriveFile] {
 }
 
 ///|
+/// System Files' space as Drive lists it, and the System File at `path` in it.
+pub fn fixture_system_space() -> DriveSpace {
+  DriveSpace::{ id: drive_system_space, name: "System Files", remote: true, synced: true, writable: false }
+}
+
+pub fn fixture_system_file(path : String, size~ : Int64 = 1240L) -> DriveFile {
+  match system_drive_file(SystemFileRow::{ path, size, hash: "h:" + path, modified_ms: fixture_now_ms }) { Some(f) => f; None => abort("a System File's path") }
+}
+
+///|
 /// The kind a file's name says (its extension).
 pub fn kind_of_name(name : String) -> FileKind {
   let l = ascii_lower(name)
@@ -1605,6 +1629,32 @@ pub fn is_html_preview(name : String, mime : String) -> Bool {
   normalized_mime(mime) == "text/html"
 }
 
+// (the endings source code and configuration are known by, and the files known by their whole name:
+// FilePreviewContent.tsx `textExtensions` and `textFileNames`, less the ones `kind_of_name` and `preview_as` name)
+let source_extensions : Array[String] = [
+  "jsonc", "json5", "jsonl", "ndjson", "yaml", "yml", "xml", "toml", "ini", "cfg", "conf", "env", "properties", "lock", "diff", "patch",
+  "pyi", "rb", "php", "pl", "pm", "lua", "r", "jl", "bash", "zsh", "fish", "ps1", "bat", "cmd",
+  "mjs", "cjs", "jsx", "mts", "cts", "vue", "svelte", "astro", "css", "scss", "sass", "less",
+  "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "m", "mm", "cs", "java", "kt", "kts", "scala", "groovy", "gradle", "swift", "go", "zig", "dart",
+  "exs", "erl", "hs", "ml", "clj", "cljs", "lisp", "el", "vim", "sql", "graphql", "gql", "proto", "tf", "hcl", "nix", "cmake",
+  "tex", "bib", "rst", "adoc", "org", "srt", "vtt", "glsl", "vert", "frag", "wgsl", "tla",
+]
+
+let source_names : Array[String] = ["makefile", "dockerfile", ".gitignore", ".gitattributes", ".editorconfig", ".npmrc", ".env"]
+
+// (what follows a name's last "/", in lower case)
+fn base_name_lower(name : String) -> String {
+  let l = ascii_lower(name)
+  let mut i = l.length() - 1
+  while i >= 0 {
+    if l.code_unit_at(i) == 0x2F {
+      return l.slice(i + 1, l.length())
+    }
+    i -= 1
+  }
+  l
+}
+
 ///|
 /// The preview a file named `name` (with optional declared `mime`) has.
 pub fn preview_as(name : String, mime~ : String = "") -> PreviewAs {
@@ -1636,8 +1686,10 @@ pub fn preview_as(name : String, mime~ : String = "") -> PreviewAs {
     PreviewAs::AsNotebook
   } else if ext == "zip" || ext == "tar" || ext == "tgz" || ext == "gz" {
     PreviewAs::AsArchive
-  } else if ["yaml", "yml", "toml", "xml", "ini", "cfg", "conf", "env", "jsonl", "ndjson", "jsonc", "css", "scss", "mjs", "cjs", "jsx", "go", "java", "kt", "swift", "c", "h", "cc", "cpp", "hpp", "rb", "php", "lua", "sql", "graphql", "proto", "tf", "diff", "patch", "bash", "zsh"].contains(ext) {
+  } else if source_extensions.contains(ext) || source_names.contains(base_name_lower(name)) {
     PreviewAs::AsCode
+  } else if normalized_mime(mime) == "text/markdown" {
+    PreviewAs::AsMarkdown
   } else if normalized_mime(mime) == "text/html" {
     PreviewAs::AsHtml
   } else if normalized_mime(mime) == "image/svg+xml" {
@@ -1807,12 +1859,12 @@ pub fn drive_rows(files : Array[DriveFile], space : String, path : Array[String]
   }
   let folder_keys : Array[String] = []
   for f in folders {
-    folder_keys.push(ascii_lower(f.name))
+    folder_keys.push(ecma_string::to_lower_case(f.name))
   }
   let folder_order = sorted_order(folders.length(), fn(a : Int, b : Int) { natural_cmp(folder_keys[a], folder_keys[b]) })
   let file_keys : Array[String] = []
   for f in here {
-    file_keys.push(ascii_lower(f.name))
+    file_keys.push(ecma_string::to_lower_case(f.name))
   }
   let sign = if sort.desc { -1 } else { 1 }
   let file_order = sorted_order(here.length(), fn(a : Int, b : Int) {
@@ -2001,6 +2053,26 @@ pub fn drive_space_writable(spaces : Array[DriveSpace], id : String) -> Bool {
 }
 
 ///|
+/// The space a recording saved to Drive is in (audio-capture's target: the person's own Drive).
+pub let drive_recordings_space : String = "comma-drive"
+
+///|
+/// A saved file's path as Drive names it: relative to its space.
+pub fn drive_path_in_space(path : String) -> String {
+  if path.starts_with("/") { path.slice(1, path.length()).to_string() } else { path }
+}
+
+///|
+/// Whether a client may change this file (driveStore.ts `driveFileWritable`): a System File by its own path (the memory's
+/// and the instructions), any other by its space.
+pub fn drive_file_writable(spaces : Array[DriveSpace], f : DriveFile) -> Bool {
+  match system_file_path(f.id) {
+    Some(path) => system_file_writable(path)
+    None => drive_space_writable(spaces, f.space)
+  }
+}
+
+///|
 /// The most a chat attachment holds (core chat/model/protocol.ts `MAX_ATTACHMENT_BYTES`).
 pub let attachment_max_bytes : Int64 = 10000000L
 
@@ -2009,22 +2081,25 @@ pub let attachment_max_bytes : Int64 = 10000000L
 pub let attachments_max : Int = 8
 
 ///|
-/// What Ask Comma Agent hands Home's composer of `files` (DriveRoute.tsx `askCommaAgent`): the files within the
-/// attachment limits (each at most `attachment_max_bytes`, `attachments_max` of them), and how many were left out.
-pub fn drive_ask_admit(files : Array[DriveFile]) -> (Array[DriveFile], Int) {
-  let admitted : Array[DriveFile] = []
-  let mut skipped = 0
-  for f in files {
-    if f.folder {
-      continue
+/// The file types a message's attachment takes (protocol.ts `ATTACHMENT_EXTENSIONS`).
+let attachment_extensions : ImmArray[String] = ImmArray::from_array([
+  ".png", ".jpg", ".jpeg", ".gif", ".webp",
+  ".md", ".markdown", ".txt", ".csv", ".tsv", ".json", ".jsonl", ".xml", ".yaml", ".yml", ".toml", ".html", ".htm", ".log",
+  ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".svg", ".zip",
+  ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".mp4", ".mov", ".m4v", ".webm",
+])
+
+///|
+/// Whether a message takes an attachment of this name (protocol.ts `isAllowedAttachment`): by what follows its last ".".
+pub fn attachment_allowed(name : String) -> Bool {
+  let mut i = name.length() - 1
+  while i >= 0 {
+    if name.code_unit_at(i) == 0x2E {
+      return attachment_extensions.contains(ascii_lower(name.slice(i, name.length()).to_string()))
     }
-    if f.size > attachment_max_bytes || admitted.length() >= attachments_max {
-      skipped += 1
-    } else {
-      admitted.push(f)
-    }
+    i -= 1
   }
-  (admitted, skipped)
+  false
 }
 
 ///|
@@ -2501,9 +2576,15 @@ pub fn status_bucket(status : String) -> TaskState {
 /// Everything the account has to do with person `id` (PersonTasks.tsx:161): the Tasks together it hosts with them
 /// (`metas`' together), those they or a third person host with both of them (`collabs`), what they asked of the
 /// account's Comma (`incoming`, by its sender) and what the account asked of theirs (`sent`, to their workspace; a
-/// withdrawn one left out).
-pub fn person_task_rows(id : String, tasks : Array[TaskItem], metas : Array[TaskMeta], collabs : Array[CollabRow], incoming : Array[IncomingRequestRow], sent : Array[SentRequestRow]) -> Array[PersonTaskRow] {
+/// withdrawn one left out). `bans`: the Tasks that may not be archived (`AppModel::archive_bans`).
+pub fn person_task_rows(id : String, tasks : Array[TaskItem], metas : Array[TaskMeta], collabs : Array[CollabRow], incoming : Array[IncomingRequestRow], sent : Array[SentRequestRow], bans : Array[(String, String)]) -> Array[PersonTaskRow] {
   let out : Array[PersonTaskRow] = []
+  let banned = fn(task : String) -> Bool {
+    for b in bans {
+      if b.0 == task { return true }
+    }
+    false
+  }
   let task_of = fn(conv : String) -> Option[TaskItem] {
     for t in tasks {
       if t.id == conv {
@@ -2517,7 +2598,7 @@ pub fn person_task_rows(id : String, tasks : Array[TaskItem], metas : Array[Task
       Some(x) =>
         if x.together.contains(id) {
           let can_close = (t.state == TaskState::InProgress || t.state == TaskState::NeedsReview) && !t.id.starts_with("station:")
-          let can_archive = t.state != TaskState::InProgress
+          let can_archive = !banned(t.id)
           let actions : Array[String] = []
           if can_close {
             actions.push("close_collab")
@@ -2563,7 +2644,7 @@ pub fn person_task_rows(id : String, tasks : Array[TaskItem], metas : Array[Task
       } else if r.status == "accepted" {
         match task {
           Some(t) =>
-            if t.state != TaskState::InProgress {
+            if !banned(t.id) {
               ("archive_task", ["archive_task"], r.task)
             } else {
               ("", [], r.task)
@@ -3148,3 +3229,17 @@ pub fn inbox_sent_rows(all : Array[SentRequestRow]) -> Array[SentRequestRow] {
 ///|
 /// `CftReplyReview.tsx:70`: a reply published from here holds at most 4,000 characters.
 pub let cft_reply_limit : Int = 4000
+
+///|
+/// How long a reply is as its limit counts it (`CftReplyReview.tsx`: `Intl.Segmenter` graphemes of the trimmed draft):
+/// characters as people see them, an emoji of several code points one, which is how the server counts it too.
+pub fn cft_reply_length(draft : String) -> Int {
+  let s = ecma_string::trim(draft)
+  let mut at = 0
+  let mut n = 0
+  while at < s.length() {
+    at = text::next_grapheme_utf8(s, at)
+    n += 1
+  }
+  n
+}

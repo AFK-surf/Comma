@@ -1,0 +1,237 @@
+// What a decision card, the Task's card and the glances beside them in the reel share (HomeFirstPrinciples.tsx
+// `renderFeedCard` and `renderDeckGlance`, home-desk.css, home-reel.css): the sheet they stand on, the head (where the
+// card comes from on one line, its title under it), the wash of a card brought to the reader, and the foot's buttons.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (home-reel.css `.comma-ig-reel-card .comma-fp-feed-card-sections`: text-sm on 1.65)
+fn card_words() -> comma_tokens::TypeRole {
+  comma_ui::with_line(comma_tokens::type_scale_text_sm, comma_tokens::type_scale_text_sm.size * 1.65)
+}
+
+///|
+/// The sheet a card, a glance and the empty place stand on in the reel (`.comma-ig-reel-deck :is(.comma-fp-feed-card,
+/// .comma-fp-deck-empty-card)`): the main panel's ground, 20 round, one deep shadow, no ring.
+pub fn reel_sheet(v : view::View) -> Unit {
+  comma_ui::face(v, fn() { reel_card_radius }, fn() { comma_ui::colors().main_panel_bg }, shadow=fn() { reel_card_shadow })
+}
+
+///|
+/// Where a card comes from, as its head says it (`cardSourceOf`): the glyph's app ("" by its name), its name, the
+/// channel ("" none) and whether the card opens there.
+#derive(Eq)
+pub struct CardSource {
+  kind : CardKind
+  app_id : String
+  name : String
+  channel : String
+  opens : Bool
+}
+
+///|
+/// What a card is, by its glyph (`DeckItemGlyph`): a suggestion with its source's mark, an automation, a Task.
+#derive(Eq)
+pub enum CardKind {
+  SourceCard
+  AutomationCard
+  TaskCard
+}
+
+// (`DeckItemGlyph` as home-reel.css draws it: a 16 mark in text-secondary on a 32 round bg-quaternary)
+fn card_glyph_node(parent : view::View, s : CardSource) -> Unit {
+  let _ = parent.box(fn(g : view::View) -> Unit {
+    // (`.comma-ig-reel-card .comma-fp-card-glyph { width: 32px; height: 32px }`)
+    let _ = g.width(view::Live::Is(Some(32.0))).height(view::Live::Is(Some(32.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    comma_ui::face(g, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_quaternary })
+    let side = comma_tokens::space_xl
+    let ink = fn() { comma_ui::colors().text_secondary }
+    let icon = match s.kind {
+      CardKind::AutomationCard => Some(ic("CalendarRepeatIcon"))
+      CardKind::TaskCard => Some(ic("BubbleAlertIcon"))
+      CardKind::SourceCard => None
+    }
+    match icon {
+      Some(i) => { let _ = comma_ui::icon_node(g, i, side, ink) }
+      None => {
+        // (`LinkProviderIcon`: the app's mark, else its name's, else the puzzle)
+        let by_app = if s.app_id != "" { comma_ui::brand_logo_node(g, s.app_id, side, ink~) } else { None }
+        if by_app is None && comma_ui::brand_logo_node(g, s.name, side, ink~) is None {
+          let _ = comma_ui::icon_node(g, ic("PuzzleIcon"), side, ink)
+        }
+      }
+    }
+  })
+}
+
+///|
+/// A card's head: its glyph, where it comes from (a button where `open` is given and the source opens) and, for a Task,
+/// when it last changed (`at`, 0 not said); under them its title, four lines at most. `layer` given, what is cut short
+/// or shortened says the whole under the pointer. `lit` whether the pointer is over a part of the card that opens its
+/// source; `drag` moves the card, its hand said where `grabs`. The node.
+pub fn card_head_node(
+  card : view::View,
+  m : comma_app_state::AppModel,
+  title : () -> String,
+  source : () -> CardSource,
+  at~ : () -> Int64 = fn() { 0L },
+  layer? : comma_ui::Layer,
+  open? : () -> Unit,
+  lit~ : () -> Bool = fn() { false },
+  drag? : (view::Drag) -> Unit,
+  grabs~ : () -> Bool = fn() { false },
+) -> view::View {
+  card.box(fn(head : view::View) -> Unit {
+    match drag {
+      Some(hd) => {
+        // (`.comma-fp-stack:not([data-depth="0"]) .comma-fp-feed-card-head { cursor: grab }`)
+        let _ = head.on_drag(hd).cursor(view::Live::By(fn() { if grabs() { Some(view::Cursor::Grab) } else { None } }))
+      }
+      None => ()
+    }
+    // (`gap: xl; padding: 2xl 2xl 0`)
+    let _ = head.shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_2xl, comma_tokens::space_2xl, comma_tokens::space_2xl, 0.0)))
+    let _ = head.box(fn(slot : view::View) -> Unit {
+      // (the head is a grid of two columns, its close button's the second and empty in the reel: the line ends one gap
+      // short of the title)
+      let _ = slot.margin(view::Live::Is((0.0, 0.0, comma_tokens::space_xl, 0.0))).min_width(view::Live::Is(Some(0.0)))
+      let _ = slot.by_room(fn(line : view::View, room : view::Room) {
+        let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_width(view::Live::Is(Some(0.0)))
+        line.switch_by(source, fn(sh : view::View, s : CardSource) -> Unit {
+          let _ = sh.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          card_glyph_node(sh, s)
+          if s.name == "" {
+            return
+          }
+          let full = if s.channel != "" { s.name + " (" + s.channel + ")" } else { s.name }
+          let says = fn() { msg("mail_preview_open_in", args=[("provider", full)]) }
+          // (`.comma-fp-card-source-btn`: its name keeps its width, the channel gives way, 70% of the line at most)
+          let said = fn(v : view::View, channel_role : comma_tokens::TypeRole) {
+            let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).max_width(view::Live::By(fn() { Some(room.width() * 0.7) }))
+            let role = fn(r : comma_tokens::TypeRole) { comma_ui::with_line(r, comma_tokens::type_scale_text_xs.line) }
+            let name = words_node(v, fn() { if s.kind == CardKind::TaskCard { s.name } else { comma_app_state::short_source_name(s.name) } }, role(comma_tokens::type_scale_text_sm), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, max_lines=1)
+            let _ = name.shrink(view::Live::Is(0.0))
+            if s.channel != "" {
+              let ch = words_node(v, fn() { s.channel }, role(channel_role), fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+              let _ = ch.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            }
+          }
+          let arrow = fn(v : view::View, over : () -> Bool) {
+            let lean = comma_ui::eased_by(v, over, comma_tokens::ms_state_change, reel_ease_out)
+            let a = comma_ui::icon_node(v, ic("ArrowUpRightIcon"), 13.0, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, lean.shown(v), c.text_tertiary) })
+            let _ = a.offset(view::Live::By(fn() { let k = if ui::reduced_motion() { 0.0 } else { lean.shown(v) }; (k, -k) }))
+          }
+          match open {
+            Some(go) if s.opens => {
+              let b = plain_button(sh, says, go, fn(b : view::View) {
+                said(b, comma_tokens::type_scale_text_sm)
+                arrow(b, fn() { comma_ui::lit(b, fn() { true }) || lit() })
+              }, hover_ground=false)
+              match layer {
+                Some(l) => comma_ui::tooltip_node(l, b, says)
+                None => ()
+              }
+            }
+            _ => {
+              let p = sh.box(fn(p : view::View) -> Unit {
+                said(p, if s.opens { comma_tokens::type_scale_text_sm } else { comma_tokens::type_scale_text_xs })
+                if s.opens {
+                  arrow(p, fn() { false })
+                }
+              })
+              match layer {
+                Some(l) if s.kind != CardKind::TaskCard => comma_ui::tooltip_node(l, p, fn() { full })
+                _ => ()
+              }
+            }
+          }
+        })
+        // (`DeckItemTime`: a dot, then how long ago, text-sm quaternary; the full time under the pointer)
+        line.show(fn() { at() > 0L }, at_once=true, fn(tv : view::View) -> Unit {
+          let _ = tv.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+          let role = comma_ui::with_line(comma_tokens::type_scale_text_sm, comma_tokens::type_scale_text_xs.line)
+          let ink = fn() { comma_ui::colors().text_quaternary }
+          let zh = fn() { locale() == comma_i18n::Locale::ZhCn }
+          let _ = words_node(tv, fn() { "·" }, role, ink)
+          let _ = words_node(tv, fn() { comma_app_state::deck_relative_date(at(), m.clock.get(), zh()) }, role, ink, tabular=true)
+          match layer {
+            Some(l) => comma_ui::tooltip_node(l, tv, fn() { comma_app_state::deck_full_stamp(at(), zh()) })
+            None => ()
+          }
+        })
+      })
+    })
+    // (`.comma-fp-feed-card-title`: text-md semibold, four lines, -0.01em)
+    let ti = words_node(head, title, comma_ui::with_tracking(comma_tokens::type_scale_text_md, -0.01), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true, max_lines=4)
+    let _ = ti.margin(view::Live::Is((0.0, 0.0, comma_tokens::space_md, 0.0)))
+    match layer {
+      Some(l) => comma_ui::tooltip_node(l, ti, title)
+      None => ()
+    }
+  })
+}
+
+///|
+/// What a glance says of its card under the head (`renderDeckGlance`): Comma's reading, as the card's own body begins;
+/// one flowing paragraph, its line breaks as spaces (`.comma-fp-brief-understanding` keeps none).
+pub fn card_reading_node(card : view::View, reading : () -> String) -> view::View {
+  card.box(fn(s : view::View) -> Unit {
+    let _ = s.shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_2xl, comma_tokens::space_xl, comma_tokens::space_2xl, comma_tokens::space_2xl)))
+    let _ = words_node(s, fn() { squash_spaces(reading()) }, card_words(), fn() { comma_ui::colors().text_primary }, wrap=true)
+  })
+}
+
+///|
+/// The wash over a card Home brought the reader to (`.comma-fp-feed-card[data-flash]::after`): brand-500 at 5% in a 1px
+/// ring at 45%, whole by 18%, once over 1100 ms (600 with motion reduced). The card's last part, over what it holds.
+pub fn card_flash_node(card : view::View, m : comma_app_state::AppModel, id : String, flashed : signals::Ref[Int]) -> Unit {
+  let asked = fn() { let (n, at) = m.ui.deck_focus_id.get(); if at == id { n } else { 0 } }
+  let _ = comma_ui::flash_node(card, asked, flashed, comma_ui::flash_once(0.18, reel_ease_out), ms=1100.0, reduced_ms=600.0, ground=fn() { comma_ui::alpha(comma_tokens::palette_brand_500, 0.05) }, radius=fn() { reel_card_radius }, edge=fn() { (comma_tokens::border_width_default, comma_ui::alpha(comma_tokens::palette_brand_500, 0.45)) })
+}
+
+///|
+/// A quieter way out at a card's foot (`.comma-fp-deck-action`, 40 high and round in the reel): its glyph and its name,
+/// no box until the pointer is on it; `active` in brand-500 (Edit in chat while its words are staged).
+pub fn deck_action_node(parent : view::View, icon : comma_icons::Icon, label : () -> String, press : () -> Unit, active~ : () -> Bool = fn() { false }) -> view::View {
+  plain_button(parent, label, press, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).height(view::Live::Is(Some(comma_tokens::space_5xl))).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_lg, 0.0))).shrink(view::Live::Is(0.0))
+    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) })
+    let ink = fn(rest : Int64) { if active() { comma_tokens::palette_brand_500 } else { comma_ui::mix(comma_ui::colors().text_primary, hand.shown(b), rest) } }
+    let _ = comma_ui::icon_node(b, icon, comma_tokens::space_xl, fn() { ink(comma_ui::colors().text_tertiary) })
+    let _ = words_node(b, label, comma_tokens::type_scale_text_sm, fn() { ink(comma_ui::colors().text_secondary) }, weight=comma_tokens::weight_medium, max_lines=1)
+  }, hover_ground=false)
+}
+
+///|
+/// A card's main action (`.comma-fp-quiet-primary-btn`, 40 high and round in the reel): solid ink, the one filled
+/// control on the card; its words cut short where its room is less.
+pub fn deck_primary_node(parent : view::View, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }) -> view::View {
+  plain_button(parent, label, press, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { !disabled() }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).height(view::Live::Is(Some(comma_tokens::space_5xl))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).alpha(view::Live::By(fn() { if disabled() { 0.5 } else { 1.0 } }))
+    // (hovered, 86% text-primary into the card's ground)
+    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { comma_ui::mix(comma_ui::colors().text_primary, 1.0 - 0.14 * hand.shown(b), card_bg()) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    let _ = b.box(fn(w : view::View) -> Unit {
+      let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(w, label, comma_tokens::type_scale_text_sm, card_bg, weight=comma_tokens::weight_medium, max_lines=1)
+    })
+  }, disabled~, hover_ground=false)
+}
+
+///|
+/// Words in a well of the card, read before they are sent (`.comma-fp-card-prompt`, `.comma-fp-brief-single-choice`).
+pub fn card_well_node(parent : view::View, words : () -> String, ink : () -> Int64) -> view::View {
+  parent.box(fn(w : view::View) -> Unit {
+    let _ = w.min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+    comma_ui::face(w, fn() { comma_tokens::radius_xl }, well_bg, edge=fn() { (comma_tokens::border_width_0_5, well_ring()) })
+    let _ = ui::words_picked(w)
+    let _ = words_node(w, words, card_words(), ink, wrap=true)
+  })
+}

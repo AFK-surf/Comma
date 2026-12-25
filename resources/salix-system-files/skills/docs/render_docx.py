@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 import tempfile
+# nosem: python.lang.security.use-defused-xml -- the only parse refuses a document type declaration, so no entity is ever defined
 import xml.etree.ElementTree as ET
 from os import makedirs, replace
 from os.path import abspath, basename, exists, expanduser, join, splitext
@@ -14,6 +15,16 @@ from pdf2image import convert_from_path, pdfinfo_from_path
 TWIPS_PER_INCH: int = 1440
 
 
+class DoctypeError(ValueError):
+    """The document's XML has a document type declaration, which OOXML does not allow."""
+
+
+class _NoDoctypeBuilder(ET.TreeBuilder):
+    # The parser calls this at `<!DOCTYPE`, in any encoding, before it reads an entity declaration.
+    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
+        raise DoctypeError("word/document.xml has a <!DOCTYPE> declaration")
+
+
 def calc_dpi_via_ooxml_docx(input_path: str, max_w_px: int, max_h_px: int) -> int:
     """Calculate DPI from OOXML `word/document.xml` page size (w:pgSz in twips).
 
@@ -23,7 +34,7 @@ def calc_dpi_via_ooxml_docx(input_path: str, max_w_px: int, max_h_px: int) -> in
     """
     with ZipFile(input_path, "r") as zf:
         xml = zf.read("word/document.xml")
-    root = ET.fromstring(xml)
+    root = ET.fromstring(xml, parser=ET.XMLParser(target=_NoDoctypeBuilder()))
     ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
 
     # Common placements: w:body/w:sectPr or w:body/w:p/w:pPr/w:sectPr
@@ -263,6 +274,8 @@ def main() -> None:
                 dpi = calc_dpi_via_ooxml_docx(input_path, args.width, args.height)
             else:
                 raise RuntimeError("Skip OOXML DPI; not a DOCX container")
+        except DoctypeError:
+            raise
         except Exception:
             dpi = calc_dpi_via_pdf(input_path, args.width, args.height)
 

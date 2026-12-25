@@ -56,6 +56,7 @@ test "request avatars: a sender's and a recipient's avatar are read from their o
   let collab_path = comma_protocol::file_source_path(comma_protocol::FileSource::CollaborationAvatar("g_c", "t_c", "u_c", "rev_c"), false).unwrap_or("")
   debug_assert(collab_path != "", "collaboration avatar path valid")
   debug_assert(host.has_request("GET", collab_path), "the collaboration member's avatar asked:" + waiting_paths(host))
+  b.assert_current()
 }
 
 test "request avatars: wire collaborations preserve named guests and exclude invited members on active rows" {

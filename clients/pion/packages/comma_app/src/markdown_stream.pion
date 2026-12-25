@@ -149,8 +149,8 @@ fn same_block(a : markdown::Block, b : markdown::Block) -> Bool {
       }
       true
     }
-    (markdown::Block::Table(_, h1, r1), markdown::Block::Table(_, h2, r2)) => {
-      if !same_table_cells(h1, h2) || r1.length() != r2.length() {
+    (markdown::Block::Table(a1, h1, r1), markdown::Block::Table(a2, h2, r2)) => {
+      if a1 != a2 || !same_table_cells(h1, h2) || r1.length() != r2.length() {
         return false
       }
       for i in 0..<r1.length() {
@@ -1147,7 +1147,7 @@ fn markdown_node(parent : view::View, part : MdPart, model? : comma_app_state::A
               } else {
                 highlighting_by(part.code, fn() { let _ = code_block_node(slot, info, code, corner=20.0) })
               }
-            Some(markdown::Block::Table(_, head, rows)) => { let _ = table_node(slot, head, rows, model?=model) }
+            Some(markdown::Block::Table(aligns, head, rows)) => { let _ = table_node(slot, head, rows, aligns~, model?=model) }
             _ => ()
           }
       }
@@ -1254,7 +1254,7 @@ fn markdown_static_node(parent : view::View, items : Array[(Bool, markdown::Bloc
             } else {
               let _ = code_block_node(s, info, code, corner=20.0)
             }
-          markdown::Block::Table(_, head, rows) => { let _ = table_node(s, head, rows, model?=model) }
+          markdown::Block::Table(aligns, head, rows) => { let _ = table_node(s, head, rows, aligns~, model?=model) }
           _ => ()
         }
       })

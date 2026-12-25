@@ -62,6 +62,9 @@ pub enum StationEv {
   NeedRevokeToken(String, String, Int64)
   // Connected local device id for `(session_epoch, ws)` derived from `.status.json` (`""` when disconnected/absent/removed).
   LocalDeviceUpdated(Int, String, String)
+  // This computer's own connection to `ws` for `(session_epoch, ws)` (connector-runtime's `#publishScopeState`): whether
+  // it is up, and its access (`""` Full, `"local_file_read"` Read); None once the workspace has none here.
+  LocalConnectorState(Int, String, Option[(Bool, String)])
   // Local-file snapshot channel readiness for `ws` (true iff `.status.json` acks `connected` + `local_file_index_version == 2`)
   LocalFilesReadinessChanged(String, Bool)
   // Async result for `P1-098` offline local computer scope switch
@@ -99,6 +102,8 @@ pub struct StationWorkerState {
   pub batches : Map[Int, PendingSnapshotBatch]
   pub local_files_ready : Map[String, Bool]
   pub connected_devices : Map[String, String]
+  // (each workspace's `LocalConnectorState` as last said)
+  connectors_said : Map[String, (Bool, String)]
   pub mut session_epoch : Int
   pub mut station_started : Bool
   pub mut station_down : Bool
@@ -109,6 +114,8 @@ pub struct StationWorkerState {
   // repair has passed over everything)
   mut lfs_next_ms : Int64
   mut lfs_repaired : Bool
+  // (the Electron app's snapshots still to copy here, a few each tick: legacy_config_take.pion; None on any other build)
+  pub mut legacy_snapshots : Option[LegacySnapshots]
 }
 
 pub fn StationWorkerState::new(
@@ -143,6 +150,7 @@ pub fn StationWorkerState::new(
     batches: Map::new(),
     local_files_ready: Map::new(),
     connected_devices: Map::new(),
+    connectors_said: Map::new(),
     session_epoch: 0,
     station_started: false,
     station_down: false,
@@ -150,6 +158,7 @@ pub fn StationWorkerState::new(
     unavailable_said: false,
     lfs_next_ms: 0L,
     lfs_repaired: false,
+    legacy_snapshots: None,
   }
 }
 
@@ -228,7 +237,43 @@ fn StationWorkerState::note_station_state(self : StationWorkerState, exited : Op
   }
 }
 
+// (each connection as the station's own status says it: up only from this write of its file on, by this run of the
+// station; not up, the access asked of it)
+fn StationWorkerState::sync_connectors(self : StationWorkerState, emit : (StationEv) -> Unit) -> Unit {
+  let gone : Array[String] = []
+  for ws in self.connectors_said.keys() {
+    if !self.connector.slots.contains(ws) {
+      gone.push(ws)
+    }
+  }
+  for ws in gone {
+    self.connectors_said.remove(ws)
+    emit(StationEv::LocalConnectorState(self.session_epoch, ws, None))
+  }
+  for ws in self.connector.slots.keys() {
+    match self.connector.slots.get(ws) {
+      Some(slot) => {
+        let up = if self.station_down || slot.token.is_none() {
+          None
+        } else {
+          match self.connector.read_status(ws) {
+            Some(st) if st.state == "connected" && st.has_valid_scope && st.updated_at >= slot.written_at_s && st.updated_at >= self.station_min_status_s => Some(st.access_scope)
+            _ => None
+          }
+        }
+        let now = match up { Some(sc) => (true, sc); None => (false, slot.access_scope) }
+        if self.connectors_said.get(ws) != Some(now) {
+          self.connectors_said.set(ws, now)
+          emit(StationEv::LocalConnectorState(self.session_epoch, ws, Some(now)))
+        }
+      }
+      None => ()
+    }
+  }
+}
+
 fn StationWorkerState::sync_connected_devices(self : StationWorkerState, emit : (StationEv) -> Unit) -> Unit {
+  self.sync_connectors(emit)
   let seen : Map[String, String] = Map::new()
   for ws in self.connector.slots.keys() {
     let device_id = if self.station_down {
@@ -383,7 +428,7 @@ pub fn station_serve(recv_within : (Int64) -> StationIn, mono_ms : () -> Int64, 
 
 pub fn station_step(w : World, state : StationWorkerState, cmd : StationCmd, emit : (StationEv) -> Unit) -> Unit {
   station_step_at(clock_now_ms(w), augmented_station_path(w, state.station.os), state, cmd, emit, proxy=fn(server : String) {
-    connector_proxy(comma_net::current_proxy_settings(w), server)
+    connector_proxy(comma_net::proxy_settings_at(w, proxy_query_url(server)), server)
   }, mtime_ms=fn(path : String) { fs_mtime_ms(w, path) })
 }
 
@@ -400,6 +445,11 @@ pub fn station_step_at(
 ) -> Unit {
   match cmd {
     StationCmd::Start | StationCmd::Tick => state.keep_local_files(now, mtime_ms)
+    _ => ()
+  }
+  // (at a tick, never the start: a large file never holds the station back)
+  match (cmd, state.legacy_snapshots) {
+    (StationCmd::Tick, Some(l)) => l.step(state.snapshots, now)
     _ => ()
   }
   match cmd {
@@ -500,6 +550,7 @@ pub fn station_step_at(
     }
     StationCmd::SetScope(req, ws, access_scope) => {
       let res = if state.connector.root_dir == "" { Err("connector_home_unavailable") } else { state.connector.set_scope(ws, access_scope) }
+      state.sync_connectors(emit)
       emit(StationEv::ScopeDone(req, ws, access_scope, res))
     }
     StationCmd::SnapshotLocalFiles(req_id, ws, conv, text, owner_user_id, files) => {
@@ -603,6 +654,7 @@ pub fn station_step_at(
       if epoch != state.session_epoch {
         state.session_epoch = epoch
         state.connected_devices.clear()
+        state.connectors_said.clear()
       }
     StationCmd::SignOut => {
       for pair in state.connector.shutdown_all() {
@@ -636,41 +688,36 @@ pub fn station_aux_step(state : StationAuxState, cmd : StationAuxCmd, emit : (St
             saving: false,
             error: err,
             action_error: "",
-            runtimes: [].to_imm(),
+            runtimes: ImmArray::new(),
           }, false))
       }
     StationAuxCmd::SetLocalModelEndpoint(ws, runtime, base_url, api_key) =>
       match state.admin.set_account_source(ws, runtime, "endpoint", endpoint=Some((base_url, api_key))) {
         Ok(workspaces) => emit(StationEv::LocalModelsLoaded(local_models_feed_for_workspace(workspaces, ws), true))
         Err(err) =>
-          match state.admin.get_accounts() {
-            Ok(workspaces) => {
-              let f = local_models_feed_for_workspace(workspaces, ws)
-              emit(StationEv::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{ ..f, saving: false, action_error: err }, false))
-            }
-            Err(_) =>
-              emit(StationEv::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{
-                available: true,
-                loading: false,
-                saving: false,
-                error: "",
-                action_error: err,
-                runtimes: [].to_imm(),
-              }, false))
-          }
+          emit(StationEv::LocalModelsLoaded(local_models_after_refusal(state, ws, err), false))
       }
     StationAuxCmd::DisableLocalModel(ws, runtime) =>
       match state.admin.set_account_source(ws, runtime, "none") {
         Ok(workspaces) => emit(StationEv::LocalModelsLoaded(local_models_feed_for_workspace(workspaces, ws), true))
-        Err(err) =>
-          emit(StationEv::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{
-            available: true,
-            loading: false,
-            saving: false,
-            error: "",
-            action_error: err,
-            runtimes: [].to_imm(),
-          }, false))
+        Err(err) => emit(StationEv::LocalModelsLoaded(local_models_after_refusal(state, ws, err), false))
+      }
+  }
+}
+
+// (what the station holds after a refused or uncertain change of it (useLocalModelServers.ts `write`): read again, so the
+// page shows what holds beside the refusal)
+fn local_models_after_refusal(state : StationAuxState, ws : String, err : String) -> comma_app_state::LocalModelsFeed {
+  match state.admin.get_accounts() {
+    Ok(workspaces) => comma_app_state::LocalModelsFeed::{ ..local_models_feed_for_workspace(workspaces, ws), action_error: err }
+    Err(_) =>
+      comma_app_state::LocalModelsFeed::{
+        available: true,
+        loading: false,
+        saving: false,
+        error: "",
+        action_error: err,
+        runtimes: ImmArray::new(),
       }
   }
 }
@@ -737,13 +784,16 @@ pub fn LocalStationHost::new(
     stopped: false,
   }
   bridge.set_local_models_available(held == "")
+  bridge.runs_on_computer()
   bridge.on_local_connector_scope_async(fn(ws : String, sc : String) {
     if h.stopped {
       h.bridge.local_connector_scope_done(ws, sc, Err("local_connector_unavailable"))
     } else if h.held != "" || h.unavailable != "" {
       h.bridge.local_connector_scope_done(ws, sc, Err(if h.held != "" { h.held } else { h.unavailable }))
     } else {
-      let _ = h.to_worker(StationCmd::SetScope(0, ws, sc))
+      if !h.to_worker(StationCmd::SetScope(0, ws, sc)) {
+        h.bridge.local_connector_scope_done(ws, sc, Err("local_connector_unavailable"))
+      }
     }
   })
   bridge.on_local_models_refresh(fn(ws : String) { let _ = h.to_aux(StationAuxCmd::RefreshLocalModels(ws)) })
@@ -830,6 +880,7 @@ pub fn LocalStationHost::sync_session(self : LocalStationHost) -> Unit {
       self.last_ws = ""
       self.pruned_told = None
       self.ready_workspaces.clear()
+      self.bridge.forget_local_connectors()
       let _ = self.to_worker(StationCmd::SignOut)
       let _ = self.to_worker(StationCmd::SetSession(self.session_epoch))
     }
@@ -837,6 +888,7 @@ pub fn LocalStationHost::sync_session(self : LocalStationHost) -> Unit {
   }
   if sid != self.last_session || acct != self.last_account {
     if self.last_session != "" || self.last_account != "" {
+      self.bridge.forget_local_connectors()
       let _ = self.to_worker(StationCmd::SignOut)
       self.session_epoch = self.session_epoch + 1
       let _ = self.to_worker(StationCmd::SetSession(self.session_epoch))
@@ -1052,6 +1104,11 @@ fn LocalStationHost::on_event(self : LocalStationHost, ev : StationEv) -> Unit {
         }
       }
     }
+    StationEv::LocalConnectorState(epoch, ws, state) =>
+      // (one of the session before says nothing of this one's)
+      if epoch == self.session_epoch && self.last_session != "" {
+        self.bridge.set_local_connector(ws, state)
+      }
     StationEv::LocalFilesReadinessChanged(ws, ready) =>
       if ws != "" {
         if ready {

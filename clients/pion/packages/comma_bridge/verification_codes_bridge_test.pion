@@ -44,6 +44,7 @@ test "codes bridge: a copy is told once to the server, and the code stays howeve
   h.advance(86400000L)
   r.app.settle()
   debug_assert(vcb_marks(r.b.model.chat.get()) == "a-2:482910", "a day later: " + vcb_marks(r.b.model.chat.get()))
+  r.b.assert_current()
 }
 
 test "codes bridge: in a thread's pane a reply's code replaces the root's" {
@@ -56,4 +57,5 @@ test "codes bridge: in a thread's pane a reply's code replaces the root's" {
   match pane.root { Some(m) => all.push(m); None => () }
   for m in pane.replies { all.push(m) }
   debug_assert(vcb_marks(all) == "a-1:482910:old a-2:731164", vcb_marks(all))
+  r.b.assert_current()
 }

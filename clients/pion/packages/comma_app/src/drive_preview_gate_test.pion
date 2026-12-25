@@ -112,7 +112,7 @@ test "P1-049 list: a Markdown file's text arriving leaves the list scrolled wher
   }
   m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), with_text))
   t.run_for(600.0)
-  debug_assert(shows(t, "The text arrived."), "the text in the preview")
+  debug_assert(t.query(view::Role::Text, label="The text arrived.") is Some(_), "the text in the preview")
   let after = in_list()
   // (old: the whole list made again for the new text, scrolled back to its top, every row a new node)
   debug_assert((after.rect.1 - clicked.rect.1).abs() <= 1.0, "where it was: \{clicked.rect.1} -> \{after.rect.1}")

@@ -47,7 +47,7 @@ test "screen debug: the device's station read, the action's body sent before its
   debug_assert(dx_view(h, "d2").error == "invalid" && dx_view(h, "d2").message == "screen is required", "not a device")
   h.cmd(CoreCmd::OpenScreenDebug("d3", "", "dev_1", "android:emu-1", "wipe", [("instance", "x")].to_imm()))
   debug_assert(dx_view(h, "d3").message == "action is required", "no such action")
-  h.cmd(CoreCmd::OpenScreenDebug("d4", "", "dev_1", "android:emu-1", "restart", [].to_imm()))
+  h.cmd(CoreCmd::OpenScreenDebug("d4", "", "dev_1", "android:emu-1", "restart", ImmArray::new()))
   debug_assert(dx_view(h, "d4").message == "instance is required", "no instance")
   debug_assert(h.mesh_duplexes.length() == streams + 1, "nothing asked for any of them")
 }

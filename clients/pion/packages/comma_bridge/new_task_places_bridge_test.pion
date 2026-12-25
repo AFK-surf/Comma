@@ -57,6 +57,7 @@ test "New task places: the machines are read once per opening; with nothing kept
   let roster_reads = np_count(r, "GET", ws_demo_path + "/stations") - np_count(r, "GET", ws_demo_path + "/stations/events")
   debug_assert(roster_reads == 2 && np_count(r, "GET", ws_demo_path + "/devices?limit=50") == 2, "once more for the second opening: " + roster_reads.to_string())
   t.dispose()
+  r.b.assert_current()
 }
 
 test "New task places: Code reads the repositories, the chosen one's branches; coding.start carries the runtime and its default branch" {
@@ -82,6 +83,7 @@ test "New task places: Code reads the repositories, the chosen one's branches; c
   let bodies = nt_bodies(r, "POST", ws_demo_path + "/coding/sessions")
   debug_assert(bodies.length() == 1 && bodies[0].contains("\"text\":\"Fix the footer\",\"repo\":{\"owner\":\"example\",\"name\":\"repo\",\"base_ref\":\"main\"},\"model\":{\"provider\":\"codex\"}}"), "coding.start: \{bodies.length()} \{if bodies.length() > 0 { bodies[0] } else { "" }}")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "New task places: switching workspace with the window open lets the workspace it held go; closed, nothing is held (review probe 5)" {
@@ -99,4 +101,5 @@ test "New task places: switching workspace with the window open lets the workspa
   r.b.act(comma_app_state::AppAction::CloseNewTask)
   r.b.sync()
   debug_assert(!r.app.host.stream_open(a + "/events") && !r.app.host.stream_open("/v1/comma/workspaces/ws_team/stations/events"), "nothing held once closed")
+  r.b.assert_current()
 }

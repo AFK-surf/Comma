@@ -1,0 +1,26 @@
+// A Loop's zone against `Intl`'s `shortOffset` (Chrome 159 and Node 24 on 5 January and 5 July 2026), as
+// taskLoopLabels.ts `taskLoopForeignZone` says it.
+
+test "a foreign zone's offset: as Intl writes it winter and summer, none at the reader's own offset, for an alias of it, or a zone not known" {
+  let winter = 1767571200000L
+  let summer = 1783209600000L
+  set_local_offset(fn(_ms : Int64) { 480 })
+  for r in [
+    ("America/New_York", "GMT-5", "GMT-4"),
+    ("Europe/London", "GMT+0", "GMT+1"),
+    ("Asia/Kolkata", "GMT+5:30", "GMT+5:30"),
+    ("Asia/Calcutta", "GMT+5:30", "GMT+5:30"),
+    ("America/St_Johns", "GMT-3:30", "GMT-2:30"),
+    ("Asia/Kathmandu", "GMT+5:45", "GMT+5:45"),
+    ("Etc/GMT+12", "GMT-12", "GMT-12"),
+    ("UTC", "GMT+0", "GMT+0"),
+    ("us/eastern", "GMT-5", "GMT-4"),
+  ] {
+    let got = (foreign_zone_offset(r.0, winter), foreign_zone_offset(r.0, summer))
+    debug_assert(got == (Some(r.1), Some(r.2)), "\{r.0}: \{got.0.unwrap_or("none")}, \{got.1.unwrap_or("none")}")
+  }
+  for z in ["Asia/Shanghai", "Asia/Hong_Kong", "Asia/Singapore", "", "Factory", "Mars/Olympus"] {
+    debug_assert(foreign_zone_offset(z, winter) is None, "\{z}: nothing said")
+  }
+  set_local_offset(fn(_ms : Int64) { 0 })
+}

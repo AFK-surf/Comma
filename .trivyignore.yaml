@@ -1,0 +1,35 @@
+# Accepted findings of the Trivy scan in .github/workflows/security-checks.yml, each by ID, file and expiry date.
+# An entry stops applying on its date: upgrade the package, or review the reason again.
+#
+# transformers runs only in the staging embedding service (k8s/vast-inference), which loads one pinned model from local
+# files. These entries are void as soon as that service runs `transformers serve` or loads a model from outside.
+vulnerabilities:
+  - id: CVE-2026-145808
+    paths: ["k8s/vast-inference/requirements.txt"]
+    expired_at: 2027-03-25
+    statement: The service does not run `transformers serve`.
+  - id: CVE-2026-4372
+    paths: ["k8s/vast-inference/requirements.txt"]
+    expired_at: 2027-03-25
+    statement: The service loads only its pinned model, from local files.
+  - id: CVE-2026-5241
+    paths: ["k8s/vast-inference/requirements.txt"]
+    expired_at: 2027-03-25
+    statement: The model is not LightGlue, and the service loads only local files.
+  - id: CVE-2026-9856
+    paths: ["k8s/vast-inference/requirements.txt"]
+    expired_at: 2027-03-25
+    statement: The service does not call `save_pretrained`.
+
+# extract-zip 2.0.1 has no fixed upstream release yet. Its only caller is
+# clients/apps/electron/src/main/modules/compute-node/host-preparation.ts:640-690,
+# which verifies published host archives by SHA-256 + byte size and rejects
+# symlink entries (`mode === 0o120000`), >100k entries, and >8 GiB expansion in `onEntry`.
+  - id: CVE-2026-19693
+    paths: ["pnpm-lock.yaml"]
+    expired_at: 2027-03-25
+    statement: Host archive extraction verifies SHA-256 + size and rejects symlinks in onEntry (host-preparation.ts:640-690).
+  - id: CVE-2026-56876
+    paths: ["pnpm-lock.yaml"]
+    expired_at: 2027-03-25
+    statement: Host archive extraction verifies SHA-256 + size and rejects symlinks in onEntry (host-preparation.ts:640-690).

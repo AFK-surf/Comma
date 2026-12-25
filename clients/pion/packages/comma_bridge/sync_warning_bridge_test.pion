@@ -44,6 +44,7 @@ test "sync warning: Home's chat read empty where it held messages warns in a toa
   reply_snapshot(r, [held, demo_msg("a-2", 2, "agent", "New", "")])
   r.b.sync()
   debug_assert(sync_gone(m), "a whole read lets it go")
+  r.b.assert_current()
 }
 
 test "sync warning: only the shown conversation's: leaving Home's chat lets its warning go" {
@@ -57,6 +58,7 @@ test "sync warning: only the shown conversation's: leaving Home's chat lets its 
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
   r.b.sync()
   debug_assert(sync_gone(m), "no conversation of it shown: let go")
+  r.b.assert_current()
 }
 
 let SW_SIDE_EVENTS : String = "/v1/comma/groups/g_demo/conversations/events?wait=30000&conversation_id=t-smoke"
@@ -105,6 +107,7 @@ test "sync warning: Home's read failing long is the quiet status alone, kept thr
   reply_snapshot(r, [held])
   r.b.sync()
   debug_assert(paused(r) == [] && sync_notice(m) is None, "read: gone")
+  r.b.assert_current()
 }
 
 test "sync warning: the right sidebar's Task out of date is said for it alone, beside Home's, and goes as its tab closes" {
@@ -123,6 +126,7 @@ test "sync warning: the right sidebar's Task out of date is said for it alone, b
   r.app.settle()
   r.b.sync()
   debug_assert(paused(r) == ["home"], "its tab closed: the Task's let go, Home's kept: \{paused_said(r)}")
+  r.b.assert_current()
 }
 
 test "sync warning: out of date raises no toast and lets the lost-content one go; the quiet status set changes only when it does" {
@@ -136,4 +140,5 @@ test "sync warning: out of date raises no toast and lets the lost-content one go
   let before = m.chat_sync_paused.get()
   m.chat_sync_paused_set(["home"])
   debug_assert(physical_equal(m.chat_sync_paused.get(), before), "the same set: not set again")
+  r.b.assert_current()
 }

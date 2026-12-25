@@ -108,6 +108,35 @@ fn page_title(t : comma_app_state::SettingsTab) -> String {
   }
 }
 
+// (what General's rows say now, the page's and the search's words)
+fn reply_style_words(m : comma_app_state::AppModel) -> String {
+  if m.settings_failed("model:style") { msg("settings_reply_style_failed") } else { workspace_scoped(m, msg("settings_reply_style_description")) }
+}
+
+fn system_prompt_words(m : comma_app_state::AppModel) -> String {
+  let fd = m.settings_feed.get()
+  if fd.instructions_failed {
+    msg("settings_system_prompt_load_failed")
+  } else {
+    workspace_scoped(m, if fd.instructions.unwrap_or("") == "" { msg("settings_system_prompt_description") } else { msg("settings_system_prompt_set") })
+  }
+}
+
+// (this Mac cannot; it waits to be allowed in System Settings)
+fn keep_awake_words(m : comma_app_state::AppModel) -> String {
+  let status = m.pref("keepAwakeWhenLidClosedStatus", "unavailable")
+  let asks = m.pref_on("keepAwakeWhenLidClosed", false) && (status == "not-registered" || status == "requires-approval")
+  msg(if m.can(comma_app_state::web_sign_in) {
+    "settings_keep_awake_lid_closed_description"
+  } else if status == "unavailable" {
+    "settings_keep_awake_lid_closed_unavailable_description"
+  } else if asks {
+    "settings_keep_awake_lid_closed_requires_approval_description"
+  } else {
+    "settings_keep_awake_lid_closed_description"
+  })
+}
+
 ///|
 /// The Team Workspace's organization as Settings names it: its name as read, else the workspace's.
 pub fn team_name(m : comma_app_state::AppModel) -> String {
@@ -197,7 +226,7 @@ fn section(parent : view::View, label : String, rows : (view::View) -> Unit, not
     }
     let _ = s.box(fn(card : view::View) -> Unit {
       // (`border-[0.5px]` takes its room: the rows sit inside it)
-      let _ = card.clips(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5)))
+      let _ = card.clips(view::Live::Is(true)).padding(view::Live::By(fn() { let w = comma_ui::line_width(card, comma_tokens::border_width_0_5); (w, w, w, w) }))
       comma_ui::face(card, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().main_panel_item_bg }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
       rows(card)
     })
@@ -234,16 +263,16 @@ fn status_badge_node(
 // its title text-primary and description `line-clamp-2 text-quaternary` on the text-sm line; optional leading mark; its control at its end)
 // (`dense`: SettingsPanel's `density: "dense"` row, `items-center gap-xl px-xl py-md` with no least height)
 // (`whole`: the panel's `wholeDescription` row, its description shown whole however long it is)
-fn row(card : view::View, title : String, description : String, control : (view::View) -> Unit, last~ : Bool = false, dim~ : Bool = false, dense~ : Bool = false, whole~ : Bool = false, leading? : (view::View) -> Unit, error_text~ : String = "", warning_by? : () -> String, title_status? : (view::View) -> Unit) -> Unit {
-  row_with(card, title, if description == "" { None } else { Some(fn() { description }) }, control, last~, dim~, dense~, whole~, leading?=leading, error_text~, warning_by?=warning_by, title_status?=title_status)
+fn row(card : view::View, title : String, description : String, control : (view::View) -> Unit, last~ : Bool = false, dim~ : Bool = false, dense~ : Bool = false, whole~ : Bool = false, leading? : (view::View) -> Unit, error_text~ : String = "", warning_by? : () -> String, error_under? : () -> String, title_status? : (view::View) -> Unit, fixed~ : Bool = false) -> Unit {
+  row_with(card, title, if description == "" { None } else { Some(fn() { description }) }, control, last~, dim~, dense~, whole~, leading?=leading, error_text~, warning_by?=warning_by, error_under?=error_under, title_status?=title_status, fixed~)
 }
 
 // (a stacked row (SettingsPanel's `layout: "stack"`): `flex-col items-stretch gap-md px-lg py-lg`, its control the
 // row's whole width and its title said only (`sr-only`), the rule under all but the last)
 fn stack_row(card : view::View, title : String, control : (view::View) -> Unit, last~ : Bool = false) -> Unit {
   let _ = card.box(fn(r : view::View) -> Unit {
-    note_settings_row(title, r)
-    let _ = r.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg + (if last { 0.0 } else { comma_tokens::border_width_0_5 }))))
+    settings_row_found(title, r)
+    let _ = r.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::By(fn() { (comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg + (if last { 0.0 } else { comma_ui::line_width(r, comma_tokens::border_width_0_5) })) }))
     let _ = r.box(fn(c : view::View) -> Unit {
       let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).fills_across(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Group, label=title))))
       control(c)
@@ -258,29 +287,58 @@ fn stack_row(card : view::View, title : String, control : (view::View) -> Unit, 
 
 // (a row whose description changes: shown while it says something; `title_status`: SettingsPanel's `statusPlacement:
 // "title"`, its state beside its title, `gap-md`)
-fn row_by(card : view::View, title : String, description : () -> String, control : (view::View) -> Unit, last~ : Bool = false, whole~ : Bool = false, error_by? : () -> String, title_status? : (view::View) -> Unit) -> Unit {
-  row_with(card, title, Some(description), control, last~, dim=false, live=true, whole~, error_by?=error_by, title_status?=title_status)
+fn row_by(card : view::View, title : String, description : () -> String, control : (view::View) -> Unit, last~ : Bool = false, whole~ : Bool = false, error_by? : () -> String, error_under? : () -> String, title_status? : (view::View) -> Unit, fixed~ : Bool = false) -> Unit {
+  row_with(card, title, Some(description), control, last~, dim=false, live=true, whole~, error_by?=error_by, error_under?=error_under, title_status?=title_status, fixed~)
 }
 
-fn row_with(card : view::View, title : String, description : Option[() -> String], control : (view::View) -> Unit, last~ : Bool, dim~ : Bool, live~ : Bool = false, dense~ : Bool = false, whole~ : Bool = false, leading? : (view::View) -> Unit, error_text~ : String = "", warning_by? : () -> String, error_by? : () -> String, title_status? : (view::View) -> Unit) -> Unit {
+// (whether this is in the settings card's narrow layout, `data-layout="tabs"`: the card marks the layout it chose
+// (SettingsPage.tsx), so what its rows change follows the card's own width; false wherever else a row is)
+let settings_tabs_here : ui::Context[Bool] = ui::Context::new(fn() { false })
+
+// (whether this is in a row whose dropdown of a fixed width has come under its words, its section 500 wide at most
+// (`@max-[500px]/settings-section`))
+let settings_row_squeezed : ui::Context[Bool] = ui::Context::new(fn() { false })
+
+// (a settings dropdown's own width, None its words' (`.comma-settings-dropdown`): the row's whole where the row stands
+// its control under its words)
+fn settings_dropdown_width(b : view::View, width : Option[Double]) -> Unit {
+  let whole = fn() { settings_tabs_here.get(b) || settings_row_squeezed.get(b) }
+  let _ = b.grow(view::Live::By(fn() { if whole() { 1.0 } else { 0.0 } })).min_width(view::Live::By(fn() { if whole() { Some(0.0) } else { None } }))
+  if width is Some(_) {
+    let _ = b.width(view::Live::By(fn() { if whole() { None } else { width } }))
+  }
+}
+
+// (on a narrow card (sidebar.css `[data-layout="tabs"]`) a row stands its control under its words, `gap-md`, as wide as
+// the row, and its description is never cut; `fixed`: its control a dropdown of a fixed width, which comes under the
+// words sooner, its section 500 wide)
+fn row_with(card : view::View, title : String, description : Option[() -> String], control : (view::View) -> Unit, last~ : Bool, dim~ : Bool, live~ : Bool = false, dense~ : Bool = false, whole~ : Bool = false, leading? : (view::View) -> Unit, error_text~ : String = "", warning_by? : () -> String, error_by? : () -> String, error_under? : () -> String, title_status? : (view::View) -> Unit, fixed~ : Bool = false) -> Unit {
   let _ = card.box(fn(r : view::View) -> Unit {
-    // (the row a search result jumps to takes the focus, read out by its title: SettingsPanel's `data-setting-id`
-    // row, `tabIndex={-1}`)
-    note_settings_row(title, r)
-    let active = fn() { settings_active_item.get() != "" && settings_active_item.get() == title }
-    let _ = r.focusable(view::Live::By(active)).says(view::Live::By(fn() { if active() { Some(view::said(view::Role::Group, label=title)) } else { None } }))
+    // (jumped to, it is read out by its title)
+    settings_row_found(title, r)
+    let tabs = fn() { settings_tabs_here.get(r) }
+    let squeezed = fn() { fixed && (match card.laid_size_told() { Some((w, _)) => w <= 500.0; None => false }) }
+    if fixed {
+      settings_row_squeezed.provide_by(r, squeezed)
+    }
+    let under = fn() { tabs() || squeezed() }
     let _ = r
-    .row(view::Live::Is(true))
-    .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .gap(view::Live::Is(comma_tokens::space_xl))
     .min_height(view::Live::Is(if dense { None } else { Some(comma_tokens::space_7xl + comma_tokens::space_lg) }))
     // (its `border-b-[0.5px]` takes its room under all but the last)
-    .padding(view::Live::Is((comma_tokens::space_xl, if dense { comma_tokens::space_md } else { comma_tokens::space_xl }, comma_tokens::space_xl, (if dense { comma_tokens::space_md } else { comma_tokens::space_xl }) + (if last { 0.0 } else { comma_tokens::border_width_0_5 }))))
+    .padding(view::Live::By(fn() { (comma_tokens::space_xl, if dense { comma_tokens::space_md } else { comma_tokens::space_xl }, comma_tokens::space_xl, (if dense { comma_tokens::space_md } else { comma_tokens::space_xl }) + (if last { 0.0 } else { comma_ui::line_width(r, comma_tokens::border_width_0_5) })) }))
     .alpha(view::Live::Is(if dim { comma_tokens::opacity_disabled } else { 1.0 }))
+    // (a refusal or what it needs stands under the row, its whole width: SettingsPanel's `errorMessage`
+    // (`flex-wrap gap-y-sm`, `w-full text-xs`) and `content` (`pt-xl`); the line over it holds the rest)
+    let whole_row = r
+    let r = if error_under is Some(_) || warning_by is Some(_) { r.box(fn(line : view::View) -> Unit { let _ = line.grow(view::Live::Is(1.0)) }) } else { r }
+    let _ = r
+    .row(view::Live::By(fn() { !under() }))
+    .lines_up(view::Live::By(fn() { if under() { None } else { Some(view::Along::Middle) } }))
+    .gap(view::Live::By(fn() { if tabs() { comma_tokens::space_md } else { comma_tokens::space_xl } }))
     match leading {
       Some(draw) => {
         let _ = r.box(fn(g : view::View) -> Unit {
-          let _ = g.shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = g.shrink(view::Live::Is(0.0)).lines_up(view::Live::By(fn() { Some(if under() { view::Along::Start } else { view::Along::Middle }) })).lies_along(view::Live::Is(view::Lies::Middle))
           draw(g)
         })
       }
@@ -296,18 +354,23 @@ fn row_with(card : view::View, title : String, description : Option[() -> String
             draw(line)
           })
         }
-        None => {
-          let _ = words_node(copy, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
-        }
+        None =>
+          copy.switch_by(tabs, fn(w : view::View, whole_words : Bool) -> Unit {
+            let _ = words_node(w, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=whole_words, max_lines=if whole_words { 0 } else { 1 })
+          })
       }
       match description {
-        Some(d) =>
-        if live {
-          copy.show(fn() { d() != "" }, fn(w : view::View) -> Unit {
-            let _ = words_node(w, d, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true, max_lines=if whole { 0 } else { 2 })
-          })
-        } else {
-          let _ = words_node(copy, d, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true, max_lines=if whole { 0 } else { 2 })
+        Some(d) => {
+          let about = fn(at : view::View) {
+            at.switch_by(tabs, fn(w : view::View, whole_words : Bool) -> Unit {
+              let _ = words_node(w, d, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true, max_lines=if whole || whole_words { 0 } else { 2 })
+            })
+          }
+          if live {
+            copy.show(fn() { d() != "" }, fn(w : view::View) -> Unit { about(w) })
+          } else {
+            about(copy)
+          }
         }
         None => ()
       }
@@ -321,24 +384,90 @@ fn row_with(card : view::View, title : String, description : Option[() -> String
             let _ = words_node(copy, fn() { error_text }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
           }
       }
-      // Update only the warning. Rebuilding the row would close the open account picker.
-      match warning_by {
-        Some(warning) => copy.show(fn() { warning() != "" }, fn(w : view::View) -> Unit {
-          let _ = words_node(w, warning, comma_tokens::type_mini, fn() { comma_ui::colors().text_warning_primary }, wrap=true)
-        })
-        None => ()
-      }
     })
     let _ = r.box(fn(c : view::View) -> Unit {
       let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
       control(c)
     })
+    let r = whole_row
+    // Update only the refusal and the warning. Rebuilding the row would close the open account picker.
+    row_under(r, error_under, comma_tokens::space_sm, fn() { comma_ui::colors().text_error_primary })
+    row_under(r, warning_by, comma_tokens::space_xl, fn() { comma_ui::colors().text_warning_primary })
     if !last {
       let _ = r.box(fn(rule : view::View) -> Unit {
         let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
       })
     }
   })
+}
+
+// (words under a row's line while there are any, `over` apart, read out at once (`role="alert"`))
+fn row_under(r : view::View, words : Option[() -> String], over : Double, ink : () -> Int64) -> Unit {
+  match words {
+    Some(say) => r.show(fn() { say() != "" }, fn(w : view::View) -> Unit {
+      let _ = w.padding(view::Live::Is((0.0, over, 0.0, 0.0))).says(view::Live::By(fn() { Some(view::said(view::Role::Alert, label=say())) }))
+      let _ = words_node(w, say, comma_tokens::type_mini, ink, wrap=true)
+    })
+    None => ()
+  }
+}
+
+// (a list's row that opens its page (SettingsPanel's `onOpen` row): hovered `bg-secondary`; its mark's tile, its name
+// `font-medium` over its line, then its state (SettingsStatusText), what leads its end and a chevron that is only drawn;
+// the whole row is the button, named `opens`, its ring inside the card)
+fn profile_list_row(
+  card : view::View,
+  title : String,
+  description : String,
+  opens : String,
+  mark : (view::View) -> Unit,
+  open : () -> Unit,
+  state~ : (String, String, Bool) = ("", "", false),
+  end? : (view::View) -> Unit,
+  last~ : Bool = false,
+) -> Unit {
+  let b = plain_button(card, fn() { opens }, open, fn(b : view::View) {
+    note_settings_row(title, b)
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_xl))
+    .fills_across(view::Live::Is(true))
+    .min_height(view::Live::Is(Some(comma_tokens::space_7xl + comma_tokens::space_lg)))
+    .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl + (if last { 0.0 } else { comma_tokens::border_width_0_5 }))))
+    .ground(view::Live::By(fn() { let s = hand.shown(b); if s <= 0.001 { 0L } else { comma_ui::alpha(comma_ui::colors().bg_secondary, s) } }))
+    device_tile(b, comma_tokens::space_4xl, comma_tokens::radius_md, fn(t : view::View, _ink : () -> Int64) { mark(t) })
+    let _ = b.box(fn(copy : view::View) -> Unit {
+      let _ = copy.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+      let _ = words_node(copy, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+      if description != "" {
+        let _ = words_node(copy, fn() { description }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true, max_lines=2)
+      }
+    })
+    if state.0 != "" || end is Some(_) {
+      let _ = b.box(fn(e : view::View) -> Unit {
+        let _ = e.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+        if state.0 != "" {
+          device_state_words(e, state.0, state.1, pending=state.2)
+        }
+        match end {
+          Some(draw) => draw(e)
+          None => ()
+        }
+      })
+    }
+    let _ = comma_ui::icon_node(b, ic("ChevronRightSmallIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_quaternary })
+    if !last {
+      let _ = b.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+    }
+    let _ = b.box(fn(ring : view::View) -> Unit {
+      let _ = ring.over(view::Live::Is(true)).points(view::Live::Is(false)).edge(view::Live::By(fn() { if b.focus_shown() { (2.0, comma_ui::colors().border_brand) } else { (0.0, 0L) } }))
+    })
+  }, hover_ground=false)
+  let _ = b.focus_ring(view::Live::Is(None))
 }
 
 // (a theme's swatch (commaCustomThemeStudio.tsx ThemeSwatch): `h-5 gap-xs rounded-md bg-primary px-xs` in its own
@@ -399,46 +528,44 @@ fn theme_look(t : comma_app_state::ThemeChoice, st : comma_app_state::Studio) ->
 let studio_from : signals::Ref[Option[(view::View, signals::Signal[Bool])]] = signals::ref_new(None)
 
 // (Theme: ThemePicker's Dropdown (`size="sm" width="content"`, `${settings_theme_select}: ${label}`): the chosen
-// theme's swatch and name; its menu the six themes, each with its swatch; Custom, or the trigger while Custom is
+// theme's swatch and name; its list the six themes, each with its swatch; Custom, or the trigger while Custom is
 // chosen, opens Theme Studio)
 fn theme_picker(x : view::View, layer : comma_ui::Layer, m : comma_app_state::AppModel, studio_open : signals::Signal[Bool]) -> Unit {
   let open = signals::signal(false)
-  let trigger = plain_button(x, fn() { msg("settings_theme_select") + ": " + theme_label(m.theme.get()) }, fn() {
-    if signals::untracked(fn() { m.theme.get() }) == comma_app_state::ThemeChoice::Custom {
-      comma_ui::cause(fn() { open.set(false); studio_open.set(true) })
-    } else {
-      comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) })
+  let studio = fn() { comma_ui::cause(fn() { studio_open.set(true) }) }
+  let trigger = settings_select(x, layer, msg("settings_theme_select"), fn() {
+    let out : Array[comma_ui::SelectItem] = []
+    for i, c in theme_choices {
+      let (t, divided) = c
+      out.push(comma_ui::select_item(i.to_string(), theme_label(t), divided~, leading=fn(v : view::View) { theme_swatch(v, fn() { theme_look(t, m.studio.get()) }) }))
     }
-  }, fn(b : view::View) {
-    // (select-primitives.tsx: the sm trigger `text-sm line + 2·md` tall, `px-[calc(lg+xxs)]`, `gap-md`)
-    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).height(view::Live::Is(Some(comma_tokens::type_small.line + 2.0 * comma_tokens::space_md))).padding(view::Live::Is((comma_tokens::space_lg + comma_tokens::space_xxs, 0.0, comma_tokens::space_lg + comma_tokens::space_xxs, 0.0)))
-    comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, if open.get() { comma_ui::colors().border_brand } else { comma_ui::colors().border_primary }) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
-    theme_swatch(b, fn() { theme_look(m.theme.get(), m.studio.get()) })
-    let _ = words_node(b, fn() { theme_label(m.theme.get()) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
-    let _ = comma_ui::icon_node(b, ic("ChevronDownIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_quaternary })
-  })
-  studio_from.v = Some((trigger, open))
-  let made = [false]
-  trigger.reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
-    if on && !made[0] {
-      made[0] = true
-      comma_ui::menu_node(layer, trigger, open, fn() {
-        let now = signals::untracked(fn() { m.theme.get() })
-        let st = signals::untracked(fn() { m.studio.get() })
-        let rows : Array[comma_ui::MenuRow] = []
-        for c in theme_choices {
-          let (t, divided) = c
-          rows.push(comma_ui::menu_item(theme_label(t), fn() {
-            m.act(comma_app_state::AppAction::SetThemeChoice(t))
-            if t == comma_app_state::ThemeChoice::Custom {
-              comma_ui::cause(fn() { studio_open.set(true) })
-            }
-          }, checked=t == now, divided~, leading=fn(r : view::View) { theme_swatch(r, fn() { theme_look(t, st) }) }))
+    out
+  }, fn() {
+    let now = m.theme.get()
+    let mut at = -1
+    for i, c in theme_choices {
+      if c.0 == now {
+        at = i
+      }
+    }
+    at.to_string()
+  }, fn(id : String) {
+    for i, c in theme_choices {
+      if i.to_string() == id {
+        m.act(comma_app_state::AppAction::SetThemeChoice(c.0))
+        if c.0 == comma_app_state::ThemeChoice::Custom {
+          studio()
         }
-        rows
-      }, label=msg("settings_theme_select"), width=comma_ui::tw(56.0), ground_first=true)
+      }
     }
-  })
+  }, press=fn() {
+    let custom = signals::untracked(fn() { m.theme.get() }) == comma_app_state::ThemeChoice::Custom
+    if custom {
+      studio()
+    }
+    custom
+  }, open~)
+  studio_from.v = Some((trigger, open))
 }
 
 // (a font family's face slot for its name in the menu (DropdownItem `fontFamily`): one of the slots words may name
@@ -483,46 +610,82 @@ fn parse_names(json : String) -> Array[String] {
   out
 }
 
+// (whether `items` lists `id`)
+fn select_lists(items : Array[comma_ui::SelectItem], id : String) -> Bool {
+  for it in items {
+    if it.id == id {
+      return true
+    }
+  }
+  false
+}
+
 // (Font family (AppSettingsRoute.tsx `appearance.font-family`, only where the host lists the families installed): the
 // default (Comma's own, `fontFamily.sans`), then each family, its name in its own face; the family kept stays listed
 // though it is gone; chosen, every word of the app is set in it and the device keeps it (`fontFamily`))
 fn font_family_picker(x : view::View, layer : comma_ui::Layer, m : comma_app_state::AppModel) -> Unit {
-  let open = signals::signal(false)
-  let label = fn() { let f = font_family_pref(m); if f == "" { msg("settings_default") } else { f } }
-  let trigger = plain_button(x, fn() { msg("settings_font_family") + ": " + label() }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(b : view::View) {
-    // (`width: "fixed"`: the sm trigger `w-64`)
-    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).width(view::Live::Is(Some(comma_ui::tw(64.0)))).height(view::Live::Is(Some(comma_tokens::type_small.line + 2.0 * comma_tokens::space_md))).padding(view::Live::Is((comma_tokens::space_lg + comma_tokens::space_xxs, 0.0, comma_tokens::space_lg + comma_tokens::space_xxs, 0.0)))
-    comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, if open.get() { comma_ui::colors().border_brand } else { comma_ui::colors().border_primary }) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
-    let _ = b.box(fn(v : view::View) -> Unit {
-      let _ = v.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-      let _ = words_node(v, label, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
-    })
-    let _ = comma_ui::icon_node(b, ic("ChevronDownIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_quaternary })
-  })
-  let made = [false]
-  trigger.reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
-    if on && !made[0] {
-      made[0] = true
-      comma_ui::menu_node(layer, trigger, open, fn() {
-        let kept = signals::untracked(fn() { font_family_pref(m) })
-        let families = local_families()
-        let listed : Array[String] = if kept == "" || families.contains(kept) { [] } else { [kept] }
-        for fam in families {
-          listed.push(fam)
-        }
-        let rows : Array[comma_ui::MenuRow] = [comma_ui::menu_item(msg("settings_default"), fn() { act_do(m, comma_app_state::SettingsCmd::SetPref("fontFamily", "")) }, checked=kept == "")]
-        for i, fam in listed {
-          let family = fam
-          let row = match font_preview_face(i, family) {
-            Some(face) => comma_ui::menu_item(family, fn() { act_do(m, comma_app_state::SettingsCmd::SetPref("fontFamily", family)) }, checked=family == kept, face~)
-            None => comma_ui::menu_item(family, fn() { act_do(m, comma_app_state::SettingsCmd::SetPref("fontFamily", family)) }, checked=family == kept)
-          }
-          rows.push(row)
-        }
-        rows
-      }, label=msg("settings_font_family"), width=comma_ui::tw(64.0), ground_first=true)
+  // (the families are asked for as the list first opens, and once: a face slot is given each)
+  let read : signals::Ref[Option[(String, Array[comma_ui::SelectItem])]] = signals::ref_new(None)
+  let items = fn() -> Array[comma_ui::SelectItem] {
+    let kept = signals::untracked(fn() { font_family_pref(m) })
+    match read.v {
+      Some((k, all)) if k == kept || (kept == "" || select_lists(all, kept)) => return all
+      _ => ()
     }
+    let families = local_families()
+    let listed : Array[String] = if kept == "" || families.contains(kept) { [] } else { [kept] }
+    for fam in families {
+      listed.push(fam)
+    }
+    let all : Array[comma_ui::SelectItem] = [comma_ui::select_item("", msg("settings_default"))]
+    for i, family in listed {
+      all.push(comma_ui::select_item(family, family, face?=font_preview_face(i, family)))
+    }
+    read.v = Some((kept, all))
+    all
+  }
+  let _ = settings_select(x, layer, msg("settings_font_family"), items, fn() { font_family_pref(m) }, fn(id : String) {
+    if id != signals::untracked(fn() { font_family_pref(m) }) {
+      act_do(m, comma_app_state::SettingsCmd::SetPref("fontFamily", id))
+    }
+  }, width=comma_ui::tw(64.0), narrow=true, value=fn() { let f = font_family_pref(m); if f == "" { msg("settings_default") } else { f } })
+}
+
+// (AirDrop's name in a dialog of `owner`'s (useAirDropNameSetting.tsx's overlay): the name in effect to start from, the
+// account's own as the placeholder and in the words of what clearing it does; Save only for a name changed and at most
+// 64 long, why under the field past them. Cleared, or the account's own typed back in, it follows the account again.
+// Opened by what it gives, on the name in effect)
+fn airdrop_name_dialog(owner : view::View, f : Frame, default_name : () -> String) -> (String) -> Unit {
+  let m = f.model
+  let open : signals::Signal[Bool] = signals::signal(false)
+  let field = ui::Field::new()
+  let typed = fn() { comma_app_state::airdrop_name_typed(field.text()) }
+  let too_long = fn() { comma_app_state::utf16_len(typed()) > comma_app_state::airdrop_name_max }
+  // (`too_long` as the person's typing made it so: the line saying why comes and goes by their act, the card easing)
+  let why : signals::Signal[Bool] = signals::signal(false)
+  // ("" the account's own, as it is kept)
+  let next = fn() { let t = typed(); if t == default_name() { "" } else { t } }
+  let kept = fn() { m.pref("airDropName", "").trim(" \t\r\n").to_string() }
+  let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
+  comma_ui::dialog_node(f.layer, open, fn() { msg("settings_airdrop_name") }, description=fn() { msg("settings_airdrop_name_default_hint", args=[("name", default_name())]) }, owner~, body=fn(b : view::View) {
+    let _ = comma_ui::input_node(b, field, placeholder=signals::untracked(default_name), label=msg("settings_airdrop_name"), invalid=too_long, max_length=comma_app_state::airdrop_name_max + 1, quiet=true, autofocus=true, edited=fn(_s : String) { comma_ui::cause(fn() { why.set(signals::untracked(too_long)) }) })
+    b.show(fn() { why.get() }, fn(e : view::View) -> Unit {
+      let _ = e.says(view::Live::Is(Some(view::said(view::Role::Alert, label=msg("settings_airdrop_name_too_long")))))
+      let _ = words_node(e, fn() { msg("settings_airdrop_name_too_long") }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+    })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, close)
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_save") }, fn() {
+      let name = signals::untracked(next)
+      close()
+      act_do(m, comma_app_state::SettingsCmd::SetPref("airDropName", name))
+    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { too_long() || next() == kept() })
   })
+  fn(now : String) {
+    field.set(now)
+    why.set(false)
+    comma_ui::cause(fn() { open.set(true) })
+  }
 }
 
 // Desktop-only prompt dialog matching React DesktopAppPrompt.tsx (`requestDesktopApp`).
@@ -596,20 +759,13 @@ fn general_category(c : view::View, f : Frame) -> Unit {
     let _ = g.gap(view::Live::Is(comma_tokens::space_3xl))
     // (Reply style: the Router's, read with Model & API's agents; empty until it is read)
     section(g, msg("settings_tone"), fn(card : view::View) {
-      row_by(card, msg("settings_reply_style"), fn() { if m.settings_failed("model:style") { msg("settings_reply_style_failed") } else { workspace_scoped(m, msg("settings_reply_style_description")) } }, fn(x : view::View) {
+      row_by(card, msg("settings_reply_style"), fn() { reply_style_words(m) }, fn(x : view::View) {
         let _ = choice(x, f.layer, msg("settings_reply_style"), fn() { [("chat", msg("settings_reply_style_chat")), ("default", msg("settings_reply_style_standard"))] }, fn() { match m.settings_feed.get().models { Some(v) => v.reply_style; None => "" } }, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetReplyStyle(id)) }, placeholder=msg("settings_reply_style_chat"), disabled=fn() { m.settings_feed.get().models == None })
       }, last=true)
     })
     // (System prompt: the Router's instructions, edited in their dialog)
     section(g, msg("settings_system_prompt"), fn(card : view::View) {
-      row_by(card, msg("settings_system_prompt_custom"), fn() {
-        let fd = m.settings_feed.get()
-        if fd.instructions_failed {
-          msg("settings_system_prompt_load_failed")
-        } else {
-          workspace_scoped(m, if fd.instructions.unwrap_or("") == "" { msg("settings_system_prompt_description") } else { msg("settings_system_prompt_set") })
-        }
-      }, fn(x : view::View) {
+      row_by(card, msg("settings_system_prompt_custom"), fn() { system_prompt_words(m) }, fn(x : view::View) {
         row_button(x, fn() { msg("settings_system_prompt_edit") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::SystemPrompt) }, busy=fn() { m.settings_feed.get().instructions == None || m.settings_busy("instructions") })
       }, last=true)
     })
@@ -697,10 +853,6 @@ fn general_category(c : view::View, f : Frame) -> Unit {
     if show_keep_awake {
       let keep_awake_status = fn() -> String { m.pref("keepAwakeWhenLidClosedStatus", "unavailable") }
       let keep_awake_chosen = fn() -> Bool { m.pref_on("keepAwakeWhenLidClosed", false) }
-      let keep_awake_waiting = fn() -> Bool {
-        let st = keep_awake_status()
-        st == "not-registered" || st == "requires-approval"
-      }
       let keep_awake_on = fn() -> Bool {
         if is_web() {
           false
@@ -709,18 +861,7 @@ fn general_category(c : view::View, f : Frame) -> Unit {
           keep_awake_chosen() && (st == "available" || st == "requires-approval")
         }
       }
-      let keep_awake_desc = fn() -> String {
-        if is_web() {
-          msg("settings_keep_awake_lid_closed_description")
-        } else if keep_awake_status() == "unavailable" {
-          msg("settings_keep_awake_lid_closed_unavailable_description")
-        } else if keep_awake_chosen() && keep_awake_waiting() {
-          msg("settings_keep_awake_lid_closed_requires_approval_description")
-        } else {
-          msg("settings_keep_awake_lid_closed_description")
-        }
-      }
-      row_by(card, msg("settings_keep_awake_lid_closed"), keep_awake_desc, fn(x : view::View) {
+      row_by(card, msg("settings_keep_awake_lid_closed"), fn() { keep_awake_words(m) }, fn(x : view::View) {
         let _ = comma_ui::toggle_node(
           x,
           keep_awake_on,
@@ -766,8 +907,6 @@ fn general_category(c : view::View, f : Frame) -> Unit {
   })
   // AirDrop reception (shown only on macOS desktop when the host exposes `airdrop`; includes device name row when on).
   if m.platform == comma_app_state::Platform::MacOS && !signals::untracked(is_web) && signals::untracked(fn() { m.can("airdrop") }) {
-    let airdrop_editing : signals::Signal[Bool] = signals::signal(false)
-    let airdrop_field = ui::Field::new()
     let airdrop_default_name = fn() -> String {
       let acc = m.account.get()
       comma_app_state::airdrop_default_name(acc.name, acc.email)
@@ -778,57 +917,23 @@ fn general_category(c : view::View, f : Frame) -> Unit {
     }
     // (a guest's session: `general.airdrop` hidden, its overlay naming this device from the account gone)
     c.show(fn() { !m.more.guest_session.get() }, fn(g : view::View) -> Unit {
+      let rename = airdrop_name_dialog(g, f, airdrop_default_name)
       section(g, msg("settings_airdrop"), fn(card : view::View) {
         row(card, msg("settings_show_in_airdrop"), msg("settings_show_in_airdrop_description"), fn(x : view::View) {
           pref_toggle(x, m, "showInAirDrop", true, msg("settings_show_in_airdrop"))
         }, last=false)
         // Named only while nearby devices can see Comma (AppSettingsRoute.tsx:1544).
         card.show(fn() { m.pref_on("showInAirDrop", true) }, fn(name_slot : view::View) -> Unit {
-          let name_desc = fn() -> String {
-            if airdrop_editing.get() && airdrop_field.text().trim(" \t\r\n").to_string().length() > 64 {
-              msg("settings_airdrop_name_too_long")
-            } else {
-              msg("settings_airdrop_name_description")
-            }
-          }
-          row_by(name_slot, msg("settings_airdrop_name"), name_desc, fn(x : view::View) {
-            x.switch_by(fn() { airdrop_editing.get() }, fn(ctrl : view::View, editing : Bool) -> Unit {
-              if !editing {
-                // (useAirDropNameSetting.tsx: `link-gray` sm, `gap-xs text-quaternary`, its name then
-                // `ChevronRightSmallIcon` `size-4`)
-                let _ = comma_ui::button_node(
-                  ctrl,
-                  airdrop_current_name,
-                  fn() {
-                    airdrop_field.set(signals::untracked(airdrop_current_name))
-                    airdrop_editing.set(true)
-                  },
-                  hierarchy=comma_ui::Hierarchy::LinkGray,
-                  size=comma_ui::Size::Medium,
-                  trailing=ic("ChevronRightSmallIcon"),
-                  rest_ink=fn() { comma_ui::colors().text_quaternary },
-                )
-              } else {
-                let _ = ctrl.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
-                let _ = ctrl.box(fn(inp : view::View) -> Unit {
-                  let _ = inp.width(view::Live::Is(Some(168.0)))
-                  let _ = comma_ui::input_node(inp, airdrop_field, placeholder=signals::untracked(airdrop_default_name), label=msg("settings_airdrop_name"), size=comma_ui::ControlSize::ControlSm)
-                })
-                row_button(ctrl, fn() { msg("settings_profile_save") }, fn() {
-                  let typed = airdrop_field.text().trim(" \t\r\n").to_string()
-                  if typed.length() > 64 {
-                    return
-                  }
-                  let def = signals::untracked(airdrop_default_name)
-                  let next = if typed == "" || typed == def { "" } else { typed }
-                  act_do(m, comma_app_state::SettingsCmd::SetPref("airDropName", next))
-                  airdrop_editing.set(false)
-                }, busy=fn() { airdrop_field.text().trim(" \t\r\n").to_string().length() > 64 }, hierarchy=comma_ui::Hierarchy::Primary)
-                row_button(ctrl, fn() { msg("settings_profile_cancel") }, fn() {
-                  airdrop_editing.set(false)
-                })
-              }
-            })
+          row(name_slot, msg("settings_airdrop_name"), msg("settings_airdrop_name_description"), fn(x : view::View) {
+            let _ = plain_button(x, fn() { msg("settings_airdrop_edit_name") + ": " + airdrop_current_name() }, fn() { rename(signals::untracked(airdrop_current_name)) }, fn(b : view::View) {
+              // (useAirDropNameSetting.tsx: `link-gray`, `max-w-72 gap-xs text-quaternary`, its name `max-w-64 truncate`,
+              // then `ChevronRightSmallIcon` `size-4`)
+              let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).max_width(view::Live::Is(Some(comma_ui::tw(72.0))))
+              let ink = fn() { let c = comma_ui::colors(); if comma_ui::lit(b, fn() { true }) { c.button_tertiary_fg_hover } else { c.text_quaternary } }
+              let words = words_node(b, airdrop_current_name, comma_tokens::type_small, ink, max_lines=1)
+              let _ = words.max_width(view::Live::Is(Some(comma_ui::tw(64.0))))
+              let _ = comma_ui::icon_node(b, ic("ChevronRightSmallIcon"), comma_ui::tw(4.0), ink)
+            }, hover_ground=false)
           }, last=true)
         })
       })
@@ -1015,7 +1120,7 @@ fn appearance_category(c : view::View, f : Frame, studio_open : signals::Signal[
   section(c, msg("settings_appearance"), fn(card : view::View) {
     row(card, msg("settings_theme"), msg("settings_theme_description"), fn(x : view::View) { theme_picker(x, f.layer, m, studio_open) })
     if ui::can_list_local_fonts() {
-      row(card, msg("settings_font_family"), msg("settings_font_family_description"), fn(x : view::View) { font_family_picker(x, f.layer, m) })
+      row(card, msg("settings_font_family"), msg("settings_font_family_description"), fn(x : view::View) { font_family_picker(x, f.layer, m) }, fixed=true)
     }
     row(card, msg("settings_font_size"), msg("settings_font_size_description"), fn(x : view::View) {
       let _ = choice(x, f.layer, msg("settings_font_size"), fn() { [("smaller", msg("settings_font_size_smaller")), ("small", msg("settings_font_size_small")), ("default", msg("settings_default")), ("large", msg("settings_font_size_large")), ("larger", msg("settings_font_size_larger"))] }, fn() { m.pref("fontSize", "default") }, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetPref("fontSize", id)) }, placeholder=msg("settings_font_size_select"))
@@ -1154,19 +1259,6 @@ fn profile_meters(p : comma_app_state::ProfileRow) -> Array[comma_app_state::Quo
   out
 }
 
-// (what needs the person on a profile, "" nothing (`profileProblem`): a lapsed sign-in, a refused key, a used-up plan)
-fn profile_problem(p : comma_app_state::ProfileRow) -> String {
-  if p.disabled || p.status == "checking" {
-    ""
-  } else if !profile_ok(p) {
-    msg(if p.subscription { "settings_providers_problem_expired" } else { "settings_providers_problem_key" })
-  } else if p.subscription && meters_at_most(profile_meters(p), 0) {
-    msg("settings_providers_problem_quota")
-  } else {
-    ""
-  }
-}
-
 fn meters_at_most(ws : Array[comma_app_state::QuotaRow], n : Int) -> Bool {
   for w in ws {
     if w.percent <= n {
@@ -1176,22 +1268,60 @@ fn meters_at_most(ws : Array[comma_app_state::QuotaRow], n : Int) -> Bool {
   false
 }
 
-// (its state where nothing needs the person (`profileStatus`): Off, Checking, Connected, Failed)
-fn profile_state(p : comma_app_state::ProfileRow) -> String {
-  msg(if p.disabled { "settings_providers_off" } else if p.status == "checking" { "settings_providers_checking" } else if profile_ok(p) { "settings_providers_connected" } else { "settings_providers_failed" })
-}
-
 // (a window as people know it (`windowLabel`): 5-hour or Weekly, after the model a one-model window is of)
 fn window_label(w : comma_app_state::QuotaRow) -> String {
   let base = if w.period == "5h" { msg("settings_providers_window_5h") } else if w.period == "week" { msg("settings_providers_quota_week") } else { model_words(w.period) }
   if w.model == "" { base } else { model_words(w.model) + " · " + base }
 }
 
+// (a meter's window in a word: 5h, the model a one-model week is of, or Weekly)
+fn meter_label(w : comma_app_state::QuotaRow) -> String {
+  if w.period == "5h" { msg("settings_providers_quota_5h") } else if w.model != "" { model_words(w.model) } else { msg("settings_providers_quota_week") }
+}
+
+///|
+/// What is left of each plan window in a list row (ProviderMarks.tsx `QuotaMeters`): its label (`text-xs text-tertiary`), a
+/// `h-1 w-10` bar where there are two windows at most, and its percentage in tabular figures (`min-w-[4ch] text-xs
+/// text-secondary`), warning at 10% or less; the windows `gap-x-xl gap-y-xs` apart. Hovered or focused, when it resets
+/// over how much is left. A meter pressed opens nothing.
+fn quota_meters(parent : view::View, layer : comma_ui::Layer, meters : Array[comma_app_state::QuotaRow]) -> Unit {
+  let _ = parent.box(fn(all : view::View) -> Unit {
+    let _ = all.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl)).wraps(view::Live::Is(Some(comma_tokens::space_xs)))
+    for w in meters {
+      let q = w
+      let label = meter_label(q)
+      let left = msg("settings_providers_quota_left", args=[("percent", q.percent.to_string())])
+      let low = q.percent <= 10
+      let one = plain_button(all, fn() { label + " · " + left }, fn() { () }, fn(b : view::View) {
+        let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).radius(view::Live::Is(comma_tokens::radius_sm)).shrink(view::Live::Is(0.0))
+        let _ = words_node(b, fn() { label }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+        if meters.length() <= 2 {
+          let _ = b.box(fn(track : view::View) -> Unit {
+            let _ = track.width(view::Live::Is(Some(comma_ui::tw(10.0)))).height(view::Live::Is(Some(comma_ui::tw(1.0)))).radius(view::Live::Is(comma_tokens::radius_full)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().fg_senary }))
+            let _ = track.box(fn(fill : view::View) -> Unit {
+              let _ = fill.width(view::Live::Is(Some(comma_ui::tw(10.0) * q.percent.to_double() / 100.0))).height(view::Live::Is(Some(comma_ui::tw(1.0)))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { if low { comma_ui::colors().fg_warning_secondary } else { comma_ui::colors().bg_brand_solid } }))
+            })
+          })
+        }
+        let _ = b.box(fn(n : view::View) -> Unit {
+          // (`min-w-[4ch]`: four of the figures' widths, Inter's tabular 0 being 0.62 of its size)
+          let _ = n.min_width(view::Live::Is(Some(comma_tokens::type_mini.size * 0.62 * 4.0)))
+          let look = view::WordsLook::{ ..comma_ui::words_in(comma_tokens::type_mini, max_lines=1), tabular: Some(true) }
+          let _ = n.words(view::Live::Is(q.percent.to_string() + "%"), look~).ink(view::Live::By(fn() { if low { comma_ui::colors().utility_warning_700 } else { comma_ui::colors().text_secondary } }))
+        })
+      }, cursor=fn() { None }, hover_ground=false)
+      comma_ui::tooltip_node(layer, one, fn() {
+        if q.reset_at != "" { msg("settings_providers_quota_reset", args=[("window", label), ("time", iso_short(q.reset_at))]) } else { label }
+      }, supporting=fn() { left })
+    }
+  })
+}
+
 // (the meters in a line, as the picker's account notes: `5h 80% · Week 40%`)
 fn meter_words(p : comma_app_state::ProfileRow) -> String {
   let parts : Array[String] = []
   for w in profile_meters(p) {
-    parts.push((if w.period == "5h" { msg("settings_providers_quota_5h") } else if w.model != "" { model_words(w.model) } else { msg("settings_providers_quota_week") }) + " " + w.percent.to_string() + "%")
+    parts.push(meter_label(w) + " " + w.percent.to_string() + "%")
   }
   parts.join(" · ")
 }
@@ -1231,6 +1361,9 @@ fn agent_picker(x : view::View, f : Frame, mv : signals::Signal[Option[comma_app
   let m = f.model
   let chosen = fn() { match mv.get() { Some(v) => if which == "router" { v.router } else { v.task }; None => ("", "", "", false) } }
   x.switch_by(fn() { match mv.get() { Some(v) => (v.models, v.profiles); None => ([], []) } }, fn(slot : view::View, k : (Array[comma_app_state::PickModel], Array[comma_app_state::ProfileRow])) -> Unit {
+    // (`.comma-settings-dropdown`: the row's whole width on a narrow card)
+    let whole = fn() { settings_tabs_here.get(slot) }
+    let _ = slot.grow(view::Live::By(fn() { if whole() { 1.0 } else { 0.0 } })).min_width(view::Live::By(fn() { if whole() { Some(0.0) } else { None } }))
     let (all, profiles) = k
     let now = signals::untracked(chosen)
     let served : Array[comma_app_state::PickModel] = []
@@ -1275,7 +1408,9 @@ fn agent_picker(x : view::View, f : Frame, mv : signals::Signal[Option[comma_app
       }
       for p in on {
         let meters = if p.subscription { profile_meters(p) } else { [] }
-        out.push(comma_ui::picker_account(p.id, p.name, note=if meters.length() > 0 { meter_words(p) } else { profile_line(p, true) }, warning=meters_at_most(meters, 10)))
+        let brand = match preset_by_id(m, p.preset) { Some(e) => e.brand; None => p.source }
+        let provider = p.provider
+        out.push(comma_ui::picker_account(p.id, p.name, mark=fn(v : view::View) { provider_mark(v, brand, provider, side=comma_ui::tw(4.0), tile=false) }, note=if meters.length() > 0 { meter_words(p) } else { profile_line(p, true) }, warning=meters_at_most(meters, 10)))
       }
       out
     }
@@ -1298,28 +1433,47 @@ fn agent_picker(x : view::View, f : Frame, mv : signals::Signal[Option[comma_app
       auto: msg("settings_providers_picker_auto"),
       auto_note: msg("settings_providers_picker_auto_note"),
       allow_paid: msg("settings_providers_allow_paid"),
+      allow_paid_hint: msg("settings_providers_allow_paid_on"),
       allow_paid_auto: msg("settings_providers_allow_paid_auto"),
       builtin: msg("settings_providers_builtin"),
       search: msg("settings_providers_picker_search"),
       no_match: msg("settings_providers_picker_no_match"),
     }
-    let _ = comma_ui::model_picker_node(slot, f.layer, picker, fn() { picked_of(chosen()) }, label~, labels~, builtin_icon=comma_icons::comma_product_mark)
+    let _ = comma_ui::model_picker_node(slot, f.layer, picker, fn() { picked_of(chosen()) }, label~, labels~, builtin_icon=comma_icons::comma_product_mark, action=(msg("settings_providers_add_profile"), fn() { open_models_pick(m) }))
   })
 }
 
-// (a part of the page not read yet, or refused: what it is, loading or the error; Retry only once on the page
-// (`retry`), Add profile on the profiles' row; never the empty state)
+// (a part of the page not read yet, or refused: the Agents with Retry; the profiles offering Add profile, off until
+// they are read (`models.profiles.add`), the refusal under them; never the empty state)
 fn models_waiting(card : view::View, m : comma_app_state::AppModel, failed : signals::Signal[Bool], title : String, retry~ : Bool = false) -> Unit {
-  row_by(card, title, fn() { if failed.get() { msg("settings_providers_error") } else { msg("common_loading") } }, fn(x : view::View) {
-    if retry {
+  let loading = fn() { if failed.get() { "" } else { msg("common_loading") } }
+  if retry {
+    row_by(card, title, loading, fn(x : view::View) {
       x.show(fn() { failed.get() }, fn(b : view::View) -> Unit {
         row_button(b, fn() { msg("common_retry") }, fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("models")) })
       })
-    } else {
-      // (the profiles' row offers Add profile meanwhile, as `models.profiles.add`)
-      row_button(x, fn() { msg("settings_providers_add_profile") }, fn() { open_models_pick(m) })
-    }
-  }, last=true)
+    }, last=true)
+  } else {
+    row_by(card, title, fn() { if failed.get() { msg("settings_providers_empty_hint") } else { msg("common_loading") } }, fn(x : view::View) {
+      row_button(x, fn() { msg("settings_providers_add_profile") }, fn() { open_models_pick(m) }, busy=fn() { true })
+    }, last=true, error_under=fn() { models_page_error(m) })
+  }
+}
+
+// (`message`: a refusal's code in the page's words; "" none)
+fn models_message(code : String) -> String {
+  match code {
+    "" => ""
+    "conflict" | "authorization_port_in_use" | "authorization_expired" | "model_not_served" | "pay_per_use_required" => provider_error_words(code, "")
+    c if c == comma_app_state::local_model_save_failed => msg("settings_providers_local_model_save_failed")
+    _ => msg("settings_providers_error")
+  }
+}
+
+// (`error`: the last change's refusal, else that the page could not be read; "" none)
+fn models_page_error(m : comma_app_state::AppModel) -> String {
+  let said = models_message(m.models_refusals.get().action)
+  if said != "" { said } else if m.settings_feed.get().models_failed != "" { msg("settings_providers_error") } else { "" }
 }
 
 // (Model & API's page as the model has it (useModelsCategory.tsx `view`): its rows, or one page of its own in their place;
@@ -1339,6 +1493,7 @@ fn models_category(c : view::View, f : Frame) -> Unit {
       comma_app_state::ModelsPage::ModelsPick => models_pick_page(v, f)
       comma_app_state::ModelsPage::ModelsTokenDance => models_token_dance_page(v, f)
       comma_app_state::ModelsPage::ModelsConnect(id, way) => models_connect_page(v, f, id, way)
+      comma_app_state::ModelsPage::ModelsReauth(id) => models_reauth_page(v, f, id)
       comma_app_state::ModelsPage::ModelsLocalConnect(_, editing) => models_local_connect_page(v, f, editing)
       comma_app_state::ModelsPage::ModelsLocalDetail(rt) => models_local_page(v, f, rt)
       comma_app_state::ModelsPage::ModelsProfile(id) => models_profile_page(v, f, id)
@@ -1378,6 +1533,15 @@ fn model_run_warning(mv : Option[comma_app_state::ModelsView], router : Bool) ->
   msg("settings_providers_allow_paid_none", args=[("names", names.join(", "))])
 }
 
+// (the Router's row: its own name, else Comma)
+fn router_row_name(name : String) -> String {
+  if name.trim(" ").to_string() != "" { name } else { "Comma" }
+}
+
+fn router_row_words(name : String) -> String {
+  msg(if is_router_word(name.trim(" ").to_string()) { "settings_providers_router_role_plain" } else { "settings_providers_router_role" })
+}
+
 fn models_page(c : view::View, f : Frame) -> Unit {
   let m = f.model
   // (the page's one read of the feed, kept apart from it: a change of the feed wakes this one effect, and the page's
@@ -1388,6 +1552,8 @@ fn models_page(c : view::View, f : Frame) -> Unit {
     mv.set(now.0)
     failed.set(now.1)
   })
+  let refusals = followed(c, fn() { m.models_refusals.get() })
+  let page_error = followed(c, fn() { models_page_error(m) })
   let listed = fn() { match mv.get() { Some(v) => v.listed; None => false } }
   let _ = c.box(fn(sec : view::View) -> Unit {
     // (made again as the Router is renamed: its row says its name)
@@ -1400,13 +1566,12 @@ fn models_page(c : view::View, f : Frame) -> Unit {
         }
         // (the Router: its own name, its role in a line ("Router ·" only where its name is its own), its rename the row's
         // overflow action before the picker, so the Router's and the Worker's pickers end on one edge)
-        let rname = if k.1.trim(" ").to_string() != "" { k.1 } else { "Comma" }
-        let named = !is_router_word(rname.trim(" ").to_string())
-        row(card, rname, if named { msg("settings_providers_router_role") } else { msg("settings_providers_router_role_plain") }, fn(x : view::View) {
+        let rname = router_row_name(k.1)
+        row(card, rname, router_row_words(rname), fn(x : view::View) {
           let more_open = signals::signal(false)
           // (`.comma-settings-row-overflow`: shown while the row is under a mouse, holds the focus or has its menu open,
           // and always where nothing hovers, only its opacity moving (`--motion-duration-state-change`))
-          let row_of = x.parent()
+          let row_of = match x.parent() { Some(line) => line.parent(); None => None }
           let _ = x.box(fn(ov : view::View) -> Unit {
             let shown = fn() {
               ui::pointing() != ui::Pointing::Mouse || more_open.get() || ov.focus_within() || (match row_of { Some(r) => r.pointer_within(); None => true })
@@ -1417,24 +1582,14 @@ fn models_page(c : view::View, f : Frame) -> Unit {
             comma_ui::menu_node(f.layer, more, more_open, fn() { [comma_ui::menu_item(msg("settings_providers_rename"), fn() { open_dialog(m, comma_app_state::SettingsDialog::RenameAgent) })] }, label=msg("settings_providers_actions", args=[("name", rname)]), width=comma_ui::tw(48.0), ground_first=true)
           })
           agent_picker(x, f, mv, "router", rname)
-        }, warning_by=fn() { model_run_warning(mv.get(), true) })
-        row(card, msg("settings_providers_worker"), msg("settings_providers_worker_role"), fn(x : view::View) { agent_picker(x, f, mv, "task", msg("settings_providers_worker")) }, warning_by=fn() { model_run_warning(mv.get(), false) })
-        row(card, msg("settings_task_place"), msg("settings_task_place_hint"), fn(x : view::View) {
-          let _ = choice(x, f.layer, msg("settings_task_place"), fn() {
-            let out = [("salix", msg("task_panel_run_place_comma"))]
-            match mv.get() {
-              Some(v) => if v.sandboxes { out.push(("sandbox", msg("task_panel_run_place_sandbox_plain"))) }
-              None => ()
-            }
-            out.push(("cloud_vm", msg("task_panel_run_place_cloud_vm")))
-            out
-          }, fn() { match mv.get() { Some(v) => v.place; None => "salix" } }, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetTaskPlace(id)) })
-        }, last=true)
+        }, warning_by=fn() { model_run_warning(mv.get(), true) }, error_under=fn() { models_message(refusals.get().router) })
+        row(card, msg("settings_providers_worker"), msg("settings_providers_worker_role"), fn(x : view::View) { agent_picker(x, f, mv, "task", msg("settings_providers_worker")) }, warning_by=fn() { model_run_warning(mv.get(), false) }, error_under=fn() { models_message(refusals.get().task) }, last=true)
       })
     })
   })
   // (the provider profiles, off ones included: each its mark, name and plan, its quota left, what needs the person or
-  // that it is off; pressed, its page; Add provider profile opens its dialog)
+  // that it is off or being checked; pressed, its page; Add profile opens the page it is chosen on)
+  let checking = followed(c, fn() { m.settings_feed.get().quota_busy })
   let _ = c.box(fn(sec : view::View) -> Unit {
     sec.switch_by(fn() { if listed() { match mv.get() { Some(v) => Some((v.profiles, v.more_profiles, active_local_models(m.local_models.get()))); None => None } } else { None } }, fn(s : view::View, shown3 : Option[(Array[comma_app_state::ProfileRow], Bool, Array[comma_app_state::LocalModelRuntimeView])]) -> Unit {
       let shown = match shown3 { Some((a, b, _)) => Some((a, b)); None => None }
@@ -1456,26 +1611,29 @@ fn models_page(c : view::View, f : Frame) -> Unit {
         if profiles.length() == 0 && locals.length() == 0 {
           row(card, msg("settings_providers_empty_title"), msg("settings_providers_empty_hint"), fn(x : view::View) {
             row_button(x, fn() { msg("settings_providers_add_profile") }, fn() { open_models_pick(m) })
-          }, last=true)
+          }, last=true, error_under=fn() { page_error.get() })
           return
         }
+        // (a change refused, or a read: said over the profiles, `models.profiles.error`)
+        card.show(fn() { page_error.get() != "" }, fn(e : view::View) -> Unit {
+          row(e, msg("settings_providers_profiles"), "", fn(_x : view::View) { () }, error_under=fn() { page_error.get() })
+        })
         for pi, p in profiles {
           let id = p.id
           let is_last = pi + 1 == profiles.length() && !more && locals.length() == 0
           let brand = signals::untracked(fn() { profile_brand(m, p) })
           let pname = p.name
-          let problem = profile_problem(p)
-          row(card, p.name, profile_line(p, false), fn(x : view::View) {
-            if problem != "" || p.disabled || p.status == "checking" {
-              let _ = comma_ui::badge_node(x, fn() { if problem != "" { problem } else { profile_state(p) } }, tone=if problem != "" { comma_ui::Tone::Warning } else { comma_ui::Tone::Gray })
+          card.switch_by(fn() { p.status == "checking" || checking.get().contains(id) }, fn(slot : view::View, busy : Bool) -> Unit {
+            let state = match profile_problem_detail(p, busy) {
+              Some((title, _, _)) => (title, "warning", false)
+              None => if p.disabled { (msg("settings_providers_off"), "neutral", false) } else if busy { (msg("settings_providers_checking"), "neutral", true) } else { ("", "", false) }
             }
-            let meters = if p.subscription && !p.disabled && profile_ok(p) { meter_words(p) } else { "" }
-            if meters != "" {
-              let _ = words_node(x, fn() { meters }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
-            }
-            let _ = comma_ui::button_node(x, fn() { msg("settings_providers_open_named", args=[("name", p.name)]) }, fn() { models_go(m, comma_app_state::ModelsPage::ModelsProfile(id)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Medium, leading=comma_icons::outlined_chevron_right_small, icon_only=true)
-          }, last=is_last, leading=fn(g : view::View) {
-            device_tile(g, comma_tokens::space_4xl, comma_tokens::radius_md, fn(t : view::View, _ink : () -> Int64) { provider_mark(t, brand, pname) })
+            // (`!expiredSignIn`: a plan being checked keeps its meters)
+            let meters = if p.subscription && !p.disabled && (busy || profile_ok(p)) { profile_meters(p) } else { [] }
+            let end = if meters.length() > 0 { Some(fn(x : view::View) { quota_meters(x, f.layer, meters) }) } else { None }
+            profile_list_row(slot, p.name, profile_line(p, false), msg("settings_providers_open_named", args=[("name", p.name)]), fn(t : view::View) { provider_mark(t, brand, pname) }, fn() {
+              models_go(m, comma_app_state::ModelsPage::ModelsProfile(id))
+            }, state~, end?=end, last=is_last)
           })
         }
         // (another page of profiles, after them: `models.profiles.more`)
@@ -2051,6 +2209,19 @@ pub fn settings_modal(f : Frame) -> Unit {
       settings_restore(m, page)
     })
   }
+  // (the window's Back and Forward, their buttons and keys, step through these pages while Settings shows
+  // (`usePublishSettingsPageHistory`): a page of Model & API's back to its rows first)
+  root.reacts(fn() {
+    if m.settings.get() == None {
+      (false, false)
+    } else {
+      let tr = trail.get()
+      (tr.can_back() || (m.settings.get() == Some(comma_app_state::SettingsTab::Models) && m.models_page.get() != comma_app_state::ModelsPage::ModelsRoot), tr.can_forward())
+    }
+  }, fn(ways : (Bool, Bool)) { m.settings_ways.set(ways) })
+  root.reacts(fn() { m.settings_step.get() }, fn(asked : (Int, Int)) {
+    if asked.1 > 0 || !models_step_back(m) { step(asked.1) }
+  }, at_start=false)
   // (a Team Workspace's directory read while its Settings show: the organization's group is named after it)
   follow_updates(f)
   f.layer.node().reacts(fn() { m.settings.get() != None && m.settings_feed.get().team }, fn(read : Bool) {
@@ -2088,6 +2259,8 @@ pub fn settings_modal(f : Frame) -> Unit {
     }, at_start=false)
     host.show(open, leave=comma_tokens::ms_dialog_exit, fn(o : view::View) -> Unit {
       let e = comma_ui::opening(o, open, comma_tokens::ms_dialog_enter, comma_tokens::ms_dialog_exit)
+      // (`[--comma-overlay-safe-top:2.75rem]`: a dropdown's list keeps clear of the title bar)
+      comma_ui::provide_overlay_safe_top(o, comma_ui::tw(11.0))
       // (dialogOverlay: `fixed inset-0 items-center justify-center comma-dialog-scrim p-xl`)
       let _ = o.over(view::Live::Is(true)).modal(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
       // (Settings' own menus (its dropdowns) float in a layer of its own inside the modal, made after the card so over
@@ -2175,7 +2348,9 @@ pub fn settings_modal(f : Frame) -> Unit {
         let _ = card.box(fn(content : view::View) -> Unit {
           let _ = content.fill()
           let content_scroll = view::Scroll::new()
+          settings_tabs_here.provide_by(content, tabs)
           follow_settings_jump(content, content_scroll)
+          settings_scroll_here.provide(content, view::Live::Is(Some((content, content_scroll))))
           let _ = settings_scroll_area_node(content, scroll=content_scroll, fn(s : view::View) {
             let _ = s.lines_up(view::Live::Is(Some(view::Along::Middle)))
             let _ = s.box(fn(col : view::View) -> Unit {
@@ -2371,130 +2546,9 @@ fn dock_shown(m : comma_app_state::AppModel) -> Bool {
   m.platform == comma_app_state::Platform::MacOS || signals::untracked(fn() { m.can(comma_app_state::web_sign_in) })
 }
 
-// (Model & API's agents: once the profiles and the catalog are read (`listed`); loading or refused, the page shows that
-// in their place)
-fn models_agents_shown(m : comma_app_state::AppModel) -> Bool {
-  match m.settings_feed.get().models {
-    Some(v) => v.listed
-    None => false
-  }
-}
-
 // (Hide recorder from others: the macOS recorder's notch window, AppSettingsRoute.tsx `meeting.hide`)
 fn meeting_hide_shown(m : comma_app_state::AppModel) -> Bool {
   m.platform == comma_app_state::Platform::MacOS
-}
-
-///|
-/// Every row Settings' search finds (AppSettingsRoute.tsx's items: each category's sections and their rows' titles,
-/// descriptions and keywords as its page shows them), of the categories `tabs` the sidebar lists, in its order.
-pub fn settings_items(m : comma_app_state::AppModel, tabs : Array[comma_app_state::SettingsTab]) -> Array[comma_app_state::SettingsItem] {
-  let out : Array[comma_app_state::SettingsItem] = []
-  let mac = m.platform == comma_app_state::Platform::MacOS
-  let add = fn(t : comma_app_state::SettingsTab, section : String, title : String, description : String, keywords : Array[String]) {
-    out.push(comma_app_state::SettingsItem::{ tab: t, section, title, description, keywords })
-  }
-  for t in tabs {
-    match t {
-      comma_app_state::SettingsTab::General => {
-        // (a guest's General has no tone, system prompt or onboarding: `guestHiddenSettingsSectionIds`)
-        let guest = signals::untracked(fn() { m.more.guest_session.get() })
-        if !guest {
-          add(t, msg("settings_tone"), msg("settings_reply_style"), msg("settings_reply_style_description"), ["tone", "style", "chat", "standard", "语气", "风格", "聊天感", "标准"])
-          add(t, msg("settings_system_prompt"), msg("settings_system_prompt_custom"), msg("settings_system_prompt_description"), [])
-        }
-        let g = msg("settings_general")
-        add(t, g, msg("settings_default_home_view"), msg("settings_default_home_view_description"), [])
-        if signals::untracked(fn() { m.rt_enabled() }) {
-          add(t, g, msg("settings_show_thread_replies"), msg("settings_show_thread_replies_description"), ["thread", "replies", "router", "chat", "话题", "回复", "主聊天"])
-        }
-        add(t, g, msg("settings_language"), msg("settings_language_description"), [])
-        add(t, g, msg("settings_launch_at_login"), msg("settings_launch_at_login_description"), [])
-        add(t, g, msg(if mac { "settings_show_in_menu_bar" } else { "settings_show_in_system_tray" }), msg(if mac { "settings_show_in_menu_bar_description" } else { "settings_show_in_system_tray_description" }), [])
-        if dock_shown(m) {
-          add(t, g, msg("settings_show_in_dock"), msg("settings_show_in_dock_description"), [])
-        }
-        if !guest {
-          add(t, msg("settings_new_task_title"), msg("settings_new_task_remember"), msg("settings_new_task_remember_description"), ["/new-task", "new task", "remember", "记住选择", "新建任务"])
-          add(t, msg("settings_onboarding"), msg("settings_onboarding_replay"), msg("settings_onboarding_replay_description"), [])
-        }
-      }
-      comma_app_state::SettingsTab::Privacy => {
-        add(t, "", msg("settings_share_location"), msg("settings_share_location_description"), [])
-        add(t, "", msg("settings_usage_analytics"), msg("settings_usage_analytics_description"), [])
-      }
-      comma_app_state::SettingsTab::Profile => {
-        let a = msg("settings_account")
-        add(t, a, msg("settings_profile_avatar"), msg("settings_profile_avatar_help"), [])
-        add(t, a, msg("settings_profile_name"), msg("settings_profile_name_description"), [])
-        add(t, a, msg("settings_email"), "", [])
-        add(t, a, msg("nav_sign_out"), msg("settings_sign_out_description"), [])
-        add(t, msg("settings_danger_zone"), msg("settings_delete_account"), msg("settings_delete_account_description"), [])
-      }
-      comma_app_state::SettingsTab::Appearance => {
-        let a = msg("settings_appearance")
-        add(t, a, msg("settings_theme"), msg("settings_theme_description"), [])
-        if ui::can_list_local_fonts() {
-          add(t, a, msg("settings_font_family"), msg("settings_font_family_description"), ["font", "typeface", "字体"])
-        }
-        add(t, a, msg("settings_font_size"), msg("settings_font_size_description"), [])
-        add(t, a, msg("settings_pointer_cursors"), msg("settings_pointer_cursors_description"), [])
-        add(t, a, msg("settings_reduce_motion"), msg("settings_reduce_motion_description"), ["animation", "motion", "accessibility", "动画"])
-      }
-      comma_app_state::SettingsTab::Notifications => {
-        add(t, "", msg("settings_system_notifications"), msg("settings_system_notifications_description"), ["notification", "system", "banner", "通知", "系统"])
-        add(t, "", msg("settings_router_notifications"), msg("settings_router_notifications_description"), [])
-        add(t, "", msg("settings_notification_sound"), msg("settings_notification_sound_description"), [])
-        add(t, "", msg("settings_request_sound"), msg("settings_request_sound_description"), [])
-      }
-      comma_app_state::SettingsTab::KeyboardShortcuts => {
-        let g = msg("settings_general_shortcuts")
-        for s in comma_app_state::shortcuts() {
-          add(t, g, msg(s.title_key()), match comma_i18n::key_named(s.title_key() + "_description") { Some(_) => msg(s.title_key() + "_description"); None => "" }, [])
-        }
-        add(t, msg("settings_commands"), msg("settings_open_comma"), msg("settings_open_comma_description"), [])
-        if m.platform == comma_app_state::Platform::MacOS {
-          add(t, msg("settings_commands"), msg("settings_debug_point_to_ask_title"), msg("settings_open_comma_description"), ["hotkey", "shortcut", "点选", "快捷键"])
-        }
-      }
-      comma_app_state::SettingsTab::UsageBilling => {
-        add(t, msg("settings_your_plan"), msg("settings_your_plan"), "", [])
-        add(t, msg("settings_credits_balance"), msg("settings_credits_balance"), "", [])
-        add(t, msg("settings_redeem_credits"), msg("settings_redeem_code"), msg("settings_redeem_credits_description"), [])
-      }
-      comma_app_state::SettingsTab::Meeting => {
-        let s = msg("settings_meeting")
-        add(t, s, msg("settings_meeting_start"), msg("settings_meeting_start_description"), [])
-        if meeting_hide_shown(m) {
-          add(t, s, msg("settings_meeting_hide"), msg("settings_meeting_hide_description"), [])
-        }
-        add(t, s, msg("settings_meeting_summary"), msg("settings_meeting_summary_description"), [])
-      }
-      comma_app_state::SettingsTab::Browser => {
-        add(t, msg("settings_browser"), msg("settings_browser_storage_title"), "", [])
-        if browser_imports() {
-          add(t, msg("settings_browser_import_title"), msg("settings_browser_import_action"), msg(if m.platform == comma_app_state::Platform::MacOS { "settings_browser_import_action_description" } else { "settings_browser_import_action_description_other" }), ["chrome", "arc", "brave", "edge", "dia", "comet", "cookie", "import", "导入", "登录"])
-        }
-      }
-      comma_app_state::SettingsTab::Models => {
-        let s = msg("settings_providers_agents")
-        if models_agents_shown(m) {
-          add(t, s, "Comma", msg("settings_providers_router_role"), [])
-          add(t, s, msg("settings_providers_worker"), msg("settings_providers_worker_role"), [])
-        }
-        add(t, msg("settings_providers_profiles"), msg("settings_providers_add_profile"), "", [])
-      }
-      comma_app_state::SettingsTab::Voice => {
-        add(t, msg("settings_voice_numbers"), msg("settings_voice_numbers"), "", [])
-        add(t, msg("settings_voice_keys"), msg("settings_voice_keys_connect"), msg("settings_voice_keys_description"), [])
-      }
-      comma_app_state::SettingsTab::About => add(t, msg("settings_about"), msg("settings_about_version"), m.version, ["version", "update", "check for updates", "版本", "检查更新"])
-      // (a category whose rows are its server's (Channels, Labels, Tasks, Team Workspace pages): found by its own name
-      // and keywords, its page as one row)
-      _ => add(t, "", tab_label(t), "", [])
-    }
-  }
-  out
 }
 
 // (the row a search result jumps to, by its title: brought into the content's view and given the focus as its
@@ -2516,6 +2570,21 @@ fn note_settings_row(title : String, r : view::View) -> Unit {
   }
   kept.push((title, r))
   settings_rows.v = kept
+}
+
+// (`r` is the row called `title`: the one a search result jumps to takes the focus (SettingsPanel's `data-setting-id`
+// row, `tabIndex={-1}`))
+fn settings_row_jump(title : String, r : view::View) -> () -> Bool {
+  note_settings_row(title, r)
+  let active = fn() { settings_active_item.get() != "" && settings_active_item.get() == title }
+  let _ = r.focusable(view::Live::By(active))
+  active
+}
+
+// (a row that says nothing of itself: read out by its title while it is the one jumped to)
+fn settings_row_found(title : String, r : view::View) -> Unit {
+  let active = settings_row_jump(title, r)
+  let _ = r.says(view::Live::By(fn() { if active() { Some(view::said(view::Role::Group, label=title)) } else { None } }))
 }
 
 fn settings_row_named(title : String) -> Option[view::View] {
@@ -2541,10 +2610,36 @@ fn search_result_row(parent : view::View, m : comma_app_state::AppModel, it : co
   })
 }
 
+// (what every row of a category is found by: its group's name, its own and its page's (settingsRegistry.ts's haystack))
+fn search_category_words(t : comma_app_state::SettingsTab, groups : Array[(String, Array[comma_app_state::SettingsTab])], org : String) -> String {
+  for grp in groups {
+    if grp.1.contains(t) {
+      return group_label(grp.0, org~) + " " + tab_label(t) + " " + page_title(t)
+    }
+  }
+  tab_label(t)
+}
+
+// (the categories the sidebar lists, by group, for this person here)
+fn sidebar_groups(m : comma_app_state::AppModel) -> Array[(String, Array[comma_app_state::SettingsTab])] {
+  let f = m.settings_feed.get()
+  comma_app_state::settings_groups_for("", tab_label, team=f.team, guest=m.more.guest_session.get(), platform=m.platform, web=m.can(comma_app_state::web_sign_in), condensed=m.condensed_workspace_visible(), proactivity=f.proactivity_enabled)
+}
+
+fn group_tabs(groups : Array[(String, Array[comma_app_state::SettingsTab])]) -> Array[comma_app_state::SettingsTab] {
+  let tabs : Array[comma_app_state::SettingsTab] = []
+  for grp in groups {
+    for t in grp.1 {
+      tabs.push(t)
+    }
+  }
+  tabs
+}
+
 // (what the search found, in `g`: each category's section under `Category · Section` (`mb-sm px-md text-sm
 // font-medium text-quaternary`), groups `gap-xl`, rows `gap-xxs`; nothing found, "No settings found" and its hint)
-fn search_results(g : view::View, m : comma_app_state::AppModel, query : String, tabs : Array[comma_app_state::SettingsTab]) -> Unit {
-  let found = comma_app_state::settings_search(settings_items(m, tabs), query, tab_label)
+fn search_results(g : view::View, query : String, items : Array[comma_app_state::SettingsItem], groups : Array[(String, Array[comma_app_state::SettingsTab])], org : String, m : comma_app_state::AppModel) -> Unit {
+  let found = comma_app_state::settings_search(items, query, fn(t : comma_app_state::SettingsTab) { search_category_words(t, groups, org) })
   if found.length() == 0 {
     let _ = g.box(fn(e : view::View) -> Unit {
       let _ = e.gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl))).lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -2564,7 +2659,7 @@ fn search_results(g : view::View, m : comma_app_state::AppModel, query : String,
       let _ = gb.says(view::Live::Is(Some(view::said(view::Role::Group, label=name))))
       let _ = gb.box(fn(h : view::View) -> Unit {
         let _ = h.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, comma_tokens::space_sm)))
-        let _ = words_node(h, fn() { name }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+        let _ = words_node(h, fn() { name }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium, wrap=true)
       })
       for it in items {
         search_result_row(gb, m, it, comma_app_state::settings_search_context(it, query))
@@ -2631,20 +2726,20 @@ fn settings_rail(side : view::View, m : comma_app_state::AppModel) -> Unit {
   let _ = side.box(fn(sc : view::View) -> Unit {
     let _ = sc.fill()
     let _ = comma_ui::scroll_area_node(sc, fn(s : view::View) {
-      // (what the search finds changes with what the pages show: Model & API's agents once its catalog is read)
-      s.switch_by(fn() { (m.settings_query.get(), locale(), (m.settings_feed.get().team, m.more.guest_session.get()), team_name(m), m.can(comma_app_state::web_sign_in), m.condensed_workspace_visible(), models_agents_shown(m), m.settings_feed.get().proactivity_enabled) }, fn(g : view::View, k : (String, comma_i18n::Locale, (Bool, Bool), String, Bool, Bool, Bool, Bool)) -> Unit {
+      // (while something is typed the results follow what the pages show: a row that comes or goes, or says something
+      // else, is found so)
+      s.switch_by(fn() {
+        let q = m.settings_query.get()
+        let groups = sidebar_groups(m)
+        let typed = comma_protocol::trim_es_whitespace(q) != ""
+        (q, locale(), groups, team_name(m), if typed { settings_items(m, group_tabs(groups)) } else { [] })
+      }, fn(g : view::View, k : (String, comma_i18n::Locale, Array[(String, Array[comma_app_state::SettingsTab])], String, Array[comma_app_state::SettingsItem])) -> Unit {
         // (the nav: `gap-xl pb-xl pr-[calc(var(--scroll-area-scrollbar-size)+var(--scroll-area-scrollbar-inset)+var(--spacing-xs))]`,
         // its rows clear of the scrollbar)
         let _ = g.gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((0.0, 0.0, comma_tokens::css_scroll_area_scrollbar_size + comma_tokens::css_scroll_area_scrollbar_inset + comma_tokens::space_xs, comma_tokens::space_xl)))
-        let groups = comma_app_state::settings_groups_for("", tab_label, team=k.2.0, guest=k.2.1, platform=m.platform, web=k.4, condensed=k.5, proactivity=k.7)
+        let groups = k.2
         if comma_protocol::trim_es_whitespace(k.0) != "" {
-          let tabs : Array[comma_app_state::SettingsTab] = []
-          for grp in groups {
-            for t in grp.1 {
-              tabs.push(t)
-            }
-          }
-          search_results(g, m, k.0, tabs)
+          search_results(g, k.0, k.4, groups, k.3, m)
           return
         }
         for grp in groups {
@@ -2733,6 +2828,65 @@ fn follow_settings_tab(row : view::View, m : comma_app_state::AppModel, scroll :
           scroll.put(held)
         }
         return
+      }
+    }
+  })
+}
+
+// (the scroll area a category's page is in: its box and its scroll, for what its end coming near asks for)
+let settings_scroll_here : ui::Context[Option[(view::View, view::Scroll)]] = ui::Context::new(fn() { None })
+
+///|
+/// The end of a paged list in a Settings page (ScrollAreaLoadMore.tsx): the next page is asked for (`ask`) as the end
+/// comes within one viewport of what shows, and again while a page read leaves it there; no button to press. `paging`:
+/// whether there is a next page, whether one is being read (its loading mark), whether the last read failed (Retry;
+/// then asked by itself only once the end left and came back).
+fn settings_load_more(parent : view::View, paging : () -> (Bool, Bool, Bool), ask : () -> Unit, padding~ : (Double, Double, Double, Double) = (0.0, 0.0, 0.0, 0.0)) -> Unit {
+  let here = settings_scroll_here.try_untracked(parent).unwrap_or(None)
+  parent.show(fn() { paging().0 }, fn(end : view::View) -> Unit {
+    let _ = end.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).shrink(view::Live::Is(0.0)).min_height(view::Live::Is(Some(1.0))).padding(view::Live::Is(padding))
+    end.switch_by(fn() { let (_, loading, failed) = paging(); if loading { 1 } else if failed { 2 } else { 0 } }, fn(v : view::View, kind : Int) -> Unit {
+      if kind == 1 {
+        let _ = v.box(fn(l : view::View) -> Unit {
+          let _ = l.row(view::Live::Is(true)).says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=msg("common_loading_more"))) }))
+          spins(comma_ui::icon_node(l, ic("LoadingCircleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_primary }))
+        })
+      } else if kind == 2 {
+        let _ = comma_ui::button_node(v, fn() { msg("common_retry") }, ask, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Medium)
+      }
+    })
+    match here {
+      None => ()
+      Some((port, scroll)) => {
+        let armed = signals::ref_new(!signals::untracked(paging).2)
+        let was_loading = signals::ref_new(false)
+        end.reacts(fn() {
+          // (told once the end itself is laid out: how far the page goes is this page's then, not the one's before)
+          let near = match (end.laid_size_told(), port.laid_size_told()) {
+            (Some(_), Some((_, h))) => Some(scroll.reach() - scroll.drawn(end.tree) <= h)
+            _ => None
+          }
+          (paging(), near)
+        }, fn(k : ((Bool, Bool, Bool), Option[Bool])) -> Unit {
+          let (now, near) = k
+          let (more, loading, failed) = now
+          if was_loading.v && !loading {
+            armed.v = !failed
+          }
+          was_loading.v = loading
+          if !more || loading {
+            return
+          }
+          match near {
+            Some(false) => armed.v = true
+            Some(true) =>
+              if armed.v {
+                armed.v = false
+                ask()
+              }
+            None => ()
+          }
+        })
       }
     }
   })

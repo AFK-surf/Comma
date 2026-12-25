@@ -78,7 +78,7 @@ fn cred_of(f : Fetch, url_part : String) -> Option[Bool] {
   None
 }
 
-test "the browser host: Cookie transport uses credentials:include on trusted API HTTP and SSE, sends 3-header lifecycle protocol, and reconciles on logout error" {
+test "the browser host: Cookie transport uses credentials:include on trusted API HTTP and SSE, sends 3-header lifecycle protocol, and stays put on logout error until Try again" {
   let f = fake_fetch()
   let app = WebApp::new("https://salix-staging.comma.surf", 7L, fn(_s : comma_core::Settings) { () })
   app.start()
@@ -123,7 +123,7 @@ test "the browser host: Cookie transport uses credentials:include on trusted API
   // Third-party WebGet (e.g. favicon / markdown image) never sends credentials=true.
   app.web_get(499, "https://cdn.example.org/icon.png", 65536)
   debug_assert(cred_of(f, "https://cdn.example.org/icon.png") == Some(false), "WebGet omits cross-origin credentials")
-  // Sign-out hits /v1/comma/auth/logout with credentials=true; network error keeps gate closed (indeterminate) and reconciles via /v1/comma/auth/session.
+  // Sign-out hits /v1/comma/auth/logout with credentials=true; network error keeps gate closed (indeterminate); Try again reconciles via /v1/comma/auth/session.
   app.dispatch(comma_core::CoreCmd::SignOut)
   let mut logout = -1
   for id in app.reqs.keys() {
@@ -135,7 +135,8 @@ test "the browser host: Cookie transport uses credentials:include on trusted API
   debug_assert(logout > 0 && cred_of(f, "/v1/comma/auth/logout") == Some(true), "cookie logout uses credentials=true")
   app.on_http(hostapi::HttpEvent::Error(logout, "TypeError: Failed to fetch"))
   debug_assert(app.core.session().phase_name() == "indeterminate" && app.gate.is_none(), "logout network error stays indeterminate with gate closed")
-  debug_assert(answer(app, "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}"), "reconcile probe after failed logout")
+  app.dispatch(comma_core::CoreCmd::RetrySession)
+  debug_assert(answer(app, "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}"), "Try again probes the session")
   debug_assert(app.core.session().phase_name() == "signed_out", "signed out once reconcile confirms 401")
 }
 

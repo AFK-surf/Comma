@@ -90,6 +90,7 @@ test "Home cards: the Router chat's question card shows in Home with its recomme
   debug_assert(!said(m.chat.get(), "Pick one: Show me the screenshots / Not now"), "the fallback text is not shown beside the card")
   let s = m.card_state(card)
   debug_assert(s.pick == "show" && s.answer == comma_app_state::CardAnswer::Open, "the recommended choice picked at first: " + s.pick)
+  r.b.assert_current()
 }
 
 test "Home cards: the recommended choice sent as it was picked reaches the server as a question_answer replying to the question" {
@@ -113,6 +114,7 @@ test "Home cards: the recommended choice sent as it was picked reaches the serve
   // (a second Send sends nothing)
   r.b.act(comma_app_state::AppAction::CardSubmit(card))
   debug_assert(posted(r, "r-demo").length() == 1, "once")
+  r.b.assert_current()
 }
 
 test "Home cards: the Other words replace the pick and go as `other`; Dismiss goes as a skip" {
@@ -133,6 +135,8 @@ test "Home cards: the Other words replace the pick and go as `other`; Dismiss go
   let b2 = posted(r2, "r-demo")[0]
   debug_assert(b2.contains("\"skipped\":true") && b2.contains("\"choice_ids\":[]") && b2.contains("\"text\":\"Dismissed.\""), "dismissed: " + b2)
   debug_assert(r2.b.model.card_state(card).answer == comma_app_state::CardAnswer::Skipped, "the card closed")
+  r.b.assert_current()
+  r2.b.assert_current()
 }
 
 test "Home cards: a Router chat opened again with its answer shows the receipt, not the open card" {
@@ -149,6 +153,7 @@ test "Home cards: a Router chat opened again with its answer shows the receipt, 
   // (nothing more goes: the server holds the answer)
   r.b.act(comma_app_state::AppAction::CardSubmit(card))
   debug_assert(posted(r, "r-demo").length() == 0 && sent(r, "AnswerCard") == 0, "no second answer")
+  r.b.assert_current()
 }
 
 test "Home cards: generated UI and an Agent's request in the Router chat; requests followed on Home or while floating Router is open" {
@@ -195,6 +200,7 @@ test "Home cards: generated UI and an Agent's request in the Router chat; reques
   r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
   r.app.settle()
   debug_assert(sent(r, "WatchRequests") == 2, "followed again when floating Router opens on Drive")
+  r.b.assert_current()
 }
 
 test "Task cards: a question taking several picks in a Task beside the board, and the same card from the Inbox" {
@@ -233,4 +239,5 @@ test "Task cards: a question taking several picks in a Task beside the board, an
   debug_assert(sent(r, "WatchRequests") > watched, "its requests followed from the Inbox")
   let from_inbox = m.thread_messages("t-trip")
   debug_assert(model_card(from_inbox, "m-q").is_some() && model_card(from_inbox, "rq:rq-linear").is_some() && model_card(from_inbox, "ui:m-q:2").is_some(), "the question, the request and the generated UI from the Inbox")
+  r.b.assert_current()
 }

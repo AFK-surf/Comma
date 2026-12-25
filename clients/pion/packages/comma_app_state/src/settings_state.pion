@@ -298,19 +298,54 @@ pub struct BriefingView {
   hour : Int
   minute : Int
   timezone : String
-  // (connection, its app's name, on)
-  sources : Array[(String, String, Bool)]
+  sources : Array[BriefingSourceRow]
 }
 
 ///|
-/// The voice line, preferences, readiness and the voice API keys.
+/// An app the briefing may read: its connection, its app's id and name, its connection's own picture ("" none), on.
+#derive(Eq)
+pub struct BriefingSourceRow {
+  id : String
+  app_id : String
+  name : String
+  icon_url : String
+  on : Bool
+}
+
+///|
+/// A caller's number on Settings › Voice, its times in ms (0: not said); a PIN locked only until its time.
+#derive(Eq)
+pub struct VoiceNumberRow {
+  e164 : String
+  pin_set : Bool
+  verified_ms : Int64
+  locked_until_ms : Int64
+}
+
+///|
+/// A voice agent's API key on Settings › Voice, its times in ms (0: none).
+#derive(Eq)
+pub struct VoiceKeyRow {
+  id : String
+  name : String
+  prefix : String
+  active : Bool
+  created_ms : Int64
+  used_ms : Int64
+}
+
+///|
+/// The voice line, preferences, readiness and the voice API keys. The line and the keys are read and fail apart
+/// (voice.ts `integration`, `integrationError`, `keys`, `keysError`); what was read stays through a failure.
 #derive(Eq)
 pub struct VoiceView {
   lines : Array[String]
-  // (number, verified, PIN set)
-  numbers : Array[(String, Bool, Bool)]
-  // (key id, name, prefix, active)
-  keys : Array[(String, String, String, Bool)]
+  numbers : Array[VoiceNumberRow]
+  keys : Array[VoiceKeyRow]
+  line_read : Bool
+  line_failed : Bool
+  keys_read : Bool
+  keys_failed : Bool
   ready : Bool
   call_ready : Bool
   readiness_reason : String
@@ -319,9 +354,11 @@ pub struct VoiceView {
   voice_name : String
   custom_voice_name : String
   custom_voice_desc : String
+  custom_sample_key : String
   router_calls : Bool
   voices : Array[String]
   verify_sent_e164 : String
+  created_key_name : String
   created_key_secret : String
   created_key_readiness_url : String
   preview_ready : Bool
@@ -331,6 +368,10 @@ pub let voice_view_empty : VoiceView = VoiceView::{
   lines: [],
   numbers: [],
   keys: [],
+  line_read: true,
+  line_failed: false,
+  keys_read: true,
+  keys_failed: false,
   ready: false,
   call_ready: false,
   readiness_reason: "",
@@ -338,9 +379,11 @@ pub let voice_view_empty : VoiceView = VoiceView::{
   voice_name: "",
   custom_voice_name: "",
   custom_voice_desc: "",
+  custom_sample_key: "",
   router_calls: true,
   voices: [],
   verify_sent_e164: "",
+  created_key_name: "",
   created_key_secret: "",
   created_key_readiness_url: "",
   preview_ready: false,
@@ -725,6 +768,8 @@ pub struct SettingsFeed {
   // What stops the account's deletion ("" nothing, `subscription`, `sole_owner`) and the organizations it names.
   deletion_block : String
   deletion_orgs : Array[String]
+  // How many billing pages (the portal, a checkout) the server gave this session.
+  billing_pages : Int
   // The email change (EmailChangeDialog.tsx): 0 intro, 1 the held address's code mailed, 2 that code typed (the new
   // address asked), 3 the new address's code mailed, 4 changed; when an address waiting to be deleted frees (ms, 0).
   email_step : Int
@@ -770,9 +815,12 @@ pub struct SettingsFeed {
   labels_failed : Bool
   archived : Option[Array[ArchivedRow]]
   archived_more : Bool
+  // Whether a page of them is being read.
+  archived_loading : Bool
   archived_failed : String
   shared : Option[Array[SharedRow]]
   shared_more : Bool
+  shared_loading : Bool
   shared_failed : String
   briefing : Option[BriefingView]
   briefing_sources_checked : Bool
@@ -782,7 +830,6 @@ pub struct SettingsFeed {
   proactive : String
   voice : Option[VoiceView]
   browser_clear : Option[(String, String)]
-  voice_failed : Bool
   people : Option[Array[PersonRow]]
   // Every Requests page shown now, by its `prefer` (`AppModel::requests_page`).
   requests_pages : Array[(String, RequestsPageView)]
@@ -865,6 +912,7 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   deletion_sent: false,
   deletion_block: "",
   deletion_orgs: [],
+  billing_pages: 0,
   email_step: 0,
   email_pending_ms: 0L,
   profile_name: "",
@@ -897,9 +945,11 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   labels_failed: false,
   archived: None,
   archived_more: false,
+  archived_loading: false,
   archived_failed: "",
   shared: None,
   shared_more: false,
+  shared_loading: false,
   shared_failed: "",
   briefing: None,
   briefing_sources_checked: false,
@@ -907,7 +957,6 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   proactive: "",
   voice: None,
   browser_clear: None,
-  voice_failed: false,
   people: None,
   requests_pages: [],
   people_failed: "",
@@ -1030,6 +1079,7 @@ pub enum SettingsCmd {
   SkydiveLogout
   VoiceCreateKey(String)
   VoiceSetKeyActive(String, Bool)
+  VoiceRenameKey(String, String)
   ClearVoiceCreatedKey
   DeleteVoiceKey(String)
   // (router | task, model, profile, effort, allow_paid)
@@ -1075,6 +1125,8 @@ pub enum SettingsCmd {
   // request withdrawn while it waits, or hidden once decided.
   AcceptTaskRequestOn(String, RequestPlace)
   MoreTaskRequests
+  // A request read by its id, as one opened that no page read lists (its id).
+  LookupTaskRequest(String)
   ReplyCftRequest(String, CftAnswer)
   WithdrawSentRequest(String)
   UpdateSentRequest(String, String)
@@ -1199,7 +1251,7 @@ pub let local_models_feed_empty : LocalModelsFeed = LocalModelsFeed::{
   saving: false,
   error: "",
   action_error: "",
-  runtimes: [].to_imm(),
+  runtimes: ImmArray::new(),
 }
 
 ///|
@@ -1300,6 +1352,7 @@ pub enum SettingsDialog {
   VoiceSetPin(String)
   VoiceRemoveNumber(String)
   VoiceNewKey
+  VoiceRenameKey(String, String)
   VoiceDeleteKey(String, String)
   // People: a request to a person (their grant, their name).
   RequestTo(String, String)
@@ -1329,6 +1382,8 @@ pub enum ModelsPage {
   // A tile's connect form (`"connect"`): the preset's id, and the way in chosen where it offers two (`method`:
   // "subscription" or "api_key"; "" while it asks which, or where it has one way in).
   ModelsConnect(String, String)
+  // A plan signed in again (`"connect"` with its `reconnect`): the profile's id. Its sign-in begins as it opens.
+  ModelsReauth(String)
   // A local model server's form (`"local-model-connect"`): the runtime, and whether it edits one already set.
   ModelsLocalConnect(String, Bool)
   // A local model server's page (`"local-model"`): the runtime.
@@ -1342,14 +1397,33 @@ pub enum ModelsPage {
 /// The page a Model & API page steps back to (Escape, its Back): the rows from a page of its own.
 pub fn ModelsPage::back(self : ModelsPage) -> ModelsPage {
   match self {
-    ModelsPage::ModelsConnect(id, way) if way != "" => ModelsPage::ModelsConnect(id, "")
+    // (`onBack`: a connect page goes to Choose a provider from either way in; a plan signed in again and a key's
+    // replacement to the rows)
     ModelsPage::ModelsTokenDance | ModelsPage::ModelsConnect(_, _) => ModelsPage::ModelsPick
     ModelsPage::ModelsLocalConnect(rt, true) => ModelsPage::ModelsLocalDetail(rt)
     ModelsPage::ModelsLocalConnect(_, false) => ModelsPage::ModelsPick
-    ModelsPage::ModelsReplaceKey(id) => ModelsPage::ModelsProfile(id)
     _ => ModelsPage::ModelsRoot
   }
 }
+
+///|
+/// What Settings › Model & API says went wrong (useModelsCategory.tsx `agentErrors`, `taskModelError`, `actionError`):
+/// the refusal's code of the Router's choice, of the Worker's, and of the last change made on the page ("" none). Kept
+/// apart from the feed's one `failed`, which the next change of anything clears.
+#derive(Eq)
+pub struct ModelsRefusals {
+  pub router : String
+  pub task : String
+  pub action : String
+}
+
+///|
+/// Nothing went wrong.
+pub let models_refusals_none : ModelsRefusals = ModelsRefusals::{ router: "", task: "", action: "" }
+
+///|
+/// The code of a local model server's refused change (`settings_providers_local_model_save_failed`).
+pub let local_model_save_failed : String = "local_model_save_failed"
 
 ///|
 /// What changes Settings' part of the model.
@@ -1393,6 +1467,10 @@ pub enum SettingsAction {
   LocalHold(String, String, String)
   // Commits a pending 2-key `app:` shortcut sequence once its timeout expires.
   CommitShortcutSequence(String)
+  // A key let go while a shortcut is recorded (its KeyboardEvent.code): the chord it held is kept.
+  ShortcutKeyUp(String)
+  // The modifiers held while a shortcut is recorded changed: those held now (no key's code).
+  ShortcutModifiers(KeyPress)
 }
 
 ///|
@@ -1411,6 +1489,36 @@ pub fn AppModel::pref(self : AppModel, key : String, default : String) -> String
     Some(v) => v
     None => default
   }
+}
+
+///|
+/// The preferences `keys` are the host's own from now on: it keeps them itself (the desktop's `desktop-prefs.json`) and
+/// sets them here, so the core's preferences, whenever they come (`PrefsLoaded`), leave them as they are.
+pub fn AppModel::host_keeps_prefs(self : AppModel, keys : Array[String]) -> Unit {
+  for k in keys {
+    if !self.host_prefs.contains(k) {
+      self.host_prefs.push(k)
+    }
+  }
+}
+
+// (the core's preferences `read`, with the host's own as they are here now)
+fn AppModel::with_host_prefs(self : AppModel, read : Array[(String, String)]) -> Array[(String, String)] {
+  if self.host_prefs.length() == 0 {
+    return read
+  }
+  let out : Array[(String, String)] = []
+  for p in read {
+    if !self.host_prefs.contains(p.0) {
+      out.push(p)
+    }
+  }
+  for p in signals::untracked(fn() { self.prefs.get() }) {
+    if self.host_prefs.contains(p.0) {
+      out.push(p)
+    }
+  }
+  out
 }
 
 fn AppModel::sync_pref_signals(self : AppModel, ps : Array[(String, String)]) -> Unit {
@@ -1537,6 +1645,20 @@ fn with_pref(prefs : Array[(String, String)], key : String, value : String) -> A
   }
   out.push((key, value))
   out
+}
+
+// (the change a Voice dialog sends last, by its key while it is under way; a number's code sent is a step within its dialog)
+fn voice_dialog_write(d : SettingsDialog) -> Option[String] {
+  match d {
+    SettingsDialog::VoiceCustom => Some("voice:custom")
+    SettingsDialog::VoiceAddNumber(_) => Some("voice:verify_check")
+    SettingsDialog::VoiceSetPin(e164) => Some("voice:pin:" + e164)
+    SettingsDialog::VoiceRemoveNumber(e164) => Some("voice:" + e164)
+    SettingsDialog::VoiceNewKey => Some("voicekey:new")
+    SettingsDialog::VoiceRenameKey(id, _) => Some("voicekey:name:" + id)
+    SettingsDialog::VoiceDeleteKey(id, _) => Some("voicekey:" + id)
+    _ => None
+  }
 }
 
 fn without_id[T](xs : Array[T], keep : (T) -> Bool) -> Array[T] {
@@ -1672,36 +1794,41 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
           self.settings_dialog.set(SettingsDialog::NoDialog)
         }
       }
+      // (before its pages and dialogs settle: whose refusal it is depends on what is open)
+      self.models_refusals_settled(was, f)
       // Model & API's connect form goes back to the rows only when adding the API key or completing OAuth sign-in
       // succeeds; on failure it stays with the typed value and error preserved (P1-238, P1-116).
       if was.busy.contains("model:profile") && !f.busy.contains("model:profile") && (match f.failed { Some((k, _)) => k != "model:profile"; None => true }) {
         if signals::untracked(fn() { self.models_page.get() }) is ModelsPage::ModelsConnect(_, _) {
+          self.models_said_clear("action")
           self.notice_added_profile(was, f)
           self.models_page.set(ModelsPage::ModelsRoot)
         }
       }
       if (was.busy.contains("model:signin") && !f.busy.contains("model:signin") || was.sign_in.is_some()) && f.sign_in.is_none() && f.sign_in_error == "" && (match f.failed { Some((k, _)) => k != "model:signin"; None => true }) {
-        if signals::untracked(fn() { self.models_page.get() }) is ModelsPage::ModelsConnect(_, _) {
-          self.notice_added_profile(was, f)
-          self.models_page.set(ModelsPage::ModelsRoot)
+        match signals::untracked(fn() { self.models_page.get() }) {
+          ModelsPage::ModelsConnect(_, _) => {
+            self.models_said_clear("action")
+            self.notice_added_profile(was, f)
+            self.models_page.set(ModelsPage::ModelsRoot)
+          }
+          // (`reconnect`: neither a first profile nor one to ask about)
+          ModelsPage::ModelsReauth(_) => {
+            self.models_said_clear("action")
+            self.models_page.set(ModelsPage::ModelsRoot)
+          }
+          _ => ()
         }
       }
       self.models_profile_settled(was, f)
-      // Voice destructive confirmation dialogs close only when DELETE succeeds; failures stay inside the dialog (P1-074, P1-075).
-      match signals::untracked(fn() { self.settings_dialog.get() }) {
-        SettingsDialog::VoiceRemoveNumber(e164) => {
-          let bk = "voice:" + e164
+      // Voice's dialogs close as what they sent is taken; where it failed they stay, with why (useVoiceSettingsCategory.tsx
+      // `runDialog`).
+      match voice_dialog_write(signals::untracked(fn() { self.settings_dialog.get() })) {
+        Some(bk) =>
           if was.busy.contains(bk) && !f.busy.contains(bk) && (match f.failed { Some((k, _)) => k != bk; None => true }) {
             self.settings_dialog.set(SettingsDialog::NoDialog)
           }
-        }
-        SettingsDialog::VoiceDeleteKey(kid, _) => {
-          let bk = "voicekey:" + kid
-          if was.busy.contains(bk) && !f.busy.contains(bk) && (match f.failed { Some((k, _)) => k != bk; None => true }) {
-            self.settings_dialog.set(SettingsDialog::NoDialog)
-          }
-        }
-        _ => ()
+        None => ()
       }
       // (the workspace's kind known or changed while People is the default Home view: there once it is offered, Home
       // where it is not)
@@ -1715,6 +1842,8 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
       if was.failed != f.failed {
         match f.failed {
           Some(("profile:locale", _)) => self.say("", said="settings_profile_save_failed", tone=NoticeTone::NoticeFailed)
+          // (a link the server did not stop: useSharedTasksCategory.tsx `taskShare.revoke`)
+          Some((key, _)) if key.starts_with("share:") => self.say("", said="task_share_failed", tone=NoticeTone::NoticeFailed)
           _ => ()
         }
       }
@@ -1735,6 +1864,10 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
           if r.key == "own" && r.failed != "" {
             self.say("", said="task_requests_failed", tone=NoticeTone::NoticeFailed)
           }
+          // (Create task refused: the request waits as before)
+          if r.failed != "" && r.key == "task_request:" + signals::untracked(fn() { self.ui.request_accepting.get() }) {
+            self.ui.request_accepting.set("")
+          }
           if r.id > seen {
             seen = r.id
           }
@@ -1747,23 +1880,45 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
       // toast; the host shows the banners and sounds once, as Request sound and the Notifications settings say)
       let (seen_next, arrived) = request_arrivals(self.ui.request_arrivals_seen, requests_workspace(f, signals::untracked(fn() { self.ui.workspace_id.get() })), f.incoming_requests, paged=f.incoming_page_gen != was.incoming_page_gen)
       self.ui.request_arrivals_seen = seen_next
+      // (a request answered, withdrawn or expired takes its toast away)
+      match f.incoming_requests {
+        Some(rows) => {
+          let up : Array[String] = []
+          for id in self.ui.request_toasts_up {
+            let mut waits = false
+            for r in rows {
+              if r.id == id && r.status == "pending" {
+                waits = true
+                break
+              }
+            }
+            if waits { up.push(id) } else { self.unsay("task-request:" + id) }
+          }
+          for r in arrived {
+            up.push(r.id)
+          }
+          self.ui.request_toasts_up = up
+        }
+        None => ()
+      }
       let arrivals : Array[RequestArrival] = []
       for r in arrived {
         let a = request_arrival_of(r)
         arrivals.push(a)
-        self.say("", detail=truncate_arrival_preview(r.content, 160), tone=NoticeTone::NoticeInfo, said="task_requests_arrived", said_args=[("name", a.name)], actions=[("task_requests_view", AppAction::Navigate(Route::InboxOpen(inbox_request_id(r.id))))], key="task-request:" + r.id)
+        self.say("", detail=truncate_arrival_preview(r.content, 160), tone=NoticeTone::NoticeInfo, said="task_requests_arrived", said_args=[("name", a.name)], actions=[("task_requests_view", AppAction::Navigate(Route::InboxOpen(inbox_request_id(r.id))))], key="task-request:" + r.id, person=(a.name, r.avatar))
       }
       let arrival = diff_request_arrivals(was, f, suppressed=self.ui.sent_backfill_suppressed)
       self.ui.sent_backfill_suppressed = arrival.suppressed
       for t in arrival.toasts {
-        self.say("", detail=t.detail, tone=NoticeTone::NoticeInfo, said=t.said, said_args=t.said_args, actions=t.actions, key=t.key)
+        self.say("", detail=t.detail, said_detail=t.said_detail, tone=NoticeTone::NoticeInfo, said=t.said, said_args=t.said_args, actions=t.actions, key=t.key, person=(t.person, ""))
       }
       if arrivals.length() > 0 {
         return [Effect::RequestsArrived(arrivals)]
       }
       none
     }
-    SettingsAction::PrefsLoaded(ps) => {
+    SettingsAction::PrefsLoaded(read) => {
+      let ps = self.with_host_prefs(read)
       self.prefs.set(ps)
       self.sync_pref_signals(ps)
       self.appearance_from_prefs(ps)
@@ -1771,7 +1926,7 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
       self.rt_prefs_changed()
       // (signed in before the preferences came)
       self.land()
-      none
+      self.keep_clear_of_open_comma()
     }
     SettingsAction::Search(q) => {
       self.settings_query.set(q)
@@ -1840,6 +1995,8 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
       }
     }
     SettingsAction::CommitShortcutSequence(target) => self.commit_shortcut_sequence(target)
+    SettingsAction::ShortcutKeyUp(code) => self.shortcut_key_up(code)
+    SettingsAction::ShortcutModifiers(held) => self.shortcut_modifiers(held)
     SettingsAction::ModelsPage(p) => self.set_models_page(p)
     SettingsAction::AvatarPicked(name, bytes) =>
       if avatar_accepted(name, bytes) {
@@ -1894,16 +2051,23 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
             Some(m) => self.settings_feed.set(SettingsFeed::{ ..f, models: Some(ModelsView::{ ..m, place: p }) })
             None => ()
           }
-        SettingsCmd::SetModel(which, model, profile, effort, paid) =>
+        SettingsCmd::SignInBegin(_, _, _) => self.models_said_clear("action")
+        SettingsCmd::CheckProfile(id) => {
+          let mut seq = 0
+          for r in f.quota_results {
+            if r.id == id {
+              seq = r.seq
+            }
+          }
+          self.models_checks.v.push((id, seq))
+        }
+        SettingsCmd::SetModel(which, model, profile, effort, paid) => {
+          self.models_said_clear(which)
           match f.models {
             Some(m) => self.settings_feed.set(SettingsFeed::{ ..f, models: Some(if which == "router" { ModelsView::{ ..m, router: (model, profile, effort, paid) } } else { ModelsView::{ ..m, task: (model, profile, effort, paid) } }) })
             None => ()
           }
-        SettingsCmd::DeleteVoiceKey(k) =>
-          match f.voice {
-            Some(v) => self.settings_feed.set(SettingsFeed::{ ..f, voice: Some(VoiceView::{ ..v, keys: without_id(v.keys, fn(x : (String, String, String, Bool)) { x.0 != k }) }) })
-            None => ()
-          }
+        }
         // Mark team admin writes busy immediately per field so repeat or concurrent saves never collide with another field or stale "ok".
         SettingsCmd::SaveTeamName(_) => {
           let net = signals::untracked(fn() { self.settings_net.get() })
@@ -1933,7 +2097,7 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
           match f.voice {
             Some(v) =>
               if v.created_key_secret != "" || v.created_key_readiness_url != "" {
-                self.settings_feed.set(SettingsFeed::{ ..f, voice: Some(VoiceView::{ ..v, created_key_secret: "", created_key_readiness_url: "" }) })
+                self.settings_feed.set(SettingsFeed::{ ..f, voice: Some(VoiceView::{ ..v, created_key_name: "", created_key_secret: "", created_key_readiness_url: "" }) })
               }
             None => ()
           }
@@ -1975,39 +2139,28 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
 /// A Settings category's words a search matches beside its label (AppSettingsRoute.tsx `keywords`).
 pub fn settings_keywords(t : SettingsTab) -> Array[String] {
   match t {
-    SettingsTab::General => ["tone", "style", "language", "locale", "system prompt", "语气", "语言", "系统提示词"]
-    SettingsTab::Privacy => ["privacy", "location", "analytics", "telemetry", "sessions", "devices", "隐私", "位置", "统计", "设备"]
-    SettingsTab::Profile => ["account", "name", "email", "avatar", "sign out", "delete", "账户", "邮箱", "头像", "注销"]
-    SettingsTab::Appearance => ["theme", "dark", "light", "font", "motion", "transparency", "translucent", "blur", "vibrancy", "主题", "字体", "深色", "透明", "毛玻璃"]
-    SettingsTab::Notifications => ["notification", "sound", "badge", "通知", "声音"]
-    SettingsTab::KeyboardShortcuts => ["hotkey", "shortcut", "keyboard", "快捷键", "键盘"]
-    SettingsTab::UsageBilling => ["billing", "credits", "subscription", "invoice", "plan", "账单", "额度", "订阅", "发票"]
-    SettingsTab::Meeting => ["meeting", "recording", "transcript", "summary", "会议", "录音", "纪要"]
-    SettingsTab::Briefing => ["briefing", "recommendation", "schedule", "简报", "推荐"]
+    SettingsTab::Privacy => ["privacy", "location", "analytics", "telemetry", "隐私", "位置", "统计"]
+    SettingsTab::Notifications => ["notification", "通知"]
     SettingsTab::Proactivity => ["proactive", "suggestion", "file", "attach", "drag", "screenshot", "download", "privacy", "pause", "主动", "建议", "文件", "附件", "截图", "隐私", "暂停", "claude", "codex", "cursor", "deepseek", "antigravity", "agy", "cli", "本机", "编码工具"]
-    SettingsTab::Channels => ["slack", "feishu", "telegram", "wechat", "signal", "channel", "频道", "微信", "飞书"]
-    SettingsTab::Browser => ["browser", "cookie", "web", "浏览器"]
+    SettingsTab::Channels => ["telegram", "tg", "wechat", "微信", "ClawBot", "signal", "imessage", "line", "linear", "消息"]
+    SettingsTab::Browser => ["cookie", "login", "登录"]
     SettingsTab::Labels => ["label", "tag", "标签"]
     SettingsTab::CondensedWorkspace => ["condensed", "workspace", "facts", "agents", "共享事实"]
-    SettingsTab::Models => ["model", "provider", "api", "key", "模型", "密钥"]
-    SettingsTab::Voice => ["voice", "call", "phone", "microphone", "语音", "电话", "麦克风"]
+    SettingsTab::Models => ["BYOK", "API Key", "Codex", "Claude", "OAuth", "Provider", "Profile", "Local model", "本地模型", "Ollama", "LM Studio"]
+    SettingsTab::Voice => ["phone", "call", "voice", "sms", "pin", "comma-voice", "电话", "语音", "通话"]
     SettingsTab::Permissions => ["permission", "privacy", "macOS", "权限", "隐私"]
-    SettingsTab::About => ["about", "version", "update", "check for updates", "关于", "版本", "更新"]
-    SettingsTab::ArchivedTasks => ["archive", "archived", "unarchive", "归档"]
-    SettingsTab::SharedTasks => ["share", "shared", "link", "public", "分享", "链接"]
-    SettingsTab::TaskRequests => ["request", "invite", "people", "请求", "邀请"]
-    SettingsTab::MiniApps => ["app", "mini app", "access", "应用"]
-    SettingsTab::InboundApi => ["api", "key", "webhook", "inbound", "密钥"]
-    SettingsTab::Devices => ["device", "computer", "node", "设备", "电脑"]
+    SettingsTab::About => ["about", "version", "update", "关于", "版本", "更新"]
+    SettingsTab::TaskRequests => ["task request", "invite", "delegate", "请求", "邀请"]
+    SettingsTab::InboundApi => ["api", "key", "webhook", "inbound", "external", "接入", "密钥"]
     SettingsTab::Tailscale => ["tailscale", "tailnet", "vpn", "network", "网络"]
-    SettingsTab::Debug => ["debug", "developer", "session history", "调试"]
-    SettingsTab::TeamGeneral => ["organization", "team", "name", "url", "组织", "团队"]
-    SettingsTab::TeamMembers => ["member", "seat", "invite", "成员", "席位"]
-    SettingsTab::TeamPermissions => ["role", "permission", "model policy", "admin", "角色", "权限"]
-    SettingsTab::TeamSecurity => ["sso", "security", "runtime", "安全"]
-    SettingsTab::TeamPlugins => ["plugin", "install", "插件"]
-    SettingsTab::TeamMcp => ["mcp", "connection", "server", "连接"]
-    SettingsTab::TeamUsage => ["usage", "credits", "balance", "pool", "用量", "额度"]
+    SettingsTab::TeamGeneral => ["organization", "team", "slug", "leave", "组织", "团队", "退出"]
+    SettingsTab::TeamMembers => ["members", "seats", "invite", "成员", "席位", "邀请"]
+    SettingsTab::TeamPermissions => ["permissions", "models", "policy", "roles", "权限", "模型", "策略", "角色"]
+    SettingsTab::TeamSecurity => ["security", "sso", "sign-in", "安全", "单点登录"]
+    SettingsTab::TeamPlugins => ["plugins", "skills", "插件", "技能"]
+    SettingsTab::TeamMcp => ["mcp", "servers", "tools", "服务器", "工具"]
+    SettingsTab::TeamUsage => ["usage", "credits", "pool", "limit", "用量", "额度", "上限"]
+    _ => []
   }
 }
 
@@ -2207,6 +2360,8 @@ pub struct SettingsItem {
   pub title : String
   pub description : String
   pub keywords : Array[String]
+  // (what the row also says, a service's state, note and details: found by them, never quoted under the result)
+  pub hay : Array[String]
 }
 
 // (settingsRegistry.ts `normalizeSearchText`: NFKD lower case, runs of whitespace one, trimmed)
@@ -2231,7 +2386,7 @@ fn split_words(q : String) -> Array[String] {
 }
 
 ///|
-/// What `query` finds of `items` (each category named by `label`), grouped by category and section in the order the
+/// What `query` finds of `items` (`label`: what each category is found by, its group's name with its own), grouped by category and section in the order the
 /// items come (the sidebar's), each group's best first; none for an empty search.
 pub fn settings_search(items : Array[SettingsItem], query : String, label : (SettingsTab) -> String) -> Array[(SettingsTab, String, Array[SettingsItem])] {
   let q = search_text(query)
@@ -2247,6 +2402,9 @@ pub fn settings_search(items : Array[SettingsItem], query : String, label : (Set
     }
     for k in it.keywords {
       all.push(k)
+    }
+    for h in it.hay {
+      all.push(h)
     }
     let hay = search_text(all.join(" "))
     let mut every = true
@@ -2450,7 +2608,38 @@ pub fn month_end_utc(ms : Int64) -> String {
 ///|
 /// The app's shortcuts with this device's changes (Settings › Keyboard shortcuts, the window's keys).
 pub fn AppModel::shortcut_table(self : AppModel) -> Array[(Shortcut, Binding)] {
-  shortcut_bindings(self.pref(shortcuts_pref, ""), self.platform)
+  let browser = self.can(web_sign_in)
+  // (a browser has no global shortcut: `openCommaShortcut` is the desktop's)
+  let global = if browser { "" } else { self.pref(open_comma_pref, open_comma_default) }
+  shortcut_bindings(self.pref(shortcuts_pref, ""), self.platform, browser~, global~)
+}
+
+///|
+/// Whether `press` is Search's chord now.
+pub fn AppModel::searches(self : AppModel, press : KeyPress) -> Bool {
+  signals::untracked(fn() { binding_in(self.shortcut_table(), Shortcut::GoSearch) }) == Binding::Chord(press)
+}
+
+///|
+/// Whether every app shortcut has its default keys (commaAppShortcuts.tsx `isDefault`).
+pub fn AppModel::shortcuts_are_default(self : AppModel) -> Bool {
+  self.shortcut_table() == shortcut_bindings("", self.platform, browser=self.can(web_sign_in))
+}
+
+// (`table` kept as this device's changes)
+fn AppModel::save_shortcuts(self : AppModel, table : Array[(Shortcut, Binding)]) -> Array[Effect] {
+  let text = shortcuts_saved(table, self.platform, browser=signals::untracked(fn() { self.can(web_sign_in) }))
+  self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(shortcuts_pref, text)))
+}
+
+///|
+/// An app shortcut whose keys Open Comma's global shortcut has taken is kept with none, so it stays so once Open Comma
+/// has other keys (CommaAppShortcutsProvider's effect); nothing where none has.
+fn AppModel::keep_clear_of_open_comma(self : AppModel) -> Array[Effect] {
+  let (table, own) = signals::untracked(fn() {
+    (self.shortcut_table(), shortcut_bindings(self.pref(shortcuts_pref, ""), self.platform, browser=self.can(web_sign_in)))
+  })
+  if table == own { [] } else { self.save_shortcuts(table) }
 }
 
 ///|
@@ -2548,6 +2737,26 @@ pub fn accel_caps(accel : String, platform : Platform) -> Array[String] {
 }
 
 ///|
+/// A global shortcut as a screen reader says it (SettingsShortcut.tsx `formatSettingsShortcut`): "Cmd + Shift + K", a
+/// double tap its modifier alone, "" where it has none.
+pub fn accel_words(accel : String, platform : Platform) -> String {
+  let out : Array[String] = []
+  for cap in accel_caps(accel, platform) {
+    out.push(match cap {
+      "⌃" => "Ctrl"
+      "⌥" => "Alt"
+      "⇧" => "Shift"
+      "⌘" => "Cmd"
+      _ => cap
+    })
+    if accel.starts_with("tap:") {
+      break
+    }
+  }
+  out.join(" + ")
+}
+
+///|
 /// Quick Chat's shortcut as kept, "" read as the platform's own double tap (⌘ on the Mac, Ctrl elsewhere).
 pub fn AppModel::quick_chat_shortcut(self : AppModel) -> String {
   let saved = self.pref(quick_chat_pref, "")
@@ -2574,7 +2783,52 @@ pub fn AppModel::shortcut_seq(self : AppModel) -> (String, Array[String]) {
   }
 }
 
+///|
+/// The chord held down while a shortcut is recorded (SettingsShortcut.tsx's `preview`): shown, kept once its key is let
+/// go. None while nothing it could keep is held.
+pub fn AppModel::shortcut_preview(self : AppModel) -> Option[KeyPress] {
+  match (self.shortcut_preview_state.get(), self.settings_dialog.get()) {
+    (Some((target, press)), SettingsDialog::Recording(t)) if t == target && self.settings.get() != None => Some(press)
+    _ => None
+  }
+}
+
+// (a key let go: the chord it is the key of is kept (`handleKeyUp`), any other's changes nothing)
+fn AppModel::shortcut_key_up(self : AppModel, code : String) -> Array[Effect] {
+  match signals::untracked(fn() { (self.shortcut_preview(), self.settings_dialog.get()) }) {
+    (Some(press), SettingsDialog::Recording(target)) if press.code == code => {
+      self.clear_shortcut_seq()
+      self.commit_chord(target, press)
+    }
+    _ => []
+  }
+}
+
+// (the modifiers changed with a chord held. A global shortcut's (SettingsShortcut.tsx) stays while any modifier does and
+// is let go with the last; an app shortcut's (AppKeybindingShortcut.tsx) starts again as another is pressed and outlasts
+// their letting go: kept then, as its key's own letting go may never be told (a browser on the Mac tells none under ⌘))
+fn AppModel::shortcut_modifiers(self : AppModel, held : KeyPress) -> Array[Effect] {
+  let none_held = !held.meta && !held.control && !held.alt && !held.shift
+  match signals::untracked(fn() { (self.shortcut_preview(), self.settings_dialog.get()) }) {
+    (Some(press), SettingsDialog::Recording(target)) =>
+      if target.starts_with("app:") {
+        if (held.meta && !press.meta) || (held.control && !press.control) || (held.alt && !press.alt) || (held.shift && !press.shift) {
+          self.clear_shortcut_seq()
+        } else if none_held {
+          return self.shortcut_key_up(press.code)
+        }
+      } else if none_held {
+        self.clear_shortcut_seq()
+      }
+    _ => ()
+  }
+  []
+}
+
 fn AppModel::clear_shortcut_seq(self : AppModel) -> Unit {
+  if signals::untracked(fn() { self.shortcut_preview_state.get() }) is Some(_) {
+    self.shortcut_preview_state.set(None)
+  }
   if signals::untracked(fn() { self.shortcut_seq_state.get().0 != "" || self.shortcut_seq_state.get().1.length() > 0 }) {
     self.shortcut_seq_state.set(("", []))
   }
@@ -2602,11 +2856,12 @@ fn AppModel::commit_app_binding(self : AppModel, target : String, binding : Bind
         Binding::Chord(press) => {
           let accel = accel_of(press)
           let active_pa = self.point_to_ask_shortcut()
-          // (taken by a global shortcut: AppSettingsRoute.tsx `conflictsWithOpenComma`)
-          if accel == self.quick_cua_shortcut() ||
-            accel == self.pref(open_comma_pref, open_comma_default) ||
-            accel == self.quick_chat_shortcut() ||
-            (active_pa != "" && accel == active_pa) {
+          // (taken by a global shortcut, which a browser has none of: AppSettingsRoute.tsx `conflictsWithOpenComma`)
+          if !signals::untracked(fn() { self.can(web_sign_in) }) &&
+            (accel == self.quick_cua_shortcut() ||
+              accel == self.pref(open_comma_pref, open_comma_default) ||
+              accel == self.quick_chat_shortcut() ||
+              (active_pa != "" && accel == active_pa)) {
             return refuse()
           }
         }
@@ -2617,7 +2872,7 @@ fn AppModel::commit_app_binding(self : AppModel, target : String, binding : Bind
         next.push(if e.0 == s { (s, binding) } else { e })
       }
       self.settings_dialog.set(SettingsDialog::NoDialog)
-      return self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(shortcuts_pref, shortcuts_saved(next, self.platform))))
+      return self.save_shortcuts(next)
     }
   }
   none
@@ -2644,7 +2899,8 @@ fn AppModel::commit_shortcut_sequence(self : AppModel, target : String) -> Array
 ///|
 /// A key pressed while a shortcut's keys are recorded (SettingsShortcut.tsx / AppKeybindingShortcut.tsx `onChange`):
 /// Escape stops; Backspace/Delete alone clears; an `app:` shortcut records either a chord (up to 3 keycaps) or a
-/// 2–3 key plain sequence; global shortcuts require a modifier chord (also allowing Space). Conflicts stay under the row.
+/// 2–3 key plain sequence; global shortcuts require a modifier chord of a letter, a digit, `,` or Space. A chord is
+/// held (`shortcut_preview`) till its key is let go.
 pub fn AppModel::record_key(self : AppModel, target : String, press : KeyPress) -> Array[Effect] {
   let none : Array[Effect] = []
   if press.code == "Escape" {
@@ -2663,7 +2919,8 @@ pub fn AppModel::record_key(self : AppModel, target : String, press : KeyPress) 
   let is_app = target.starts_with("app:")
   let has_mod = press.meta || press.control || press.alt
   if !has_mod {
-    if !is_app || press.shift || !bindable_code(press.code) {
+    // (Shift alone makes no chord: its letter counts in a sequence as without it)
+    if !is_app || !bindable_code(press.code) {
       self.clear_shortcut_seq()
       return none
     }
@@ -2690,15 +2947,23 @@ pub fn AppModel::record_key(self : AppModel, target : String, press : KeyPress) 
     self.shortcut_seq_state.set((target, next))
     return none
   }
-  self.clear_shortcut_seq()
-  let code_ok = bindable_code(press.code) || (!is_app && press.code == "Space")
-  if !code_ok {
+  let brackets = press.code == "BracketLeft" || press.code == "BracketRight"
+  let code_ok = if is_app { bindable_code(press.code) } else { (bindable_code(press.code) && !brackets) || press.code == "Space" }
+  if !code_ok && !is_app {
     return none
   }
-  if is_app {
-    if modifier_keycap_count(press) + 1 > 3 {
-      return none
-    }
+  self.clear_shortcut_seq()
+  if !code_ok || (is_app && modifier_keycap_count(press) + 1 > 3) {
+    return none
+  }
+  self.shortcut_preview_state.set(Some((target, press)))
+  none
+}
+
+// (a recorded chord kept (`onChange`), or refused under its row where another shortcut has it)
+fn AppModel::commit_chord(self : AppModel, target : String, press : KeyPress) -> Array[Effect] {
+  let none : Array[Effect] = []
+  if target.starts_with("app:") {
     return self.commit_app_binding(target, Binding::Chord(press))
   }
   let table = self.shortcut_table()
@@ -2797,7 +3062,7 @@ pub fn AppModel::clear_shortcut(self : AppModel, target : String) -> Array[Effec
   for e in self.shortcut_table() {
     next.push(if e.0.slug() == slug { (e.0, Binding::Unbound) } else { e })
   }
-  self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(shortcuts_pref, shortcuts_saved(next, self.platform))))
+  self.save_shortcuts(next)
 }
 
 ///|

@@ -72,6 +72,8 @@ test "bridge drafts: 未发送 in Task A is kept for A alone, on the device, and
     }
   }
   debug_assert(!left, "and from the device at once")
+  r.b.assert_current()
+  r2.b.assert_current()
 }
 
 // Old: signed in, the device kept following the system whatever the account's language. New (AuthGate.tsx:170-186): the
@@ -84,4 +86,5 @@ test "bridge locale: Follow system speaks the system's Chinese before sign-in; s
   settle_do(r, comma_app_state::SettingsCmd::SetLanguage("zh-CN"))
   debug_assert(comma_app::locale() == comma_i18n::Locale::ZhCn, "the person's Chinese, told the account, wins")
   comma_app::set_system_locale(comma_i18n::Locale::En)
+  r.b.assert_current()
 }

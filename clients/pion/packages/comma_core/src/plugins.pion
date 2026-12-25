@@ -366,7 +366,7 @@ pub struct PluginAsk {
 ///|
 /// The ask for `plugin` in `workspace`, nothing else given.
 pub fn plugin_ask(workspace : String, plugin : String, origin~ : String = "plugins") -> PluginAsk {
-  PluginAsk::{ workspace, plugin, origin, connection: "", binding: "", account: "", mode: "", attempt_id: "", device_id: "", config_values: [].to_imm() }
+  PluginAsk::{ workspace, plugin, origin, connection: "", binding: "", account: "", mode: "", attempt_id: "", device_id: "", config_values: ImmArray::new() }
 }
 
 // A request in flight (`Request`, plugins.ts:111): install | reauthorize | uninstall, as asked, and its number (the

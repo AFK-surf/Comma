@@ -2,24 +2,38 @@
 // written only while its call still waits; one whose asker has gone (its going seen or not yet), whose time is up
 // (`tick` not run yet) or whose socket is not that call's is let go of unwritten, the screenshots kept untouched.
 
+import "comma_tls"
+
 let ccs_later : Int64 = 9000000000000000000L
 
 // (a loopback pair: the asker's end and the service's, registered as invocation `id` with its end at `deadline`)
 fn ccs_call(w : World, s : BlenderServe, lfd : Int, id : Int, deadline : Int64, serial~ : Int = -1) -> (Int, Int) {
   let port = tcp_local_port(w, lfd)
   let client = tcp_connect(w, "127.0.0.1", port)
-  let mut fd = tcp_accept_nb(w, lfd)
-  let mut tries = 0
-  while fd < 0 && tries < 1000 {
-    fd = tcp_accept_nb(w, lfd)
-    tries = tries + 1
-  }
+  debug_assert(client >= 0, "the asker connects")
+  // (connected is not yet there to be accepted: waited for, at most 10 s)
+  let _ = comma_tls::plain_readable(lfd, 10000)
+  let fd = tcp_accept_nb(w, lfd)
+  debug_assert(fd >= 0, "its connection accepted within 10 s")
   let _ = tcp_set_nonblock(w, fd, true)
   // (its request come "later than now": within its 60 s whatever the clock says)
   s.https.set(fd, (if serial >= 0 { serial } else { id }, ccs_later, ""))
   s.calls.set(id, BlCall::{ fd, canceled: AtomicInt::new(0), deadline })
   s.waiting.set(fd, id)
   (client, fd)
+}
+
+// (the asker's end closed, and that seen at the service's socket `fd`, which on macOS takes a moment: at most 2 s)
+fn ccs_leave(w : World, client : Int, fd : Int) -> Unit {
+  tcp_close(w, client)
+  let mut tries = 0
+  while true {
+    let r = tcp_read_nb(w, fd, StringBuilder::new(), 1)
+    if r == 0 || r == -1 { return }
+    debug_assert(tries < 2000, "the asker's going seen within 2 s")
+    comma_sleep_ms(1)
+    tries = tries + 1
+  }
 }
 
 // (the folder's screenshots: name and contents, sorted)
@@ -49,15 +63,15 @@ test "client control: a screenshot whose asker went, whose time is up or whose s
   }
   let eight = ccs_kept(w, dir + "/cc")
   debug_assert(eight.length() == 8, "eight kept: " + eight.join(","))
-  // (an asker gone, its going not yet seen: found as the screenshot comes)
-  let (c9, _) = ccs_call(w, s, lfd, 9, later)
+  // (an asker gone, its going not yet told the service: found as the screenshot comes)
+  let (c9, fd9) = ccs_call(w, s, lfd, 9, later)
   let flag9 = match s.calls.get(9) { Some(c) => c.canceled; None => AtomicInt::new(0) }
-  tcp_close(w, c9)
+  ccs_leave(w, c9, fd9)
   shot(9)
   debug_assert(ccs_kept(w, dir + "/cc") == eight && flag9.load() == 1 && !s.calls.contains(9), "asker gone: unwritten, its call let go of")
   // (an asker gone, its going seen first)
   let (c10, fd10) = ccs_call(w, s, lfd, 10, later)
-  tcp_close(w, c10)
+  ccs_leave(w, c10, fd10)
   s.event(w, fd10, 1)
   debug_assert(!s.calls.contains(10) && !s.https.contains(fd10), "its going seen: its call let go of")
   shot(10)
@@ -68,6 +82,7 @@ test "client control: a screenshot whose asker went, whose time is up or whose s
   debug_assert(flag11.load() == 1 && !s.calls.contains(11) && !s.https.contains(fd11) && !s.waiting.contains(fd11), "time up: its call and its socket let go of")
   let mut said11 = ""
   while true {
+    debug_assert(comma_tls::plain_readable(c11, 10000), "its asker told, then hung up on, within 10 s: " + said11)
     let got = tcp_read(w, c11, 4096)
     if got == "" { break }
     said11 = said11 + got

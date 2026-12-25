@@ -1,0 +1,862 @@
+// What Settings' search finds (AppSettingsRoute.tsx's registry and its categories' `sections`): every row of every page,
+// where and as the page shows it: under its section, with the conditions the page has, the words it says now and the
+// words it is also found by (`keywords`, the React item's). A page's own data is here too (accounts, keys, tasks); what is
+// not read yet is the row its page shows meanwhile. A row put on a page is put here (settings_search_rows_test.pion holds
+// both ways: what is found is on its page, what its page shows is found).
+
+import "comma_app_state"
+import "comma_i18n"
+import "hostapi"
+import "signals"
+import "ui"
+
+// (the rows of one category being listed)
+struct SettingsItemList {
+  tab : comma_app_state::SettingsTab
+  out : Array[comma_app_state::SettingsItem]
+}
+
+fn SettingsItemList::add(self : SettingsItemList, section : String, title : String, description : String, keywords~ : Array[String] = [], hay~ : Array[String] = []) -> Unit {
+  self.out.push(comma_app_state::SettingsItem::{ tab: self.tab, section, title, description, keywords, hay })
+}
+
+fn search_date_time(ms : Int64) -> String {
+  comma_app_state::locale_date_time(ms, is_zh())
+}
+
+///|
+/// Every row Settings' search finds, of the categories `tabs` the sidebar lists, in its order. Follows what it reads.
+pub fn settings_items(m : comma_app_state::AppModel, tabs : Array[comma_app_state::SettingsTab]) -> Array[comma_app_state::SettingsItem] {
+  let out : Array[comma_app_state::SettingsItem] = []
+  for t in tabs {
+    let l = SettingsItemList::{ tab: t, out }
+    match t {
+      comma_app_state::SettingsTab::General => general_items(l, m)
+      comma_app_state::SettingsTab::Privacy => {
+        l.add("", msg("settings_share_location"), workspace_scoped(m, msg("settings_share_location_description")), keywords=["location", "nearby", "位置", "定位", "附近"])
+        l.add("", msg("settings_usage_analytics"), msg("settings_usage_analytics_description"), keywords=["analytics", "telemetry", "error reports", "privacy", "统计", "遥测", "错误报告", "隐私"])
+      }
+      comma_app_state::SettingsTab::Profile => profile_items(l, m)
+      comma_app_state::SettingsTab::Appearance => {
+        let a = msg("settings_appearance")
+        l.add(a, msg("settings_theme"), msg("settings_theme_description"))
+        if ui::can_list_local_fonts() {
+          l.add(a, msg("settings_font_family"), msg("settings_font_family_description"), keywords=["font", "typeface", "字体"])
+        }
+        l.add(a, msg("settings_font_size"), msg("settings_font_size_description"))
+        if hostapi::window_backdrop_supported() {
+          l.add(a, msg("settings_window_translucency"), msg("settings_window_translucency_description"), keywords=["transparency", "translucent", "blur", "vibrancy", "透明", "毛玻璃"])
+        }
+        l.add(a, msg("settings_pointer_cursors"), msg("settings_pointer_cursors_description"))
+        l.add(a, msg("settings_reduce_motion"), msg("settings_reduce_motion_description"), keywords=["animation", "motion", "accessibility", "动画"])
+      }
+      comma_app_state::SettingsTab::Notifications => {
+        l.add("", msg("settings_system_notifications"), msg("settings_system_notifications_description"), keywords=["notification", "system", "banner", "通知", "系统"])
+        l.add("", msg("settings_router_notifications"), msg("settings_router_notifications_description"), keywords=["notification", "router", "message", "通知", "消息"])
+        l.add("", msg("settings_notification_sound"), msg("settings_notification_sound_description"), keywords=["notification", "sound", "通知", "铃声"])
+        l.add("", msg("settings_request_sound"), msg("settings_request_sound_description"), keywords=["notification", "sound", "request", "通知", "铃声", "请求"])
+      }
+      comma_app_state::SettingsTab::KeyboardShortcuts => shortcut_items(l, m)
+      comma_app_state::SettingsTab::UsageBilling => billing_items(l, m)
+      comma_app_state::SettingsTab::Meeting => meeting_items(l, m)
+      comma_app_state::SettingsTab::Briefing => briefing_items(l, m)
+      comma_app_state::SettingsTab::Proactivity => proactivity_items(l, m)
+      comma_app_state::SettingsTab::Channels => channel_items(l, m)
+      comma_app_state::SettingsTab::Browser => {
+        l.add(msg("settings_browser"), msg("settings_browser_storage_title"), msg("settings_browser_storage_description"))
+        l.add(msg("settings_browser"), msg("settings_browser_isolated"), msg("settings_browser_isolated_hint"))
+        if browser_imports() {
+          l.add(msg("settings_browser_import_title"), msg("settings_browser_import_action"), msg(if m.platform == comma_app_state::Platform::MacOS { "settings_browser_import_action_description" } else { "settings_browser_import_action_description_other" }), keywords=["chrome", "arc", "edge", "cookie", "import", "导入", "登录"])
+        }
+      }
+      comma_app_state::SettingsTab::Labels => {
+        l.add(msg("settings_labels_title"), msg("settings_labels_title"), msg("settings_labels_description"))
+        l.add(msg("settings_labels_title"), msg("settings_label_changes"), msg("settings_label_changes_description"), keywords=["label", "permission", "标签", "权限"])
+      }
+      comma_app_state::SettingsTab::CondensedWorkspace => {
+        l.add(msg("settings_condensed_workspace"), msg("settings_condensed_workspace_enabled"), condensed_words(m.settings_feed.get()))
+        match m.settings_feed.get().condensed {
+          Some(v) => {
+            let s = msg("settings_condensed_workspace_statements")
+            for st in v.statements {
+              l.add(s, st.text, "")
+            }
+            if v.statements.length() == 0 {
+              l.add(s, msg("settings_condensed_workspace_empty"), "")
+            }
+            l.add(s, msg("settings_condensed_workspace_size", args=[("bytes", v.bytes.to_string()), ("recommended", v.recommended_max_bytes.to_string())]), "")
+          }
+          None => ()
+        }
+      }
+      comma_app_state::SettingsTab::Models => models_items(l, m)
+      comma_app_state::SettingsTab::Voice => voice_items(l, m)
+      comma_app_state::SettingsTab::Permissions => {
+        l.add("", msg("settings_permission_notifications"), msg("settings_permission_notifications_description"), keywords=["notification", "通知"])
+        l.add("", msg("settings_permission_location"), msg("settings_permission_location_description"), keywords=["location", "位置", "定位"])
+        l.add("", msg("settings_permission_microphone"), msg("settings_permission_microphone_description"), keywords=["microphone", "mic", "麦克风"])
+        l.add("", msg("settings_mini_app_camera"), msg("settings_mini_app_camera_hint"))
+        l.add("", msg("plugins_mac_app_calendar"), msg("settings_mini_app_calendar_hint"))
+        l.add("", msg("settings_permission_computer_use"), msg("settings_permission_computer_use_description"), keywords=["computer use", "accessibility", "screen recording", "电脑操作", "辅助功能", "屏幕录制"])
+      }
+      comma_app_state::SettingsTab::About => l.add(msg("settings_about"), msg("settings_about_version"), m.version, keywords=["version", "update", "check for updates", "版本", "检查更新"])
+      comma_app_state::SettingsTab::ArchivedTasks => {
+        let f = m.settings_feed.get()
+        let s = task_list_title(m, msg("settings_archived_tasks"))
+        for r in f.archived.unwrap_or([]) {
+          l.add(s, r.title, msg("tasks_archive_previous_status", args=[("status", archived_from_words(r.from_status))]) + " · " + search_date_time(r.archived_ms))
+        }
+        list_end_item(l, s, list_end(row_count(f.archived), f.archived_more, f.archived_loading, f.archived_failed != ""), f.archived_failed, msg("tasks_archive_loading"), msg("tasks_archived_empty"))
+      }
+      comma_app_state::SettingsTab::SharedTasks => shared_items(l, m)
+      comma_app_state::SettingsTab::TaskRequests => task_request_items(l, m)
+      comma_app_state::SettingsTab::MiniApps => mini_app_items(l, m)
+      // (its page is a table: found as one row, as the React page's `items` are)
+      comma_app_state::SettingsTab::InboundApi => l.add(msg("settings_inbound_api_title"), msg("settings_inbound_api_title"), msg("settings_inbound_api_description"))
+      comma_app_state::SettingsTab::Devices => l.add(msg("settings_devices"), msg("settings_devices"), "")
+      comma_app_state::SettingsTab::Tailscale => {
+        let n = m.settings_net.get()
+        let hay = [tailnet_badge(n).0, msg("settings_tailscale_description")]
+        match n.tailnet {
+          Some(t) => {
+            if t.node_name != "" {
+              hay.push(msg("settings_tailscale_node"))
+              hay.push(t.node_name)
+            }
+            if t.addresses.length() > 0 {
+              hay.push(msg("settings_tailscale_addresses"))
+              hay.push(t.addresses.join(", "))
+            }
+          }
+          None => ()
+        }
+        l.add("", msg("settings_tailscale"), tailnet_description(n), keywords=["Tailscale", "tailnet", "VPN", "network", "网络"], hay~)
+      }
+      comma_app_state::SettingsTab::Debug => debug_items(l, m)
+      comma_app_state::SettingsTab::TeamGeneral | comma_app_state::SettingsTab::TeamMembers | comma_app_state::SettingsTab::TeamPermissions | comma_app_state::SettingsTab::TeamSecurity | comma_app_state::SettingsTab::TeamUsage => team_items(l, m, t)
+      comma_app_state::SettingsTab::TeamPlugins => team_plugin_items(l, m)
+      comma_app_state::SettingsTab::TeamMcp => team_mcp_items(l, m)
+    }
+  }
+  out
+}
+
+// (the shortcut someone presses for Quick Chat and Quick Control Computer is on Keyboard shortcuts while they are on)
+fn general_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
+  let mac = m.platform == comma_app_state::Platform::MacOS
+  let web = m.can(comma_app_state::web_sign_in)
+  // (a guest's General: `guestHiddenSettingsSectionIds`)
+  let guest = m.more.guest_session.get()
+  if !guest {
+    l.add(msg("settings_tone"), msg("settings_reply_style"), reply_style_words(m), keywords=["tone", "style", "chat", "standard", "语气", "风格", "聊天感", "标准"])
+    l.add(msg("settings_system_prompt"), msg("settings_system_prompt_custom"), system_prompt_words(m), keywords=["system prompt", "instructions", "custom", "系统提示词", "指令", "自定义"])
+  }
+  let g = msg("settings_general")
+  l.add(g, msg("settings_default_home_view"), msg("settings_default_home_view_description"))
+  if m.rt_enabled() {
+    l.add(g, msg("settings_show_thread_replies"), msg("settings_show_thread_replies_description"), keywords=["thread", "replies", "router", "chat", "话题", "回复", "主聊天"])
+  }
+  l.add(g, msg("settings_language"), msg("settings_language_description"), keywords=["locale", "语言"])
+  l.add(g, msg("settings_launch_at_login"), msg("settings_launch_at_login_description"), keywords=["startup", "boot", "开机"])
+  l.add(g, msg(if mac { "settings_show_in_menu_bar" } else { "settings_show_in_system_tray" }), msg(if mac { "settings_show_in_menu_bar_description" } else { "settings_show_in_system_tray_description" }))
+  if dock_shown(m) {
+    l.add(g, msg("settings_show_in_dock"), msg("settings_show_in_dock_description"))
+  }
+  if !web && m.can("quick_chat") {
+    l.add(g, msg("settings_quick_chat"), msg(if mac { "settings_quick_chat_enabled_description" } else { "settings_quick_chat_enabled_description_windows" }, args=[("trigger", quick_chat_trigger_words(m))]), keywords=["quick chat", "voice", "dictation", "语音"])
+  }
+  if web || (mac && m.can("keep_awake_lid")) {
+    l.add(g, msg("settings_keep_awake_lid_closed"), keep_awake_words(m), keywords=["sleep", "caffeinate", "休眠", "合盖"])
+    if !web && m.pref_on("keepAwakeWhenLidClosed", false) && m.pref("keepAwakeWhenLidClosedStatus", "unavailable") == "requires-approval" {
+      l.add(g, msg("settings_keep_awake_lid_closed_approval_title"), msg("settings_keep_awake_lid_closed_approval_description"))
+    }
+  }
+  if !guest {
+    l.add(msg("settings_new_task_title"), msg("settings_new_task_remember"), msg("settings_new_task_remember_description"), keywords=["/new-task", "new task", "remember", "记住选择", "新建任务"])
+    if mac && !web && m.can("airdrop") {
+      l.add(msg("settings_airdrop"), msg("settings_show_in_airdrop"), msg("settings_show_in_airdrop_description"), keywords=["airdrop", "隔空投送"])
+      if m.pref_on("showInAirDrop", true) {
+        l.add(msg("settings_airdrop"), msg("settings_airdrop_name"), msg("settings_airdrop_name_description"), keywords=["airdrop", "rename", "隔空投送", "名称"])
+      }
+    }
+  }
+  if mac && !web && m.can("notch") {
+    l.add(msg("settings_notch"), msg("settings_show_in_notch"), msg("settings_show_in_notch_description"), keywords=["notch", "dynamic island", "刘海", "灵动岛"])
+  }
+  if !guest {
+    l.add(msg("settings_onboarding"), msg("settings_onboarding_replay"), msg("settings_onboarding_replay_description"), keywords=["onboarding", "first launch", "introduction", "新手引导", "引导"])
+  }
+}
+
+fn profile_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
+  let guest = m.more.guest_session.get()
+  let email = m.account.get().email
+  let a = if guest || email == "" { msg("settings_account") } else { msg("settings_account") + " · " + email }
+  if guest {
+    l.add(a, msg("guest_banner_sign_up"), msg("settings_guest_sign_up_description"))
+    l.add(a, msg("settings_guest_discard"), msg("settings_guest_discard_description"))
+  } else {
+    l.add(a, msg("settings_profile_avatar"), msg("settings_profile_avatar_help"))
+    l.add(a, msg("settings_profile_name"), msg("settings_profile_name_description"))
+    l.add(a, msg("settings_email"), msg("settings_email_description", args=[("email", m.account.get().email)]))
+    l.add(a, msg("nav_sign_out"), msg("settings_sign_out_description"))
+  }
+  if m.can(comma_app_state::app_menu) {
+    let s = msg("settings_other_accounts")
+    for x in m.settings_feed.get().other_accounts {
+      l.add(s, x.1, msg("settings_other_account_description"))
+    }
+    l.add(s, msg("settings_add_account"), msg("settings_add_account_description"))
+  }
+  if !guest {
+    l.add(msg("settings_danger_zone"), msg("settings_delete_account"), msg("settings_delete_account_description"))
+  }
+}
+
+fn shortcut_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
+  for s in comma_app_state::shortcuts() {
+    let title = msg(s.title_key())
+    l.add(msg("settings_general_shortcuts"), title, match comma_i18n::key_named(s.title_key() + "_description") { Some(_) => msg(s.title_key() + "_description"); None => "" }, keywords=["hotkey", "shortcut", "快捷键", title])
+  }
+  let c = msg("settings_commands")
+  let mac = m.platform == comma_app_state::Platform::MacOS
+  l.add(c, msg("settings_open_comma"), msg("settings_open_comma_description"), keywords=["hotkey", "shortcut", "快捷键"])
+  if mac {
+    l.add(c, msg("settings_debug_point_to_ask_title"), msg("settings_open_comma_description"), keywords=["hotkey", "shortcut", "点选", "快捷键"])
+  }
+  if m.pref_on("quickChatEnabled", true) {
+    l.add(c, msg("settings_quick_chat"), msg("settings_quick_chat_description", args=[("trigger", quick_chat_trigger_words(m))]), keywords=["voice", "dictation", "hotkey", "shortcut", "语音", "快捷键"])
+  }
+  if (mac || m.platform == comma_app_state::Platform::Windows) && m.pref_on(comma_app_state::quick_cua_pref, false) {
+    l.add(c, msg("settings_debug_quick_control_computer_title"), msg("settings_open_comma_description"))
+  }
+}
+
+// (the plan and the balance not read yet are "—", as their rows are, found by their sections' names)
+fn billing_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
+  let f = m.settings_feed.get()
+  let zh = is_zh()
+  let plan_words = ["subscription", "invoice", "stripe", "cancel", "订阅", "发票", "取消"]
+  let balance_words = ["credits", "balance", "余额"]
+  let your_plan = msg("settings_your_plan")
+  let balance = msg("settings_credits_balance")
+  match f.billing {
+    None => {
+      l.add(your_plan, "—", msg("settings_billing_subscribe_hint"), keywords=plan_words)
+      l.add(balance, "—", "", keywords=balance_words)
+    }
+    Some(b) => {
+      match b.team {
+        Some(t) => {
+          team_billing_items(l, t)
+          return
+        }
+        None => ()
+      }
+      l.add(your_plan, if b.plan == "" { msg("settings_billing_no_subscription") } else { b.plan }, billing_plan_words(b), keywords=plan_words)
+      if b.subscribed && !billing_plan_on_sale(b, f.plans) {
+        l.add(your_plan, msg("settings_billing_change_plan"), msg("settings_billing_legacy_plan_note"), keywords=["plan", "switch", "套餐", "切换"])
+      }
+      match b.scheduled {
+        Some((name, at)) => l.add(your_plan, msg("settings_billing_scheduled_downgrade"), name + " · " + comma_app_state::medium_date(at, zh))
+        None => ()
+      }
+      if b.subscribed {
+        l.add(your_plan, msg("settings_billing_cancel_renewal"), billing_renewal_words(b))
+      }
+      l.add(balance, format_display_credits(b.credits), billing_balance_words(b), keywords=balance_words)
+      if b.non_llm > 0L {
+        l.add(balance, format_display_credits(b.non_llm), billing_non_llm_words(b), keywords=["credits", "sandbox", "storage", "沙箱", "存储"])
+      }
+      if b.pack_expiries.length() > 0 {
+        l.add(balance, msg("settings_billing_packs_expire"), b.pack_expiries.join(", "))
+      }
+    }
+  }
+  let periods = billing_periods(f.billing, f.plans)
+  let plans = msg("settings_billing_plans")
+  if periods.length() > 1 {
+    l.add(plans, msg("settings_billing_period"), "")
+  } else if periods.length() == 0 && (match f.billing { Some(b) => !b.subscribed; None => true }) {
+    // (none on sale, or none read yet)
+    l.add(plans, plans, "")
+  }
+  let mut hosted = false
+  for p in f.plans {
+    if p.mode == "subscription" {
+      hosted = true
+      if periods.length() > 0 && p.period == periods[0] {
+        l.add(plans, p.name, subscription_detail(p), keywords=["subscription", "upgrade", "订阅", "升级"])
+      }
+    }
+  }
+  let end = comma_app_state::month_end_utc(signals::untracked(fn() { m.clock.get() }))
+  let mut packs = false
+  for p in f.plans {
+    if p.mode == "payment" {
+      packs = true
+      l.add(msg("settings_add_credits"), p.name, msg("settings_billing_pack_detail", args=[("credits", format_display_credits(p.credits)), ("month", end)]), keywords=["buy", "credits", "充值"])
+    }
+  }
+  if !packs && f.billing is None && f.billing_failed == "" {
+    l.add(msg("settings_add_credits"), msg("settings_add_credits"), "")
+  }
+  l.add(msg("settings_redeem_credits"), msg("settings_redeem_code"), msg("settings_redeem_credits_description"), keywords=["code", "coupon", "兑换码"])
+  if hosted {
+    l.add("Comma for Teams", msg("settings_billing_team_seats"), msg("settings_billing_team_seats_hint"), keywords=["teams", "seats", "organization", "enterprise", "团队", "席位", "组织"])
+  }
+}
+
+fn team_billing_items(l : SettingsItemList, t : comma_app_state::TeamBillingView) -> Unit {
+  let used_words = ["usage", "allowance", "cap", "limit", "用量", "限额"]
+  let pool_words = ["pool", "seats", "shared", "共享池", "席位"]
+  l.add(msg("settings_your_plan"), msg("billing_team_managed_title", args=[("orgName", if t.org_name != "" { t.org_name } else { msg("billing_team_org_fallback") })]), msg("billing_team_managed_detail"), keywords=["team", "organization", "managed", "组织", "公司"])
+  let left = msg("billing_team_remaining", args=[("amount", usd_words(t.member_remaining))])
+  if t.member_cap > 0L {
+    l.add(msg("billing_team_your_usage"), usd_words(t.member_used) + " / " + usd_words(t.member_cap), if t.member_used > t.member_cap { msg("billing_team_over_cap", args=[("amount", usd_words(t.member_used - t.member_cap))]) } else { left }, keywords=used_words)
+  } else {
+    l.add(msg("billing_team_your_usage"), left, msg("billing_team_allowance_unavailable"), keywords=used_words)
+  }
+  if t.has_pool {
+    if t.pool_total > 0L {
+      l.add(msg("billing_team_shared_pool"), usd_words(t.pool_used) + " / " + usd_words(t.pool_total), msg("billing_team_pool_remaining", args=[("amount", usd_words(t.pool_remaining))]), keywords=pool_words)
+    } else {
+      l.add(msg("billing_team_shared_pool"), msg("billing_team_pool_empty_title"), msg("billing_team_pool_empty_detail"), keywords=pool_words)
+    }
+  }
+}
+
+fn meeting_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
+  let s = msg("settings_meeting")
+  l.add(s, msg("settings_meeting_start"), msg("settings_meeting_start_description"))
+  if meeting_hide_shown(m) {
+    l.add(s, msg("settings_meeting_hide"), msg("settings_meeting_hide_description"))
+  }
+  l.add(s, msg("settings_meeting_summary"), msg("settings_meeting_summary_description"))
+  let r = msg("settings_meeting_recovery_section")
+  l.add(r, msg("settings_meeting_recovery_folder_title"), msg("settings_meeting_recovery_folder_description"))
+  for p in m.more.meeting_pending_syncs.get() {
+    l.add(r, recovery_title(p), recovery_words(p))
+  }
+  if meeting_bot_shown(m) {
+    let b = msg("settings_meeting_cloud_bot_section")
+    match meeting_bot_active(m) {
+      Some(x) => l.add(b, meeting_bot_title(x), "")
+      None => ()
+    }
+    for key in ["name", "language", "retain_audio", "prefer_local", "autojoin"] {
+      l.add(b, msg("settings_meeting_cloud_bot_" + key), msg("settings_meeting_cloud_bot_" + key + "_description"))
+    }
+  }
+}
+
+fn briefing_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
+  let page = briefing_shown(m)
+  let p = msg("settings_routine_personalization")
+  l.add(p, msg("settings_routine_member_mode"), msg("settings_routine_member_mode_help"))
+  if page.proactive != "owner_only" {
+    l.add(p, msg("settings_routine_proactive"), briefing_proactive_words(page))
+  }
+  let d = msg("settings_recommendations_schedule")
+  l.add(d, d, briefing_schedule_words(page))
+  l.add(d, msg("settings_recommendations_time"), briefing_time_words(page))
+  let s = msg("settings_recommendations_sources")
+  l.add(s, msg("settings_routine_manage_accounts"), msg("settings_routine_manage_accounts_description"))
+  l.add(s, msg("settings_recommendations_auto_sources"), msg("settings_recommendations_auto_sources_description"))
+  let apps = match page.now { Some(b) => b.sources; None => [] }
+  for x in apps {
+    l.add(s, x.name, briefing_source_words(x.app_id))
+  }
+  if apps.length() == 0 {
+    l.add(s, briefing_no_sources_words(page), "")
+  }
+}
+
+fn proactivity_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
+  let supported = proactivity_supported(m)
+  let rt = m.proactivity_runtime()
+  if supported {
+    for d in rt.drafts {
+      l.add(msg("settings_proactivity_ready_drafts"), d.title, msg("settings_proactivity_ready_draft_expires", args=[("time", comma_app_state::clock_time(d.expires_at_ms, is_zh()))]))
+    }
+  }
+  let files = msg("settings_proactivity_files")
+  l.add(files, msg("settings_proactivity_sensor"), msg(if supported { "settings_proactivity_sensor_description" } else { "settings_proactivity_sensor_unsupported" }))
+  if supported && rt.reported {
+    if m.pref_on("proactivitySensorEnabled", false) && m.pref_on("proactivityPaused", false) {
+      l.add(files, msg("settings_proactivity_paused"), msg("settings_proactivity_paused_description"))
+    }
+    if !rt.accessibility_granted {
+      l.add(files, msg("settings_proactivity_accessibility"), msg("settings_proactivity_accessibility_description"))
+    }
+  }
+  match (supported, rt.local_cli) {
+    (true, Some(cli)) => {
+      let s = msg("settings_proactivity_local_cli")
+      if proactivity_local_empty(m) {
+        l.add(s, msg("settings_proactivity_local_cli_manage_title"), msg("settings_proactivity_local_cli_manage_description"))
+      } else {
+        l.add(s, msg("settings_proactivity_local_cli_default"), proactivity_local_words(cli))
+        match cli.choice {
+          Some((_, dir)) if comma_app_state::proactivity_local_current(cli) != "" => l.add(s, msg("settings_proactivity_local_cli_folder"), comma_app_state::proactivity_short_folder(dir))
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  if supported {
+    let s = msg("settings_proactivity_doc_folders")
+    let folders = m.proactivity_pref_list(comma_app_state::proactivity_doc_roots_pref)
+    for p in folders {
+      l.add(s, comma_app_state::proactivity_short_folder(p), "")
+    }
+    if folders.length() == 0 {
+      l.add(s, msg("settings_proactivity_doc_folders_none"), "")
+    }
+  }
+  let s = msg("settings_proactivity_excluded_apps")
+  let apps = m.proactivity_pref_list(comma_app_state::proactivity_blocked_apps_pref)
+  for id in apps {
+    let mut name = id
+    for n in rt.app_names {
+      if n.0 == id {
+        name = n.1
+      }
+    }
+    l.add(s, name, "")
+  }
+  if apps.length() == 0 {
+    l.add(s, msg("settings_proactivity_excluded_apps_none"), "")
+  }
+  for p in m.proactivity_pref_list(comma_app_state::proactivity_blocked_windows_pref) {
+    l.add(msg("settings_proactivity_excluded_windows"), p, "")
+  }
+}
+
+fn channel_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
+  for id in channel_ids(m) {
+    let r = channel_row_of(m, id)
+    let keywords = match id {
+      "telegram" => [msg("settings_telegram_connect"), msg("settings_telegram_reconnect"), msg("settings_telegram_disconnect"), msg("settings_telegram_cancel_connect")]
+      "wechat" => ["WeChat", "微信", "ClawBot"]
+      "signal" => ["Signal", "信号", msg("settings_signal_new_code"), msg("settings_signal_disconnect")]
+      "imessage" => ["iMessage", "Messages", "信息", msg("settings_imessage_get_code")]
+      "line" => ["LINE"]
+      _ => ["Linear", msg("settings_telegram_connect"), msg("settings_telegram_reconnect"), msg("settings_telegram_disconnect")]
+    }
+    let hay = [channel_status(r, false).0, channel_note(r, false)]
+    for d in channel_details(r) {
+      hay.push(d.0)
+      hay.push(d.1)
+    }
+    l.add("", channel_look(id).1, channel_subtitle(r, false, false), keywords~, hay~)
+  }
+}
+
+fn models_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
+  let a = msg("settings_providers_agents")
+  let p = msg("settings_providers_profiles")
+  match m.settings_feed.get().models {
+    Some(v) if v.listed => {
+      let name = router_row_name(v.router_name)
+      l.add(a, name, router_row_words(name))
+      l.add(a, msg("settings_providers_worker"), msg("settings_providers_worker_role"))
+      for x in v.profiles {
+        l.add(p, x.name, profile_line(x, false))
+      }
+      if v.more_profiles {
+        l.add(p, msg("settings_providers_more_profiles"), "")
+      }
+      let locals = active_local_models(m.local_models.get())
+      for x in locals {
+        l.add(p, local_model_title(x.runtime), local_model_words(x))
+      }
+      if v.profiles.length() == 0 && locals.length() == 0 {
+        l.add(p, msg("settings_providers_empty_title"), msg("settings_providers_empty_hint"))
+      }
+    }
+    _ => {
+      // (not read yet, or refused)
+      l.add(a, a, "")
+      l.add(p, p, msg("settings_providers_empty_hint"))
+    }
+  }
+}
+
+fn voice_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
+  let f = m.settings_feed.get()
+  let brand = comma_app_state::onboarding_assistant_name(m.assistant_name.get())
+  let v = f.voice.unwrap_or(comma_app_state::VoiceView::{ ..comma_app_state::voice_view_empty, line_read: false, keys_read: false })
+  if v.line_read {
+    let calls = msg("settings_voice_calls", args=[("name", brand)])
+    l.add(calls, msg("settings_voice_voice"), msg("settings_voice_voice_description"))
+    if m.can(comma_app_state::voice_preview_audio) {
+      l.add(calls, msg("settings_voice_preview"), msg("settings_voice_preview_description"))
+    }
+    l.add(calls, msg("settings_voice_custom"), if v.custom_voice_desc != "" { v.custom_voice_desc } else { msg("settings_voice_custom_none") })
+    l.add(calls, msg("settings_voice_router_calls", args=[("name", brand)]), msg("settings_voice_router_calls_description", args=[("name", brand)]))
+  }
+  let n = msg("settings_voice_numbers")
+  if v.line_failed || !v.line_read {
+    l.add(n, n, msg(if v.line_failed { "settings_voice_error" } else { "settings_voice_loading" }))
+  } else {
+    if v.lines.length() == 0 {
+      l.add(n, msg("settings_voice_no_line"), msg("settings_voice_no_line_description"))
+    }
+    for line in v.lines {
+      l.add(n, msg("settings_voice_line", args=[("line", line)]), msg("settings_voice_line_description"))
+    }
+    for x in v.numbers {
+      l.add(n, x.e164, voice_number_words(x))
+    }
+  }
+  let k = msg("settings_voice_keys")
+  l.add(k, msg("settings_voice_keys_connect"), voice_keys_words(v))
+  for x in v.keys {
+    l.add(k, x.name, voice_key_words(x))
+  }
+  l.add(msg("settings_voice_readiness"), msg("settings_voice_readiness_title"), voice_ready_words(f.voice))
+}
+
+// (what stands under a paged list's rows, a row of its own as the React categories' last item is; nothing at its end)
+fn list_end_item(l : SettingsItemList, section : String, foot : ListEnd, failed : String, loading : String, empty : String) -> Unit {
+  match foot {
+    ListEnd::FootFailed => l.add(section, failed, "")
+    ListEnd::FootLoading | ListEnd::FootMore => l.add(section, loading, "")
+    ListEnd::FootEmpty => l.add(section, empty, "")
+    ListEnd::FootNone => ()
+  }
+}
+
+fn shared_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
+  let f = m.settings_feed.get()
+  let s = task_list_title(m, msg("settings_shared_tasks"))
+  let on = fn(ms : Int64) { msg("task_share_shared_on", args=[("date", search_date_time(ms))]) }
+  for r in f.shared.unwrap_or([]) {
+    l.add(s, r.title, on(r.shared_ms) + shared_files_words(r.files))
+  }
+  list_end_item(l, s, list_end(row_count(f.shared), f.shared_more, f.shared_loading, f.shared_failed != ""), f.shared_failed, msg("task_share_list_loading"), msg("task_share_list_empty"))
+  let d = m.more.shared_docs.get()
+  let docs = msg("document_share_section")
+  let rows = d.rows.unwrap_or([])
+  for r in rows {
+    l.add(docs, r.file_name, msg("document_share_in_task", args=[("task", r.task)]) + " · " + on(r.shared_ms))
+  }
+  list_end_item(l, docs, list_end(row_count(d.rows), d.more && rows.length() > 0, false, d.failed), msg("task_share_load_failed"), msg("common_loading"), msg("document_share_list_empty"))
+}
+
+fn task_request_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
+  let f = m.settings_feed.get()
+  let joined = fn(parts : Array[String]) {
+    let out : Array[String] = []
+    for p in parts {
+      if p != "" {
+        out.push(p)
+      }
+    }
+    out.join(" · ")
+  }
+  let s = msg("task_requests_incoming")
+  let mut waiting = 0
+  for r in f.incoming_requests.unwrap_or([]) {
+    if r.status == "pending" {
+      waiting += 1
+      l.add(s, r.title, joined([msg("task_requests_from", args=[("name", requests_person(r.sender, r.email))]), if r.created_ms > 0L { date_time_of(r.created_ms) } else { "" }]))
+    }
+  }
+  if f.incoming_requests is Some(_) && waiting == 0 {
+    l.add(s, msg("task_requests_incoming_empty"), "")
+  }
+  if f.incoming_requests_failed {
+    l.add(s, msg("task_requests_failed"), "")
+  }
+  let s = msg("task_requests_senders")
+  let grants = f.grants.unwrap_or([])
+  for g in grants {
+    let (title, about) = grant_row_words(g)
+    l.add(s, title, about)
+  }
+  if f.grants is Some(_) && grants.length() == 0 {
+    l.add(s, msg("task_requests_senders_empty"), "")
+  }
+  let s = msg("task_requests_targets")
+  for t in f.targets {
+    l.add(s, if t.owner == t.workspace { t.owner } else { joined([t.owner, t.workspace]) }, msg("task_requests_sent_today", args=[("count", t.sent_today.to_string()), ("limit", t.daily_limit.to_string())]))
+  }
+  if f.grants is Some(_) && f.targets.length() == 0 {
+    l.add(s, msg("task_requests_targets_empty"), "")
+  }
+  let s = msg("task_requests_sent")
+  let swarms = f.swarm_sent.length() > 0 || f.swarm_cursor != ""
+  let mut sent = 0
+  for r in f.sent_requests.unwrap_or([]) {
+    let ss = comma_app_state::sent_sender_status(r)
+    if ss != "archived" {
+      sent += 1
+      l.add(s, if r.title != "" { r.title } else { msg("task_requests_sent_to", args=[("name", r.to)]) }, joined([r.to, if ss == "cancelled" && r.status == "withdrawn" { msg("task_requests_status_withdrawn") } else { request_status_words(ss) }, r.decline_reason, r.reply]))
+    }
+  }
+  if !swarms && sent == 0 {
+    l.add(s, msg(if f.sent_requests is None { "common_loading" } else { "task_requests_sent_empty" }), "")
+  }
+  for r in f.swarm_sent {
+    l.add(s, r.title, r.org + " / " + r.name)
+  }
+  if f.swarm_cursor != "" {
+    l.add(s, msg("cft_swarm_load_more"), "")
+  }
+  match f.cft_links {
+    Some(orgs) => {
+      let s = msg("cft_link_organizations")
+      for o in orgs {
+        l.add(s, o.1, msg("cft_link_linked"))
+      }
+      if orgs.length() == 0 {
+        l.add(s, msg("cft_link_empty"), "")
+      }
+    }
+    None => ()
+  }
+  let s = msg("task_requests_links")
+  match f.linked_accounts {
+    Some(links) => {
+      for x in links {
+        let provider = provider_label(x.provider)
+        l.add(s, if x.title != "" { x.title } else { provider }, joined([msg("task_requests_link_account", args=[("provider", provider)]), x.email, x.workspace, x.bot]))
+      }
+      if links.length() == 0 {
+        l.add(s, msg("task_requests_links_empty"), "")
+      }
+    }
+    None => if f.own_auto is None { l.add(s, msg("common_loading"), "") }
+  }
+  if f.own_auto is Some(_) {
+    l.add(s, msg("task_requests_own_auto"), msg("task_requests_own_auto_description"))
+  }
+}
+
+fn mini_app_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
+  let n = m.settings_net.get()
+  let access = msg("settings_apps_access")
+  let added = msg("settings_apps_installed")
+  let mut granted = 0
+  let mut installed = 0
+  for a in n.apps.unwrap_or([]) {
+    if a.grants.length() > 0 {
+      granted += 1
+      let words : Array[String] = []
+      for g in a.grants {
+        words.push(capability_label(g))
+      }
+      l.add(access, a.name, msg("settings_apps_allowed", args=[("capabilities", words.join(", "))]))
+    }
+  }
+  let none = fn(empty : String) { msg(if n.apps_failed { "mini_apps_load_failed" } else if n.apps is None { "mini_apps_loading" } else { empty }) }
+  if granted == 0 {
+    l.add(access, none("settings_apps_access_empty"), "")
+  }
+  for a in n.apps.unwrap_or([]) {
+    if a.installed {
+      installed += 1
+      l.add(added, a.name, msg("mini_app_by_author", args=[("author", a.author)]))
+    }
+  }
+  if installed == 0 {
+    l.add(added, none("settings_apps_installed_empty"), "")
+  }
+}
+
+fn debug_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
+  for sw in debug_switches() {
+    l.add(msg(sw.0), msg(sw.1), msg(sw.2))
+  }
+  if (m.platform == comma_app_state::Platform::MacOS || m.platform == comma_app_state::Platform::Windows) && m.can("quick_chat") {
+    let q = msg("settings_debug_quick_control_computer_title")
+    l.add(q, msg("settings_debug_quick_control_computer"), msg("settings_debug_quick_control_computer_description"))
+    l.add(q, msg("settings_debug_quick_control_computer_shortcut"), msg("settings_open_comma_description"))
+    l.add(q, msg("settings_debug_quick_control_computer_engine"), msg("settings_debug_quick_control_computer_engine_description"))
+    if m.quick_cua_engine() == "skydive" {
+      l.add(q, msg("settings_debug_skydive_account"), "")
+      l.add(q, msg("skydive_reasoning"), "")
+      l.add(q, msg("settings_debug_skydive_dry_run"), msg("settings_debug_skydive_dry_run_description"))
+      l.add(q, msg("settings_debug_skydive_unrestricted"), msg("settings_debug_skydive_unrestricted_description"))
+    }
+  }
+  if m.user_id.get() != "" && !m.more.guest_session.get() {
+    l.add(msg("settings_debug_proactivity_title"), msg("settings_debug_proactivity"), msg("settings_debug_proactivity_description"))
+  }
+  if m.can(comma_app_state::app_menu) {
+    l.add(msg("settings_debug_computer_mesh_title"), msg("settings_debug_computer_mesh"), msg("settings_debug_computer_mesh_description"))
+  }
+}
+
+fn team_items(l : SettingsItemList, m : comma_app_state::AppModel, tab : comma_app_state::SettingsTab) -> Unit {
+  let t = m.more.team.get()
+  let ta = team_admin_now(m)
+  let security = tab == comma_app_state::SettingsTab::TeamSecurity
+  if !security && tab != comma_app_state::SettingsTab::TeamMembers {
+    match team_state_words(m) {
+      Some((title, _)) => {
+        l.add("", title, "")
+        return
+      }
+      None => ()
+    }
+  }
+  match tab {
+    comma_app_state::SettingsTab::TeamGeneral => {
+      let s = msg("team_settings_organization")
+      l.add(s, msg("team_settings_icon"), msg("team_settings_icon_description"))
+      l.add(s, msg("team_settings_name"), msg("team_settings_name_description"))
+      l.add(s, msg("team_settings_slug"), msg("team_settings_slug_description"), keywords=["slug", "url", "地址"])
+      l.add(s, msg("team_settings_language"), msg("team_settings_language_description"))
+      l.add(s, msg("team_settings_your_role"), "")
+      l.add(msg("settings_danger_zone"), msg("team_settings_leave"), if team_is_sole_owner(m) { msg("team_settings_sole_owner_hint") } else { msg("team_settings_leave_description", args=[("org", team_name(m))]) })
+    }
+    comma_app_state::SettingsTab::TeamMembers => {
+      l.add(msg("team_settings_member_list"), msg("team_settings_member_search"), msg("team_settings_member_search_name_email"))
+      if (ta.admin() || t.page_view == "admin") && t.seats_manage {
+        let s = msg("team_settings_seats")
+        let price = seat_price_line()
+        let taken = msg("team_settings_member_seats_fact", args=[("used", member_count_words(t.seats_occupied)), ("total", member_count_words(seat_current(t)))])
+        if seat_subscribed(t) {
+          l.add(s, taken, "")
+          l.add(s, msg("team_settings_seats_used"), price, keywords=["seats", "add", "remove", "席位", "增加", "减少"])
+          match t.seats_pending {
+            Some((target, increase, _)) => l.add(s, msg(if increase { "team_settings_seats_pending_increase" } else { "team_settings_seats_pending_decrease" }, args=[("count", member_count_words(target))]), msg(if increase { "team_settings_seats_pending_increase_detail" } else { "team_settings_seats_pending_change_detail" }))
+            None => ()
+          }
+          l.add(s, msg("team_settings_seats_billing"), msg("team_settings_seats_billing_detail"))
+        } else if seat_current(t) > 0 {
+          l.add(s, taken, "")
+          l.add(s, msg("team_settings_seats_used"), msg("team_settings_seats_assigned_detail"))
+        } else {
+          l.add(s, msg("team_settings_seats_none_title"), msg("team_settings_seats_none_detail") + " " + price, keywords=["seats", "buy", "席位", "购买"])
+        }
+      }
+    }
+    comma_app_state::SettingsTab::TeamPermissions => {
+      l.add(msg("team_settings_roles"), msg("team_settings_capabilities"), "")
+      let s = msg("team_settings_model_policy")
+      match ta.policy {
+        None => l.add(s, msg("team_settings_model_policy_hidden"), msg("team_settings_model_policy_hidden_hint"))
+        Some((allowed, _, _)) => {
+          l.add(s, msg("team_settings_allowed_models"), "")
+          for o in allowed {
+            l.add(s, team_model_label(Some(o)), "")
+          }
+          let d = if ta.can_manage_models { msg("team_settings_default_models") } else { s }
+          l.add(d, msg("team_settings_default_router_model"), if ta.can_manage_models { msg("team_settings_default_router_hint") } else { "" })
+          l.add(d, msg("team_settings_default_task_model"), if ta.can_manage_models { msg("team_settings_default_task_hint") } else { "" })
+        }
+      }
+    }
+    comma_app_state::SettingsTab::TeamSecurity => {
+      let s = msg("team_settings_sign_in")
+      let sso = msg("team_settings_sso")
+      if !t.loaded && t.role == "" {
+        l.add(s, if t.load_error != "" { sso } else { msg("common_loading") }, if t.load_error != "" { msg("settings_security_load_failed") } else { "" })
+      } else {
+        let admin = t.role != "" && t.role != "member"
+        l.add(s, sso, team_sso_words(t, admin))
+        if admin && t.sso_enabled {
+          for key in ["domains", "default_role", "secret", "verified"] {
+            l.add(s, msg("team_settings_sso_" + key), "")
+          }
+        }
+      }
+      l.add(msg("team_settings_isolation"), msg("team_settings_isolation_title"), msg("team_settings_isolation_description"))
+    }
+    _ => {
+      if ta.admin() || t.can_manage {
+        let s = msg("team_settings_pool")
+        l.add(s, msg("team_settings_pool_balance"), "")
+        if t.pool_expiring is Some(_) {
+          let end = format_team_day(ta.period_end, is_zh())
+          l.add(s, msg("team_settings_pool_expiring"), if end != "" { msg("billing_team_resets_at", args=[("date", end)]) } else { "" })
+        }
+        if t.pool_prepaid is Some(_) {
+          l.add(s, msg("team_settings_pool_prepaid"), "")
+        }
+        if t.billing_tier == "self_serve" && t.seats_manage {
+          l.add(s, msg("team_settings_seats"), "")
+        } else if team_pool_console(t, ta) != "" {
+          l.add(s, msg("team_settings_pool_console"), "")
+        }
+      }
+      let s = msg("team_settings_my_usage")
+      if (ta.period_start != "" && ta.period_end != "") || t.pool_period != "" {
+        l.add(s, msg("team_settings_period"), "")
+      }
+      match (t.my_used, t.my_cap) {
+        (None, _) => l.add(s, msg("team_settings_my_usage_unavailable"), "")
+        (Some(used), Some(cap)) if cap > 0L => {
+          l.add(s, msg("team_settings_my_used"), msg(if t.my_cap_custom { "team_settings_my_cap_custom" } else { "team_settings_my_cap_default" }))
+          if used > cap {
+            l.add(s, msg("team_settings_my_over"), "")
+          }
+        }
+        _ => {
+          l.add(s, msg("team_settings_my_used"), "")
+          l.add(s, msg("team_settings_my_cap"), "")
+        }
+      }
+    }
+  }
+}
+
+fn team_plugin_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
+  let plugins = m.plugins.get()
+  let read = team_admin_now(m).plugins_read
+  if plugins.length() == 0 && read != "" && read != "ready" {
+    l.add("", msg(if read == "loading" { "team_settings_plugins_loading" } else { "team_settings_plugins" }), "")
+    return
+  }
+  let mut added = 0
+  for p in plugins {
+    if p.installed {
+      added += 1
+      l.add(msg("team_settings_plugins_workspace"), p.name, p.summary)
+    }
+  }
+  if added == 0 {
+    l.add(msg("team_settings_plugins_workspace"), msg("team_settings_plugins_none"), "")
+  }
+  for p in plugins {
+    if !p.installed {
+      l.add(msg("team_settings_plugins_catalog"), p.name, p.summary)
+    }
+  }
+  if added == plugins.length() {
+    l.add(msg("team_settings_plugins_catalog"), msg(if added > 0 { "team_settings_plugins_catalog_empty" } else { "team_settings_plugins_catalog_none" }), "")
+  }
+}
+
+fn team_mcp_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
+  let defs = m.more.channels.get().definitions
+  let servers = m.mcp_servers.get()
+  let read = team_admin_now(m).mcp_read
+  let failed = read != "" && read != "ready" && read != "loading"
+  if defs.length() == 0 && servers.length() == 0 && (read == "loading" || failed) {
+    l.add("", msg(if failed { "plugins_mcp_load_failed" } else { "team_settings_mcp_loading" }), "")
+    return
+  }
+  let org = msg("team_settings_mcp_organization")
+  for d in defs {
+    l.add(org, d.name, team_url_host(d.url))
+  }
+  if defs.length() == 0 {
+    l.add(org, msg("team_settings_mcp_organization_empty"), "")
+  }
+  let ws = msg("team_settings_mcp_workspace")
+  for s in servers {
+    l.add(ws, s.name, if s.status == "connected" { msg("team_settings_mcp_tools", args=[("count", s.tools.to_string())]) } else { "" })
+  }
+  if servers.length() == 0 {
+    l.add(ws, msg("team_settings_mcp_none"), "")
+  }
+  if failed {
+    l.add(ws, msg("plugins_mcp_load_failed"), "")
+  }
+}

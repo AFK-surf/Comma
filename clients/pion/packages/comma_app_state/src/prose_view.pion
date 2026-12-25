@@ -1,0 +1,1152 @@
+// The document editor's page as it is drawn: a line for each block of words, each with a name (`key`) that stays with
+// it through every edit, so that an edit draws again only the lines it changed; and where a place in the document
+// (prose_node.pion) is among them. What is around a line (the quotes and the list items it is in) goes with the line,
+// so the page is one column of rows, a table one row of its own.
+
+import "signals"
+import "utf16"
+
+///|
+/// What stands above a row and what it is: how far apart the page's rhythm sets them.
+#derive(Eq)
+pub struct PageJoint {
+  // (PmDoc where nothing is above it)
+  above : PmKind
+  above_num : Int
+  // (the page's own title is above it)
+  title : Bool
+  below : PmKind
+  below_num : Int
+  within : PmKind
+  rule_above : Bool
+  rule_below : Bool
+}
+
+///|
+/// A quote or a list's item around a row, from the outside in. `kind`: a quote, or the kind of the list; `opens`: the
+/// row is the first in it, and has its mark; `number`: a numbered item's own, 1 for a ticked task; `level`: how many
+/// lists of dots it is in.
+#derive(Eq)
+pub struct PageRing {
+  kind : PmKind
+  opens : Bool
+  number : Int
+  level : Int
+}
+
+///|
+/// A cell of a table's row: a heading or not, its alignment, and its lines, `from`..`to` of the row's.
+pub struct PageCell {
+  head : Bool
+  align : String
+  from : Int
+  to : Int
+}
+
+///|
+/// A line: a block of words, or a block that is one thing (a dividing line, what is kept as written).
+pub struct PageLine {
+  key : String
+  mut node : PmNode
+  mut row : PageRow
+  // (where it starts in its row's block of the page)
+  mut rel : Int
+  // Told as its words change.
+  told : signals::Signal[Int]
+}
+
+///|
+/// A row of the page: a line, or a table of them.
+pub struct PageRow {
+  key : String
+  mut node : PmNode
+  mut top : PageTop
+  mut rel : Int
+  mut joint : PageJoint
+  mut rings : Array[PageRing]
+  // What it is drawn as, but for its words, its place and its numbers: made again only as this changes.
+  mut shape : String
+  mut cells : Array[Array[PageCell]]
+  mut lines : Array[PageLine]
+  // Told as its joint, its numbers or its shape changes.
+  told : signals::Signal[Int]
+}
+
+///|
+/// A block of the page's own, and its rows.
+pub struct PageTop {
+  mut at : Int
+  node : PmNode
+  mut rows : Array[PageRow]
+}
+
+///|
+/// The page's rows, kept with the document.
+pub struct PageView {
+  mut doc : PmNode
+  mut tops : Array[PageTop]
+  lines : Map[String, PageLine]
+  rows : Map[String, PageRow]
+  mut names : Int
+  mut order : Option[Array[String]]
+  // How many times what stands around a line came, went or changed: what is told from more than one row is told again.
+  mut shapes : Int
+}
+
+struct RawLine {
+  node : PmNode
+  rel : Int
+  top : Int
+}
+
+struct RawRow {
+  node : PmNode
+  rel : Int
+  top : Int
+  joint : PageJoint
+  rings : Array[PageRing]
+  shape : String
+  cells : Array[Array[PageCell]]
+  // (its lines among all of them)
+  from : Int
+  to : Int
+}
+
+struct PageWalk {
+  lines : Array[RawLine]
+  rows : Array[RawRow]
+  mut top : Int
+}
+
+// --- The rows of a document --------------------------------------------------------------------------------------
+
+fn joint_of(prev : Option[PmNode], node : PmNode, within : PmKind, title : Bool, rule_above : Bool) -> PageJoint {
+  let (above, above_num) = match prev { Some(p) => (p.kind, p.num); None => (PmKind::PmDoc, 0) }
+  PageJoint::{ above, above_num, title, below: node.kind, below_num: node.num, within, rule_above, rule_below: node.kind == PmKind::PmRule }
+}
+
+fn rings_shape(rings : Array[PageRing], sb : StringBuilder) -> Unit {
+  for r in rings {
+    sb.write_string(match r.kind { PmKind::PmQuote => "q"; PmKind::PmTasks => if r.number == 1 { "X" } else { "x" }; PmKind::PmNumbers => "n"; _ => if r.level > 2 { "b3" } else { "b\{r.level}" } })
+    sb.write_string(if r.opens { "!" } else { "." })
+  }
+}
+
+fn rings_closed(rings : Array[PageRing]) -> Array[PageRing] {
+  let out : Array[PageRing] = []
+  for r in rings {
+    out.push(PageRing::{ ..r, opens: false })
+  }
+  out
+}
+
+fn PageWalk::kid(self : PageWalk, k : PmNode, at : Int, joint : PageJoint, rings : Array[PageRing]) -> Unit {
+  match k.kind {
+    PmKind::PmQuote => {
+      let inner = rings.copy()
+      inner.push(PageRing::{ kind: PmKind::PmQuote, opens: true, number: 0, level: 0 })
+      self.kids(k, at + 1, joint, inner)
+    }
+    PmKind::PmBullets | PmKind::PmNumbers | PmKind::PmTasks => {
+      let mut level = if k.kind == PmKind::PmBullets { 1 } else { 0 }
+      for r in rings {
+        level += if r.kind == PmKind::PmBullets && k.kind == PmKind::PmBullets { 1 } else { 0 }
+      }
+      let later = rings_closed(rings)
+      let mut pos = at + 1
+      for i, item in k.kids {
+        let inner = (if i == 0 { rings } else { later }).copy()
+        let task = item.kind == PmKind::PmTask
+        inner.push(PageRing::{ kind: if task { PmKind::PmTasks } else { k.kind }, opens: true, number: if task { item.num } else if k.kind == PmKind::PmNumbers { k.num + i } else { 0 }, level })
+        let j = if i == 0 { joint } else { joint_of(Some(k.kids[i - 1]), item, k.kind, false, self.ends_in_rule()) }
+        self.kids(item, pos + 1, j, inner)
+        pos += item.node_size()
+      }
+    }
+    PmKind::PmTable => {
+      let from = self.lines.length()
+      let cells : Array[Array[PageCell]] = []
+      let sb = StringBuilder::new()
+      rings_shape(rings, sb)
+      sb.write_string("t")
+      let mut pos = at + 1
+      for row in k.kids {
+        let line : Array[PageCell] = []
+        let mut p = pos + 1
+        sb.write_string("/")
+        for cell in row.kids {
+          let a = self.lines.length() - from
+          let mut q = p + 1
+          for block in cell.kids {
+            self.lines.push(RawLine::{ node: block, rel: q, top: self.top })
+            q += block.node_size()
+          }
+          let b = self.lines.length() - from
+          line.push(PageCell::{ head: cell.kind == PmKind::PmHead, align: cell.word, from: a, to: b })
+          sb.write_string((if cell.kind == PmKind::PmHead { "h" } else { "c" }) + cell.word + "\{b - a}")
+          p += cell.node_size()
+        }
+        cells.push(line)
+        pos += row.node_size()
+      }
+      self.rows.push(RawRow::{ node: k, rel: at, top: self.top, joint, rings, shape: sb.to_string(), cells, from, to: self.lines.length() })
+    }
+    _ => {
+      let n = self.lines.length()
+      self.lines.push(RawLine::{ node: k, rel: at, top: self.top })
+      let sb = StringBuilder::new()
+      rings_shape(rings, sb)
+      sb.write_string(match k.kind { PmKind::PmHeading => "h\{k.num}"; PmKind::PmCode => "c"; PmKind::PmRule => "r"; PmKind::PmRaw => "k"; _ => "p" })
+      let joint = if k.kind == PmKind::PmRule { PageJoint::{ ..joint, rule_below: true } } else { joint }
+      self.rows.push(RawRow::{ node: k, rel: at, top: self.top, joint, rings, shape: sb.to_string(), cells: [], from: n, to: n + 1 })
+    }
+  }
+}
+
+fn PageWalk::ends_in_rule(self : PageWalk) -> Bool {
+  let n = self.rows.length()
+  n > 0 && self.rows[n - 1].node.kind == PmKind::PmRule
+}
+
+fn PageWalk::kids(self : PageWalk, parent : PmNode, at : Int, first : PageJoint, rings : Array[PageRing]) -> Unit {
+  let mut pos = at
+  let mut later : Array[PageRing] = rings
+  for i, k in parent.kids {
+    if i == 1 {
+      later = rings_closed(rings)
+    }
+    let joint = if i == 0 { first } else { joint_of(Some(parent.kids[i - 1]), k, parent.kind, false, self.ends_in_rule()) }
+    self.kid(k, pos, joint, later)
+    pos += k.node_size()
+  }
+}
+
+// --- Kept with the document --------------------------------------------------------------------------------------
+
+///|
+/// The page of `doc`.
+pub fn page_view(doc : PmNode) -> PageView {
+  let v = PageView::{ doc: pm_node(PmKind::PmDoc, []), tops: [], lines: Map::new(), rows: Map::new(), names: 0, order: None, shapes: 0 }
+  ignore(v.update(doc, []))
+  v
+}
+
+fn told(s : signals::Signal[Int]) -> Unit {
+  s.set(signals::untracked(fn() { s.get() }) + 1)
+}
+
+fn PageView::name(self : PageView) -> String {
+  self.names += 1
+  "b\{self.names}"
+}
+
+///|
+/// The page as `doc` now is, places having moved by `maps` (`PmEditor::take_maps`); whether a row came, went or moved.
+pub fn PageView::update(self : PageView, doc : PmNode, maps : Array[Array[(Int, Int, Int)]]) -> Bool {
+  let old = self.tops
+  let kids = doc.kids
+  let mut head = 0
+  while head < old.length() && head < kids.length() && physical_equal(old[head].node, kids[head]) {
+    head += 1
+  }
+  let mut tail = 0
+  while tail < old.length() - head && tail < kids.length() - head && physical_equal(old[old.length() - 1 - tail].node, kids[kids.length() - 1 - tail]) {
+    tail += 1
+  }
+  self.doc = doc
+  let walk = PageWalk::{ lines: [], rows: [], top: 0 }
+  let tops : Array[PageTop] = []
+  let mut pos = 0
+  let ends_in_rule = fn(i : Int) -> Bool {
+    i >= 0 && (match page_last(kids[i]) { Some(n) => n.kind == PmKind::PmRule; None => false })
+  }
+  let joint_at = fn(i : Int) -> PageJoint {
+    joint_of(if i > 0 { Some(kids[i - 1]) } else { None }, kids[i], PmKind::PmDoc, i == 1 && kids[0].kind == PmKind::PmHeading && kids[0].num == 1, ends_in_rule(i - 1))
+  }
+  for i, k in kids {
+    if i < head {
+      tops.push(old[i])
+    } else if i >= kids.length() - tail {
+      let t = old[old.length() - (kids.length() - i)]
+      t.at = pos
+      tops.push(t)
+    } else {
+      walk.top = i
+      tops.push(PageTop::{ at: pos, node: k, rows: [] })
+      walk.kid(k, 0, joint_at(i), [])
+    }
+    pos += k.node_size()
+  }
+  // (what was where the change is: its rows and lines, and where each is now)
+  let was_rows : Array[PageRow] = []
+  let was_lines : Array[PageLine] = []
+  for i in head..<(old.length() - tail) {
+    for r in old[i].rows {
+      was_rows.push(r)
+      was_lines.extend(r.lines)
+    }
+  }
+  self.tops = tops
+  let found = matched(was_lines.length(), walk.lines.length(), fn(j) { was_lines[j].node }, fn(i) { walk.lines[i].node }, fn(j) { pm_moved(maps, was_lines[j].at()) }, fn(i) {
+    tops[walk.lines[i].top].at + walk.lines[i].rel
+  })
+  // (a line's own place is told from its block's, which its row knows)
+  let lines : Array[PageLine] = []
+  let mut reshaped = false
+  let mut moved = was_rows.length() != walk.rows.length() || was_lines.length() != walk.lines.length()
+  let kept : Map[String, Bool] = Map::new()
+  // (tables, by where they start, or by being the same one)
+  let tables : Array[PageRow] = []
+  for r in was_rows {
+    if r.cells.length() > 0 {
+      tables.push(r)
+    }
+  }
+  for ri, raw in walk.rows {
+    let top = tops[raw.top]
+    let mut row : Option[PageRow] = None
+    if raw.cells.length() > 0 {
+      for t in tables {
+        if row is None && kept.get(t.key) is None && (physical_equal(t.node, raw.node) || pm_moved(maps, t.at()) == top.at + raw.rel) {
+          row = Some(t)
+        }
+      }
+    }
+    // (the lines first, a row of one line being known by it)
+    let mine : Array[PageLine] = []
+    for i in raw.from..<raw.to {
+      let now = walk.lines[i]
+      let line = match found[i] {
+        j if j >= 0 && was_lines[j].node.kind.is_leaf() == now.node.kind.is_leaf() => {
+          moved = moved || j != i
+          was_lines[j]
+        }
+        _ => {
+          moved = true
+          let key = self.name()
+          let l = PageLine::{ key, node: now.node, row: page_no_row(), rel: now.rel, told: signals::signal(0) }
+          self.lines.set(key, l)
+          l
+        }
+      }
+      kept.set(line.key, true)
+      line.rel = now.rel
+      if !physical_equal(line.node, now.node) {
+        line.node = now.node
+        told(line.told)
+      }
+      mine.push(line)
+    }
+    if raw.cells.length() == 0 {
+      match self.rows.get(mine[0].key) {
+        Some(r) => row = Some(r)
+        None => ()
+      }
+    }
+    let r = match row {
+      Some(r) => r
+      None => {
+        moved = true
+        let key = if raw.cells.length() > 0 { self.name() } else { mine[0].key }
+        let r = PageRow::{ key, node: raw.node, top, rel: raw.rel, joint: raw.joint, rings: raw.rings, shape: raw.shape, cells: raw.cells, lines: mine, told: signals::signal(0) }
+        self.rows.set(key, r)
+        r
+      }
+    }
+    kept.set(r.key, true)
+    if ri < was_rows.length() && was_rows[ri].key != r.key {
+      moved = true
+    }
+    let mut changed = r.joint != raw.joint || r.shape != raw.shape || r.rings != raw.rings || r.lines.length() != mine.length()
+    // (a table's lines in another order: its rows moved)
+    for i in 0..<mine.length() {
+      changed = changed || r.lines[i].key != mine[i].key
+    }
+    r.node = raw.node
+    r.top = top
+    r.rel = raw.rel
+    r.joint = raw.joint
+    r.rings = raw.rings
+    r.shape = raw.shape
+    r.cells = raw.cells
+    r.lines = mine
+    for l in mine {
+      l.row = r
+    }
+    top.rows.push(r)
+    if changed {
+      reshaped = true
+      told(r.told)
+    }
+    lines.extend(mine)
+  }
+  for l in was_lines {
+    if kept.get(l.key) is None {
+      self.lines.remove(l.key)
+    }
+  }
+  for r in was_rows {
+    if kept.get(r.key) is None {
+      self.rows.remove(r.key)
+    }
+  }
+  // (what follows the change stands under something else now)
+  let next = kids.length() - tail
+  if tail > 0 && tops[next].rows.length() > 0 {
+    let r = tops[next].rows[0]
+    let joint = PageJoint::{ ..joint_at(next), rule_below: r.joint.rule_below }
+    if r.joint != joint {
+      r.joint = joint
+      reshaped = true
+      told(r.told)
+    }
+  }
+  if moved || reshaped {
+    self.shapes += 1
+  }
+  if moved {
+    self.order = None
+  }
+  moved
+}
+
+// (the block a block ends with, in the lists and quotes at its end)
+fn page_last(n : PmNode) -> Option[PmNode] {
+  if n.kind.is_leaf() || n.kind.is_textblock() || n.kind == PmKind::PmTable {
+    return Some(n)
+  }
+  page_last(n.last()?)
+}
+
+let page_nowhere : PageTop = PageTop::{ at: 0, node: pm_node(PmKind::PmDoc, []), rows: [] }
+
+fn page_no_row() -> PageRow {
+  PageRow::{
+    key: "",
+    node: page_nowhere.node,
+    top: page_nowhere,
+    rel: 0,
+    joint: joint_of(None, page_nowhere.node, PmKind::PmDoc, false, false),
+    rings: [],
+    shape: "",
+    cells: [],
+    lines: [],
+    told: signals::signal(0),
+  }
+}
+
+// (for each of `now` things, which of `was` it is, or -1: the same one at the start or the end of them, else the one
+// that moved to where it is)
+fn matched(was : Int, now : Int, old : (Int) -> PmNode, new : (Int) -> PmNode, moved_to : (Int) -> Int, at : (Int) -> Int) -> Array[Int] {
+  let out : Array[Int] = Array::make(now, -1)
+  let mut a = 0
+  while a < was && a < now && physical_equal(old(a), new(a)) {
+    out[a] = a
+    a += 1
+  }
+  let mut z = 0
+  while z < was - a && z < now - a && physical_equal(old(was - 1 - z), new(now - 1 - z)) {
+    out[now - 1 - z] = was - 1 - z
+    z += 1
+  }
+  let by_place : Map[Int, Array[Int]] = Map::new()
+  for j in a..<(was - z) {
+    let p = moved_to(j)
+    match by_place.get(p) {
+      Some(js) => js.push(j)
+      None => by_place.set(p, [j])
+    }
+  }
+  for i in a..<(now - z) {
+    match by_place.get(at(i)) {
+      Some(js) if js.length() > 0 => {
+        // (where one went and the next took its place, the next)
+        let mut k = js.length() - 1
+        for n, j in js {
+          if physical_equal(old(j), new(i)) {
+            k = n
+          }
+        }
+        out[i] = js[k]
+        by_place.set(at(i), [])
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+// --- Places ------------------------------------------------------------------------------------------------------
+
+///|
+/// Where it starts in the document.
+pub fn PageLine::at(self : PageLine) -> Int {
+  self.row.top.at + self.rel
+}
+
+///|
+/// Where it starts in the document.
+pub fn PageRow::at(self : PageRow) -> Int {
+  self.top.at + self.rel
+}
+
+///|
+/// The line of a name.
+pub fn PageView::line(self : PageView, key : String) -> Option[PageLine] {
+  self.lines.get(key)
+}
+
+///|
+/// The row of a name.
+pub fn PageView::row(self : PageView, key : String) -> Option[PageRow] {
+  self.rows.get(key)
+}
+
+///|
+/// The names of all lines, in the page's order.
+pub fn PageView::order(self : PageView) -> Array[String] {
+  match self.order {
+    Some(o) => o
+    None => {
+      let out : Array[String] = []
+      for t in self.tops {
+        for r in t.rows {
+          for l in r.lines {
+            out.push(l.key)
+          }
+        }
+      }
+      self.order = Some(out)
+      out
+    }
+  }
+}
+
+///|
+/// Whether a row is a heading of the page's own with something under it: its section folds.
+pub fn PageView::heads(self : PageView, r : PageRow) -> Bool {
+  if r.node.kind != PmKind::PmHeading || r.rings.length() > 0 {
+    return false
+  }
+  let i = self.top_at(r.top.at)
+  if i + 1 >= self.tops.length() {
+    return false
+  }
+  let next = self.tops[i + 1].node
+  next.kind != PmKind::PmHeading || next.num > r.node.num
+}
+
+// (which of the page's own blocks holds a place, or is the last before it)
+fn PageView::top_at(self : PageView, pos : Int) -> Int {
+  let mut lo = 0
+  let mut hi = self.tops.length() - 1
+  while lo < hi {
+    let mid = (lo + hi + 1) / 2
+    if self.tops[mid].at <= pos { lo = mid } else { hi = mid - 1 }
+  }
+  lo
+}
+
+///|
+/// The line that holds a place of the document, or is nearest before it, and where in its words the place is; in a line
+/// that is one thing, 0 before it and 1 after it.
+pub fn PageView::spot(self : PageView, pos : Int) -> Option[(PageLine, Int)] {
+  let tops = self.tops
+  if tops.length() == 0 {
+    return None
+  }
+  let lo = self.top_at(pos)
+  let rel = pos - tops[lo].at
+  let rows = tops[lo].rows
+  if rows.length() == 0 {
+    return None
+  }
+  let mut a = 0
+  let mut z = rows.length() - 1
+  while a < z {
+    let mid = (a + z + 1) / 2
+    if rows[mid].rel <= rel { a = mid } else { z = mid - 1 }
+  }
+  let mut line = rows[a].lines[0]
+  for l in rows[a].lines {
+    if l.rel <= rel {
+      line = l
+    }
+  }
+  if line.node.kind.is_leaf() {
+    return Some((line, if rel <= line.rel { 0 } else { 1 }))
+  }
+  let inner = rel - line.rel - 1
+  Some((line, line_shown(line.node, if inner < 0 { 0 } else if inner > line.node.size { line.node.size } else { inner })))
+}
+
+///|
+/// The place in the document of a letter of a line; inside what is kept as written, the end of it that is nearer.
+pub fn PageLine::place(self : PageLine, off : Int) -> Int {
+  if self.node.kind.is_leaf() { self.at() + (if off <= 0 { 0 } else { 1 }) } else { self.at() + 1 + line_place(self.node, off) }
+}
+
+///|
+/// A block's words as the page shows them: a break as a line's end, what is kept as written as it is written.
+pub fn page_line_words(n : PmNode) -> String {
+  if n.kids.length() == 1 {
+    return kid_words(n.kids[0])
+  }
+  let sb = StringBuilder::new()
+  for k in n.kids {
+    sb.write_string(kid_words(k))
+  }
+  sb.to_string()
+}
+
+fn kid_words(k : PmNode) -> String {
+  match k.kind {
+    PmKind::PmBreak => "\n"
+    _ => k.word
+  }
+}
+
+fn kid_shown(k : PmNode) -> Int {
+  match k.kind {
+    PmKind::PmText => k.size
+    PmKind::PmBreak => 1
+    _ => utf16::len(k.word)
+  }
+}
+
+///|
+/// Where among a block's words, as shown, a place in the block is.
+pub fn line_shown(n : PmNode, at : Int) -> Int {
+  let mut left = at
+  let mut shown = 0
+  for k in n.kids {
+    let size = k.node_size()
+    if left < size {
+      return shown + (if k.kind == PmKind::PmText { left } else { 0 })
+    }
+    left -= size
+    shown += kid_shown(k)
+  }
+  shown
+}
+
+///|
+/// The place in a block of a letter of its words, as shown.
+pub fn line_place(n : PmNode, off : Int) -> Int {
+  let mut left = off
+  let mut at = 0
+  for k in n.kids {
+    let size = kid_shown(k)
+    if left < size || (left == size && k.kind == PmKind::PmText) {
+      return at + (if k.kind == PmKind::PmText { left } else if left * 2 > size { 1 } else { 0 })
+    }
+    left -= size
+    at += k.node_size()
+  }
+  at
+}
+
+///|
+/// What is selected between two letters of the page's lines, as a drag or a shifted key selects them: a block that is
+/// one thing, or what is kept as written, whole.
+pub fn PageView::between(self : PageView, a : PageLine, a_off : Int, z : PageLine, z_off : Int) -> PmSel {
+  let one = fn(l : PageLine) -> Bool { l.node.kind.is_leaf() }
+  if a.key == z.key {
+    if one(a) {
+      return self.doc.one_at(a.at())
+    }
+    // (what is kept as written pressed, or all of it selected)
+    let lo = if a_off < z_off { a_off } else { z_off }
+    let hi = if a_off < z_off { z_off } else { a_off }
+    let mut shown = 0
+    let mut at = a.at() + 1
+    for k in a.node.kids {
+      let size = kid_shown(k)
+      if k.kind == PmKind::PmKept && lo >= shown && hi <= shown + size && (if lo == hi { lo > shown && lo < shown + size } else { lo == shown && hi == shown + size }) {
+        return self.doc.one_at(at)
+      }
+      shown += size
+      at += k.node_size()
+    }
+  }
+  let from = a.place(a_off)
+  let to = z.place(z_off)
+  let order = self.order()
+  if order.length() > 1 && a.key != z.key {
+    let first = if from < to { (a, a_off) } else { (z, z_off) }
+    let last = if from < to { (z, z_off) } else { (a, a_off) }
+    if first.0.key == order[0] && first.1 == 0 && last.0.key == order[order.length() - 1] && last.1 >= (if one(last.0) { 1 } else { line_shown(last.0.node, last.0.node.size) }) {
+      return self.doc.all_of()
+    }
+  }
+  self.doc.sel_between(from, to)
+}
+
+// --- Arrows ------------------------------------------------------------------------------------------------------
+
+// (the next thing to select past the block a selection ends in, one way (`moveSelectionBlock`))
+fn PmEditor::past_block(self : PmEditor, way : Int) -> Option[PmSel] {
+  let at = self.doc.resolve(if way > 0 { self.sel.to() } else { self.sel.from() })
+  let d = at.depth()
+  if !at.parent().kind.is_textblock() {
+    return self.doc.sel_from(at.pos, way)
+  }
+  if d == 0 {
+    return None
+  }
+  self.doc.sel_from(if way > 0 { at.after(d) } else { at.before(d) }, way)
+}
+
+///|
+/// Left (`way` -1) or Right pressed, `edge` where the words of the block end that way; false where the caret goes on by
+/// a letter as it does anywhere (`selectHorizontally`).
+pub fn PmEditor::arrow_side(self : PmEditor, way : Int, shift : Bool, edge : Bool, now : Int) -> Bool {
+  let cells = self.sel.kind == PmSelKind::PmCells
+  if (edge || cells) && (if shift { self.cells_by_arrow(false, way, now) } else { self.leave_cell(false, way, now) }) {
+    return true
+  }
+  let sel = self.sel
+  match sel.kind {
+    PmSelKind::PmWords => {
+      if !shift && !sel.empty() {
+        return false
+      }
+      if !shift && edge {
+        return match self.past_block(way) {
+          Some(next) if next.kind == PmSelKind::PmOne => {
+            self.select(next, now)
+            true
+          }
+          _ => false
+        }
+      }
+      let head = self.doc.resolve(sel.head)
+      let beside = if head.text_offset() > 0 { None } else if way < 0 { head.node_before() } else { head.node_after() }
+      match beside {
+        Some(n) if n.kind == PmKind::PmKept => {
+          self.select(if shift { pm_caret(sel.anchor, head=sel.head + way) } else { self.doc.one_at(if way < 0 { sel.head - 1 } else { sel.head }) }, now)
+          true
+        }
+        _ => false
+      }
+    }
+    _ => {
+      let inline = sel.kind == PmSelKind::PmOne && self.doc.resolve(sel.from()).parent().kind.is_textblock()
+      if inline {
+        self.select(pm_caret(if way > 0 { sel.to() } else { sel.from() }), now)
+      } else {
+        match self.past_block(way) {
+          Some(next) => self.select(next, now)
+          None => ()
+        }
+      }
+      true
+    }
+  }
+}
+
+///|
+/// Up (`way` -1) or Down pressed, `edge` on the first or the last line of a block; false where the caret goes on by a
+/// line as it does anywhere (`selectVertically`).
+pub fn PmEditor::arrow_line(self : PmEditor, way : Int, shift : Bool, edge : Bool, now : Int) -> Bool {
+  let cells = self.sel.kind == PmSelKind::PmCells
+  if (edge || cells) && (if shift { self.cells_by_arrow(true, way, now) } else { self.leave_cell(true, way, now) }) {
+    return true
+  }
+  if !shift && way > 0 && self.press("ArrowDown", now) {
+    return true
+  }
+  let sel = self.sel
+  if shift || (sel.kind == PmSelKind::PmWords && !sel.empty()) {
+    return false
+  }
+  let words = self.doc.resolve(sel.from()).parent().kind.is_textblock()
+  if !words || edge {
+    match self.past_block(way) {
+      Some(next) if next.kind == PmSelKind::PmOne => {
+        self.select(next, now)
+        return true
+      }
+      _ => ()
+    }
+  }
+  if words {
+    return false
+  }
+  match self.past_block(way) {
+    Some(next) => self.select(next, now)
+    None => ()
+  }
+  true
+}
+
+// --- Tables ------------------------------------------------------------------------------------------------------
+
+///|
+/// Where the caret is in a table: where the table starts, the row and the column.
+pub fn PmEditor::table_place(self : PmEditor) -> Option[(Int, Int, Int)] {
+  let at = self.doc.resolve(self.sel.from())
+  let d = parent_where(at, fn(n) { n.kind == PmKind::PmHead || n.kind == PmKind::PmCell })?
+  Some((at.before(d - 2), at.index(d - 2), at.index(d - 1)))
+}
+
+fn new_cell(head : Bool, align : String) -> PmNode {
+  let cell = pm_filled(if head { PmKind::PmHead } else { PmKind::PmCell })
+  PmNode::{ ..cell, word: align }
+}
+
+// (cells with all the words of the one at `only` (-1: of each) in a colour, or on it (`ground`); "" as they were made)
+fn painted(cells : Array[PmNode], only : Int, ground : Bool, color : String) -> Array[PmNode] {
+  let kind = if ground { PmMarkKind::PmGround } else { PmMarkKind::PmColor }
+  let out : Array[PmNode] = []
+  for i, c in cells {
+    out.push(if only >= 0 && i != only { c } else { in_color(c, kind, color) })
+  }
+  out
+}
+
+fn in_color(n : PmNode, kind : PmMarkKind, color : String) -> PmNode {
+  if n.kind == PmKind::PmText {
+    return n.with_marks(if color == "" { without_mark_kind(n.marks, kind) } else { pm_mark(kind, value=color).added(n.marks) })
+  }
+  let kids : Array[PmNode] = []
+  for k in n.kids {
+    pm_push(kids, in_color(k, kind, color))
+  }
+  n.with_kids(kids)
+}
+
+fn item_out[T](items : Array[T], at : Int) -> Array[T] {
+  let out : Array[T] = []
+  for i, x in items {
+    if i != at {
+      out.push(x)
+    }
+  }
+  out
+}
+
+fn item_in[T](items : Array[T], at : Int, x : T) -> Array[T] {
+  let out = items.copy()
+  out.insert(at, x)
+  out
+}
+
+///|
+/// Changes the table that starts at `table`, as one step back, its caret in the row or the column changed (`changeTable`
+/// of DocumentTableControls.tsx): `column` and `row` where it is in the one that is not.
+pub fn PmEditor::change_table(self : PmEditor, table : Int, act : TableAct, now : Int, row~ : Int = 0, column~ : Int = 0) -> Bool {
+  let node = match self.doc.resolve(table).node_after() { Some(n) if n.kind == PmKind::PmTable => n; _ => return false }
+  let rows = node.kids
+  let n = rows.length()
+  let columns = if n > 0 { rows[0].kids.length() } else { 0 }
+  // (a row keeps the cells it has past the columns)
+  let each = fn(f : (Array[PmNode], Int) -> Array[PmNode]) -> Array[PmNode] {
+    let out : Array[PmNode] = []
+    for i, r in rows {
+      out.push(r.with_kids(f(r.kids, i)))
+    }
+    out
+  }
+  let line = fn() -> PmNode {
+    let out : Array[PmNode] = []
+    for h in rows[0].kids {
+      out.push(new_cell(false, h.word))
+    }
+    pm_node(PmKind::PmRow, out)
+  }
+  let empty = fn(c : PmNode) -> PmNode { new_cell(c.kind == PmKind::PmHead, c.word) }
+  let emptied = fn(cells : Array[PmNode]) -> Array[PmNode] {
+    let out : Array[PmNode] = []
+    for c in cells {
+      out.push(empty(c))
+    }
+    out
+  }
+  // (the heading stays the first row)
+  match act {
+    TableAct::MoveRow(from, to) if from < 1 || to < 1 || from >= n || to >= n || from == to => return false
+    TableAct::MoveColumn(from, to) if from < 0 || to < 0 || from >= columns || to >= columns || from == to => return false
+    TableAct::RowAbove(0) | TableAct::RowDelete(0) => return false
+    _ => ()
+  }
+  let (next, to_row, to_column) = match act {
+    TableAct::MoveRow(from, to) => (item_in(item_out(rows, from), to, rows[from]), to, column)
+    TableAct::MoveColumn(from, to) => (each(fn(r, _i) { item_in(item_out(r, from), to, r[from]) }), row, to)
+    TableAct::RowAbove(r) => (item_in(rows, r, line()), r, column)
+    TableAct::RowBelow(r) => (item_in(rows, r + 1, line()), r + 1, column)
+    TableAct::RowDuplicate(r) => {
+      // (a copy of the heading is a row of the table's body)
+      let copy : Array[PmNode] = []
+      for c in rows[r].kids {
+        copy.push(pm_node(PmKind::PmCell, c.kids, word=c.word))
+      }
+      (item_in(rows, r + 1, rows[r].with_kids(copy)), r + 1, column)
+    }
+    TableAct::RowClear(r) => (item_in(item_out(rows, r), r, pm_node(PmKind::PmRow, emptied(rows[r].kids))), r, column)
+    TableAct::RowDelete(r) if n > 1 => (item_out(rows, r), if r < n - 2 { r } else { n - 2 }, column)
+    TableAct::ColumnLeft(c) => (each(fn(r, i) { item_in(r, c, new_cell(i == 0, "")) }), row, c)
+    TableAct::ColumnRight(c) => (each(fn(r, i) { item_in(r, c + 1, new_cell(i == 0, "")) }), row, c + 1)
+    TableAct::ColumnDuplicate(c) => (each(fn(r, _i) { item_in(r, c + 1, r[c]) }), row, c + 1)
+    TableAct::ColumnClear(c) => (each(fn(r, _i) { item_in(item_out(r, c), c, empty(r[c])) }), row, c)
+    TableAct::ColumnDelete(c) if columns > 1 => (each(fn(r, _i) { item_out(r, c) }), row, if c < columns - 2 { c } else { columns - 2 })
+    // (left is how a column is read where none is set)
+    TableAct::ColumnAlign(c, side) => (each(fn(r, _i) { item_in(item_out(r, c), c, PmNode::{ ..r[c], word: if side == "left" { "" } else { side } }) }), row, c)
+    TableAct::RowPaint(r, ground, color) => (each(fn(cells, i) { if i == r { painted(cells, -1, ground, color) } else { cells } }), r, column)
+    TableAct::ColumnPaint(c, ground, color) => (each(fn(r, _i) { painted(r, c, ground, color) }), row, c)
+    TableAct::AddRow => (item_in(rows, n, line()), n, column)
+    TableAct::AddColumn => (each(fn(r, i) { item_in(r, r.length(), new_cell(i == 0, "")) }), row, columns)
+    TableAct::RowDelete(_) | TableAct::ColumnDelete(_) => return self.delete_table(table, now)
+  }
+  let changed = pm_node(PmKind::PmTable, next)
+  self.run(now, fn(a) {
+    a.tr.replace_with(table, table + node.node_size(), [changed])
+    let mut at = table + 1
+    for i in 0..<to_row {
+      at += changed.kids[i].node_size()
+    }
+    at += 1
+    for i in 0..<to_column {
+      at += changed.kids[to_row].kids[i].node_size()
+    }
+    a.tr.select(a.tr.doc.near(at + 1))
+    true
+  })
+}
+
+///|
+/// Takes away the table that starts at `table`.
+pub fn PmEditor::delete_table(self : PmEditor, table : Int, now : Int) -> Bool {
+  let size = match self.doc.resolve(table).node_after() { Some(n) if n.kind == PmKind::PmTable => n.node_size(); _ => return false }
+  self.run(now, fn(a) {
+    a.tr.delete(table, table + size)
+    true
+  })
+}
+
+// --- Blocks ------------------------------------------------------------------------------------------------------
+
+///|
+/// Ticks the task a line is in, or takes its tick off.
+pub fn PmEditor::tick(self : PmEditor, line : Int, on : Bool, now : Int) -> Bool {
+  let at = self.doc.resolve(line)
+  let d = match (if at.parent().kind == PmKind::PmTask { Some(at.depth()) } else { parent_where(at, fn(n) { n.kind == PmKind::PmTask }) }) { Some(d) => d; None => return false }
+  let task = at.nodes[d]
+  self.run(now, fn(a) {
+    a.tr.set_markup(at.before(d), PmNode::{ ..task, num: if on { 1 } else { 0 } })
+    true
+  })
+}
+
+///|
+/// Other Markdown in the place of a block kept as written.
+pub fn PmEditor::set_kept(self : PmEditor, pos : Int, markdown : String, now : Int) -> Bool {
+  match self.doc.resolve(pos).node_after() {
+    Some(n) if n.kind == PmKind::PmRaw && n.word != markdown => {
+      let sel = self.sel
+      self.run(now, fn(a) {
+        a.tr.replace_with(pos, pos + 1, [pm_node(PmKind::PmRaw, [], word=markdown)])
+        if sel.kind == PmSelKind::PmOne && sel.from() == pos {
+          a.tr.select(a.tr.doc.one_at(pos))
+        }
+        true
+      })
+    }
+    _ => false
+  }
+}
+
+///|
+/// Blocks kept as written put in after the page's own block that holds a place (`putPictures`).
+pub fn PmEditor::put_kept(self : PmEditor, pos : Int, markdowns : Array[String], now : Int) -> Bool {
+  if markdowns.length() == 0 {
+    return false
+  }
+  let at = self.doc.resolve(if pos < 0 { 0 } else if pos > self.doc.size { self.doc.size } else { pos })
+  let after = if at.depth() == 0 { at.pos } else { at.after(1) }
+  let nodes : Array[PmNode] = []
+  for md in markdowns {
+    nodes.push(pm_node(PmKind::PmRaw, [], word=md))
+  }
+  self.run(now, fn(a) {
+    a.tr.insert(after, nodes)
+    true
+  })
+}
+
+///|
+/// `/` and what was typed after it, where the caret is right after them in a paragraph (`slashAt`): the words, where
+/// they start, and whether the paragraph is in a table's cell.
+pub fn PmEditor::slash(self : PmEditor) -> Option[(String, Int, Bool)] {
+  let sel = self.sel
+  if sel.kind != PmSelKind::PmWords || !sel.empty() {
+    return None
+  }
+  let at = self.doc.resolve(sel.head)
+  if at.parent().kind != PmKind::PmParagraph {
+    return None
+  }
+  let units = utf16::utf16_units(at.parent().text_between(0, at.offset, gap="\n", leaf="\n"))
+  let mut i = units.length() - 1
+  while i >= 0 && units[i] != 0x2F {
+    if is_blank_unit(units[i]) {
+      return None
+    }
+    i -= 1
+  }
+  if i < 0 || (i > 0 && !is_blank_unit(units[i - 1])) {
+    return None
+  }
+  let typed = at.parent().text_between(at.offset - (units.length() - i) + 1, at.offset, gap="\n", leaf="\n")
+  Some((utf16::to_lower(typed), sel.head - (units.length() - i), at.depth() > 0 && at.nodes[at.depth() - 1].kind.is_isolating()))
+}
+
+fn is_blank_unit(c : Int) -> Bool {
+  (c >= 9 && c <= 13) || c == 0x20 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+// --- Sections ----------------------------------------------------------------------------------------------------
+
+///|
+/// What is under the heading of the page's own that starts at `pos`: from its end to the next heading of its level or a
+/// higher one (`sectionOf`).
+pub fn PmNode::section(self : PmNode, pos : Int) -> Option[(Int, Int)] {
+  let mut at = 0
+  for i, k in self.kids {
+    if at == pos {
+      if k.kind != PmKind::PmHeading {
+        return None
+      }
+      let from = pos + k.node_size()
+      let mut to = from
+      for j in (i + 1)..<self.kids.length() {
+        let b = self.kids[j]
+        if b.kind == PmKind::PmHeading && b.num <= k.num {
+          break
+        }
+        to += b.node_size()
+      }
+      return Some((from, to))
+    }
+    if at > pos {
+      return None
+    }
+    at += k.node_size()
+  }
+  None
+}
+
+///|
+/// The folds without those that hide a place (`revealed`).
+pub fn PmNode::folds_without(self : PmNode, folds : Array[Int], place : Int) -> Array[Int] {
+  let out : Array[Int] = []
+  for f in folds {
+    match self.section(f) {
+      Some((from, to)) if place > from && place < to => ()
+      _ => out.push(f)
+    }
+  }
+  out
+}
+
+///|
+/// The names of the rows that show, those in a fold left out.
+pub fn PageView::shown(self : PageView, folds : Array[Int]) -> Array[String] {
+  let shut : Array[(Int, Int)] = []
+  for f in folds {
+    match self.doc.section(f) {
+      Some(s) => shut.push(s)
+      None => ()
+    }
+  }
+  let out : Array[String] = []
+  for t in self.tops {
+    let mut hidden = false
+    for s in shut {
+      hidden = hidden || (t.at >= s.0 && t.at < s.1)
+    }
+    if !hidden {
+      for r in t.rows {
+        out.push(r.key)
+      }
+    }
+  }
+  out
+}
+
+// --- Its text ----------------------------------------------------------------------------------------------------
+
+///|
+/// All the page's words one after another, as a passage of it is told (`textContent`), and where each line's begin.
+pub fn PageView::text(self : PageView) -> (String, Map[String, Int]) {
+  let sb = StringBuilder::new()
+  let starts : Map[String, Int] = Map::new()
+  let mut n = 0
+  for t in self.tops {
+    for r in t.rows {
+      for l in r.lines {
+        starts.set(l.key, n)
+        let w = line_text(l.node)
+        sb.write_string(w)
+        n += utf16::len(w)
+      }
+    }
+  }
+  (sb.to_string(), starts)
+}
+
+///|
+/// A line's words as the page's text has them: a break is none.
+pub fn line_text(n : PmNode) -> String {
+  if n.kind.is_leaf() {
+    return n.word
+  }
+  let sb = StringBuilder::new()
+  for k in n.kids {
+    if k.kind != PmKind::PmBreak {
+      sb.write_string(k.word)
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// How many letters of a line's text come before a letter of its words as shown; with `back`, the other way.
+pub fn line_text_at(n : PmNode, off : Int, back~ : Bool = false) -> Int {
+  if n.kind.is_leaf() {
+    return off
+  }
+  let mut shown = 0
+  let mut said = 0
+  for k in n.kids {
+    let size = kid_shown(k)
+    let words = if k.kind == PmKind::PmBreak { 0 } else { size }
+    if back {
+      if words > 0 && off <= said + words {
+        return shown + off - said
+      }
+    } else if off <= shown + size {
+      return if words == 0 { said } else { said + off - shown }
+    }
+    shown += size
+    said += words
+  }
+  if back { shown } else { said }
+}
+
+///|
+/// The heading of the page's own a place is under, or in ("" none).
+pub fn PmNode::heading_over(self : PmNode, pos : Int) -> String {
+  let mut at = 0
+  let mut last = ""
+  for k in self.kids {
+    if at > pos {
+      break
+    }
+    if k.kind == PmKind::PmHeading {
+      last = line_text(k)
+    }
+    at += k.node_size()
+  }
+  last.trim(" \t\n\r").to_string()
+}

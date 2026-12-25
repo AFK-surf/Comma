@@ -408,8 +408,7 @@ defmodule SalixCluster.Schedules do
   @spec fire(schedule(), integer(), keyword()) ::
           {:ok, atom()} | {:error, term()}
   def fire(%{"id" => id} = schedule, scheduled_for_ms, opts \\ []) do
-    with {:ok, receiver} <- receiver_module(schedule),
-         :working <- claim_gate(schedule, receiver, scheduled_for_ms, opts) do
+    with {:ok, receiver} <- receiver_module(schedule) do
       claim =
         schedule
         |> claim_attributes()
@@ -436,109 +435,6 @@ defmodule SalixCluster.Schedules do
           emit_schedule_diagnostic(schedule, scheduled_for_ms, "failed", "claim", reason, opts)
           error
       end
-    end
-  end
-
-  # A paused AI colleague's Group starts no new Agent or Task schedule round
-  # (`SalixAgent.GroupContext.operator_pause/1`). Asked before the claim, a
-  # pause skips a recurring window (`skip_paused_window/4`) and holds a
-  # one-shot without a diagnostic. Asked again in `dispatch_and_advance/6`,
-  # for a window claimed before the pause was read and for claim recovery
-  # and repair, it holds the window (`{:ok, :blocked}`): it fires once after
-  # the resume. A pause that cannot be read holds the window too and the
-  # next sweep asks again.
-  defp claim_gate(schedule, receiver, scheduled_for_ms, opts) do
-    case operator_gate(schedule) do
-      :paused ->
-        if Map.has_key?(schedule, "run_at"),
-          do: {:ok, :blocked},
-          else: skip_paused_window(schedule, receiver, scheduled_for_ms, opts)
-
-      gate ->
-        settle_gate(gate, schedule, scheduled_for_ms, opts)
-    end
-  end
-
-  defp dispatch_gate(schedule, scheduled_for_ms, opts),
-    do: settle_gate(operator_gate(schedule), schedule, scheduled_for_ms, opts)
-
-  defp settle_gate(:working, _schedule, _scheduled_for_ms, _opts), do: :working
-
-  defp settle_gate(:paused, schedule, scheduled_for_ms, opts) do
-    emit_schedule_diagnostic(
-      schedule,
-      scheduled_for_ms,
-      "blocked",
-      "operator",
-      :operator_paused,
-      opts
-    )
-
-    {:ok, :blocked}
-  end
-
-  defp settle_gate({:error, reason}, schedule, scheduled_for_ms, opts) do
-    reason = {:operator_pause_unavailable, reason}
-    emit_schedule_diagnostic(schedule, scheduled_for_ms, "failed", "operator", reason, opts)
-    {:error, reason}
-  end
-
-  # Skip only this window: a `skipped_paused` claim, then the anchor moves
-  # to the window itself. Read again (a crash before the advance), the claim
-  # moves it to the same window, so no later window is skipped with it.
-  defp skip_paused_window(schedule, receiver, scheduled_for_ms, opts) do
-    claim =
-      schedule
-      |> claim_attributes()
-      |> Map.put("disposition", "skipped_paused")
-      |> Map.put("fired_at", opts[:now] || SystemsClock.system_time(:millisecond))
-
-    case claim_window(schedule["id"], scheduled_for_ms, claim) do
-      :claimed ->
-        advance_paused_skip(schedule, scheduled_for_ms, opts)
-
-      :exists ->
-        resume_claim(schedule, receiver, scheduled_for_ms, opts)
-
-      {:error, reason} = error ->
-        emit_schedule_diagnostic(schedule, scheduled_for_ms, "failed", "claim", reason, opts)
-        error
-    end
-  end
-
-  defp advance_paused_skip(schedule, scheduled_for_ms, opts) do
-    with :ok <- advance(schedule, scheduled_for_ms, opts) do
-      emit_schedule_diagnostic(
-        schedule,
-        scheduled_for_ms,
-        "skipped",
-        "operator",
-        :operator_paused,
-        opts
-      )
-
-      {:ok, :skipped}
-    end
-  end
-
-  # Only Agent and Task schedules start a round of the Group's own Agents.
-  # The Group is the receiver's own target: the Task's
-  # (`SalixCluster.TaskSchedules.receive/3`) or the Agent's (`receive/3`).
-  defp operator_gate(%{"receiver" => "task"} = schedule),
-    do: SalixAgent.GroupContext.operator_pause(receiver_payload(schedule)["agent_group_id"])
-
-  defp operator_gate(schedule) do
-    agent_id = receiver_payload(schedule)["agent_id"]
-
-    cond do
-      (schedule["receiver"] || "agent") != "agent" ->
-        :working
-
-      Ids.valid_agent_id?(agent_id) ->
-        SalixAgent.GroupContext.operator_pause(Ids.group_id_from_agent!(agent_id))
-
-      true ->
-        {:error, :group_not_found}
     end
   end
 
@@ -772,10 +668,8 @@ defmodule SalixCluster.Schedules do
       |> Keyword.put(:scheduled_for, scheduled_for_ms)
       |> Keyword.put(:claimed_target, target)
 
-    with :working <- dispatch_gate(schedule, scheduled_for_ms, opts) do
-      apply(receiver, :receive, [receiver_payload(schedule), claim_status, receiver_opts])
-      |> settle_receiver_result(schedule, claim_status, scheduled_for_ms, opts)
-    end
+    apply(receiver, :receive, [receiver_payload(schedule), claim_status, receiver_opts])
+    |> settle_receiver_result(schedule, claim_status, scheduled_for_ms, opts)
   end
 
   defp settle_receiver_result(result, schedule, claim_status, scheduled_for_ms, opts) do
@@ -946,7 +840,7 @@ defmodule SalixCluster.Schedules do
         skip_stale(schedule, opts[:now] || SystemsClock.system_time(:millisecond))
 
       {:ok, %{disposition: :skipped_paused}} ->
-        advance_paused_skip(schedule, scheduled_for_ms, opts)
+        with :ok <- advance(schedule, scheduled_for_ms, opts), do: {:ok, :skipped}
 
       # Follow the durable terminal decision: never re-dispatch, advance if
       # the anchor has not caught up (a crash between resolve and advance

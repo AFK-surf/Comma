@@ -134,13 +134,14 @@ test "Drive page: a person's own workspace shows this computer's Drive; a guest'
   ldg_hidden(b, "a guest's")
   debug_assert(told == [true, false], "the host told it is not seen: \{told.length()}")
   // (what a sheet opened before the switch still asks of the node goes nowhere)
-  debug_assert(b.model.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalNewFolder("s-mine", [], "New"))) == [], "no new folder")
+  debug_assert(b.model.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalAddSpace)) == [], "no new folder")
   debug_assert(b.model.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalRenameSpace("s-mine", "Renamed"))) == [], "no rename")
   // (back in the person's own: as the host last said)
   host.cmd(comma_core::CoreCmd::SelectWorkspace("ws_1"))
   settle()
   ldg_node_said(b)
   debug_assert(ldg_node_shown(b) && told == [true, false, true], "back: the node shown and seen again")
+  b.assert_current()
 }
 
 fn ldg_case(kinds : Array[String], shown : Bool) -> Unit {
@@ -174,6 +175,7 @@ test "Drive page: this computer's Drive said as the app starts or before the wor
   debug_assert(signals::untracked(fn() { b.model.ui.drive_local.get() }).is_active() && told == [true], "the grant come: the node's state as last said, seen: \{ldg_why(b)}")
   ldg_node_said(b)
   debug_assert(ldg_node_shown(b), "and its spaces and files: \{ldg_why(b)}")
+  b.assert_current()
 }
 
 test "Drive page: signing out takes this computer's Drive away, and what the host says after stays hidden" {
@@ -189,4 +191,5 @@ test "Drive page: signing out takes this computer's Drive away, and what the hos
   // (the host's late say)
   ldg_node_said(b)
   ldg_hidden(b, "signed out, said after")
+  b.assert_current()
 }

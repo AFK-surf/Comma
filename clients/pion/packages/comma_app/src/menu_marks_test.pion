@@ -1,0 +1,46 @@
+// Where a menu's row says that it is chosen, read off what is drawn, for the tests of the menus that have one (MenuItem's
+// `selectionIndicator="check"`, or the mark a menu puts at its row's end); and the briefing's delivery times.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn marks_row(t : ui::Tester, label : String) -> (Double, Double, Double, Double) {
+  for role in [view::Role::MenuItemCheckbox, view::Role::MenuItemRadio, view::Role::MenuItem] {
+    match t.query(role, label~) {
+      Some(n) => return n.rect
+      None => ()
+    }
+  }
+  debug_assert(false, "a row \{label}")
+  (0.0, 0.0, 0.0, 0.0)
+}
+
+// (the glyphs seen in `label`'s row: how far from its start, how wide)
+fn marks_glyphs(t : ui::Tester, label : String) -> Array[(Double, Double)] {
+  let (x, y, w, h) = marks_row(t, label)
+  let out : Array[(Double, Double)] = []
+  for d in t.drawn() {
+    if d.tint != 0L && d.alpha > 0.5 && d.x >= x && d.x + d.w <= x + w && d.y >= y - 0.5 && d.y + d.h <= y + h + 0.5 {
+      out.push((d.x - x, d.w))
+    }
+  }
+  out
+}
+
+// (`on` has its check first in its row, 14 wide, `off` none, its words level with those of `on`)
+fn marks_lead(t : ui::Tester, on : String, off : String) -> Bool {
+  let words = fn(label : String) -> Double {
+    let (_, y, _, h) = marks_row(t, label)
+    for d in t.drawn() {
+      if d.words == label && d.alpha > 0.5 && d.y >= y - 0.5 && d.y + d.h <= y + h + 0.5 {
+        return d.x
+      }
+    }
+    -1.0
+  }
+  let held = marks_glyphs(t, on)
+  let bare = marks_glyphs(t, off)
+  let first = fn(all : Array[(Double, Double)]) -> Bool { all.length() > 0 && (all[0].0 - 8.0).abs() <= 1.0 && (all[0].1 - 14.0).abs() <= 1.0 }
+  first(held) && !first(bare) && words(on) > 0.0 && (words(on) - words(off)).abs() <= 0.5
+}

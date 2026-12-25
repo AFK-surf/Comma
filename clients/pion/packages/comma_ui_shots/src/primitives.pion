@@ -1,0 +1,122 @@
+// UI primitives on a page of their own: tooltip, hover card, toasts, plain button.
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn primitives_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // (Cross-cutting UI primitives: Tooltip w/ shortcut keycap, HoverCard, rich Toast stack, plain_button hover & multiline hint)
+    ("36-primitives-tooltip", 1440.0, 900.0, 160),
+    ("36-primitives-hovercard", 1080.0, 680.0, 161),
+    ("36-primitives-toast", 1080.0, 680.0, 162),
+    ("36-primitives-plain-button", 1080.0, 680.0, 163),
+    ("36-download-progress-toasts", 1440.0, 900.0, 164),
+  ]
+}
+
+// (a picture of these drawn on a page of its own: whether `which` was one)
+fn primitives_own_page(root : view::View, which : Int, w : Double, h : Double) -> Bool {
+  if which >= 160 && which <= 164 {
+    primitives_shot_page(root, which, w, h)
+    return true
+  }
+  false
+}
+
+// (what is done to picture `name` before it is taken, as a person would; "" nothing)
+fn primitives_script(name : String) -> String {
+  match name {
+    "36-primitives-tooltip" => "move 1410 22\nwait 500"
+    "36-primitives-hovercard" => "move 120 112\nwait 500"
+    "36-primitives-plain-button" => "move 265 112\nwait 300"
+    _ => ""
+  }
+}
+
+fn primitives_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  if which == 160 {
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w~, h~, platform=comma_app_state::Platform::MacOS)
+    comma_app::app_root(root, m)
+    return
+  }
+  // (a chat file's download as the bridge says it under its one notice (more_wire.pion `chat_download_progress`):
+  // its bytes of its whole size with its bar, its bytes alone where the size is not said, and saved; three keys here so
+  // the three are seen at once)
+  if which == 164 {
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w~, h~, platform=comma_app_state::Platform::Windows)
+    comma_app::app_root(root, m)
+    m.say("", said="ui_file_downloading", detail="27.0 MB / 64.2 MB", key="shot-dl-known", stays=true, file_name="产品演示_1080p_片段1.mp4", progress=0.42)
+    m.say("", said="ui_file_downloading", detail="18.4 MB", key="shot-dl-unknown", stays=true, file_name="产品演示_1080p_片段2.mp4")
+    m.say("", said="file_download_complete_title", detail=comma_app::msg("file_download_complete_description", args=[("fileName", "产品演示_1080p_片段3.mp4")]), tone=comma_app_state::NoticeTone::NoticeDone, key="shot-dl-done", actions=[("file_download_show_in_folder", comma_app_state::AppAction::Navigate(comma_app_state::Route::Home)), ("file_download_open", comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))], tertiary=[1])
+    return
+  }
+  let layer = comma_ui::Layer::new()
+  comma_ui::layer_node(root, layer)
+  let _ = root.box(fn(canvas : view::View) -> Unit {
+    let _ = canvas
+    .fill()
+    .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+    .padding(view::Live::Is((comma_tokens::space_4xl, comma_tokens::space_4xl, comma_tokens::space_4xl, comma_tokens::space_4xl)))
+    .gap(view::Live::Is(comma_tokens::space_2xl))
+    if which == 161 {
+      let _ = comma_ui::text_node(canvas, fn() { "HoverCard — Rich Preview" }, role=comma_tokens::type_large, weight=comma_tokens::weight_semibold)
+      let _ = canvas.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xl)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let anchor = comma_ui::button_node(row, fn() { "PR #6877 · 4/4 checks" }, fn() { () }, hierarchy=comma_ui::Hierarchy::SecondaryGray, leading=comma_app::ic("BranchIcon"))
+        comma_ui::hover_card_node(layer, anchor, fn(c : view::View) -> Unit {
+          let _ = c.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
+          let _ = c.box(fn(hd : view::View) -> Unit {
+            let _ = hd.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+            let _ = comma_ui::avatar_node(hd, fn() { "Lin Chen" }, size=comma_ui::AvatarSize::AvatarXs)
+            let _ = hd.box(fn(col : view::View) -> Unit {
+              let _ = col.gap(view::Live::Is(2.0))
+              let _ = comma_ui::text_node(col, fn() { "Lin Chen" }, role=comma_tokens::type_small, weight=comma_tokens::weight_medium)
+              let _ = comma_ui::text_node(col, fn() { "lin@example.com · Ready to merge" }, role=comma_tokens::type_mini, ink=fn() { comma_ui::colors().text_tertiary })
+            })
+          })
+          let _ = comma_ui::divider_node(c)
+          let _ = comma_ui::text_node(c, fn() { "All desktop, web, and 120Hz motion checks passed on staging." }, role=comma_tokens::type_small, ink=fn() { comma_ui::colors().text_secondary })
+        }, label="PR preview")
+      })
+      return
+    }
+    if which == 162 {
+      let _ = comma_ui::text_node(canvas, fn() { "Toast Stack — 5s Auto-Close, Avatar, Action & File Transfer" }, role=comma_tokens::type_large, weight=comma_tokens::weight_semibold)
+      let toaster = comma_ui::Toaster::new()
+      comma_ui::toaster_node(layer, toaster)
+      toaster.show("Ada archived thread", avatar="Ada Park", actions=[("Undo", fn() { () })])
+      toaster.show("Workspace synced", description="All 14 tasks are up to date.", intent=comma_ui::Intent::Success, stays=comma_ui::toast_stays_on)
+      toaster.show("Receiving files from MacBook", file_name="release-architecture-spec.pdf", progress=0.68, key="shot-xfer")
+      return
+    }
+    // which == 163: plain_button rest vs hover + multiline input_field_node hint
+    let _ = comma_ui::text_node(canvas, fn() { "plain_button Hover & Multiline Input Hint" }, role=comma_tokens::type_large, weight=comma_tokens::weight_semibold)
+    let _ = canvas.box(fn(row : view::View) -> Unit {
+      let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xl)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = comma_ui::plain_button_node(row, fn() { "Rest button" }, fn() { () }, fn(b : view::View) -> Unit {
+        let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+        let _ = comma_ui::icon_node(b, comma_app::ic("SparklesIcon"), 16.0, fn() { comma_ui::colors().text_secondary })
+        let _ = comma_ui::text_node(b, fn() { "Rest plain_button" }, role=comma_tokens::type_small, weight=comma_tokens::weight_medium)
+      })
+      let _ = comma_ui::plain_button_node(row, fn() { "Hovered button" }, fn() { () }, fn(b : view::View) -> Unit {
+        let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+        let _ = comma_ui::icon_node(b, comma_app::ic("SparklesIcon"), 16.0, fn() { comma_ui::colors().text_primary })
+        let _ = comma_ui::text_node(b, fn() { "Hovered plain_button" }, role=comma_tokens::type_small, weight=comma_tokens::weight_medium)
+      })
+    })
+    let field = ui::Field::new()
+    let _ = comma_ui::input_field_node(
+      canvas,
+      field,
+      label="Webhook endpoint",
+      placeholder="https://hooks.example.com/comma",
+      hint="Comma delivers real-time status notifications and review alerts to this HTTPS endpoint. Multiple lines wrap cleanly instead of clipping on one line.",
+      width=320.0,
+    )
+  })
+}

@@ -33,6 +33,7 @@ test "bridge channels: iMessage waits for its code, Tailscale runs with its peer
   debug_assert(secret_of(k.created_key).starts_with("cmk_demo_secret_") && n_of(k.router_keys) == 2, "the secret once, the list read again")
   r.b.connector(comma_core::ConnectorCmd::ForgetCreatedKey)
   debug_assert(r.app.host.core.connectors().created_key.is_none(), "let go")
+  r.b.assert_current()
 }
 
 test "bridge channels: Telegram's and Linear's sign-in pages open once each" {
@@ -46,6 +47,7 @@ test "bridge channels: Telegram's and Linear's sign-in pages open once each" {
   r.b.connector(comma_core::ConnectorCmd::Open("linear"))
   r.b.connector(comma_core::ConnectorCmd::ConnectLinear("staging"))
   debug_assert(r.opened.length() == 2 && r.opened[1] == "https://linear.example.com/oauth?state=ln-demo", "Linear's too")
+  r.b.assert_current()
 }
 
 test "bridge team: a Task's link published and revoked, the Team Workspace's overview and members, a sandbox kept on, System Files" {
@@ -85,6 +87,7 @@ test "bridge team: a Task's link published and revoked, the Team Workspace's ove
   r.b.team(comma_core::TeamCmd::ReadSystemFile("/memory/notes.md"))
   r.b.team(comma_core::TeamCmd::WriteSystemFile("/memory/notes.md", "# Notes\nmore\n", "h1"))
   debug_assert(core.system_file("/memory/notes.md") == Some(("# Notes\nmore\n", Some("h2"))), "the text written, under its hash")
+  r.b.assert_current()
 }
 
 test "bridge chat: skills for the / menu and a Task searched through the demo" {
@@ -97,6 +100,7 @@ test "bridge chat: skills for the / menu and a Task searched through the demo" {
     Some(s) => debug_assert(s.ids == ["m2", "m5"] && s.at == 0, "its matches")
     None => debug_assert(false, "searched")
   }
+  r.b.assert_current()
 }
 
 test "bridge lost workspace: the team workspace worked in gone offers the person's own; the switch selects it and ends the notice" {
@@ -121,6 +125,7 @@ test "bridge lost workspace: the team workspace worked in gone offers the person
     comma_app_state::LostWorkspace::Clear => ()
     _ => debug_assert(false, "the notice ended")
   }
+  r.b.assert_current()
 }
 
 test "bridge attachments: a pasted image and dropped files go to the workspace's files once each; the message waits for them" {
@@ -145,6 +150,7 @@ test "bridge attachments: a pasted image and dropped files go to the workspace's
   r.app.settle()
   r.b.sync()
   debug_assert(r.b.attachments().by.length() == 0, "signed out: let go")
+  r.b.assert_current()
 }
 
 test "bridge attachments: each composer's files stay its own; a paste in one never goes with another's message" {
@@ -165,6 +171,7 @@ test "bridge attachments: each composer's files stay its own; a paste in one nev
   r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment("drop-2"))))
   r.b.sync()
   debug_assert(signals::untracked(fn() { m.pasted_for("cnv_b") }).items.length() == 0 && signals::untracked(fn() { m.pasted_for("cnv_a") }).items.length() == 1, "only B's let go")
+  r.b.assert_current()
 }
 
 test "bridge channels: a sign-in page ended may be opened again" {
@@ -174,6 +181,7 @@ test "bridge channels: a sign-in page ended may be opened again" {
   r.b.connector(comma_core::ConnectorCmd::CancelTelegram(false))
   r.b.connector(comma_core::ConnectorCmd::ConnectTelegram("staging"))
   debug_assert(r.opened.length() == 2 && r.opened[0] == r.opened[1], "the same page, opened for each sign-in")
+  r.b.assert_current()
 }
 
 fn tn_state(o : Option[comma_protocol::TailnetStatus]) -> String {
@@ -228,6 +236,7 @@ test "P-491 direct account switch clears rejected attachments even with the same
   r.app.settle()
   debug_assert(m.user_id.get() != "" && m.user_id.get() != first, "another account: \{first} -> \{m.user_id.get()}")
   debug_assert(m.draft_for("home") == "" && m.pasted_for("home").items.length() == 0 && r.b.attachments().by.length() == 0, "new account starts clean")
+  r.b.assert_current()
 }
 
 test "P-491 direct Home send preserves a ready picked file while an intake failure remains" {
@@ -241,6 +250,7 @@ test "P-491 direct Home send preserves a ready picked file while an intake failu
   attach_do(r, comma_app_state::MoreCmd::RemoveAttachment(key))
   r.b.act(comma_app_state::AppAction::SendTo("home", "Read"))
   debug_assert(home.length() == 1 && home[0].contains("/uploads/ready.txt"), "accepted file sent once")
+  r.b.assert_current()
 }
 
 test "P-491 phones and question cards never get non-removable intake errors" {
@@ -252,6 +262,8 @@ test "P-491 phones and question cards never get non-removable intake errors" {
   let r = signed_in()
   r.b.picked(comma_app_state::PickFor::PickCardImages("q"), [("empty.png", Bytes::new(0))])
   debug_assert(r.b.model.card_images("q").items.length() == 0, "no dead retry")
+  r.b.assert_current()
+  phone.assert_current()
 }
 
 test "P-491 a failed row does not consume the final local restore slot" {
@@ -266,4 +278,5 @@ test "P-491 a failed row does not consume the final local restore slot" {
   let draft = r.b.attachments().of("home")
   debug_assert(draft.attachment_count() == comma_app_state::ATTACHMENTS_MAX && draft.attachment_count(include_local=false) == 0, "all local receipts restored")
   debug_assert(draft.items.length() == comma_app_state::ATTACHMENTS_MAX + 1 && !draft.ready(), "unresolved failure still gates send")
+  r.b.assert_current()
 }

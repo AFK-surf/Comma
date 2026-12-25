@@ -1,0 +1,23 @@
+# Offscreen pictures of the Android app's pages (Invar's film: Metal on macOS, EGL on Linux), over the demo's data:
+#   ANDROID_SHOTS=<dir> [ANDROID_SHOTS_ONLY=home,task] pionc run packages/comma_android/pictures
+[package]
+name = "comma_android_pictures"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+comma_android = { workspace = true }
+comma_i18n = { workspace = true }
+comma_phone = { workspace = true }
+comma_ui = { workspace = true }
+comma_app = { workspace = true }
+mobile_tokens = { workspace = true }
+view = { workspace = true }
+signals = { workspace = true }
+ui = { workspace = true }
+host = { workspace = true }
+film = { workspace = true }
+
+[link.macos]
+flags = ["-Wl,-objc_stubs_small"]
+frameworks = ["Foundation", "Cocoa", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "AVFoundation", "CoreMedia", "CoreVideo", "WebKit"]

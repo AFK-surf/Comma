@@ -155,6 +155,7 @@ test "an attachment's name and type come from its last path segment, never a dir
   debug_assert(files.length() == 8, "eight attachments: \{files.length()}")
   debug_assert(comma_protocol::infer_mime_from_name("/dir/.png") == "" && comma_protocol::infer_mime_from_name("/dir.png/README") == "", "no type made up from a directory or a dotfile")
   debug_assert(comma_protocol::infer_mime_from_name("C:\\a.v1\\b.PNG?x=1#y") == "image/png", "the last segment's suffix")
+  debug_assert(comma_protocol::infer_mime_from_name("scan.png\u{3000}") == "image/png", "white space at its end is not its suffix (inlineMedia.ts `trim`)")
   debug_assert(!comma_app_state::chat_file_previews_as_image(files[0]) && !comma_app_state::chat_file_previews_as_image(files[1]), "a dotfile or a directory dot stays a file card: \{files[0].mime} \{files[1].mime}")
   debug_assert(files[2].name == "" && !comma_app_state::chat_file_previews_as_image(files[2]), "no name, path or blob stays a file card: \{files[2].name}")
   debug_assert(files[3].name == "" && !comma_app_state::chat_file_previews_as_image(files[3]), "a trailing slash names nothing: \{files[3].name}")

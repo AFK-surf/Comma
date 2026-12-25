@@ -213,7 +213,7 @@ test "inbox threads R2: another account straight from this one: no thread of the
   let _ = m.dispatch(AppAction::AccountSwitched("u-kai"))
   debug_assert(m.route.get() == Route::Place(Nav::Inbox), "the thread closed")
   for r in m.back_stack {
-    debug_assert(r != Route::InboxOpen(inbox_thread_id("r-a")), "none in the history")
+    debug_assert(r.route != Route::InboxOpen(inbox_thread_id("r-a")), "none in the history")
   }
   let _ = m.dispatch(AppAction::Back)
   let _ = m.dispatch(AppAction::Back)

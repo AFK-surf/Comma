@@ -252,7 +252,7 @@ test "Tasks P2-252: an entry with five steps shows the newest with its time; Sho
   for i in 0..<5 {
     steps.push(comma_app_state::FeedMilestone::{ title: "Step \{i}", at_ms: comma_app_state::fixture_now_ms - (50 - i * 10).to_int64() * 60000L, message_id: "m-\{i}" })
   }
-  let (_m, fx, t) = tlf_feed_page([tlf_entry("p", comma_app_state::TaskState::Done, 1L, steps~)])
+  let (m, _fx, t) = tlf_feed_page([tlf_entry("p", comma_app_state::TaskState::Done, 1L, steps~)])
   debug_assert(shows(t, "Step 4") && !shows(t, "Step 3") && shows(t, msg("task_feed_minutes_ago", args=[("count", "10")])), "the newest step and when: \{tlf_said(t)}")
   t.click(view::Role::Button, label=count_words("task_feed_show_earlier_steps", 4))
   t.run_for(300.0)
@@ -262,7 +262,7 @@ test "Tasks P2-252: an entry with five steps shows the newest with its time; Sho
   debug_assert(tlf_at(t, "Step 4").1 < tlf_at(t, "Step 0").1, "newest first")
   t.click(view::Role::Button, label="Step 2")
   t.run_for(300.0)
-  debug_assert(t.query(view::Role::Button, label=msg("task_feed_back_to_column")) is Some(_) && tlf_more(fx, comma_app_state::MoreCmd::LoadTaskPreview("p")), "opened in its column, its messages read")
+  debug_assert(t.query(view::Role::Button, label=msg("task_feed_back_to_column")) is Some(_) && m.side_tasks() == [("p", "g-1")], "opened in its column, its conversation held open")
   t.dispose()
 }
 
@@ -378,15 +378,17 @@ test "Tasks P2-255b: new entries while a column is scrolled away say 1 new updat
   t.dispose()
 }
 
-test "Tasks P2-132: a Task's page says 2 / 3 and steps with its arrows and K / M in the board's order (In progress a, b then Done c); the ends stay put" {
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("b")), tasks=[
+test "Tasks P2-132: a Task's page says 2 / 3 and steps with its arrows and K / M in the order of the board it was opened from (In progress a, b then Done c); the ends stay put" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), tasks=[
     tlf_task("c", "Charlie", comma_app_state::TaskState::Done),
     tlf_task("a", "Alpha", comma_app_state::TaskState::InProgress),
     tlf_task("b", "Bravo", comma_app_state::TaskState::InProgress, updated=comma_app_state::fixture_now_ms - 1000L),
   ])
-  debug_assert(m.task_sequence() == ["a", "b", "c"], "the board's order: \{joined(m.task_sequence())}")
   let t = page(m)
   t.run_shown(300.0)
+  t.click(view::Role::Button, label="Bravo")
+  t.run_shown(300.0)
+  debug_assert(m.task_sequence() == ["a", "b", "c"], "the board's order: \{joined(m.task_sequence())}")
   debug_assert(shows(t, "2") && shows(t, " / 3") && t.query(view::Role::Status, label=msg("task_sequence_position", args=[("index", "2"), ("total", "3")])) is Some(_), "2 / 3: \{tlf_said(t)}")
   t.click(view::Role::Button, label=msg("task_sequence_next"))
   t.run_shown(300.0)

@@ -5,8 +5,10 @@
 //
 //     "CKS1" | IV (12 bytes, the Keystore's own random) | ciphertext | GCM tag (16 bytes)
 //
-// written whole or not at all (temp file, fsync, rename). A file that does not open (another key, a bit changed, a
-// truncated write) reads as an error, never as empty. A file from before the Keystore (the plain JSON document, which
+// written whole or not at all (temp file, fsync, rename). A file that does not open (another key, a key the Keystore no
+// longer has whole, a bit changed, a truncated write) reads as damaged (-3); one that cannot be read now (the file, or a
+// Keystore that does not answer) as an error (-2); neither ever as empty. A write under a key gone bad makes a new key:
+// what it writes is all the key seals. A file from before the Keystore (the plain JSON document, which
 // starts with `{`) is read once and sealed in its place. The Keystore is Java's: through JNI, on the process's Java VM
 // from Invar's Android host (`invar_android_vm`), as std/tls's tls_android.c.
 //
@@ -71,9 +73,32 @@ static int seal_threw(JNIEnv *env) {
     return 0;
 }
 
+// Whether the last call threw because the key or the sealed bytes are no good (a key gone bad, a tag that fails), as
+// against a Keystore that did not answer: 0 no exception, 1 another one, 2 no good. Cleared.
+static int seal_no_good(JNIEnv *env) {
+    static const char *const kinds[] = {
+        "javax/crypto/BadPaddingException", // (AEADBadTagException is one)
+        "java/security/InvalidKeyException", // (KeyPermanentlyInvalidatedException is one)
+        "java/security/UnrecoverableKeyException",
+    };
+    jthrowable t = (*env)->ExceptionOccurred(env);
+    if (!t) return 0;
+    (*env)->ExceptionClear(env);
+    int is = 0;
+    for (size_t i = 0; i < sizeof kinds / sizeof kinds[0] && !is; i++) {
+        jclass k = (*env)->FindClass(env, kinds[i]);
+        if (seal_threw(env) || !k) continue;
+        is = (*env)->IsInstanceOf(env, t, k) == JNI_TRUE;
+        (*env)->DeleteLocalRef(env, k);
+    }
+    (*env)->DeleteLocalRef(env, t);
+    return is ? 2 : 1;
+}
+
 #ifdef COMMA_SECRET_JDK_TEST
 // The run's own AES-256 key (KeyGenerator "AES" of the JDK's provider): what the Keystore would hold.
-static jobject seal_load_key(JNIEnv *env) {
+static jobject seal_load_key(JNIEnv *env, int renew, int *no_good) {
+    (void)renew; (void)no_good;
     jclass kgc = (*env)->FindClass(env, "javax/crypto/KeyGenerator");
     if (seal_threw(env) || !kgc) return NULL;
     jmethodID get = (*env)->GetStaticMethodID(env, kgc, "getInstance", "(Ljava/lang/String;)Ljavax/crypto/KeyGenerator;");
@@ -100,14 +125,15 @@ static jobjectArray seal_strings(JNIEnv *env, const char *one) {
 }
 
 // `comma_session_key` of the AndroidKeyStore, made (AES, 256 bits, GCM, no padding, to encrypt and decrypt) the first
-// time.
-static jobject seal_load_key(JNIEnv *env) {
+// time, or anew (`renew`: the old one removed). *no_good: there is one, and it is gone bad.
+static jobject seal_load_key(JNIEnv *env, int renew, int *no_good) {
     jclass ksc = (*env)->FindClass(env, "java/security/KeyStore");
     if (seal_threw(env) || !ksc) return NULL;
     jmethodID ks_get = (*env)->GetStaticMethodID(env, ksc, "getInstance", "(Ljava/lang/String;)Ljava/security/KeyStore;");
     jmethodID ks_load = (*env)->GetMethodID(env, ksc, "load", "(Ljava/security/KeyStore$LoadStoreParameter;)V");
     jmethodID ks_key = (*env)->GetMethodID(env, ksc, "getKey", "(Ljava/lang/String;[C)Ljava/security/Key;");
-    if (seal_threw(env) || !ks_get || !ks_load || !ks_key) return NULL;
+    jmethodID ks_drop = (*env)->GetMethodID(env, ksc, "deleteEntry", "(Ljava/lang/String;)V");
+    if (seal_threw(env) || !ks_get || !ks_load || !ks_key || !ks_drop) return NULL;
     jstring provider = (*env)->NewStringUTF(env, "AndroidKeyStore");
     jstring alias = (*env)->NewStringUTF(env, SEAL_KEY_ALIAS);
     if (seal_threw(env) || !provider || !alias) return NULL;
@@ -115,9 +141,19 @@ static jobject seal_load_key(JNIEnv *env) {
     if (seal_threw(env) || !ks) return NULL;
     (*env)->CallVoidMethod(env, ks, ks_load, (jobject)NULL);
     if (seal_threw(env)) return NULL;
-    jobject key = (*env)->CallObjectMethod(env, ks, ks_key, alias, (jobject)NULL);
-    if (seal_threw(env)) return NULL;
-    if (key) return key;
+    jobject key = NULL;
+    if (renew) {
+        (*env)->CallVoidMethod(env, ks, ks_drop, alias);
+        if (seal_threw(env)) return NULL;
+    } else {
+        key = (*env)->CallObjectMethod(env, ks, ks_key, alias, (jobject)NULL);
+        int threw = seal_no_good(env);
+        if (threw) {
+            if (threw == 2) *no_good = 1;
+            return NULL;
+        }
+        if (key) return key;
+    }
 
     jclass kgc = (*env)->FindClass(env, "javax/crypto/KeyGenerator");
     jclass bc = (*env)->FindClass(env, "android/security/keystore/KeyGenParameterSpec$Builder");
@@ -157,30 +193,44 @@ static jobject seal_load_key(JNIEnv *env) {
 }
 #endif
 
-// The key, loaded (or made) once and kept as a global reference. Called with the lock held.
-static jobject seal_key(JNIEnv *env) {
+// The key, loaded (or made) once and kept as a global reference; `renew`: a new one in its place. Called with the lock
+// held.
+static jobject seal_key(JNIEnv *env, int renew, int *no_good) {
+    if (renew && g_seal_key) {
+        (*env)->DeleteGlobalRef(env, g_seal_key);
+        g_seal_key = NULL;
+    }
     if (g_seal_key) return g_seal_key;
     if ((*env)->PushLocalFrame(env, 32) != 0) {
         seal_threw(env);
         return NULL;
     }
-    jobject k = seal_load_key(env);
+    jobject k = seal_load_key(env, renew, no_good);
     if (k) g_seal_key = (*env)->NewGlobalRef(env, k);
     (*env)->PopLocalFrame(env, NULL);
     return g_seal_key;
 }
 
-// AES/GCM/NoPadding over `in` with the key: sealing (`out` is magic | IV | ciphertext | tag) or opening (`in` is
-// that). The result is malloc'ed; NULL on any failure.
-static unsigned char *seal_run(int sealing, const unsigned char *in, size_t n, size_t *out_n) {
+enum seal_what { SEAL_OPEN, SEAL_CLOSE, SEAL_CLOSE_RENEWED };
+
+// AES/GCM/NoPadding over `in` with the key: sealing (`out` is magic | IV | ciphertext | tag; SEAL_CLOSE_RENEWED under a
+// new key) or opening (`in` is that). The result is malloc'ed; NULL on any failure, *no_good when it is the key's or the
+// bytes' own: the same again will fail the same.
+static unsigned char *seal_run(enum seal_what what, const unsigned char *in, size_t n, size_t *out_n, int *no_good) {
+    int sealing = what != SEAL_OPEN;
     *out_n = 0;
-    if (!sealing && (n < SEAL_MAGIC_LEN + SEAL_IV_LEN + SEAL_TAG_LEN || memcmp(in, SEAL_MAGIC, SEAL_MAGIC_LEN) != 0)) return NULL;
+    *no_good = 0;
+    if (!sealing && (n < SEAL_MAGIC_LEN + SEAL_IV_LEN + SEAL_TAG_LEN || memcmp(in, SEAL_MAGIC, SEAL_MAGIC_LEN) != 0)) {
+        *no_good = 1;
+        return NULL;
+    }
     if (n > 0x7fffffff) return NULL;
     JNIEnv *env = seal_env();
     if (!env) return NULL;
     unsigned char *out = NULL;
     pthread_mutex_lock(&g_seal_lock);
-    jobject key = seal_key(env);
+    jobject key = seal_key(env, what == SEAL_CLOSE_RENEWED, no_good);
+    int threw = 0;
     if (!key || (*env)->PushLocalFrame(env, 32) != 0) {
         seal_threw(env);
         pthread_mutex_unlock(&g_seal_lock);
@@ -201,7 +251,7 @@ static unsigned char *seal_run(int sealing, const unsigned char *in, size_t n, s
         if (seal_threw(env) || !c_init || !c_iv) goto done;
         // (Cipher.ENCRYPT_MODE: the Keystore makes the IV itself, a new one each time)
         (*env)->CallVoidMethod(env, c, c_init, (jint)1, key);
-        if (seal_threw(env)) goto done;
+        if ((threw = seal_no_good(env))) goto done;
         jbyteArray iv = (jbyteArray)(*env)->CallObjectMethod(env, c, c_iv);
         if (seal_threw(env) || !iv || (*env)->GetArrayLength(env, iv) != SEAL_IV_LEN) goto done;
         jbyteArray plain = (*env)->NewByteArray(env, (jsize)n);
@@ -232,14 +282,14 @@ static unsigned char *seal_run(int sealing, const unsigned char *in, size_t n, s
         if (seal_threw(env) || !spec) goto done;
         // (Cipher.DECRYPT_MODE)
         (*env)->CallVoidMethod(env, c, c_init, (jint)2, key, spec);
-        if (seal_threw(env)) goto done;
+        if ((threw = seal_no_good(env))) goto done;
         size_t body = n - SEAL_MAGIC_LEN - SEAL_IV_LEN;
         jbyteArray ct = (*env)->NewByteArray(env, (jsize)body);
         if (seal_threw(env) || !ct) goto done;
         (*env)->SetByteArrayRegion(env, ct, 0, (jsize)body, (const jbyte *)(in + SEAL_MAGIC_LEN + SEAL_IV_LEN));
         // (a wrong key or a changed byte fails the tag: AEADBadTagException)
         jbyteArray plain = (jbyteArray)(*env)->CallObjectMethod(env, c, c_final, ct);
-        if (seal_threw(env) || !plain) goto done;
+        if ((threw = seal_no_good(env)) || !plain) goto done;
         jsize p_n = (*env)->GetArrayLength(env, plain);
         out = malloc((size_t)p_n + 1);
         if (!out) goto done;
@@ -249,15 +299,19 @@ static unsigned char *seal_run(int sealing, const unsigned char *in, size_t n, s
         *out_n = (size_t)p_n;
     }
 done:
+    if (threw == 2) *no_good = 1;
     (*env)->PopLocalFrame(env, NULL);
     pthread_mutex_unlock(&g_seal_lock);
     return out;
 }
 
-// The secret sealed and written whole (0 written; -6 the Keystore could not seal it).
+// The secret sealed and written whole (0 written; -6 the Keystore could not seal it), under a new key when the one there
+// is gone bad.
 static int32_t seal_write(const char *path, const unsigned char *data, size_t n) {
     size_t sealed_n = 0;
-    unsigned char *sealed = seal_run(1, data, n, &sealed_n);
+    int no_good = 0;
+    unsigned char *sealed = seal_run(SEAL_CLOSE, data, n, &sealed_n, &no_good);
+    if (!sealed && no_good) sealed = seal_run(SEAL_CLOSE_RENEWED, data, n, &sealed_n, &no_good);
     if (!sealed) return -6;
     int32_t rc = secret_write_bytes(path, sealed, sealed_n);
     free(sealed);
@@ -268,7 +322,8 @@ int32_t comma_secret_file_write(const char *path, const char *data) {
     return seal_write(path, (const unsigned char *)data, strlen(data));
 }
 
-// The secret (malloc'ed) and its length; length -1 when the file is not there, -2 when it does not open.
+// The secret (malloc'ed) and its length; length -1 when the file is not there, -2 when it cannot be read now (the
+// file, or the Keystore), -3 when its bytes do not open (damaged, or their key gone) and never will.
 void *comma_secret_file_read(const char *path, int64_t *out_len) {
     int64_t n = 0;
     unsigned char *raw = plain_comma_secret_file_read(path, &n);
@@ -278,10 +333,11 @@ void *comma_secret_file_read(const char *path, int64_t *out_len) {
     }
     if (n >= SEAL_MAGIC_LEN && memcmp(raw, SEAL_MAGIC, SEAL_MAGIC_LEN) == 0) {
         size_t open_n = 0;
-        unsigned char *plain = seal_run(0, raw, (size_t)n, &open_n);
+        int no_good = 0;
+        unsigned char *plain = seal_run(SEAL_OPEN, raw, (size_t)n, &open_n, &no_good);
         free(raw);
         if (!plain) {
-            *out_len = -2;
+            *out_len = no_good ? -3 : -2;
             return NULL;
         }
         *out_len = (int64_t)open_n;
@@ -294,7 +350,7 @@ void *comma_secret_file_read(const char *path, int64_t *out_len) {
         return raw;
     }
     free(raw);
-    *out_len = -2;
+    *out_len = -3;
     return NULL;
 }
 

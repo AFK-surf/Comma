@@ -65,11 +65,13 @@ pub struct ScreenTab {
 
 ///|
 /// A link read in the sidebar: a still.fail chat's or an email's (`kind`: `link_tab_kind`), by its address and its title
-/// once read ("" not yet).
+/// once read ("" not yet). `source` the connection it was found through (the server reads it with that one first), ""
+/// not known.
 #derive(Eq)
 pub struct LinkTab {
   kind : String
   href : String
+  source : String
   title : String
 }
 
@@ -212,6 +214,8 @@ pub enum SidebarAct {
   OpenChanges(String, String)
   // A still.fail chat or an email by its address; a Mini App.
   OpenLink(String)
+  // (the same, with the connection the link was found through)
+  OpenLinkFrom(String, String)
   // A computer's screen named in a message (`comma:screen/<device>/<screen>`, screenLinks.ts): its device, its screen.
   OpenScreen(String, String)
   // An app's windows on a computer (the computer-use card's, opened beside the chat): its device, the apps.
@@ -719,21 +723,22 @@ fn AppModel::sidebar_acted(self : AppModel, a : SidebarAct) -> Array[Effect] {
     } else {
       self.sidebar_open_tab(SideTab::Screen(ScreenTab::{ device, task: "", screen: "app", apps }))
     }
-    SidebarAct::OpenLink(href) => {
+    SidebarAct::OpenLink(href) => self.sidebar_acted(SidebarAct::OpenLinkFrom(href, ""))
+    SidebarAct::OpenLinkFrom(href, source) => {
       let kind = link_tab_kind(href)
       let at = href.trim(" \t\r\n").to_string()
       if kind == "" {
         return []
       }
-      // (one open already keeps the title it was read by)
+      // (one open already keeps the title it was read by, read through the same connection)
       let mut title = ""
       for t in signals::untracked(fn() { self.sidebar.tabs.get() }) {
         match t {
-          SideTab::Link(l) if l.href == at => title = l.title
+          SideTab::Link(l) if l.href == at && l.source == source => title = l.title
           _ => ()
         }
       }
-      self.sidebar_open_tab(SideTab::Link(LinkTab::{ kind, href: at, title }))
+      self.sidebar_open_tab(SideTab::Link(LinkTab::{ kind, href: at, source, title }))
     }
     SidebarAct::OpenAsc(ws, name) => self.open_asc(ws, name)
     SidebarAct::AscFeed(value) => {
@@ -904,6 +909,29 @@ pub fn AppModel::side_task(self : AppModel) -> String {
     SidebarPanel::PanelItem(SidebarItem::SideMore(SideTab::Task(t))) => t.task
     _ => ""
   }
+}
+
+///|
+/// The Tasks whose conversations show beside the route's, each once with its Group ("" not said): the sidebar's, then
+/// those open in the Feed's columns. The host keeps each open as the route's is.
+pub fn AppModel::side_tasks(self : AppModel) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let add = fn(task : String, group : String) {
+    for x in out {
+      if x.0 == task { return }
+    }
+    if task != "" { out.push((task, group)) }
+  }
+  if self.side_task() != "" {
+    match self.sidebar_view().panel {
+      SidebarPanel::PanelItem(SidebarItem::SideMore(SideTab::Task(t))) => add(t.task, t.group)
+      _ => ()
+    }
+  }
+  for x in self.more.work.feed_chats.get() {
+    add(x.0, x.1)
+  }
+  out
 }
 
 // (words sent into `thread`, wherever it is shown: what `Send` does for the route's)
@@ -1402,4 +1430,74 @@ pub fn duo_posture_shown(chosen : String, reached : Bool, pose : String, orienta
     }
   }
   standing
+}
+
+fn system_file_char_ok(ch : Int) -> Bool {
+  (ch >= 0x41 && ch <= 0x5A) ||
+  (ch >= 0x61 && ch <= 0x7A) ||
+  (ch >= 0x30 && ch <= 0x39) ||
+  ch == 0x2E || ch == 0x5F || ch == 0x2D || ch == 0x2F
+}
+
+///|
+/// Validates a `comma:system-file/<path>` deep link and returns its leading-slash System Files path.
+pub fn parse_system_file_link(href : String) -> Option[String] {
+  let h = href.trim(" \t\r\n").to_string()
+  if !h.starts_with("comma:system-file/") || h.length() > 256 {
+    return None
+  }
+  let rel = h.slice(18, h.length()).to_string()
+  if rel == "" || rel.starts_with("/") || rel.ends_with("/") {
+    return None
+  }
+  for i = 0; i < rel.length(); i = i + 1 {
+    if !system_file_char_ok(rel.code_unit_at(i)) {
+      return None
+    }
+  }
+  let mut count = 0
+  for part in rel.split("/") {
+    let s = part.to_string()
+    if s == "" || s == "." || s == ".." {
+      return None
+    }
+    count += 1
+  }
+  if count == 0 { None } else { Some("/" + rel) }
+}
+
+///|
+/// A System File's tab in the sidebar (`SideTab::Drive`): its id in Drive's System Files list.
+pub fn system_file_tab(path : String) -> String {
+  "sys:" + path
+}
+
+///|
+/// The System File an id names (`system_file_tab`): its path; None for any other file's.
+pub fn system_file_path(id : String) -> Option[String] {
+  if id.starts_with("sys:") { Some(id.slice(4, id.length())) } else { None }
+}
+
+///|
+/// The space System Files are listed under (driveStore.ts `driveSystemSpaceId`).
+pub let drive_system_space : String = "comma-system-files"
+
+///|
+/// A System File as Drive holds a file (system-files.ts `systemFileFor`): its folders its path's own
+/// (`/memory/scoped/a.md` in `memory` › `scoped`), its bytes `text/markdown` whatever its name (drive/index.ts `read`),
+/// so one whose name says no kind reads as Markdown. None: no name in its path.
+pub fn system_drive_file(r : SystemFileRow) -> Option[DriveFile] {
+  let parts : Array[String] = []
+  for p in r.path.split("/") {
+    let s = p.to_string()
+    if s != "" {
+      parts.push(s)
+    }
+  }
+  if parts.length() == 0 {
+    return None
+  }
+  let name = parts[parts.length() - 1]
+  let _ = parts.pop()
+  Some(DriveFile::{ id: system_file_tab(r.path), space: drive_system_space, path: parts, name, folder: false, size: r.size, modified_ms: r.modified_ms, versions: 1, kind: kind_of_name(name), body: "", mime: "text/markdown" })
 }

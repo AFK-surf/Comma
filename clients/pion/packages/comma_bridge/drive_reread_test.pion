@@ -117,6 +117,7 @@ test "P1-221 Drive: a read that failed (503) is read again as the picture is pre
   debug_assert(dr_reads_of(s, "b.png") == 2 && saved.length() == 2 && saved[1].starts_with("b.png:"), "the save read it again and saved it: \{dr_reads_of(s, "b.png")} reads")
   debug_assert(rows[rows.length() - 1].stage == comma_app_state::TransferStage::Moved("/home/lin/Downloads/b.png"), "its row done")
   comma_app::set_file_reader(None)
+  b.assert_current()
 }
 
 test "P1-222 Drive: a file an Agent wrote again (its modified time moved) is read again: the preview and the save the new text" {
@@ -145,6 +146,7 @@ test "P1-222 Drive: a file an Agent wrote again (its modified time moved) is rea
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
   debug_assert(dr_reads_of(s, "a.md") == 2 && dr_body(b, md) == "v2", "an unchanged file is not read again")
+  b.assert_current()
 }
 
 test "P2-390 Drive: a download started from a preview lands though its tab is closed before the bytes come" {
@@ -186,6 +188,7 @@ test "P2-390 Drive: a download started from a preview lands though its tab is cl
   b.sync()
   // (old: the closed tab let go of the read the save waited on; the save never landed)
   debug_assert(kept.length() == 1, "saved once the bytes came: \{kept.length()}")
+  b.assert_current()
 }
 
 test "P2-390 Drive: 65 files downloaded at once all land, their reads asked a few at a time" {
@@ -248,6 +251,7 @@ test "P2-390 Drive: 65 files downloaded at once all land, their reads asked a fe
   // (old: all 65 asked at once, past the core's 64 reads: each one let go was asked again, and none landed)
   debug_assert(kept.length() == 65 && replies == 65, "all saved, each read once: \{kept.length()}/65 after \{replies} replies")
   debug_assert(most <= SAVE_READS_AT_ONCE, "at most 8 asked at a time: \{most}")
+  b.assert_current()
 }
 
 test "P2-390 Drive: files deleted during a batch download fail and free their reads; the rest all land" {
@@ -301,4 +305,14 @@ test "P2-390 Drive: files deleted during a batch download fail and free their re
   }
   // (old: the deleted files' reads never ended and held every slot; the files after them were never asked)
   debug_assert(kept.length() == 16, "after \{replies} successful GET replies: saved \{kept.length()}/16")
+  b.assert_current()
+}
+
+test "Drive: a file that starts with a byte order mark is previewed without it" {
+  let s = DrServer::{ md: ["\u{FEFF}# v1"], md_at: [1719990000], refuse: Map::new(), reads: [] }
+  let (_app, b) = dr_signed_in(s)
+  let md = "synch:comma-drive:a.md"
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  b.act(comma_app_state::AppAction::PreviewFile(Some(md)))
+  debug_assert(dr_body(b, md) == "# v1", "its heading: " + dr_body(b, md))
 }

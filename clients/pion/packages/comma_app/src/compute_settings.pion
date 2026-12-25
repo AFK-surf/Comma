@@ -9,6 +9,7 @@
 import "comma_i18n"
 import "comma_tokens"
 import "comma_ui"
+import "paint"
 import "signals"
 import "view"
 
@@ -60,13 +61,26 @@ pub struct ComputeNodeState {
   pub disk_required_bytes : Int64
 }
 
-/// The sandbox's disk (LocalComputeOverview.disk) as decimal byte counts, when it was read, and whether this read is.
+/// What a sandbox's used space holds (LocalComputeOverview.disk's breakdown) as decimal byte counts, and when it was
+/// measured.
+#derive(Eq)
+pub struct ComputeDiskParts {
+  pub image_runtime : String
+  pub build_cache : String
+  pub private_data : String
+  pub other : String
+  pub sampled_at : Int64
+}
+
+/// The sandbox's disk (LocalComputeOverview.disk) as decimal byte counts, when it was read, and whether this read is;
+/// `parts`: what it holds, None where the read gave no whole breakdown.
 #derive(Eq)
 pub struct ComputeDisk {
   pub used_bytes : String
   pub capacity_bytes : String
   pub collected_at : Int64
   pub fresh : Bool
+  pub parts : Option[ComputeDiskParts]
 }
 
 ///|
@@ -610,14 +624,23 @@ fn compute_actions(parent : view::View, body : (view::View) -> Unit) -> Unit {
   })
 }
 
-// (a line outside a card: `compute-muted` text-xs tertiary, or `compute-error` warning, on the text inset)
-fn compute_line(parent : view::View, words : String, error~ : Bool = false) -> Unit {
+// (a line outside a card: `compute-muted` text-xs tertiary, or `compute-error` warning, on the text inset; `flush`: no
+// space of its own above it)
+fn compute_line(parent : view::View, words : String, error~ : Bool = false, flush~ : Bool = false) -> Unit {
   let _ = parent.box(fn(n : view::View) -> Unit {
-    let _ = n.padding(view::Live::Is((comma_tokens::space_xl, if error { comma_tokens::space_lg } else { comma_tokens::space_md }, comma_tokens::space_xl, 0.0)))
+    let _ = n.padding(view::Live::Is((comma_tokens::space_xl, if error { comma_tokens::space_lg } else if flush { 0.0 } else { comma_tokens::space_md }, comma_tokens::space_xl, 0.0)))
     if error {
       let _ = n.says(view::Live::Is(Some(view::said(view::Role::Alert, label=words))))
     }
     let _ = words_node(n, fn() { words }, comma_tokens::type_mini, fn() { if error { comma_ui::colors().text_warning_primary } else { comma_ui::colors().text_tertiary } }, wrap=true)
+  })
+}
+
+// (a line outside a card in the page's own words: `text-sm text-primary`, on the text inset, no space of its own)
+fn compute_plain(parent : view::View, words : String, role~ : view::Role = view::Role::Status) -> Unit {
+  let _ = parent.box(fn(n : view::View) -> Unit {
+    let _ = n.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).says(view::Live::Is(Some(view::said(role, label=words))))
+    let _ = words_node(n, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
   })
 }
 
@@ -751,6 +774,112 @@ fn disk_summary(port : ComputePort) -> String {
   }
 }
 
+// (a canonical count (`format_compute_bytes` takes it) as a number; None for anything else)
+fn byte_count(raw : String) -> Option[UInt64] {
+  if format_compute_bytes(raw) == "—" { return None }
+  let mut n = 0UL
+  for i in 0..<raw.length() { n = n * 10UL + (raw.code_unit_at(i) - 0x30).to_int64().to_uint64() }
+  Some(n)
+}
+
+///|
+/// The parts of the storage bar (ComputeDiskUsage.tsx): each its kind, its label and its bytes, what remains last, and
+/// whether the breakdown stands: a fresh read's, measured at most 15 s before it, its counts adding up to what is used;
+/// else what is used stands as one part. None where the counts make no bar.
+pub fn compute_disk_rows(d : ComputeDisk) -> Option[(Array[(String, String, String)], Bool)] {
+  let (used, capacity) = match (byte_count(d.used_bytes), byte_count(d.capacity_bytes)) {
+    (Some(u), Some(c)) if c > 0UL && u <= c => (u, c)
+    _ => return None
+  }
+  let rows : Array[(String, String, String)] = []
+  match d.parts {
+    Some(p) if d.fresh => {
+      let age = d.collected_at - p.sampled_at
+      let counts = [("images", "compute_disk_image_runtime", p.image_runtime), ("cache", "compute_disk_build_cache", p.build_cache), ("private", "compute_disk_private_data", p.private_data), ("other", "compute_disk_other", p.other)]
+      // (what is left of the used bytes as each count is taken off them: none may take more than is left)
+      let mut left = used
+      let mut whole = age >= 0L && age <= 15000L
+      for c in counts {
+        match byte_count(c.2) {
+          Some(n) if n <= left => {
+            left = left - n
+            if c.0 != "other" || n > 0UL { rows.push((c.0, msg(c.1), c.2)) }
+          }
+          _ => whole = false
+        }
+      }
+      if !whole || left != 0UL { rows.clear() }
+    }
+    _ => ()
+  }
+  let whole = rows.length() > 0
+  if !whole { rows.push(("other", msg("compute_disk_used"), d.used_bytes)) }
+  rows.push(("remaining", msg("compute_disk_remaining"), (capacity - used).to_string()))
+  Some((rows, whole))
+}
+
+// (a count as a share of `all`)
+fn byte_share(raw : String, all : String) -> Double {
+  let n = fn(s : String) -> Double {
+    let mut x = 0.0
+    for i in 0..<s.length() { x = x * 10.0 + (s.code_unit_at(i) - 0x30).to_double() }
+    x
+  }
+  n(raw) / n(all)
+}
+
+// (`repeating-linear-gradient(45deg, fg-quaternary 0 2px, bg-tertiary 2px 5px)` over `w` by `h`: its lines, from the
+// bottom left's corner on, each falling to the right)
+fn disk_stripes(w : Double, h : Double, ink : Int64) -> Array[paint::Shape] {
+  let diagonal = 1.4142135623730951
+  let lines : Array[(Array[Double], Bool)] = []
+  let mut at = 0.0
+  while at < w + h {
+    let end = at + 2.0 * diagonal
+    lines.push(([at, h, end, h, end - h, 0.0, at - h, 0.0], true))
+    at += 5.0 * diagonal
+  }
+  if lines.length() == 0 { [] } else { [paint::shape_of(lines, fill=ink)] }
+}
+
+// (ComputeDiskUsage.tsx: the summary, the bar, its legend, and that the breakdown is not there; only that where the
+// counts make no bar)
+fn disk_usage(parent : view::View, d : ComputeDisk) -> Unit {
+  let line = fn(v : view::View, words : String, ink : () -> Int64) { let _ = words_node(v, fn() { words }, comma_tokens::type_small, ink, wrap=true) }
+  let primary = fn() { comma_ui::colors().text_primary }
+  let (rows, whole) = match compute_disk_rows(d) {
+    Some(x) => x
+    None => return line(parent, msg("compute_disk_detail_unavailable"), primary)
+  }
+  let summary = msg("compute_disk_summary", args=[("used", format_compute_bytes(d.used_bytes)), ("capacity", format_compute_bytes(d.capacity_bytes))])
+  line(parent, summary, primary)
+  let _ = parent.box(fn(bar : view::View) -> Unit {
+    let _ = bar.row(view::Live::Is(true)).height(view::Live::Is(Some(comma_tokens::space_2xl))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary })).says(view::Live::Is(Some(view::said(view::Role::Group, label=summary))))
+    for r in rows {
+      let _ = bar.box(fn(part : view::View) -> Unit {
+        let _ = part.width_share(view::Live::Is(byte_share(r.2, d.capacity_bytes))).min_width(view::Live::Is(Some(0.0))).ground(view::Live::By(fn() {
+          let c = comma_ui::colors()
+          match r.0 { "images" => c.fg_brand_primary; "cache" => c.fg_warning_primary; "private" => c.fg_success_primary; "other" => c.bg_tertiary; _ => c.bg_secondary }
+        }))
+        if r.0 == "other" {
+          let _ = part.clips(view::Live::Is(true))
+          let _ = part.box(fn(s : view::View) -> Unit {
+            let _ = s.over(view::Live::Is(true)).fill().points(view::Live::Is(false)).shapes(view::Live::By(fn() {
+              let (w, h) = s.laid_size()
+              disk_stripes(w, h, comma_ui::colors().fg_quaternary)
+            }))
+          })
+        }
+      })
+    }
+  })
+  let _ = parent.box(fn(legend : view::View) -> Unit {
+    let _ = legend.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).wraps(view::Live::Is(Some(comma_tokens::space_md)))
+    for r in rows { line(legend, r.1 + ": " + format_compute_bytes(r.2), fn() { comma_ui::colors().fg_secondary }) }
+  })
+  if !whole { line(parent, msg("compute_disk_detail_unavailable"), primary) }
+}
+
 fn storage_time(port : ComputePort) -> String {
   match port.disk.get() {
     Some(d) if d.collected_at > 0L => msg(if d.fresh { "compute_disk_read_at" } else { "compute_disk_old_at" }, args=[("time", compute_time(d.collected_at))])
@@ -826,9 +955,13 @@ pub fn compute_sandbox_settings(parent : view::View, port : ComputePort) -> Unit
   device_section(parent, msg("compute_sandbox_storage_title"), fn(_a : view::View) { () }, fn(s : view::View) {
     device_card(s, fn(card : view::View) {
       let _ = card.box(fn(b : view::View) -> Unit {
-        let _ = b.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+        // (`compute-inset`: `py-md px-xl`)
+        let _ = b.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, comma_tokens::space_md)))
         let _ = b.gap(view::Live::Is(comma_tokens::space_md))
-        let _ = words_node(b, fn() { if v.needs_install { msg("compute_disk_needs_install") } else { disk_summary(port) } }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+        match port.disk.get() {
+          Some(d) if !v.needs_install => disk_usage(b, d)
+          _ => { let _ = words_node(b, fn() { if v.needs_install { msg("compute_disk_needs_install") } else { disk_summary(port) } }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true) }
+        }
         // (when it was read, on a line of its own: `compute-muted compute-note`)
         let t = storage_time(port)
         if !v.needs_install && t != "" {
@@ -1026,9 +1159,9 @@ pub fn compute_recovery_section(parent : view::View, port : ComputePort, r : Com
   let label = fn(id : String) -> String {
     if id == port.workspace_id { port.workspace } else { msg("compute_workspace_label", args=[("id", id.slice(if id.length() > 8 { id.length() - 8 } else { 0 }, id.length()).to_string())]) }
   }
-  compute_line(parent, msg("compute_recovery_explanation"))
-  if pending { compute_line(parent, msg("compute_loading")) }
-  if r.error.get() != "" { compute_line(parent, r.error.get(), error=true) }
+  compute_line(parent, msg("compute_recovery_explanation"), flush=true)
+  if pending { compute_plain(parent, msg("compute_loading")) }
+  if r.error.get() != "" { compute_plain(parent, r.error.get(), role=view::Role::Alert) }
   let mut chosen : Option[ComputeRecoveryCandidate] = None
   for c in rows {
     if c.key == r.pick.get() { chosen = Some(c) }
@@ -1048,7 +1181,7 @@ pub fn compute_recovery_section(parent : view::View, port : ComputePort, r : Com
         })
         // (`compute-actions compute-note`: the actions a step below the facts)
         let _ = s.box(fn(b : view::View) -> Unit {
-          let _ = b.padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, 0.0)))
+          let _ = b.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, 0.0)))
           compute_actions(b, fn(a : view::View) {
             if rows.length() > 1 { compute_act(a, msg("settings_profile_cancel"), fn() { comma_ui::cause(fn() { r.pick.set("") }) }) }
             compute_act(a, msg("compute_recovery_title"), fn() { (r.recover)(c.key, p.confirmation_id) }, disabled=pending, hierarchy=comma_ui::Hierarchy::Primary)
@@ -1057,25 +1190,24 @@ pub fn compute_recovery_section(parent : view::View, port : ComputePort, r : Com
       })
     _ =>
       if rows.length() > 0 {
-        device_section(parent, "", fn(_a : view::View) { () }, fn(s : view::View) {
-          device_card(s, fn(card : view::View) {
-            for i, c in rows {
-              row(card, msg("compute_recovery_candidate", args=[("id", c.label)]), label(c.workspace_id), fn(x : view::View) {
-                compute_act(x, msg("compute_recovery_select"), fn() { comma_ui::cause(fn() { r.pick.set(c.key) }) }, disabled=pending)
-              }, last=i == rows.length() - 1, whole=true)
-            }
+        // (a card each, one right after the other)
+        for c in rows {
+          device_card(parent, fn(card : view::View) {
+            row(card, msg("compute_recovery_candidate", args=[("id", c.label)]), label(c.workspace_id), fn(x : view::View) {
+              compute_act(x, msg("compute_recovery_select"), fn() { comma_ui::cause(fn() { r.pick.set(c.key) }) }, disabled=pending)
+            }, last=true, whole=true)
           })
-        })
+        }
       }
   }
-  if !pending && page.is_some() && rows.length() == 0 { compute_line(parent, msg("compute_recovery_none")) }
+  if !pending && page.is_some() && rows.length() == 0 { compute_plain(parent, msg("compute_recovery_none")) }
   let next = match page { Some(p) if p.workspace_id == port.workspace_id => p.next_cursor; _ => "" }
-  // (`compute-recovery-actions`: a step below what is above them)
+  // (`compute-actions compute-recovery-actions`: `mt-lg`, on the text inset; the host asks for one page at a time)
   let _ = parent.box(fn(b : view::View) -> Unit {
-    let _ = b.padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, 0.0)))
+    let _ = b.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, 0.0)))
     compute_actions(b, fn(a : view::View) {
       if !pending && rows.length() == 0 { compute_act(a, msg("compute_retry"), fn() { (r.discover)(port.workspace_id, "") }) }
-      if next != "" { compute_act(a, msg("compute_recovery_next"), fn() { (r.discover)(port.workspace_id, next) }, disabled=pending) }
+      if next != "" { compute_act(a, msg("compute_recovery_next"), fn() { (r.discover)(port.workspace_id, next) }) }
     })
   })
 }

@@ -1248,9 +1248,9 @@ test "station file: only the station receipt goes with a pure attachment, includ
 test "station file: bounded disk slices resume after failure, oversized input stays off the wire" {
   let h = hosted_file_host()
   let conv = "station:mac-1:7"
-  h.cmd(CoreCmd::UploadStationFile("huge", conv, "mac-1", "h", "/h", 1073741825L, [].to_imm()))
+  h.cmd(CoreCmd::UploadStationFile("huge", conv, "mac-1", "h", "/h", 1073741825L, ImmArray::new()))
   debug_assert(h.mesh_asks.length() == 0 && h.core.group_upload("huge") == Some(GroupUpload::UploadFailed("too_large")), "size")
-  let send = fn() { h.cmd(CoreCmd::UploadStationFile("big", conv, "mac-1", "a&b", "/large", 8388609L, [].to_imm())) }
+  let send = fn() { h.cmd(CoreCmd::UploadStationFile("big", conv, "mac-1", "a&b", "/large", 8388609L, ImmArray::new())) }
   h.cmd(CoreCmd::SetComposer(conv, "draft"))
   send()
   let (id, req) = last_ask(h)
@@ -1421,14 +1421,14 @@ test "station file: originals and parts get ten minutes" {
 test "station uploads: each request gets thirty seconds" {
   for size in [3L, 6291456L, 9437184L] {
     let h = hosted_file_host()
-    h.cmd(CoreCmd::UploadStationFile("u", "station:mac-1:7", "mac-1", "large.pdf", "/large.pdf", size, [].to_imm()))
+    h.cmd(CoreCmd::UploadStationFile("u", "station:mac-1:7", "mac-1", "large.pdf", "/large.pdf", size, ImmArray::new()))
     debug_assert(h.mesh_timeouts.get(last_ask(h).0) == Some(30000), "upload deadline")
   }
 }
 
 test "station uploads: a six MiB file goes in four and two MiB parts" {
   let h = hosted_file_host()
-  h.cmd(CoreCmd::UploadStationFile("u", "station:mac-1:7", "mac-1", "large.pdf", "/large.pdf", 6291456L, [].to_imm()))
+  h.cmd(CoreCmd::UploadStationFile("u", "station:mac-1:7", "mac-1", "large.pdf", "/large.pdf", 6291456L, ImmArray::new()))
   let first = last_ask(h)
   debug_assert(first.1.path.starts_with("/uploads/parts?") && (match first.1.file { Some(f) => f.offset == 0L && f.length == 4194304; None => false }), "first four MiB")
   h.mesh_done(first.0, MeshResult::MeshAnswered(200, [], "{\"have\":4194304}".to_bytes()))

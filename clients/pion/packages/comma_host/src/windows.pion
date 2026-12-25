@@ -11,6 +11,7 @@
 // What reaches the system goes through `WindowPorts`, so the tests drive the same book with scripted windows.
 
 import "hostapi"
+import "signals"
 import "ui"
 import "view"
 
@@ -191,6 +192,15 @@ pub fn WindowBook::closed(self : WindowBook, wid : Int) -> Unit {
 // The kinds' makers of their windows' trees, by kind; the one maker Invar is given hands each window to its kind's.
 let window_makers : Map[String, (view::View, Int, String) -> Unit] = Map::new()
 
+// What the app gives each window beside the first before its kind's tree (`each_window`).
+let window_common : signals::Ref[Option[(view::View, String) -> Unit]] = signals::ref_new(None)
+
+///|
+/// What every window beside the first is given before its kind's tree is built (its root and kind).
+pub fn each_window(f : (view::View, String) -> Unit) -> Unit {
+  window_common.v = Some(f)
+}
+
 ///|
 /// Windows of `kind` (what they show begins with `<kind>:`) built by `make` (their root, id and what they show).
 pub fn window_kind(kind : String, make : (view::View, Int, String) -> Unit) -> Unit {
@@ -199,6 +209,10 @@ pub fn window_kind(kind : String, make : (view::View, Int, String) -> Unit) -> U
   ui::set_window_tree(fn(wid : Int, what : String) -> (view::View) -> Unit {
     fn(root : view::View) {
       let shows = spec_what(what)
+      match window_common.v {
+        Some(f) => f(root, kind_of(shows))
+        None => ()
+      }
       match window_makers.get(kind_of(shows)) {
         Some(f) => f(root, wid, shows)
         None => ()
@@ -213,4 +227,22 @@ pub fn native_window_book() -> WindowBook {
   let book = WindowBook::new(native_window_ports())
   ui::when_window_closed(fn(wid : Int) { book.closed(wid) })
   book
+}
+
+///|
+/// `page`, shown in `slot`, silent while the main window is closed with the app going on (in the tray, the menu bar),
+/// and heard again as it is back. Electron's main window takes its pages with it as it closes; here the window is only
+/// put away, and Invar lets the pages of a window out of sight play on. Minimized, hidden or covered, a page plays on,
+/// as Electron's. A page in a window of its own is not the main window's: left as it is.
+///
+/// This is the one that says a page's mute (`set_muted`), and the last said stands. Whatever else is to silence a page
+/// (a mute of its person's, say) goes in here, the two told as one (`away || muted`), never by a `set_muted` of its own:
+/// the window back would undo it.
+pub fn silent_once_closed(slot : view::View, page : ui::NativeView) -> Unit {
+  if ui::current_window_id() != 0 {
+    return
+  }
+  // (told at the moment the window goes, no frame needed: none is drawn once it is away; `at_start` as a page kept past
+  // its slot may have been silenced under an earlier one)
+  slot.reacts(fn() { ui::window_put_away_of(0) }, fn(away : Bool) { page.set_muted(away) }, at_start=true)
 }

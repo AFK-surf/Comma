@@ -150,7 +150,7 @@ test "Chat @ mention menu groups OpenRouter-served Claude by model vendor (anthr
   debug_assert(model_entries[0].id == "vendor:anthropic" && model_entries[0].label == "Anthropic", "OpenRouter Claude grouped under vendor:anthropic, got \{model_entries[0].id}")
   debug_assert(model_entries[1].id == "vendor:deepseek" && model_entries[1].label == "DeepSeek", "OpenRouter DeepSeek grouped under vendor:deepseek, got \{model_entries[1].id}")
   let stepped = composer_sections(m, "home", ("@", ""), "anthropic", fn(_a : String, _b : String, _c : String) { () }, fn(_w : String) { () }, fn(_l : String) { () })
-  debug_assert(stepped.length() == 1 && stepped[0].1.length() == 1 && stepped[0].1[0].label == "Claude Opus 4.6" && stepped[0].1[0].steps, "stepping into vendor:anthropic lists Claude Opus 4.6 with effort submenu")
+  debug_assert(stepped.length() == 1 && stepped[0].1.length() == 1 && stepped[0].1[0].label == "Claude Opus 4.6" && stepped[0].1[0].into != "", "stepping into vendor:anthropic lists Claude Opus 4.6 with effort submenu")
   // Step into reasoning effort submenu (`efforts: ["high"]`) -> Default + high, writing ?effort=high
   let picked_wire = ui::ref_new("")
   let eff_secs = composer_sections(m, "home", ("@", ""), "@effort:anthropic\tanthropic/claude-opus-4-6", fn(_l : String, w : String, _d : String) { picked_wire.v = w }, fn(_w : String) { () }, fn(_l : String) { () })
@@ -231,6 +231,7 @@ test "New Task online Mac (TargetComputer) waits for its station's runs and conn
   t.click(view::Role::Button, label="gpt-a")
   t.run_for(300.0)
   debug_assert(shows(t, msg("session_timeline_runtime")) && shows(t, msg("coding_runtime_codex")), "still.fail menu has Runtime section + Codex submenu")
+  debug_assert(nmc_row(t, msg("coding_runtime_codex")) == [msg("coding_runtime_codex"), "gpt-a"], "the runtime's row says the model chosen in it: \{nmc_row(t, msg("coding_runtime_codex")).join("|")}")
   let codex_r = t.get(view::Role::MenuItem, label=msg("coding_runtime_codex")).rect
   t.tap(codex_r.0 + codex_r.2 / 2.0, codex_r.1 + codex_r.3 / 2.0)
   t.run_for(300.0)
@@ -307,7 +308,7 @@ test "Inbox waiting request disables Model chip with 0 icons on empty cloud list
   t.run_for(300.0)
   let chip = t.get(view::Role::Button, label=msg("station_task_model"))
   debug_assert(chip.disabled, "Inbox request in Cloud with empty cloud models disables Model button")
-  debug_assert(t.get(view::Role::Button, label=msg("station_task_create")).disabled, "Inbox request in Cloud with empty cloud models disables Create task button")
+  debug_assert(t.get(view::Role::Button, label=msg("task_requests_accept")).disabled, "Inbox request in Cloud with empty cloud models disables Create task button")
   debug_assert(!shows(t, msg("station_task_builtin_model")), "Inbox request never fabricates Comma built-in on empty cloud list")
   // Single named cloud model (no built-in): displays Claude B and clicking Create sends RequestCloud("claude-b")
   let fx = effects_of(m)
@@ -316,8 +317,8 @@ test "Inbox waiting request disables Model chip with 0 icons on empty cloud list
   ]))
   t.run_for(300.0)
   debug_assert(t.query(view::Role::Button, label="Claude B") is Some(_), "Inbox request shows Claude B")
-  debug_assert(!t.get(view::Role::Button, label=msg("station_task_create")).disabled, "Inbox Create enabled when Claude B is available")
-  t.click(view::Role::Button, label=msg("station_task_create"))
+  debug_assert(!t.get(view::Role::Button, label=msg("task_requests_accept")).disabled, "Inbox Create enabled when Claude B is available")
+  t.click(view::Role::Button, label=msg("task_requests_accept"))
   t.run_for(200.0)
   debug_assert(
     fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::AcceptTaskRequestOn("rq-empty", comma_app_state::RequestPlace::RequestCloud("claude-b", "")))),

@@ -35,6 +35,7 @@ test "plugin attempt: an install refused is said on Home, its page is opened fro
   r.wait(2000L)
   r.answer("POST", PCB_AT + "/google/install", 200, "{\"plugin\":" + pcb_plugin("google", false) + ",\"authorization\":{\"state\":\"st_2\"}}")
   debug_assert(r.opened == ["https://google.example/a", "https://google.example/b"], "the next page, once")
+  r.b.assert_current()
 }
 
 test "plugin attempt: a page the host refuses at once lets that attempt go and says so; an onboarding install in its own words" {
@@ -57,6 +58,7 @@ test "plugin attempt: a page the host refuses at once lets that attempt go and s
   (g.settle)()
   g.answer("POST", PCB_AT + "/linear/reauthorize", 200, "{\"plugin\":" + pcb_plugin("linear", true) + ",\"authorization\":{\"authorizationUrl\":\"https://linear.example/a\",\"state\":\"ra_1\"}}")
   debug_assert(g.toast() == (comma_app::msg("plugins_reauthorize_failed"), "", true) && g.asks("POST", PCB_AT + "/linear/personal-sources/cancel") == 1, "let go and said")
+  g.b.assert_current()
 }
 
 test "plugin attempt: the window come to the front has the sign-in checked at once" {
@@ -66,6 +68,7 @@ test "plugin attempt: the window come to the front has the sign-in checked at on
   r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CheckPluginAuthorization)))
   (r.settle)()
   debug_assert(r.asks("POST", PCB_AT + "/github/install") == 2, "checked before its 2 s")
+  r.b.assert_current()
 }
 
 test "plugin attempt: each wait's page opens once: a new state at the same address opens again, a workspace switch does not, a new press does" {
@@ -88,6 +91,7 @@ test "plugin attempt: each wait's page opens once: a new state at the same addre
   r.install("google")
   r.answer("POST", PCB_AT + "/google/install", 200, "{\"plugin\":" + pcb_plugin("google", false) + ",\"authorization\":{\"authorizationUrl\":\"https://example.com/a\",\"state\":\"s2\"}}")
   debug_assert(r.opened.length() == 3, "the new press's page: " + r.opened.length().to_string())
+  r.b.assert_current()
 }
 
 test "plugin attempt: the next account's page refused at once is said, its sign-in goes on; an onboarding install's failures in its own words" {
@@ -114,6 +118,8 @@ test "plugin attempt: the next account's page refused at once is said, its sign-
   g.answer("POST", PCB_AT + "/github/install", 200, "{\"plugin\":" + pcb_plugin("github", false) + ",\"authorization\":{\"state\":\"st_1\"}}")
   g.wait(121000L)
   debug_assert(g.toast().0 == comma_app::msg("plugins_install_authorization_timed_out_app"), g.toast().0)
+  r.b.assert_current()
+  g.b.assert_current()
 }
 
 test "plugin attempt: a scan's end and an install's failure before one step of the bridge are said in that order" {
@@ -128,6 +134,7 @@ test "plugin attempt: a scan's end and an install's failure before one step of t
     said.push(n.title)
   }
   debug_assert(said.length() >= 2 && said[said.length() - 2] == comma_app::msg("plugins_scan_denied") && said[said.length() - 1] == comma_app::msg("plugins_install_failed"), said.join(" | "))
+  r.b.assert_current()
 }
 
 test "plugin attempt: nine refusals before one step of the bridge are all said, in order" {
@@ -145,6 +152,7 @@ test "plugin attempt: nine refusals before one step of the bridge are all said, 
       debug_assert(n.title == comma_app::msg("plugins_install_failed"), n.title)
     }
   }
+  r.b.assert_current()
 }
 
 // --- Every caller through the one install ---------------------------------------------------------------------------------
@@ -174,6 +182,7 @@ test "plugin callers: the Plugins page's Add installs in the page's workspace at
   (r.settle)()
   r.wait(10000L)
   debug_assert(r.h.core.plugin_attempt().is_none() && r.asks("POST", PCB_AT + "/github/install") == 4, "let go by its Cancel")
+  r.b.assert_current()
 }
 
 test "plugin callers: a request card's Add installs in the request's own workspace at once, its catalog read or not" {
@@ -187,6 +196,7 @@ test "plugin callers: a request card's Add installs in the request's own workspa
   r.b.ask_effect(comma_app_state::AskFx::Install("linear", "ws_2"))
   (r.settle)()
   debug_assert(r.asks("POST", "/v1/comma/workspaces/ws_2/plugins/linear/install") == 1, "asked at once, the catalog not answered yet")
+  r.b.assert_current()
 }
 
 test "plugin callers: a source's Reconnect, Add account and Repair are reconnects in the page's workspace, its confirmation let go first" {
@@ -213,6 +223,7 @@ test "plugin callers: a source's Reconnect, Add account and Repair are reconnect
   r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RepairPluginSourceAccount(r.b.model.ui.workspace_id.get(), "linear", "conn_1", "ca_1"))))
   (r.settle)()
   debug_assert(body() == "{\"connection_id\":\"conn_1\",\"mode\":\"repair\",\"account_id\":\"ca_1\"}", body())
+  r.b.assert_current()
 }
 
 // --- The same plugin in two workspaces: each act is its own page's ---------------------------------------------------------
@@ -235,6 +246,7 @@ test "plugin callers: Onboarding's Connect after a switch goes to the workspace 
   r.b.act(comma_app_state::AppAction::InstallPlugin("linear", "plugins", "ws_team"))
   (r.settle)()
   debug_assert(r.asks("POST", "/v1/comma/workspaces/ws_team/plugins/linear/install") == 1, "asked in the Team workspace")
+  r.b.assert_current()
 }
 
 test "plugin callers: a row's Cancel lets its own workspace's install go; the same plugin's sign-in in another goes on" {
@@ -250,6 +262,7 @@ test "plugin callers: a row's Cancel lets its own workspace's install go; the sa
   let before = r.toast().0
   r.answer("POST", PCB_AT + "/github/install", 403, "{\"error\":\"plugin_forbidden\"}")
   debug_assert(r.toast().0 == before, "ws_1's late answer says nothing")
+  r.b.assert_current()
 }
 
 test "plugin callers: a request card shows its own workspace's install and scan, whatever catalog is shown" {
@@ -264,6 +277,7 @@ test "plugin callers: a request card shows its own workspace's install and scan,
   r.answer("POST", "/v1/comma/workspaces/ws_2/plugins/feishu/install", 200, "{\"plugin\":" + pcb_plugin("feishu", false) + ",\"authorization\":null,\"registration\":{\"state\":\"waiting\",\"url\":\"https://example.com/scan\",\"token\":\"t\",\"intervalS\":5,\"expiresInS\":60}}")
   debug_assert(card("ws_2").scan.is_some() && card("ws_1").scan.is_none(), "the code on ws_2's card alone")
   debug_assert(card("ws_2").activity == "scanning" && card("ws_1").activity == "idle", "scanning in ws_2 alone")
+  r.b.assert_current()
 }
 
 test "plugin callers: a source's Reconnect after a switch goes to the page's workspace; the old one gets nothing" {
@@ -287,6 +301,7 @@ test "plugin callers: a source's Reconnect after a switch goes to the page's wor
     }
   }
   debug_assert(r.asks("POST", "/v1/comma/workspaces/ws_2/plugins/linear/reauthorize") == 1 && to_a == 0, "ws_2 asked; ws_1 nothing: \{to_a}")
+  r.b.assert_current()
 }
 
 test "plugin callers: while a sign-in's check is in flight the request card is verifying and starts nothing; the check answered, Reopen again" {
@@ -311,6 +326,7 @@ test "plugin callers: while a sign-in's check is in flight the request card is v
   r.b.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskInstall(card())))
   (r.settle)()
   debug_assert(r.asks("POST", "/v1/comma/workspaces/ws_2/plugins/github/install") == 3, "Reopen starts it again")
+  r.b.assert_current()
 }
 
 test "plugin callers: a dialog acts on the scan or form it shows; one replaced since by the same plugin's in another workspace is left alone" {
@@ -366,6 +382,8 @@ test "plugin callers: a dialog acts on the scan or form it shows; one replaced s
   g.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SubmitPluginCredentials(second.workspace, second.plugin_id, second.request, "abc"))))
   (g.settle)()
   debug_assert(g.asks("POST", "/v1/comma/workspaces/ws_2/plugins/linear/install") == 2, "ws_2's own form sends")
+  r.b.assert_current()
+  g.b.assert_current()
 }
 
 // (the install dialog the person sees: its feed)

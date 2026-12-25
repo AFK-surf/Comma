@@ -43,4 +43,5 @@ test "New task Add device: the machines are read again once, as Add device and t
   ntd_sync(h, sigs, b)
   debug_assert(ntad_reads(sent) == opened + 1, "and not again")
   debug_assert(b.model.new_task.get() is Some(_), "the window still open")
+  b.assert_current()
 }

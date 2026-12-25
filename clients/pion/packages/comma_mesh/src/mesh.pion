@@ -72,7 +72,8 @@ pub fn MeshCaller::start(self : MeshCaller, op : String, args : json::Json, byte
     Err(_) => "{}"
   }
   mesh_post(Ask::Run(id, op, text, match bytes {
-    Some(b) => Some(Mutex::new([b]))
+    // (a copy: the caller may still hold what it gave)
+    Some(b) => Some(Mutex::new([b.slice(0, b.length())]))
     None => None
   }))
   id

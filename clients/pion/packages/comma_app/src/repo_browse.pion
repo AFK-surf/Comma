@@ -93,11 +93,11 @@ fn owner_bar(p : view::View, layer : comma_ui::Layer, m : comma_app_state::AppMo
       let _ = comma_ui::icon_node(b, ic("ChevronDownSmallIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_quaternary })
     })
     let items = fn() {
-      let rows = [comma_ui::menu_item(all, fn() { login.set("") }, checked=login.get() == "", icon=ic("GlobeIcon"))]
+      let rows = [comma_ui::menu_item(all, fn() { login.set("") }, mark=comma_ui::MenuMark::MarkCheck, checked=login.get() == "", icon=ic("GlobeIcon"))]
       for item in owner_options(m) {
         let o = item
         let glyph = fn(slot : view::View) { owner_glyph(slot, m, o) }
-        rows.push(comma_ui::menu_item(o.login, fn() { login.set(o.login) }, checked=folded(login.get()) == folded(o.login), leading=glyph, divided=rows.length() == 1))
+        rows.push(comma_ui::menu_item(o.login, fn() { login.set(o.login) }, mark=comma_ui::MenuMark::MarkCheck, checked=folded(login.get()) == folded(o.login), leading=glyph, divided=rows.length() == 1))
       }
       rows
     }

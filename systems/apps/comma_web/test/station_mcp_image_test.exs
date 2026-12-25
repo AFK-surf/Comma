@@ -216,6 +216,43 @@ defmodule CommaWeb.StationMcpImageTest do
     end
   end
 
+  test "a misnamed arguments key is named in the error, and absent arguments still reach the tool",
+       %{station: station, token: token} do
+    call = fn id, params ->
+      resp =
+        mcp_req(station, token, %{
+          "jsonrpc" => "2.0",
+          "id" => id,
+          "method" => "tools/call",
+          "params" => params
+        })
+
+      assert resp.status == 200
+      Jason.decode!(resp.resp_body)
+    end
+
+    path_args = %{"path" => "/slack/files/shot.png"}
+
+    assert %{"result" => %{"isError" => true, "content" => [%{"text" => outer}]}} =
+             call.(30, %{"name" => "fs__read_file", "Arguments" => path_args})
+
+    assert outer =~ ~s("arguments") and outer =~ ~s("Arguments")
+
+    assert %{"result" => %{"isError" => true, "content" => [%{"text" => inner}]}} =
+             call.(31, %{
+               "name" => "cft_tool_call",
+               "arguments" => %{"name" => "fs.read_file", "args" => path_args}
+             })
+
+    assert inner =~ ~s("arguments") and inner =~ ~s("args")
+
+    # No arguments at all is the tool's own missing-parameter error, as before.
+    assert %{"result" => %{"isError" => true, "content" => [%{"text" => missing}]}} =
+             call.(32, %{"name" => "fs__read_file"})
+
+    refute missing =~ ~s("arguments")
+  end
+
   test "im_api.slack.fetch_file runs through real ExternalToolCall and returns native MCP image blocks",
        %{station: station, token: token} do
     expected_b64 = Base.encode64(@png_bytes)

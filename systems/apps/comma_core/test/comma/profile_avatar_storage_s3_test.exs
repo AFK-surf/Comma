@@ -101,7 +101,7 @@ defmodule Comma.ProfileAvatarStorageS3Test do
     assert part_url =~ "partNumber=1"
     settle_receive({:s3_request, :post, complete_url, complete_body, _headers})
     assert complete_url =~ "uploadId=upload-123"
-    assert complete_body =~ "<ETag>\"part-etag\"</ETag>"
+    assert complete_body =~ "<ETag>&quot;part-etag&quot;</ETag>"
   end
 
   defp restore_env(key, nil), do: SystemsRuntime.delete_env(:comma_core, key)

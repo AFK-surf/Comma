@@ -156,14 +156,18 @@ fn rs_num(v : json::Json, k : String) -> Double {
 }
 
 // The screen in a 400 × 300 stage, and under it (y 300..340) another field that takes the keys when pressed.
-fn rs_start(w : RsWay, shown : signals::Signal[Bool], local~ : Bool = false, quality~ : Option[comma_app::ScreenQuality] = None, codecs~ : Array[String] = ["h264"], screen~ : String = "display", pick~ : (Array[String], (Option[(String, Int64, String)]) -> Unit) -> Unit = screen_app_pick, files~ : Option[ScreenFiles] = None) -> (comma_app::ScreenPort, ui::Tester) {
+fn rs_start(w : RsWay, shown : signals::Signal[Bool], local~ : Bool = false, quality~ : Option[comma_app::ScreenQuality] = None, codecs~ : Array[String] = ["h264"], screen~ : String = "display", pick~ : (Array[String], (Option[(String, Int64, String)]) -> Unit) -> Unit = screen_app_pick, files~ : Option[() -> ScreenFiles] = None) -> (comma_app::ScreenPort, ui::Tester) {
   comma_app::set_locale(comma_i18n::Locale::En)
   // (a device is listed with its instance, as a station lists one it may be driven as)
   if (screen.starts_with("android:") || screen.starts_with("simulator:")) && w.listed is json::Json::Null {
     w.listed = json::Json::obj([("id", json::Json::Str(screen)), ("instance", json::Json::Str("i-0"))])
   }
-  let port = remote_screen_port(ScreenWay::{ ..w.way(), quality, audio_source: fn(d) { if local { None } else { Some(d) } } }, codecs=fn() { codecs.copy() }, pick~, files~)
+  // (made as the window's tree is: a tree a test before left up is let go first, and every frame hook with it, so a
+  // disk worker bound before then would hand on nothing)
+  let ports : Array[comma_app::ScreenPort] = []
   let t = ui::Tester::tree(fn(root : view::View) {
+    let port = remote_screen_port(ScreenWay::{ ..w.way(), quality, audio_source: fn(d) { if local { None } else { Some(d) } } }, codecs=fn() { codecs.copy() }, pick~, files=match files { Some(f) => Some(f()); None => None })
+    ports.push(port)
     let _ = root.box(fn(stage : view::View) {
       let _ = stage.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(300.0))).shrink(view::Live::Is(0.0))
       stage.show(fn() { shown.get() }, fn(v : view::View) {
@@ -175,7 +179,7 @@ fn rs_start(w : RsWay, shown : signals::Signal[Bool], local~ : Bool = false, qua
       let _ = e.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(40.0)))
     })
   }, w=400.0, h=340.0, h264=true)
-  (port, t)
+  (ports[0], t)
 }
 
 // The station says it switches, sends its picture's config and a key frame; the Tester's host decodes it.
@@ -1007,6 +1011,71 @@ test "remote screen: a device's finger goes down only once a frame shows: not on
   t.dispose()
 }
 
+// (text a paste of code or a log carries: escapes of each kind, Chinese and emoji, `n` lines of it; no line's end falls
+// where the one before's did in its event, so the pieces are cut at every kind of character)
+fn rs_code(n : Int) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<n {
+    sb.write_string("\t\"k\{i}\": \"C:\\\\dir\\\\\{i}\",\r\n\t\t// 粘贴的日志 é 👩‍💻🚀\n")
+    // (every control character but NUL, DEL too)
+    let c = Bytes::new(2)
+    c[0] = (1 + i % 31).to_byte()
+    c[1] = 0x7F.to_byte()
+    sb.write_string(c.to_string())
+  }
+  sb.to_string()
+}
+
+// (each of `said` an input event the station takes: 4096 bytes of JSON at most (`MAX_INPUT_BYTES`), its text not empty;
+// all their texts together)
+fn rs_pieced(said : Array[(Int, String)], key : String) -> String {
+  let sb = StringBuilder::new()
+  for f in said {
+    debug_assert(f.0 == comma_mesh::SCREEN_INPUT, "only input")
+    let size = f.1.to_bytes().length()
+    debug_assert(size > 0 && size <= 4096, "an event the station takes: \{size} bytes")
+    match json::parse(f.1) {
+      Ok(e) => {
+        debug_assert(rs_str(e, key) == "text" && rs_str(e, "text") != "", "text")
+        sb.write_string(rs_str(e, "text"))
+      }
+      Err(_) => abort("an event's JSON")
+    }
+  }
+  sb.to_string()
+}
+
+test "remote screen: a long paste of code typed onto a computer without a clipboard, or a device, goes whole in events the station takes" {
+  let long = StringBuilder::new()
+  // (all of one kind too: the escapes alone, the six-byte controls alone, and four bytes a character)
+  for s in ["\n", "\"", "\\", "\t", "\u{1b}", "中", "🚀", "a"] {
+    for _i in 0..<4100 {
+      long.write_string(s)
+    }
+  }
+  let text = rs_code(400) + long.to_string()
+  for screen in ["display", "android:emu-5554", "simulator:A1"] {
+    let w = rs_way()
+    let (port, t) = rs_start(w, signals::signal(true), screen~)
+    let _ = rs_live(w, t, port)
+    (port.choose)("dev_1", true)
+    (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true,\"switches\":true}"))
+    t.tap(200.0, 150.0)
+    let a = w.writes.length()
+    t.paste(text)
+    let said = w.said(a)
+    debug_assert(said.length() > 20, "\{screen}: in many events: \{said.length()}")
+    debug_assert(rs_pieced(said, if screen == "display" { "type" } else { "t" }) == text, "\{screen}: every character, in order")
+    t.dispose()
+  }
+  // (as full as they may be: no more events than Electron's `textPieces` cuts)
+  let quotes = StringBuilder::new()
+  for _i in 0..<4000 {
+    quotes.write_string("\"")
+  }
+  debug_assert(screen_texts(quotes.to_string()).length() == 2 && screen_texts("").length() == 0, "2000 quotes an event; nothing: none")
+}
+
 test "remote screen: a paste over 1 MiB where the clipboard carries text is refused, not typed; 1 MiB exactly and a split character go whole" {
   let w = rs_way()
   let shown = signals::signal(true)
@@ -1789,7 +1858,7 @@ test "screen audio: mute clears, reconnect stays muted, expired frames are silen
   let files = ScreenFiles::new(ui::Worker::inline(fn(cmd, emit) { screen_file_step(world, saving, cmd, emit) }))
   let w = rs_way()
   let shown = signals::signal(true)
-  let (p, t) = rs_start(w, shown, files=Some(files))
+  let (p, t) = rs_start(w, shown, files=Some(fn() { files }))
   t.draw()
   let cfg = rs_json(5, "{\"codec\":\"pcm_s16le\",\"sampleRate\":48000,\"channels\":2}")
   let packet = comma_mesh::screen_frame(6, Bytes::new(3848))
@@ -1833,7 +1902,7 @@ test "screen audio: own computer and device views never request or play sound" {
   let files = ScreenFiles::new(ui::Worker::inline(fn(_cmd, _emit) { abort("no speaker commands") }))
   for screen in ["display", "simulator:A"] {
     let w = rs_way()
-    let (p, t) = rs_start(w, signals::signal(true), screen~, files=Some(files), local=screen == "display")
+    let (p, t) = rs_start(w, signals::signal(true), screen~, files=Some(fn() { files }), local=screen == "display")
     t.draw()
     (w.bytes)(rs_json(5, "{\"codec\":\"pcm_s16le\",\"sampleRate\":48000,\"channels\":2}"))
     debug_assert(!w.asks[0].contains("audio") && !p.has_audio("dev_1"), "silent")
@@ -1875,7 +1944,7 @@ test "screen audio: queued PCM expires at mute and an invalid format closes the 
     close: fn(h) { events.push("close \{h}") },
   })
   let w = rs_way()
-  let (p, t) = rs_start(w, signals::signal(true), files=Some(files))
+  let (p, t) = rs_start(w, signals::signal(true), files=Some(fn() { files }))
   t.draw()
   (w.bytes)(rs_json(5, "{\"codec\":\"pcm_s16le\",\"sampleRate\":48000,\"channels\":2}"))
   for _i in 0..<18 { (w.bytes)(comma_mesh::screen_frame(6, Bytes::new(3848))) }

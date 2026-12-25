@@ -1,0 +1,384 @@
+// A table of a document's page (document_table.pion): its handles, menus and bars are there while the caret is in it; a
+// press opens a menu, a drag moves a row or a column; cells drawn over are selected as cells; a link pressed opens.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn dtt_button(t : ui::Tester, name : String) -> Option[(Double, Double, Double, Double)] {
+  match t.query(view::Role::Button, label=msg("file_preview_document_table_" + name)) { Some(n) => Some(n.rect); None => None }
+}
+
+fn dtt_middle(r : Option[(Double, Double, Double, Double)]) -> (Double, Double) {
+  match r { Some((x, y, w, h)) => (x + w / 2.0, y + h / 2.0); None => abort("not there") }
+}
+
+// (`row` picked in the menu of the handle `side`)
+fn dtt_menu(t : ui::Tester, side : String, row : String) -> Unit {
+  let (x, y) = dtt_middle(dtt_button(t, side))
+  t.run_for(600.0)
+  t.tap(x, y)
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("file_preview_document_table_" + row))
+  t.run_for(300.0)
+}
+
+let dtt_md : String = "Over\n\n| A | B | C |\n| --- | --- | --- |\n| a | b | c |\n| d | e | f |\n\nUnder\n"
+
+test "P-327 document table: its controls are there while the caret is in it, at the caret's row and column" {
+  let (e, t) = de_tree("tb-there", dtt_md)
+  de_tap(e, t, 0, 1)
+  debug_assert(dtt_button(t, "row") is None && dtt_button(t, "column") is None && dtt_button(t, "add_row") is None, "none with the caret elsewhere")
+  // (line 5 is "b": the second row's second cell)
+  de_tap(e, t, 5, 0)
+  let grid = t.get(view::Role::Table, label=msg("file_preview_document_block_table")).rect
+  let (rx, ry) = dtt_middle(dtt_button(t, "row"))
+  let (cx, cy) = dtt_middle(dtt_button(t, "column"))
+  let cell = de_rect(e, 5)
+  debug_assert((rx - grid.0).abs() < 1.0 && (ry - (cell.1 + cell.3 / 2.0)).abs() < 1.5, "the row's on the left edge by its middle: \{rx} \{ry}")
+  debug_assert((cx - (grid.0 + grid.2 / 2.0)).abs() < 1.0 && (cy - grid.1).abs() < 1.0, "the column's on the top edge over its middle: \{cx} \{cy}")
+  de_tap(e, t, 9, 0)
+  let (cx, _) = dtt_middle(dtt_button(t, "column"))
+  debug_assert((cx - (grid.0 + grid.2 * 5.0 / 6.0)).abs() < 1.0, "it goes with the caret: \{cx}")
+  t.dispose()
+  doc_editing_close("tb-there")
+}
+
+test "P-327 document table: a press on a handle opens its menu, a drag moves its row or column; the header stays" {
+  let (e, t) = de_tree("tb-drag", dtt_md)
+  de_tap(e, t, 4, 0)
+  let (x, y) = dtt_middle(dtt_button(t, "row"))
+  t.drag(x, y, x + 2.0, y)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("file_preview_document_table_insert_below")) is Some(_), "a press that went nowhere opens the menu")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(dtt_button(t, "row") is Some(_), "the page has the caret again")
+  let last = de_rect(e, 7)
+  t.drag(x, y, x, last.1 + last.3 + 4.0)
+  t.run_for(400.0)
+  debug_assert(e.markdown().contains("| d | e | f |\n| a | b | c |"), "the row moved down: \{e.markdown()}\{t.semantics_dump()}")
+  debug_assert(comma_app_state::line_text(de_line(e, 7).node) == "a" && e.ed.table_place() is Some((_, 2, 0)), "the caret goes with it")
+  let (x, y) = dtt_middle(dtt_button(t, "column"))
+  let c = de_rect(e, 3)
+  t.drag(x, y, c.0 + c.2, y)
+  t.run_for(400.0)
+  debug_assert(e.markdown().contains("| B | C | A |\n"), "the column moved to the end: \{e.markdown()}")
+  // (the header row's handle opens its menu wherever it is let go)
+  de_tap(e, t, 1, 0)
+  let before = e.markdown()
+  let (x, y) = dtt_middle(dtt_button(t, "row"))
+  t.drag(x, y, x, last.1 + last.3 + 4.0)
+  t.run_for(300.0)
+  debug_assert(e.markdown() == before && t.query(view::Role::MenuItem, label=msg("file_preview_document_table_insert_below")) is Some(_), "the header is not moved")
+  debug_assert(t.get(view::Role::MenuItem, label=msg("file_preview_document_table_insert_above")).disabled && t.get(view::Role::MenuItem, label=msg("file_preview_document_table_delete_row")).disabled, "nor deleted, nor has a row over it")
+  t.dispose()
+  doc_editing_close("tb-drag")
+}
+
+test "P-327 document table: a line stands at the edge a drag would go to; one called off leaves the table as it was" {
+  let (e, t) = de_tree("tb-line", dtt_md)
+  let before = e.markdown()
+  de_tap(e, t, 7, 0)
+  for row in [true, false] {
+    let (x, y) = dtt_middle(dtt_button(t, if row { "row" } else { "column" }))
+    let a = de_rect(e, 4)
+    let b = de_rect(e, 5)
+    // (the edge between the header and the first row; the one between the first two columns)
+    let edge = if row { a.1 - 12.0 } else { b.0 - 16.0 }
+    t.touch(0, x, y)
+    t.touch(1, if row { x } else { edge + 8.0 }, if row { edge + 8.0 } else { y })
+    t.run_for(300.0)
+    let mut at = -1.0
+    for d in t.drawn() {
+      if d.ground == comma_ui::colors().fg_brand_primary && (if row { d.w > 100.0 && d.h < 4.0 } else { d.h > 50.0 && d.w < 4.0 }) {
+        at = if row { d.y } else { d.x }
+      }
+    }
+    debug_assert((at - edge).abs() <= 2.5, "the line at \{at}, the edge at \{edge}")
+    t.touch(3, x, y)
+    t.run_for(300.0)
+    debug_assert(e.markdown() == before, "called off")
+  }
+  t.dispose()
+  doc_editing_close("tb-line")
+}
+
+test "P-630 document table: the menus colour a row's words, put rows and columns in, align and delete; the bars add at the ends" {
+  let (e, t) = de_tree("tb-menu", dtt_md)
+  de_tap(e, t, 4, 0)
+  dtt_menu(t, "row", "insert_below")
+  debug_assert(e.markdown().contains("| a | b | c |\n|  |  |  |\n| d") || e.markdown().contains("| a | b | c |\n|   |   |   |\n| d"), "a row under it: \{e.markdown()}")
+  dtt_menu(t, "row", "delete_row")
+  dtt_menu(t, "column", "align_right")
+  debug_assert(e.markdown().contains("--: |"), "aligned: \{e.markdown()}")
+  dtt_menu(t, "column", "delete_column")
+  debug_assert(e.markdown().contains("| B | C |"), "a column less: \{e.markdown()}")
+  let (x, y) = dtt_middle(dtt_button(t, "row"))
+  t.run_for(600.0)
+  t.tap(x, y)
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("file_preview_document_format_color"))
+  t.run_for(500.0)
+  t.click(view::Role::MenuItem, label=msg("file_preview_document_color_text_item", args=[("color", color_name("red"))]))
+  t.run_for(300.0)
+  let mut red = 0
+  for i in 0..<de_count(e) {
+    for k in de_line(e, i).node.kids {
+      if comma_app_state::pm_mark_in(k.marks, comma_app_state::PmMarkKind::PmColor) is Some(_) { red += 1 }
+    }
+  }
+  debug_assert(red == 2, "a row's two cells are red: \{red} \{e.markdown()}")
+  t.click(view::Role::Button, label=msg("file_preview_document_table_add_row"))
+  t.run_for(300.0)
+  debug_assert(e.ed.table_place() is Some((_, 3, _)), "a row at the foot, the caret in it")
+  t.click(view::Role::Button, label=msg("file_preview_document_table_add_column"))
+  t.run_for(300.0)
+  debug_assert(e.ed.table_place() is Some((_, 3, 2)), "a column at the end")
+  dtt_menu(t, "column", "delete_table")
+  debug_assert(e.markdown() == "Over\n\nUnder\n", e.markdown())
+  t.dispose()
+  doc_editing_close("tb-menu")
+}
+
+fn dtt_tints(t : ui::Tester) -> Int {
+  let mut n = 0
+  for d in t.drawn() {
+    if d.ground == comma_ui::alpha(comma_ui::colors().fg_brand_primary, 0.12) { n += 1 }
+  }
+  n
+}
+
+test "document table: a drag over cells selects them as cells, tinted; one in a cell its words; the corner every cell" {
+  let (e, t) = de_tree("tb-cells", dtt_md)
+  // (from "a" to "e": two rows of two)
+  let from = de_rect(e, 4)
+  let to = de_rect(e, 8)
+  t.run_for(600.0)
+  t.press_at(from.0 + 2.0, from.1 + 8.0)
+  t.move_to(from.0 + 30.0, from.1 + 8.0)
+  t.run_for(50.0)
+  debug_assert(dtt_tints(t) == 0, "words, in the cell it began in")
+  t.move_to(to.0 + 2.0, to.1 + 8.0)
+  t.run_for(50.0)
+  t.move_to(to.0 + 3.0, to.1 + 8.0)
+  t.run_for(50.0)
+  debug_assert(dtt_tints(t) == 4, "four cells: \{dtt_tints(t)}")
+  // (out of the table: as they were)
+  t.move_to(to.0 + 3.0, to.1 + 140.0)
+  t.run_for(50.0)
+  debug_assert(dtt_tints(t) == 4, "still four, the pointer out of the table: \{dtt_tints(t)}")
+  t.release(to.0 + 3.0, to.1 + 8.0)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Toolbar, label=msg("file_preview_document_format")) is Some(_), "the toolbar over them")
+  t.key(ui::key_code_backspace)
+  t.run_for(100.0)
+  debug_assert(!e.markdown().contains("a") && e.markdown().contains("| c |") && e.markdown().contains("| f |"), "their words gone, the rest there: \{e.markdown()}")
+  // (a press in a cell is a caret again)
+  de_tap(e, t, 9, 1)
+  debug_assert(dtt_tints(t) == 0 && e.ed.sel.empty(), "a caret")
+  t.click(view::Role::Button, label=msg("file_preview_document_table_select"))
+  t.run_for(300.0)
+  debug_assert(dtt_tints(t) == 9, "every cell: \{dtt_tints(t)}")
+  t.dispose()
+  doc_editing_close("tb-cells")
+}
+
+test "document table: cells copied and pasted into others go cell by cell" {
+  let (e, t) = de_tree("tb-copy", dtt_md)
+  cv_drag(e, t, 4, 0, 5, 1)
+  debug_assert(dtt_tints(t) == 2, "two cells: \{dtt_tints(t)}")
+  cv_key(t, 0x63)
+  de_tap(e, t, 7, 0)
+  t.paste(t.clipboard())
+  t.run_for(200.0)
+  debug_assert(e.markdown().contains("| a | b | c |\n| a | b | f |"), e.markdown())
+  t.dispose()
+  doc_editing_close("tb-copy")
+}
+
+test "P-633 document: a press on a link opens it, once; beside it, a drag or a second press does not" {
+  let (e, t) = de_tree("tb-link", "See [the spec](https://example.com/a) now\n")
+  let opened : Array[String] = []
+  e.open_link = fn(href : String) { opened.push(href) }
+  de_tap(e, t, 0, 6)
+  debug_assert(opened.length() == 1 && opened[0] == "https://example.com/a", "opened: \{opened.length()}")
+  de_tap(e, t, 0, 1)
+  de_tap(e, t, 0, 14)
+  debug_assert(opened.length() == 1, "not beside it")
+  cv_drag(e, t, 0, 5, 0, 9)
+  debug_assert(opened.length() == 1, "not for words drawn over")
+  t.dispose()
+  doc_editing_close("tb-link")
+}
+
+fn dtt_wide(columns : Int) -> String {
+  let line = fn(cell : (Int) -> String) -> String {
+    let out : Array[String] = []
+    for i in 0..<columns { out.push(cell(i)) }
+    "| " + out.join(" | ") + " |\n"
+  }
+  "Over\n\n" + line(fn(i) { "H\{i}" }) + line(fn(_i) { "---" }) + line(fn(i) { "c\{i} and what more it says" }) + "\nUnder\n"
+}
+
+fn dtt_cell(t : ui::Tester, row : Int, column : Int) -> (Double, Double, Double, Double) {
+  t.get(view::Role::Group, label=msg("file_preview_document_table_row") + " \{row} · " + msg("file_preview_document_table_column") + " \{column}").rect
+}
+
+test "P-636 document table: columns that say as much share the page, none under 7rem; more than the page has room for go sideways, the page does not" {
+  for c in [(3, 200.0), (4, 150.0), (8, 112.0)] {
+    let (e, t) = de_tree("tb-wide", dtt_wide(c.0))
+    let page = t.get(view::Role::Table, label=msg("file_preview_document_block_table")).rect
+    let first = dtt_cell(t, 1, 1)
+    debug_assert((first.2 - c.1).abs() < 1.0, "\{c.0} columns: \{first.2} of \{page.2}")
+    t.wheel_with(first.0 + 20.0, first.1 + 10.0, 120.0, 0.0, 0)
+    t.run_for(600.0)
+    let moved = first.0 - dtt_cell(t, 1, 1).0
+    debug_assert(if c.0 == 8 { moved > 100.0 } else { moved == 0.0 }, "\{c.0} columns moved by \{moved}")
+    debug_assert(t.get(view::Role::Table, label=msg("file_preview_document_block_table")).rect.0 == page.0, "the page stays")
+    t.dispose()
+    doc_editing_close("tb-wide")
+  }
+}
+
+test "P-636 table: a column at its least has its longest word whole, whatever part of a point it ends in" {
+  let said = fn(least : Double) { view::TrackExtent::{ least, whole: least * 2.0, wide: false } }
+  let (widths, all) = table_widths([[said(57.3), said(40.0)]], [(false, false, 0.0), (false, false, 112.0)], fn(_c : Int) { 24.0 }, 50.0)
+  debug_assert(widths == [82.0, 112.0] && all == 194.0, "\{widths[0]} and \{widths[1]}, \{all} in all")
+}
+
+test "P-636 document table: a column is as wide as what it says takes, so its longest word stays whole beside short ones" {
+  let (e, t) = de_tree("tb-word", "Over\n\n| A | B | C | D | E |\n| --- | --- | --- | --- | --- |\n| a | b | c | d | Internationalization |\n| a | b | c | d | e |\n\nUnder\n", wide=300.0)
+  let (long, short) = (dtt_cell(t, 2, 5), dtt_cell(t, 3, 5))
+  debug_assert(long.3 == short.3, "on one line: \{long.3} tall, not \{short.3}, \{long.2} wide")
+  // (the handle stands on the column as it is laid out)
+  // (line 6 is the first "a")
+  de_tap(e, t, 6, 0)
+  let cell = dtt_cell(t, 2, 1)
+  let (x, _) = dtt_middle(dtt_button(t, "column"))
+  debug_assert((x - (cell.0 + cell.2 / 2.0)).abs() < 1.0, "over its middle: \{x} of \{cell.0} \{cell.2}")
+  t.dispose()
+  doc_editing_close("tb-word")
+}
+
+test "P-636 document table: moved sideways, its handles stay on what its window shows" {
+  let (e, t) = de_tree("tb-wide2", dtt_wide(8))
+  let page = t.get(view::Role::Table, label=msg("file_preview_document_block_table")).rect
+  // (line 10 is "c1")
+  de_tap(e, t, 10, 0)
+  let row = dtt_middle(dtt_button(t, "row"))
+  let (cx, _) = dtt_middle(dtt_button(t, "column"))
+  let at = dtt_cell(t, 2, 2)
+  debug_assert((cx - (at.0 + at.2 / 2.0)).abs() < 1.0, "over its column: \{cx}")
+  debug_assert(dtt_button(t, "add_column") is None, "its end is not shown")
+  match dtt_button(t, "add_row") { Some((x, _, w, _)) => debug_assert((x - page.0).abs() < 1.0 && (w - page.2).abs() < 1.0, "as wide as what shows: \{x} \{w}"); None => abort("no bar") }
+  t.wheel_with(at.0, at.1 + 10.0, 100.0, 0.0, 0)
+  t.run_for(600.0)
+  let went = at.0 - dtt_cell(t, 2, 2).0
+  debug_assert((dtt_middle(dtt_button(t, "column")).0 - (cx - went)).abs() < 1.0 && went > 50.0, "it goes with its column, by \{went}")
+  debug_assert(dtt_middle(dtt_button(t, "row")) == row, "the row's stays on the edge")
+  t.wheel_with(page.0 + 200.0, at.1 + 10.0, 2000.0, 0.0, 0)
+  t.run_for(600.0)
+  debug_assert(dtt_button(t, "column") is None, "its column is out of the window")
+  match dtt_button(t, "add_column") { Some((x, _, _, _)) => debug_assert(x > page.0 + page.2 && x < page.0 + page.2 + 10.0, "at the end: \{x}"); None => abort("no bar at the end") }
+  let _ = dtt_middle(dtt_button(t, "row"))
+  t.dispose()
+  doc_editing_close("tb-wide2")
+}
+
+test "P-636 document table: Tab to a cell its window does not show brings it into sight, and it is written in" {
+  let (e, t) = de_tree("tb-wide3", dtt_wide(8))
+  let page = t.get(view::Role::Table, label=msg("file_preview_document_block_table")).rect
+  de_tap(e, t, 9, 2)
+  for _ in 0..<7 {
+    t.key(ui::key_tab)
+    t.run_for(100.0)
+  }
+  t.run_for(500.0)
+  t.type_text("!")
+  t.run_for(300.0)
+  debug_assert(e.markdown().contains("| ! |\n") || e.markdown().contains("says! |"), "in the last cell:\n\{e.markdown()}")
+  let last = dtt_cell(t, 2, 8)
+  debug_assert(last.0 >= page.0 && last.0 < page.0 + page.2 - 20.0, "in sight: \{last.0} of \{page.0} + \{page.2}")
+  t.dispose()
+  doc_editing_close("tb-wide3")
+}
+
+test "P-636 document table: a column dragged goes to the edge under the pointer in a table moved sideways" {
+  let (e, t) = de_tree("tb-wide4", dtt_wide(8))
+  let page = t.get(view::Role::Table, label=msg("file_preview_document_block_table")).rect
+  t.wheel_with(page.0 + 200.0, page.1 + 20.0, 2000.0, 0.0, 0)
+  t.run_for(600.0)
+  // (line 15 is "c6")
+  de_tap(e, t, 15, 0)
+  let (x, y) = dtt_middle(dtt_button(t, "column"))
+  let end = dtt_cell(t, 1, 8)
+  t.drag(x, y, end.0 + end.2 - 10.0, y)
+  t.run_for(300.0)
+  debug_assert(e.markdown().contains("| H5 | H7 | H6 |"), "after the last:\n\{e.markdown()}")
+  t.dispose()
+  doc_editing_close("tb-wide4")
+}
+
+test "P-636 document table: a drag past its window's edge selects no cell the window does not show" {
+  let (e, t) = de_tree("tb-wide5", dtt_wide(8))
+  let page = t.get(view::Role::Table, label=msg("file_preview_document_block_table")).rect
+  let from = dtt_cell(t, 2, 2)
+  let y = from.1 + from.3 / 2.0
+  t.run_for(600.0)
+  t.drag(from.0 + 20.0, y, page.0 + page.2 + 140.0, y)
+  t.run_for(300.0)
+  match e.ed.cells_area() {
+    Some((_, _, left, _, right)) => debug_assert(left == 1 && right <= 5, "cells \{left} to \{right}")
+    None => ()
+  }
+  t.dispose()
+  doc_editing_close("tb-wide5")
+}
+
+test "P-673 document table: its columns share it by their words, a moment after they are written too; the menu ticks how a column stands" {
+  let (e, t) = de_tree("tb-share", "| A | B |\n| --- | --- |\n| a | what the second column says is longer |\n| | |\n")
+  let wide = fn(c : Int) -> Double { t.get(view::Role::Group, label=msg("file_preview_document_table_row") + " 1 · " + msg("file_preview_document_table_column") + " \{c}").rect.2 }
+  let (a, b) = (wide(1), wide(2))
+  debug_assert(b > 2.0 * a, "by its words: \{a} \{b}")
+  de_tap(e, t, 2, 1)
+  t.type_text("nd now the first column says as much or more than it")
+  debug_assert((wide(1) - a).abs() < 0.5, "still as it is typed: \{wide(1)}")
+  t.run_for(600.0)
+  debug_assert(wide(1) > wide(2) && (wide(1) + wide(2) - a - b).abs() < 1.0, "shared again: \{wide(1)} \{wide(2)}")
+  dtt_menu(t, "column", "align_center")
+  let (x, y) = dtt_middle(dtt_button(t, "column"))
+  t.run_for(600.0)
+  t.tap(x, y)
+  t.run_for(300.0)
+  debug_assert(dft_ticked(t) == [msg("file_preview_document_table_align_center")], "ticked: \{dft_ticked(t).join(", ")}")
+  t.dispose()
+  doc_editing_close("tb-share")
+}
+
+test "P-636 document table: a column set to the middle or the end has its words there, in a table that fits and one moved sideways" {
+  for c in [(3, 640.0), (3, 440.0)] {
+    let id = "tb-side\{c.1.to_int()}"
+    let (e, t) = de_tree(id, "Over\n\n| Step | Owner | Due |\n| --- | :---: | ---: |\n| Signing | Lin | Friday |\n", wide=c.1)
+    // (lines 1 to 6 are the cells' words)
+    for i, side in [0.0, 0.5, 1.0, 0.0, 0.5, 1.0] {
+      let cell = dtt_cell(t, i / 3 + 1, i % 3 + 1)
+      let words = de_rect(e, i + 1)
+      let room = cell.2 - 2.0 * comma_tokens::space_xl
+      let at = cell.0 + comma_tokens::space_xl + (if side == 0.0 { 0.0 } else { (room - words.2) * side })
+      debug_assert((words.0 - at).abs() < 1.0 && (side == 0.0 || words.2 < room - 10.0), "\{de_words(e, i + 1)} at \{c.1}: \{words.0} \{words.2} in \{cell.0} \{cell.2}")
+    }
+    // (what an input method composes there is on its line too)
+    de_tap(e, t, 6, 6)
+    let was = de_rect(e, 6)
+    t.compose("ni hao")
+    t.run_for(100.0)
+    let now = de_rect(e, 6)
+    debug_assert(now.2 > was.2 + 20.0 && now.3 == was.3 && (now.0 + now.2 - was.0 - was.2).abs() < 1.0, "composed at \{c.1}: \{now.0} \{now.2} \{now.3} from \{was.0} \{was.2} \{was.3}")
+    t.dispose()
+    doc_editing_close(id)
+  }
+}

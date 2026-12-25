@@ -465,9 +465,6 @@ defmodule SalixIM.GroupTriageTest do
     end
   end
 
-  # An AI colleague's Group: group triage only hears it, and wakes its
-  # Router.
-
   # The thread pages as the platform lists them when read again: the target
   # of thread `omt_<x>` is `om_<x>`, last. `get_chat` answers `chat`.
   defp colleague_platform(at, chat) do
@@ -573,165 +570,6 @@ defmodule SalixIM.GroupTriageTest do
       }
     ]
 
-  for provider <- ~w(feishu lark) do
-    @provider provider
-
-    test "#{provider}: an AI colleague's batch is only heard: any answer but silence or wake fails, and nothing is written or kept",
-         %{connects: connects, tenant: tenant} do
-      connect = connects[@provider]
-      team_group(connect, tenant)
-      at = Integer.to_string(SystemsClock.system_time(:millisecond))
-      inside = colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}})
-
-      opts =
-        [
-          voice_port: OperatorVoice,
-          provider_call: inside,
-          router_handoff: colleague_handoff(),
-          task_delegator: Delegator
-        ] ++ knowledge_seams()
-
-      for {decision, n} <-
-            Enum.with_index([
-              %{"kind" => "reply", "text" => "看起来是镜像拉取超时，重试即可。"},
-              %{"kind" => "reaction", "emoji_type" => "thumbsup"},
-              %{"kind" => "delegate", "task_title" => "查部署", "task_prompt" => "查镜像拉取"},
-              %{"kind" => "answer", "text" => "wake"}
-            ]) do
-        decide(fn request, _identity ->
-          {:ok, Map.put(decision, "context_candidates", candidates(request))}
-        end)
-
-        deliver(@provider, connect, envelope("om_#{n}", thread: "omt_#{n}", at: at))
-        assert [{id, "failed"}] = run(opts)
-        assert error(id) == ["failed", "invalid_decision"]
-      end
-
-      # Silence that also offers knowledge has a field a wake-up answer does
-      # not have: it fails, and nothing is kept.
-      decide(fn request, _identity ->
-        {:ok,
-         %{
-           "kind" => "silence",
-           "reason_code" => "ambient_chatter",
-           "context_candidates" => candidates(request)
-         }}
-      end)
-
-      deliver(@provider, connect, envelope("om_c", thread: "omt_c", at: at))
-      assert [{id, "failed"}] = run(opts)
-      assert error(id) == ["failed", "invalid_decision"]
-
-      decide(fn _request, _identity ->
-        {:ok, %{"kind" => "silence", "reason_code" => "ambient_chatter"}}
-      end)
-
-      deliver(@provider, connect, envelope("om_s", thread: "omt_s", at: at))
-      assert [{id, "applied"}] = run(opts)
-      assert row(id) == ["applied", "silence", "ambient_chatter"]
-
-      assert_received {:evaluated, request, _identity}
-      assert request["mode"] == "operator_wake"
-      assert request["team_context"]["description"] == "内部发布平台排查"
-
-      for key <- ~w(team_knowledge expression_context allowed_emoji capabilities),
-          do: refute(Map.has_key?(request, key))
-
-      refute_received {:wrote, _op, _params}
-      refute_received {:router_handoff, _, _, _, _, _}
-      refute_received {:delegated, _id, _decision}
-      refute_received :knowledge_read
-      refute_received :knowledge_written
-    end
-
-    test "#{provider}: a wake-up hands the batch to the Router unaddressed, with the facts read at the hand-off",
-         %{connects: connects, tenant: tenant} do
-      connect = connects[@provider]
-      team_group(connect, tenant)
-      at = Integer.to_string(SystemsClock.system_time(:millisecond))
-      decide(fn _request, _identity -> {:ok, %{"kind" => "wake"}} end)
-
-      # From a CFT node of an earlier release, in a chat without outside members.
-      inside = colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}})
-      deliver(@provider, connect, envelope("om_lead", thread: "omt_lead", at: at))
-
-      assert [{id, "applied"}] =
-               run(
-                 voice_port: OperatorVoice,
-                 provider_call: inside,
-                 router_handoff: colleague_handoff()
-               )
-
-      assert row(id) == ["applied", "delegate", "operator_wake"]
-      assert_received {:router_handoff, group_id, content, metadata, source_id, [assigned: false]}
-      assert group_id == connect["group_id"]
-      assert source_id == "im_provider:#{@provider}:#{connect["connect_id"]}:triage:#{id}"
-      assert %{"message_id" => "om_lead", "chat_id" => @chat} = metadata
-      assert content =~ "(target message: om_lead)"
-      assert content =~ "- om_lead someone (ou_alice): 部署失败了，谁知道原因？"
-      refute content =~ "outside the organization"
-      refute content =~ "Post"
-
-      assert_received {:evaluated, _inside, _identity}
-
-      # Confirmed, when a sender is unreadable: silenced before evaluation with
-      # zero evaluator calls and zero Router handoffs.
-      unknown = colleague_platform(at, {:error, :forbidden})
-      deliver(@provider, connect, envelope("om_op", thread: "omt_op", at: at))
-
-      assert [{id, "applied"}] =
-               run(
-                 voice_port: OperatorVoice,
-                 provider_call: unknown,
-                 router_handoff: colleague_handoff()
-               )
-
-      assert row(id) == ["applied", "silence", "audience_unknown"]
-      refute_received {:router_handoff, _, _, _, _, _}
-      refute_received {:evaluated, _, _}
-
-      # Confirmed, when a sender is external: silenced before evaluation.
-      outside = colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => true}})
-      deliver(@provider, connect, envelope("om_ext", thread: "omt_ext", at: at))
-
-      assert [{id, "applied"}] =
-               run(
-                 voice_port: OperatorVoice,
-                 provider_call: outside,
-                 router_handoff: colleague_handoff()
-               )
-
-      assert row(id) == ["applied", "silence", "external_chat"]
-      refute_received {:router_handoff, _, _, _, _, _}
-      refute_received {:evaluated, _, _}
-
-      # Router enqueue rejects audience change: hand-off settles stale.
-      deliver(@provider, connect, envelope("om_aud", thread: "omt_aud", at: at))
-
-      assert [{id, "stale"}] =
-               run(
-                 voice_port: OperatorVoice,
-                 provider_call: inside,
-                 router_handoff: colleague_handoff({:error, {:ignored, :external_chat}})
-               )
-
-      assert row(id) == ["stale", "delegate", "audience_changed"]
-
-      # Paused while the Router took it in: the hand-off is stale.
-      deliver(@provider, connect, envelope("om_p", thread: "omt_p", at: at))
-
-      assert [{id, "stale"}] =
-               run(
-                 voice_port: OperatorVoice,
-                 provider_call: inside,
-                 router_handoff: colleague_handoff({:error, {:ignored, :swarm_paused}})
-               )
-
-      assert row(id) == ["stale", "delegate", "paused"]
-      refute_received {:wrote, _op, _params}
-    end
-  end
-
   # Answers the voices of `:group_triage_test_voices` in turn, then the last
   # one again; `:unreadable` cannot be read.
   defmodule TurningVoice do
@@ -756,96 +594,7 @@ defmodule SalixIM.GroupTriageTest do
     on_exit(fn -> SystemsRuntime.delete_env(:salix_im, :group_triage_test_voices) end)
   end
 
-  test "who speaks is read again at the hand-off: a wake-up goes only to a colleague still listening",
-       %{connects: connects} do
-    connect = connects["lark"]
-    at = Integer.to_string(SystemsClock.system_time(:millisecond))
-    inside = colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}})
-    decide(fn _request, _identity -> {:ok, %{"kind" => "wake"}} end)
-
-    for {later, reason} <- [triage: "voice_changed", paused: "paused", router: "cmft_router"] do
-      voices([:operator, later])
-      deliver("lark", connect, envelope("om_#{later}", thread: "omt_#{later}", at: at))
-
-      assert [{id, "stale"}] =
-               run(
-                 voice_port: TurningVoice,
-                 provider_call: inside,
-                 router_handoff: colleague_handoff()
-               )
-
-      assert row(id) == ["stale", "delegate", reason]
-    end
-
-    refute_received {:router_handoff, _, _, _, _, _}
-  end
-
-  test "a newer batch stored while the chat is read again stops the wake-up", %{
-    connects: connects
-  } do
-    connect = connects["lark"]
-    now = SystemsClock.system_time(:millisecond)
-    at = Integer.to_string(now)
-    SystemsRuntime.put_env(:salix_im, :group_triage_test_reads, 0)
-    on_exit(fn -> SystemsRuntime.delete_env(:salix_im, :group_triage_test_reads) end)
-
-    # The second read of the thread is the one right before the grant: a
-    # person writes again then, after the batch was found fresh.
-    provider_call = fn _provider, _agent, _connect, op, params ->
-      case op do
-        "get_thread_replies" ->
-          reads = SystemsRuntime.get_env(:salix_im, :group_triage_test_reads) + 1
-          SystemsRuntime.put_env(:salix_im, :group_triage_test_reads, reads)
-
-          if reads == 2 do
-            {:ok, _ack} =
-              deliver(
-                "lark",
-                connect,
-                envelope("om_again",
-                  thread: params["thread_id"],
-                  at: Integer.to_string(now + 1_000)
-                )
-              )
-          end
-
-          {:ok, %{"messages" => [Message.normalize(listed("om_q", %{"create_time" => at}))]}}
-
-        "get_chat" ->
-          {:ok, %{"chat_id" => @chat, "external" => false}}
-
-        "get_user" ->
-          {:ok,
-           %{
-             "user" => %{
-               "open_id" => params["user_id"],
-               "status" => %{"is_activated" => true, "is_frozen" => false}
-             }
-           }}
-
-        "list_chat_members" ->
-          {:ok, %{"items" => [%{"member_id" => "ou_alice"}]}}
-
-        _other ->
-          {:error, :unavailable}
-      end
-    end
-
-    decide(fn _request, _identity -> {:ok, %{"kind" => "wake"}} end)
-    deliver("lark", connect, envelope("om_q", thread: "omt_q", at: at))
-
-    assert [{id, "stale"}] =
-             run(
-               voice_port: OperatorVoice,
-               provider_call: provider_call,
-               router_handoff: colleague_handoff()
-             )
-
-    assert row(id) == ["stale", "delegate", "superseded"]
-    refute_received {:router_handoff, _, _, _, _, _}
-  end
-
-  test "a long batch keeps its target message whole in the wake-up, and drops the earliest first",
+  test "a long batch keeps its target message whole in the Router hand-off, and drops the earliest first",
        %{connects: connects} do
     connect = connects["lark"]
     now = SystemsClock.system_time(:millisecond)
@@ -862,35 +611,34 @@ defmodule SalixIM.GroupTriageTest do
     at = Integer.to_string(now + 10)
     deliver("lark", connect, envelope("om_t", thread: "omt_t", text: "谁能看下部署？", at: at))
     inside = colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}})
-    decide(fn _request, _identity -> {:ok, %{"kind" => "wake"}} end)
 
     assert [{_id, "applied"}] =
              run(
-               voice_port: OperatorVoice,
+               voice_port: RouterVoice,
                provider_call: inside,
                router_handoff: colleague_handoff()
              )
 
     assert_received {:router_handoff, _group, content, _metadata, _source, _opts}
     assert byte_size(content) <= 8_000
-    assert content =~ "- om_t someone (ou_alice): 谁能看下部署？"
+    assert content =~ "(ou_alice): 谁能看下部署？"
     assert content =~ "[earlier messages truncated]"
     # The nearest earlier message is kept, the earliest is dropped.
-    assert content =~ "om_e3"
-    refute content =~ "om_e1"
+    assert content =~ "日志3"
+    refute content =~ "日志1"
     [_header, messages | _rest] = String.split(content, "\n", parts: 2) ++ [""]
     [messages | _] = String.split(messages, "\n\n")
     assert byte_size(messages) <= 8_000
   end
 
-  test "a target message too long alone is cut and marked, and the wake-up stays within 8,000 bytes",
+  test "a target message too long alone is cut and marked, and the Router hand-off stays within 8,000 bytes",
        %{connects: connects} do
     connect = connects["lark"]
     at = Integer.to_string(SystemsClock.system_time(:millisecond))
     deliver("lark", connect, envelope("om_big", thread: "omt_big", at: at))
 
     # Ingest keeps at most 4,000 bytes of a text; a row with a longer one
-    # (12,000 bytes here) still gives a bounded wake-up.
+    # (12,000 bytes here) still gives a bounded hand-off.
     Repo.query!(
       "UPDATE lark_suite_triage_batches SET messages_json = " <>
         "jsonb_set(messages_json, '{0,text}', to_jsonb($1::text))",
@@ -898,11 +646,10 @@ defmodule SalixIM.GroupTriageTest do
     )
 
     inside = colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}})
-    decide(fn _request, _identity -> {:ok, %{"kind" => "wake"}} end)
 
     assert [{_id, "applied"}] =
              run(
-               voice_port: OperatorVoice,
+               voice_port: RouterVoice,
                provider_call: inside,
                router_handoff: colleague_handoff()
              )
@@ -910,14 +657,14 @@ defmodule SalixIM.GroupTriageTest do
     assert_received {:router_handoff, _group, content, _metadata, _source, _opts}
     [_header, rest] = String.split(content, "\n", parts: 2)
     [messages | _] = String.split(rest, "\n\n")
-    assert messages =~ "- om_big someone (ou_alice): 部署失败"
+    assert messages =~ "(ou_alice): 部署失败"
     assert String.ends_with?(messages, " [truncated]")
     refute messages =~ "[earlier messages truncated]"
     assert byte_size(content) <= 8_000
     assert String.valid?(content)
   end
 
-  test "a Group that becomes an AI colleague's while group triage works writes nothing and keeps nothing",
+  test "a Group whose Router moves to its CMFT machine while group triage works writes nothing and keeps nothing",
        %{connects: connects, tenant: tenant} do
     connect = connects["lark"]
     team_group(connect, tenant)
@@ -928,19 +675,20 @@ defmodule SalixIM.GroupTriageTest do
       [voice_port: TurningVoice, provider_call: inside, task_delegator: Delegator] ++
         knowledge_seams()
 
-    # A reply evaluated as group triage's own, granted after the Group became
-    # an AI colleague's: nothing is written.
+    # A reply evaluated as group triage's own, granted after the Router became
+    # the Group's only voice: nothing is written.
     decide(fn request, _identity ->
       {:ok, %{"kind" => "reply", "text" => "重试即可。", "context_candidates" => candidates(request)}}
     end)
 
-    voices([:triage, :operator])
+    voices([:triage, :router])
     deliver("lark", connect, envelope("om_r", thread: "omt_r", at: at))
     assert [{id, "stale"}] = run(opts)
-    assert row(id) == ["stale", "reply", "operator"]
+    assert row(id) == ["stale", "reply", "cmft_router"]
 
-    # Silence with a fact: the knowledge write reads the voice again, and an
-    # AI colleague's Group, or one that cannot be read, keeps nothing.
+    # Silence with a fact: the knowledge write reads the voice again, and a
+    # Group that speaks through its Router, or one whose voice cannot be read,
+    # keeps nothing.
     decide(fn request, _identity ->
       {:ok,
        %{
@@ -950,7 +698,7 @@ defmodule SalixIM.GroupTriageTest do
        }}
     end)
 
-    for {later, n} <- Enum.with_index([:operator, :unreadable]) do
+    for {later, n} <- Enum.with_index([:router, :unreadable]) do
       voices([:triage, later])
       deliver("lark", connect, envelope("om_k#{n}", thread: "omt_k#{n}", at: at))
       assert [{id, "applied"}] = run(opts)
@@ -960,7 +708,7 @@ defmodule SalixIM.GroupTriageTest do
     refute_received :knowledge_written
 
     # An investigation started as group triage's own is dropped once the
-    # Group is an AI colleague's.
+    # Group speaks through its Router.
     decide(fn _request, _identity ->
       {:ok, %{"kind" => "delegate", "task_title" => "查部署", "task_prompt" => "查镜像拉取"}}
     end)
@@ -969,11 +717,71 @@ defmodule SalixIM.GroupTriageTest do
     deliver("lark", connect, envelope("om_i", thread: "omt_i", at: at))
     assert [{id, "applied"}] = run(opts)
     assert :ok = settle(connect, id, ~s({"kind":"reply","text":"镜像仓库限流，已恢复。"}))
-    voices([:operator])
+    voices([:router])
     assert [{^id, "stale"}] = run(opts)
-    assert row(id) == ["stale", "delegate", "operator"]
+    assert row(id) == ["stale", "delegate", "cmft_router"]
 
     refute_received {:wrote, _op, _params}
+  end
+
+  test "a Group record that goes missing while group triage works writes nothing and keeps nothing",
+       %{connects: connects, tenant: tenant} do
+    connect = connects["lark"]
+    team_group(connect, tenant)
+    group_key = Keys.ctl_group(connect["group_id"])
+    {:ok, group} = CasRecord.get(group_key)
+    at = Integer.to_string(SystemsClock.system_time(:millisecond))
+    inside = colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}})
+    opts = [provider_call: inside] ++ knowledge_seams()
+
+    decide(fn request, _identity ->
+      :ok = SalixStore.S3.delete(group_key)
+
+      {:ok, %{"kind" => "reply", "text" => "重试即可。", "context_candidates" => candidates(request)}}
+    end)
+
+    deliver("lark", connect, envelope("om_r", thread: "omt_r", at: at))
+    assert [{id, "failed"}] = run(opts)
+    assert error(id) == ["failed", "group_unavailable"]
+
+    {:ok, _group} = CasRecord.create(group_key, group)
+
+    decide(fn request, _identity ->
+      :ok = SalixStore.S3.delete(group_key)
+
+      {:ok,
+       %{
+         "kind" => "silence",
+         "reason_code" => "no_useful_addition",
+         "context_candidates" => candidates(request)
+       }}
+    end)
+
+    deliver("lark", connect, envelope("om_k", thread: "omt_k", at: at))
+    assert [{id, "applied"}] = run(opts)
+    assert row(id) == ["applied", "silence", "no_useful_addition"]
+
+    refute_received {:wrote, _op, _params}
+    refute_received :knowledge_written
+  end
+
+  test "a Router hand-off reads the voice again: one that cannot be read hands nothing on",
+       %{connects: connects} do
+    connect = connects["lark"]
+    at = Integer.to_string(SystemsClock.system_time(:millisecond))
+    inside = colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}})
+
+    voices([:router, :unreadable])
+    deliver("lark", connect, envelope("om_h", thread: "omt_h", at: at))
+
+    assert [{_id, "retry"}] =
+             run(
+               voice_port: TurningVoice,
+               provider_call: inside,
+               router_handoff: colleague_handoff()
+             )
+
+    refute_received {:router_handoff, _, _, _, _, _}
   end
 
   # Control: a Group of group triage's own still keeps what it learns.
@@ -995,31 +803,12 @@ defmodule SalixIM.GroupTriageTest do
        }}
     end)
 
-    voices([:triage])
     deliver("lark", connect, envelope("om_k", thread: "omt_k", at: at))
 
     assert [{_id, "applied"}] =
-             run([voice_port: TurningVoice, provider_call: inside] ++ knowledge_seams())
+             run([provider_call: inside] ++ knowledge_seams())
 
     assert_received :knowledge_written
-  end
-
-  test "a paused AI colleague evaluates nothing and writes nothing", %{connects: connects} do
-    owner = SystemsRuntime.Proc.self()
-    decide(fn _request, _identity -> flunk("a paused colleague evaluates nothing") end)
-
-    handoff = fn _group_id, _content, _metadata, _source_id ->
-      SystemsRuntime.Proc.send(owner, :router_handoff)
-      {:ok, :queued}
-    end
-
-    deliver("lark", connects["lark"], envelope("om_1"))
-    writes = length(Platform.writes())
-    assert [{id, "applied"}] = run(voice_port: PausedVoice, router_handoff: handoff)
-    assert row(id) == ["applied", "silence", "paused"]
-    assert length(Platform.writes()) == writes
-    refute_received :router_handoff
-    refute_received {:evaluated, _request, _identity}
   end
 
   test "an unreadable CMFT mode keeps the batch for a later retry; a newer batch does not supersede it",
@@ -2141,80 +1930,6 @@ defmodule SalixIM.GroupTriageTest do
     end
   end
 
-  for {name, raw} <- [
-        {"extra fields", ~s({"kind":"wake","text":"unexpected field"})},
-        {"prose surrounding an object", ~s(decision: {"kind":"wake"})},
-        {"malformed model output", "non-json"}
-      ] do
-    @review_text raw
-    test "invalid wake decision: #{name}", %{connects: connects} do
-      previous = SystemsRuntime.get_env(:salix_agent, :llm)
-      SystemsRuntime.put_env(:salix_agent, :llm, ReviewModel)
-      SystemsRuntime.put_env(:salix_im, :review_model_text, @review_text)
-
-      on_exit(fn ->
-        SystemsRuntime.delete_env(:salix_im, :review_model_text)
-
-        if previous,
-          do: SystemsRuntime.put_env(:salix_agent, :llm, previous),
-          else: SystemsRuntime.delete_env(:salix_agent, :llm)
-      end)
-
-      decide(fn request, identity ->
-        apply(SalixWeb.GroupTriageEvaluator, :evaluate, [
-          request,
-          identity,
-          [analyze_llm: ReviewModel]
-        ])
-      end)
-
-      connect = connects["lark"]
-      at = Integer.to_string(SystemsClock.system_time(:millisecond))
-      deliver("lark", connect, envelope("om_q", thread: "omt_q", at: at))
-
-      [{id, _}] =
-        run(
-          voice_port: OperatorVoice,
-          provider_call:
-            colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
-          router_handoff: colleague_handoff()
-        )
-
-      assert error(id) == ["failed", "invalid_decision"]
-      refute_received {:router_handoff, _, _, _, _, _}
-    end
-  end
-
-  test "a wake-up whose evaluation fails transiently retries once within 120s and fails terminally after the window",
-       %{connects: connects} do
-    decide(fn _request, _identity -> {:error, :model_failed} end)
-    connect = connects["lark"]
-    at = Integer.to_string(SystemsClock.system_time(:millisecond))
-    deliver("lark", connect, envelope("om_q", thread: "omt_q", at: at))
-
-    [{id, "retry"}] =
-      run(
-        voice_port: OperatorVoice,
-        provider_call: colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
-        router_handoff: colleague_handoff()
-      )
-
-    refute_received {:router_handoff, _, _, _, _, _}
-
-    # After the 120s lease expires and past the 120s retry window, a second
-    # failure settles terminally as failed/evaluation_failed (not invalid_decision).
-    [{^id, "failed"}] =
-      run(
-        now: DateTime.add(SystemsClock.utc_now(), 190, :second),
-        voice_port: OperatorVoice,
-        provider_call: colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
-        router_handoff: colleague_handoff()
-      )
-
-    assert error(id) == ["failed", "evaluation_failed"]
-    refute_received {:router_handoff, _, _, _, _, _}
-  end
-
   describe "evaluation failure observability and bounded transient retry" do
     test "transient :model_failed and :model_unavailable retry within 120s, recover once, or fail after 120s without leaking message plaintext",
          %{connects: connects} do
@@ -2266,57 +1981,6 @@ defmodule SalixIM.GroupTriageTest do
       assert fail_log =~ "reason=model_unavailable"
       assert fail_log =~ "outcome=failed"
       refute fail_log =~ sentinel
-
-      # 2. operator_wake path: transient :model_failed retries once, then recovers after lease expiry with exactly one handoff.
-      decide(fn _request, _identity -> {:error, :model_failed} end)
-
-      deliver(
-        "lark",
-        connect,
-        envelope("om_obs_op_recover",
-          thread: "omt_obs_op_recover",
-          at: at,
-          text: "need help #{sentinel}"
-        )
-      )
-
-      {[{op_id, "retry"}], op_retry_log} =
-        with_log(fn ->
-          run(
-            voice_port: OperatorVoice,
-            provider_call:
-              colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
-            router_handoff: colleague_handoff()
-          )
-        end)
-
-      assert op_retry_log =~ "group_triage_evaluation_failed"
-      assert op_retry_log =~ "mode=operator_wake"
-      assert op_retry_log =~ "reason=model_failed"
-      assert op_retry_log =~ "outcome=retry"
-      refute op_retry_log =~ sentinel
-      refute_received {:router_handoff, _, _, _, _, _}
-
-      # On retry after lease expiry, the evaluator succeeds -> exactly one Router wake-up.
-      decide(fn _request, _identity -> {:ok, %{"kind" => "wake"}} end)
-
-      [{^op_id, "applied"}] =
-        run(
-          now: DateTime.add(SystemsClock.utc_now(), 190, :second),
-          voice_port: OperatorVoice,
-          provider_call:
-            colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
-          router_handoff: colleague_handoff()
-        )
-
-      assert_received {:router_handoff, _, _, _, _, _}
-      refute_received {:router_handoff, _, _, _, _, _}
-
-      assert run(
-               now: DateTime.add(SystemsClock.utc_now(), 320, :second),
-               voice_port: OperatorVoice
-             ) ==
-               []
     end
 
     test "deterministic errors (:invalid_model_answer, :evaluator_unconfigured, malformed decision) fail immediately without retry and emit observability",
@@ -2328,15 +1992,9 @@ defmodule SalixIM.GroupTriageTest do
       cases = [
         {"triage", nil, {:error, :invalid_model_answer}, :invalid_model_answer,
          "invalid_decision"},
-        {"operator_wake", OperatorVoice, {:error, :invalid_model_answer}, :invalid_model_answer,
-         "invalid_decision"},
         {"triage", nil, {:error, :evaluator_unconfigured}, :evaluator_unconfigured,
          "evaluation_failed"},
-        {"operator_wake", OperatorVoice, {:error, :evaluator_unconfigured},
-         :evaluator_unconfigured, "evaluation_failed"},
-        {"triage", nil, {:ok, %{"kind" => "bogus"}}, :invalid_decision, "invalid_decision"},
-        {"operator_wake", OperatorVoice, {:ok, %{"kind" => "reply", "text" => "no"}},
-         :invalid_decision, "invalid_decision"}
+        {"triage", nil, {:ok, %{"kind" => "bogus"}}, :invalid_decision, "invalid_decision"}
       ]
 
       for {{mode, voice_port, eval_result, expected_reason, expected_code}, idx} <-
@@ -2383,7 +2041,6 @@ defmodule SalixIM.GroupTriageTest do
         with_log(fn ->
           GroupTriage.process_batch(batch,
             evaluator: Evaluator,
-            voice_port: OperatorVoice,
             provider_call:
               colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}})
           )
@@ -2391,18 +2048,18 @@ defmodule SalixIM.GroupTriageTest do
 
       assert outcome == %{state: "failed", error_code: "evaluation_failed"}
       assert log =~ "group_triage_evaluation_failed"
-      assert log =~ "mode=operator_wake"
+      assert log =~ "mode=triage"
       assert log =~ "reason=model_failed"
       assert log =~ "outcome=failed"
     end
 
-    test "repeated Worker timeouts stop after 2 evaluator calls and fail terminally on the 3rd claim (> 240s) for both triage and operator_wake",
+    test "repeated Worker timeouts stop after 2 evaluator calls and fail terminally on the 3rd claim (> 240s) for triage",
          %{connects: connects} do
       connect = connects["lark"]
       base_now = SystemsClock.utc_now()
       at = Integer.to_string(DateTime.to_unix(base_now, :millisecond))
 
-      for {mode, voice_port, idx} <- [{"triage", nil, 1}, {"operator_wake", OperatorVoice, 2}] do
+      for {mode, voice_port, idx} <- [{"triage", nil, 1}] do
         calls = :atomics.new(1, signed: false)
 
         decide(fn _request, _identity ->
@@ -2488,7 +2145,6 @@ defmodule SalixIM.GroupTriageTest do
         {:silence, "no_useful_addition"}
       end
 
-      raising_gate = fn _request, _identity -> raise "jev unavailable" end
       investigate_gate = fn _request, _identity -> :investigate end
 
       # 1a. :triage silenced by gate with ambient_chatter -> evaluator never called
@@ -2556,49 +2212,11 @@ defmodule SalixIM.GroupTriageTest do
 
       :ok = Store.complete_batch(peer_batch.id, "w-peer", peer_outcome, later())
 
-      # Restore simple evaluator for remaining operator/router checks
+      # Restore simple evaluator for remaining router checks
       decide(fn _request, _identity ->
         SystemsRuntime.Proc.send(owner, :evaluator_called)
         {:ok, %{"kind" => "silence", "reason_code" => "ambient_chatter"}}
       end)
-
-      # 2. :operator silenced by gate -> evaluator never called and router_handoff never called
-      deliver(
-        "lark",
-        connect,
-        envelope("om_gate_op1", thread: "omt_gate_op1", at: at, text: "好的")
-      )
-
-      assert [{_id, "applied"}] =
-               run(
-                 voice_port: OperatorVoice,
-                 provider_call:
-                   colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
-                 router_handoff: colleague_handoff(),
-                 intake_gate: silence_peer_gate
-               )
-
-      assert_received {:gated_peer, _, _}
-      refute_received :evaluator_called
-      refute_received {:router_handoff, _, _, _, _, _}
-
-      # 3. :operator gate raises -> fails open to evaluator
-      deliver(
-        "lark",
-        connect,
-        envelope("om_gate_op2", thread: "omt_gate_op2", at: at, text: "帮查下")
-      )
-
-      assert [{_id, "applied"}] =
-               run(
-                 voice_port: OperatorVoice,
-                 provider_call:
-                   colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
-                 router_handoff: colleague_handoff(),
-                 intake_gate: raising_gate
-               )
-
-      assert_received :evaluator_called
 
       # 4. :router silenced by ambient_chatter -> router_handoff never called
       deliver("lark", connect, envelope("om_gate_r1", thread: "omt_gate_r1", at: at, text: "ok"))
@@ -2699,57 +2317,6 @@ defmodule SalixIM.GroupTriageTest do
       assert Enum.map(ctx, & &1["speaker_role"]) == ["self_bot", "other_bot", "human"]
     end
 
-    test "AI colleague external chat and :paused state never invoke the intake gate", %{
-      connects: connects
-    } do
-      owner = SystemsRuntime.Proc.self()
-      connect = connects["lark"]
-      at = Integer.to_string(SystemsClock.system_time(:millisecond))
-
-      spy_gate = fn _request, _identity ->
-        SystemsRuntime.Proc.send(owner, :gate_called)
-        :investigate
-      end
-
-      # External sender on AI colleague (:operator) must fail closed BEFORE intake gate
-      deliver(
-        "lark",
-        connect,
-        envelope("om_gate_ext", thread: "omt_gate_ext", at: at, text: "hi")
-      )
-
-      assert [{_id, "applied"}] =
-               run(
-                 voice_port: OperatorVoice,
-                 provider_call:
-                   colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => true}}),
-                 router_handoff: colleague_handoff(),
-                 intake_gate: spy_gate
-               )
-
-      refute_received :gate_called
-      refute_received {:router_handoff, _, _, _, _, _}
-
-      # :paused must silence BEFORE intake gate
-      deliver(
-        "lark",
-        connect,
-        envelope("om_gate_paused", thread: "omt_gate_paused", at: at, text: "hi")
-      )
-
-      assert [{_id, "applied"}] =
-               run(
-                 voice_port: PausedVoice,
-                 provider_call:
-                   colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
-                 router_handoff: colleague_handoff(),
-                 intake_gate: spy_gate
-               )
-
-      refute_received :gate_called
-      refute_received {:router_handoff, _, _, _, _, _}
-    end
-
     test "CMFT :router rate limits bot-only batches once threshold is reached", %{
       connects: connects
     } do
@@ -2828,7 +2395,7 @@ defmodule SalixIM.GroupTriageTest do
     end
   end
 
-  describe "cloud :operator in-memory read-only fork and LarkSuite effect_started_at fencing" do
+  describe "LarkSuite effect_started_at fencing" do
     setup %{connects: connects} do
       connect = connects["lark"]
 
@@ -2840,298 +2407,6 @@ defmodule SalixIM.GroupTriageTest do
       end)
 
       :ok
-    end
-
-    test "Feishu/Lark stays on operator_wake by default when group_triage_fork_providers only enables slack",
-         %{connects: connects} do
-      connect = connects["lark"]
-      now_ms = SystemsClock.system_time(:millisecond)
-      owner = SystemsRuntime.Proc.self()
-
-      :ok =
-        GroupTriage.store_ambient(
-          "lark",
-          connect["tenant_id"],
-          connect["connect_id"],
-          @chat,
-          "omt_fork_default_wake",
-          %{
-            message_id: "om_fork_default_wake",
-            sender_id: "ou_alice",
-            sender_name: "Alice",
-            text: "staging deploy failing",
-            sent_at_ms: now_ms
-          }
-        )
-
-      SystemsRuntime.put_env(:salix_im, :lark_triage_test_decision, fn _req, _id ->
-        {:ok, %{"kind" => "silence", "reason_code" => "no_useful_addition"}}
-      end)
-
-      fork = fn _req, _id, _opts ->
-        SystemsRuntime.Proc.send(owner, :unexpected_fork_called)
-        {:ok, %{"kind" => "reply", "text" => "should not run"}}
-      end
-
-      assert [{_id, "applied"}] =
-               run(
-                 voice_port: OperatorVoice,
-                 fork_evaluator: fork,
-                 provider_call:
-                   colleague_platform(
-                     Integer.to_string(now_ms),
-                     {:ok, %{"chat_id" => @chat, "external" => false}}
-                   )
-               )
-
-      refute_received :unexpected_fork_called
-    end
-
-    test "Feishu/Lark :operator fork reply posts once and records operator_fork_reply (Stage-1 effect_fence write off)",
-         %{connects: connects} do
-      connect = connects["lark"]
-      now_ms = SystemsClock.system_time(:millisecond)
-
-      :ok =
-        GroupTriage.store_ambient(
-          "lark",
-          connect["tenant_id"],
-          connect["connect_id"],
-          @chat,
-          "omt_fork_reply_1",
-          %{
-            message_id: "om_fork_reply_1",
-            sender_id: "ou_alice",
-            sender_name: "Alice",
-            text: "staging deploy failing with exit 137",
-            sent_at_ms: now_ms
-          }
-        )
-
-      fork = fn request, _identity, _opts ->
-        assert request["internal_chat?"] == true
-        assert request["connect_id"] == connect["connect_id"]
-        {:ok, %{"kind" => "reply", "text" => "Exit 137 is OOM; bump staging memory to 4Gi."}}
-      end
-
-      assert [{id, "applied"}] =
-               run(
-                 voice_port: OperatorVoice,
-                 fork_evaluator: fork,
-                 fork_providers: ~w(slack feishu lark),
-                 fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}],
-                 provider_call:
-                   colleague_platform(
-                     Integer.to_string(now_ms),
-                     {:ok, %{"chat_id" => @chat, "external" => false}}
-                   )
-               )
-
-      assert_received {:wrote, "send_message", %{"reply_to" => "om_fork_reply_1"}}
-
-      assert [
-               [
-                 "applied",
-                 "reply",
-                 "operator_fork_reply",
-                 "Exit 137 is OOM; bump staging memory to 4Gi.",
-                 nil
-               ]
-             ] =
-               Repo.query!(
-                 "SELECT state, decision_kind, reason_code, reply_text, effect_started_at FROM lark_suite_triage_batches WHERE id = $1",
-                 [id]
-               ).rows
-    end
-
-    test "Feishu/Lark :operator fork TOCTOU external member join settles stale/audience_changed with zero posts",
-         %{connects: connects} do
-      connect = connects["lark"]
-      now_ms = SystemsClock.system_time(:millisecond)
-      {:ok, ext_agent} = Agent.start_link(fn -> false end)
-
-      :ok =
-        GroupTriage.store_ambient(
-          "lark",
-          connect["tenant_id"],
-          connect["connect_id"],
-          @chat,
-          "omt_fork_toctou_1",
-          %{
-            message_id: "om_fork_toctou_1",
-            sender_id: "ou_alice",
-            sender_name: "Alice",
-            text: "what is our internal deploy checklist?",
-            sent_at_ms: now_ms
-          }
-        )
-
-      internal_platform =
-        colleague_platform(
-          Integer.to_string(now_ms),
-          {:ok, %{"chat_id" => @chat, "external" => false}}
-        )
-
-      provider_call = fn provider, agent, conn, op, params ->
-        case op do
-          "get_chat" ->
-            {:ok, %{"chat_id" => @chat, "external" => Agent.get(ext_agent, & &1)}}
-
-          _other ->
-            internal_platform.(provider, agent, conn, op, params)
-        end
-      end
-
-      fork = fn request, _identity, _opts ->
-        assert request["internal_chat?"] == true
-        Agent.update(ext_agent, fn _ -> true end)
-        {:ok, %{"kind" => "reply", "text" => "Secret internal checklist"}}
-      end
-
-      assert [{id, "stale"}] =
-               run(
-                 voice_port: OperatorVoice,
-                 fork_evaluator: fork,
-                 fork_providers: ~w(slack feishu lark),
-                 fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}],
-                 provider_call: provider_call
-               )
-
-      refute_received {:wrote, "send_message", _}
-
-      assert [["stale", "reply", "audience_changed", nil]] ==
-               Repo.query!(
-                 "SELECT state, decision_kind, reason_code, error_code FROM lark_suite_triage_batches WHERE id = $1",
-                 [id]
-               ).rows
-    end
-
-    test "Feishu/Lark :operator fork escalate hands off to Router and TOCTOU external change settles stale/audience_changed",
-         %{connects: connects} do
-      owner = SystemsRuntime.Proc.self()
-      now_ms = SystemsClock.system_time(:millisecond)
-
-      for {provider, idx} <- Enum.with_index(["feishu", "lark"], 1) do
-        connect = connects[provider]
-        summary = "Unowned staging alert on #{provider} needs Router investigation."
-
-        :ok =
-          GroupTriage.store_ambient(
-            provider,
-            connect["tenant_id"],
-            connect["connect_id"],
-            @chat,
-            "omt_fork_esc_#{idx}",
-            %{
-              message_id: "om_fork_esc_#{idx}",
-              sender_id: "ou_alice",
-              sender_name: "Alice",
-              text: "staging queue stuck, who owns this?",
-              sent_at_ms: now_ms
-            }
-          )
-
-        handoff = fn _group, content, _metadata, _source_id, enqueue_opts ->
-          SystemsRuntime.Proc.send(owner, {:lark_fork_handoff, provider, content, enqueue_opts})
-          {:ok, :queued}
-        end
-
-        fork = fn request, _identity, _opts ->
-          assert request["internal_chat?"] == true
-          {:ok, %{"kind" => "escalate", "summary" => summary}}
-        end
-
-        assert [{id, "applied"}] =
-                 run(
-                   voice_port: OperatorVoice,
-                   fork_evaluator: fork,
-                   fork_providers: ~w(slack feishu lark),
-                   fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}],
-                   router_handoff: handoff,
-                   provider_call:
-                     colleague_platform(
-                       Integer.to_string(now_ms),
-                       {:ok, %{"chat_id" => @chat, "external" => false}}
-                     )
-                 )
-
-        assert_received {:lark_fork_handoff, ^provider, content, enqueue_opts}
-        assert Keyword.get(enqueue_opts, :assigned) == false
-        assert content =~ summary
-
-        assert [["applied", "delegate", "operator_fork_escalate", nil]] ==
-                 Repo.query!(
-                   "SELECT state, decision_kind, reason_code, error_code FROM lark_suite_triage_batches WHERE id = $1",
-                   [id]
-                 ).rows
-      end
-
-      # TOCTOU: internal chat becomes external before escalate handoff -> stale/audience_changed with zero Router handoff.
-      for {provider, idx} <- Enum.with_index(["feishu", "lark"], 1) do
-        connect = connects[provider]
-        {:ok, ext_agent} = Agent.start_link(fn -> false end)
-
-        :ok =
-          GroupTriage.store_ambient(
-            provider,
-            connect["tenant_id"],
-            connect["connect_id"],
-            @chat,
-            "omt_fork_esc_toctou_#{idx}",
-            %{
-              message_id: "om_fork_esc_toctou_#{idx}",
-              sender_id: "ou_alice",
-              sender_name: "Alice",
-              text: "staging alert before external join",
-              sent_at_ms: now_ms
-            }
-          )
-
-        internal_platform =
-          colleague_platform(
-            Integer.to_string(now_ms),
-            {:ok, %{"chat_id" => @chat, "external" => false}}
-          )
-
-        provider_call = fn p, agent, conn, op, params ->
-          case op do
-            "get_chat" ->
-              {:ok, %{"chat_id" => @chat, "external" => Agent.get(ext_agent, & &1)}}
-
-            _other ->
-              internal_platform.(p, agent, conn, op, params)
-          end
-        end
-
-        handoff = fn _group, _content, _metadata, _source_id, _enqueue_opts ->
-          SystemsRuntime.Proc.send(owner, {:unexpected_handoff, provider})
-          {:ok, :queued}
-        end
-
-        fork = fn request, _identity, _opts ->
-          assert request["internal_chat?"] == true
-          Agent.update(ext_agent, fn _ -> true end)
-          {:ok, %{"kind" => "escalate", "summary" => "needs router help"}}
-        end
-
-        assert [{id, "stale"}] =
-                 run(
-                   voice_port: OperatorVoice,
-                   fork_evaluator: fork,
-                   fork_providers: ~w(slack feishu lark),
-                   fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}],
-                   router_handoff: handoff,
-                   provider_call: provider_call
-                 )
-
-        refute_received {:unexpected_handoff, ^provider}
-
-        assert [["stale", "delegate", "audience_changed", nil]] ==
-                 Repo.query!(
-                   "SELECT state, decision_kind, reason_code, error_code FROM lark_suite_triage_batches WHERE id = $1",
-                   [id]
-                 ).rows
-      end
     end
 
     test "LarkSuite effect_started_at fences crash recovery as effect_unknown so a reply is never sent twice",

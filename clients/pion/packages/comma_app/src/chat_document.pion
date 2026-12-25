@@ -49,7 +49,7 @@ fn doc_select(m : comma_app_state::AppModel, from : String, to : String) -> Unit
 // (a file's text once here, else asked for)
 fn doc_text(owner : view::View, m : comma_app_state::AppModel, media : String) -> Option[String] {
   match m.media_of(media) {
-    Some(comma_app_state::MediaState::MediaHere(bytes, _)) => Some(bytes.to_string())
+    Some(comma_app_state::MediaState::MediaHere(bytes, _)) => Some(comma_app_state::file_text(bytes))
     Some(_) => None
     None => {
       before_frame_once(owner, fn() {
@@ -80,8 +80,8 @@ fn doc_bar_words(parent : view::View, words : String, name~ : Bool = false) -> U
 ///|
 /// Markdown file `id` (`cf`, read as `text`) of the open conversation as its page in the Chat Sidebar, over `layer` for
 /// its menus: the bar of its versions, the bar of an earlier version or of a comparison, then the page, which the
-/// person edits where the file is of a conversation.
-pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comma_app_state::AppModel, id : String, cf : comma_app_state::ChatFile, text : String, thread~ : String = "", select~ : Option[(String) -> Unit] = None) -> Unit {
+/// person edits where the file is of a conversation. `outline`: the page as it is drawn is told there.
+pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comma_app_state::AppModel, id : String, cf : comma_app_state::ChatFile, text : String, thread~ : String = "", select~ : Option[(String) -> Unit] = None, outline~ : DocPage = doc_page(view::Scroll::new())) -> Unit {
   let thread = if select is None { annotation_thread(m) } else { thread }
   let choose = fn(next : String) {
     match select {
@@ -198,14 +198,14 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
         let rows : Array[comma_ui::MenuRow] = []
         // (edits not sent yet first, then the versions, newest first: the newest marked current, the shown one checked)
         if draft {
-          rows.push(comma_ui::menu_item(msg("file_preview_document_version_unsent"), fn() { () }, checked=true, detail=msg("file_preview_document_version_you"), shortcut=msg("file_preview_document_version_unsent_tag"), key="unsent"))
+          rows.push(comma_ui::menu_item(msg("file_preview_document_version_unsent"), fn() { () }, mark=comma_ui::menu_mark_brand(), checked=true, detail=msg("file_preview_document_version_you"), shortcut=msg("file_preview_document_version_unsent_tag"), key="unsent"))
         }
         let mut i = vs.length() - 1
         while i >= 0 {
           let v = vs[i]
           let (title, author) = doc_version_title(v, i + 1)
           let to = v.key
-          rows.push(comma_ui::menu_item(title, fn() { choose(to) }, checked=!draft && v.key == id, detail=author, shortcut=if i == vs.length() - 1 { msg("file_preview_document_version_current") } else { "" }, key=v.key))
+          rows.push(comma_ui::menu_item(title, fn() { choose(to) }, mark=comma_ui::menu_mark_brand(), checked=!draft && v.key == id, detail=author, shortcut=if i == vs.length() - 1 { msg("file_preview_document_version_current") } else { "" }, key=v.key))
           i = i - 1
         }
         if draft {
@@ -217,7 +217,7 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
         // (where the shown version has an earlier one: comparing the two)
         if at > 0 {
           let previous = vs[at - 1].key
-          rows.push(comma_ui::menu_item(msg("file_preview_document_compare"), fn() { comma_ui::cause(fn() { comparing.set(if signals::untracked(fn() { comparing.get() }) == "" { previous } else { "" }) }) }, checked=base != "", divided=!draft, key="compare"))
+          rows.push(comma_ui::menu_item(msg("file_preview_document_compare"), fn() { comma_ui::cause(fn() { comparing.set(if signals::untracked(fn() { comparing.get() }) == "" { previous } else { "" }) }) }, mark=comma_ui::menu_mark_brand(), checked=base != "", divided=!draft, key="compare"))
         }
         if edits && at < vs.length() - 1 {
           rows.push(comma_ui::menu_item(msg("file_preview_document_restore"), ask_restore, divided=at == 0 && !draft, key="restore"))
@@ -259,7 +259,7 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
               while j >= 0 {
                 let (title, author) = doc_version_title(vs[j], j + 1)
                 let to = vs[j].key
-                rows.push(comma_ui::menu_item(title, fn() { comma_ui::cause(fn() { comparing.set(to) }) }, checked=j == b, detail=author, key=to))
+                rows.push(comma_ui::menu_item(title, fn() { comma_ui::cause(fn() { comparing.set(to) }) }, mark=comma_ui::menu_mark_brand(), checked=j == b, detail=author, key=to))
                 j = j - 1
               }
               rows
@@ -275,37 +275,42 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
     }
   })
   // --- The page ------------------------------------------------------------------------------------------------
-  let _ = comma_ui::scroll_area_node(parent, fn(s : view::View) {
-    let _ = s.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_md))
-    let _ = ui::words_picked(s)
+  let area = comma_ui::scroll_area_node(parent, fn(s : view::View) {
+    let open_link = fn(href : String) { open_link_url(Some(m), href) }
     s.switch_by(fn() { (comparing.get(), resets.get(), edits && m.doc_edit_sent(key), if comparing.get() == "" { None } else { m.media_of(comparing.get()) }) }, fn(page : view::View, k : (String, Int, Bool, Option[comma_app_state::MediaState])) -> Unit {
       let base = k.0
       if base != "" {
         // (two versions as one page: what the newer took away struck through on red, what it added on green)
-        match signals::untracked(fn() { doc_text(page, m, base) }) {
-          Some(before) => doc_diff_node(page, before, text)
-          None => { let _ = words_node(page, fn() { msg("file_preview_loading") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }) }
-        }
+        let _ = ui::words_picked(page)
+        let _ = document_frame(page, name, text, fn(sheet : view::View) {
+          match signals::untracked(fn() { doc_text(sheet, m, base) }) {
+            Some(before) => doc_diff_node(sheet, before, text)
+            None => { let _ = words_node(sheet, fn() { msg("file_preview_loading") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }) }
+          }
+        })
         return
       }
       if !edits {
-        let _ = comma_ui::markdown_block_node(page, text, loc=locale())
+        outline.shows(page, document_reader_node(page, name, text, open_link~, file="chat-doc:" + key, layer~))
         return
       }
       // (the page the person edits: their saved edits of this version, else the file; each edit saved as made, none
       // where the page reads as the file again)
-      let file_md = { let (front, blocks) = comma_app_state::document_blocks(text); comma_app_state::document_markdown(front, blocks) }
+      let file_md = { let (front, doc) = comma_app_state::document_page(text); comma_app_state::page_markdown(front, doc) }
       let eid = "chat-doc:" + key
       doc_editing_close(eid)
       let draft = signals::untracked(fn() { m.doc_edit(key) })
       let e = doc_editing_open(eid, draft.unwrap_or(text), "", edited=fn(md : String) {
         m.act(comma_app_state::AppAction::DocEdit(if md == file_md { comma_app_state::DocEditAct::DocDiscard(key) } else { comma_app_state::DocEditAct::DocSave(key, md) }))
       })
-      e.passage = Some(PassageTarget::{ m, thread, media: id, file: cf, asking: signals::signal(None), version: -1, offsets: Map::new() })
+      e.passage = Some(PassageTarget::{ m, thread, media: id, file: cf, asking: signals::signal(None), version: -1, text: "", offsets: Map::new() })
       let _ = page.on_leaving(fn() { e.passage = None })
-      document_editor_node(page, layer, e)
+      document_writer_node(page, layer, name, text, e, open_link~)
+      outline.shows(page, e)
     })
-  }, label=name, by_hand=true)
+  }, label=name, by_hand=true, scroll=outline.scroll)
+  outline.area.clear()
+  outline.area.push(area)
 }
 
 ///|

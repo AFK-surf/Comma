@@ -494,10 +494,10 @@ test "web cookie lifecycle: 3-header protocol, cold-start probe, guest PoW retry
   debug_assert(phase(h2) == "signed_out" && h2.store.get(mkey).is_none(), "signed out cleanly")
 }
 
-test "web cookie hardening: logout failure keeps gate closed and reconciles, cancel during verify reconciles late cookie, and chunked PoW yields via timer" {
+test "web cookie hardening: logout failure keeps gate closed until the person asks again, cancel during verify reconciles late cookie, and chunked PoW yields via timer" {
   let web_info = web_cookie_host_info()
 
-  // 1) Logout 500 / network error must NOT fake signed_out; gate stays closed and session is reconciled.
+  // 1) Logout 500 / network error must NOT fake signed_out; gate stays closed, and nothing is asked until the person does.
   let h = FakeHost::new(web_info)
   h.now = 1700000000000L
   h.start()
@@ -505,17 +505,20 @@ test "web cookie hardening: logout failure keeps gate closed and reconciles, can
   h.cmd(CoreCmd::SignOut)
   debug_assert(h.fail("POST", "/v1/comma/auth/logout", "network dropped"), "logout network failure")
   debug_assert(phase(h) == "indeterminate" && h.core.lease().is_none(), "logout failure stays indeterminate with closed gate")
+  debug_assert(!h.has_request("GET", "/v1/comma/auth/session"), "no probe of its own after logout network error")
+  h.cmd(CoreCmd::RetrySession)
   match h.find("GET", "/v1/comma/auth/session") {
     Some(r) => assert_web_cookie_headers(r.req, "unknown")
-    None => debug_assert(false, "reconcile probe fired after logout network error")
+    None => debug_assert(false, "Try again probes the session")
   }
-  // If server still holds the Cookie session, reconcile restores real identity rather than lying signed_out.
+  // If server still holds the Cookie session, Try again restores real identity rather than lying signed_out.
   debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_live\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "reconcile sees live cookie")
   debug_assert(phase(h) == "signed_in", "reconcile adopted live cookie")
-  // HTTP 500 on logout also stays indeterminate and reconciles to signed_out once server confirms 401.
+  // HTTP 500 on logout also stays indeterminate; Try again settles signed_out once server confirms 401.
   h.cmd(CoreCmd::SignOut)
   debug_assert(h.respond("POST", "/v1/comma/auth/logout", 500, "{\"error\":\"internal\"}"), "logout 500")
   debug_assert(phase(h) == "indeterminate" && h.core.lease().is_none(), "logout 500 stays indeterminate with closed gate")
+  h.cmd(CoreCmd::RetrySession)
   debug_assert(h.respond("GET", "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}"), "reconcile confirms 401")
   debug_assert(phase(h) == "signed_out", "reconcile settled signed_out after 401")
 

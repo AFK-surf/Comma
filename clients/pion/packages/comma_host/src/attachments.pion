@@ -649,7 +649,7 @@ pub fn files_step(cmd : FilesCmd, emit : (FilesEv) -> Unit) -> Unit {
     FilesCmd::ReadOffice(id, ask) => emit(FilesEv::OfficeRead(id, ask.read()))
     FilesCmd::Compare(id, ask) => emit(FilesEv::Compared(id, ask.work()))
     // (no disk here: said, never pretended)
-    FilesCmd::ReadFolder(id, _, _) => emit(FilesEv::FolderRead(id, [].to_imm(), [].to_imm(), -1))
+    FilesCmd::ReadFolder(id, _, _) => emit(FilesEv::FolderRead(id, ImmArray::new(), ImmArray::new(), -1))
   }
 }
 
@@ -1631,7 +1631,7 @@ fn FilesHost::attach_path_files(self : FilesHost, b : TakenBatch, fs : Array[Tak
     if f.submitted || self.bridge.has_queued_upload(pk) {
       if self.bridge.has_queued_upload(pk) {
         b.attached = true
-        self.bridge.upload_queued_path(b.workspace, pk, f.name, f.path, f.size)
+        self.bridge.upload_queued_path(b.workspace, pk, f.name, f.path, f.size, thread=b.thread)
       }
     } else if count >= ATTACH_FILES_MAX {
       b.refused.push(Refusal::TooMany(f.name))
@@ -1664,7 +1664,7 @@ fn FilesHost::attach(self : FilesHost, b : TakenBatch, f : TakenFile) -> Unit {
       return
     }
     b.attached = true
-    self.bridge.upload_queued_bytes(b.workspace, pk, a.taken[0].0, a.taken[0].1)
+    self.bridge.upload_queued_bytes(b.workspace, pk, a.taken[0].0, a.taken[0].1, thread=b.thread)
     return
   }
   let a = admit_fitted(thread_attach_count(m, b.thread), [(f.name, f.bytes)])

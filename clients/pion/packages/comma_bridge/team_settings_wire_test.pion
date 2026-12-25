@@ -66,6 +66,7 @@ test "Team Plugins cold start: Home -> TeamPlugins fetches catalog and publishes
   let ps = r.b.model.plugins.get()
   debug_assert(ps.length() >= 2, "cold start TeamPlugins published plugins to model (got \{ps.length()})")
   debug_assert(r.b.model.settings_net.get().team_admin.plugins_read == "ready", "plugins_read marked ready")
+  r.b.assert_current()
 }
 
 test "Team MCP cold start: Home -> TeamMcp fetches org definitions AND workspace connections into model (P1-271)" {
@@ -84,6 +85,7 @@ test "Team MCP cold start: Home -> TeamMcp fetches org definitions AND workspace
   debug_assert(defs.length() == 1 && defs[0].id == "org_1" && defs[0].bound, "org definitions populated on cold start (defs=\{defs.length()}, conns=\{conns.length()}, mcp_read=\{rd})")
   debug_assert(conns.length() == 1 && conns[0].id == "srv_1" && conns[0].tools == 14, "workspace MCP connections populated on cold start (got \{conns.length()})")
   debug_assert(rd == "ready", "mcp_read marked ready")
+  r.b.assert_current()
 }
 
 test "Team General repeat save: concurrent Name + Slug PATCHes both send and do not cross-contaminate feedback" {
@@ -121,6 +123,7 @@ test "Team General repeat save: concurrent Name + Slug PATCHes both send and do 
   // 4. Respond to Slug PATCH; now Slug settles ok too.
   r.answer("PATCH", general_path, 200, ok_body)
   debug_assert(r.b.model.settings_net.get().team_admin.write("general:slug").starts_with("ok"), "slug write settled ok after its own response")
+  r.b.assert_current()
 }
 
 test "Default theme pins first open to Light when unset, while Custom+System follows OS (P2-347)" {
@@ -129,4 +132,34 @@ test "Default theme pins first open to Light when unset, while Custom+System fol
   (r.settle)()
   debug_assert(comma_ui::dark_override() == Some(false), "first open defaults to Light even when unset")
   comma_ui::set_dark(None)
+  r.b.assert_current()
+}
+
+test "P-522: Team Permissions asks the models again while the workspace is set up, and no more once left, but for Model & API" {
+  let path = "/v1/comma/workspaces/ws_team/agent-models"
+  let setup = "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":2}"
+  let to = fn(r : TmRun, tab : comma_app_state::SettingsTab) {
+    r.b.act(comma_app_state::AppAction::OpenSettings(tab))
+    r.settle()
+  }
+  for x in [(Some(comma_app_state::SettingsTab::TeamMembers), false), (Some(comma_app_state::SettingsTab::Models), true), (None, true)] {
+    let r = tm_open("owner", [tm_member("u_lin", "Lin", "owner", "active")])
+    // (what was asked before the page opened is answered: the reads after are its own)
+    while r.srv.host.has_request("GET", path) {
+      let _ = r.srv.host.respond("GET", path, 500, "{}")
+    }
+    to(r, comma_app_state::SettingsTab::TeamPermissions)
+    debug_assert(r.srv.host.respond("GET", path, 202, setup), "the page reads the models")
+    r.settle()
+    match x.0 {
+      Some(tab) => to(r, tab)
+      None => ()
+    }
+    // (Model & API's own read as it opens)
+    let _ = r.srv.host.respond("GET", path, 202, setup)
+    r.srv.host.advance(20000L)
+    r.settle()
+    debug_assert(r.srv.host.has_request("GET", path) == x.1, "asked again only for a page that shows them: \{x.1}")
+    r.t.dispose()
+  }
 }

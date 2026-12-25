@@ -362,12 +362,13 @@ test "Inbox: a waiting request opens with its whole words and where its Task run
   t.run_for(400.0)
   debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("task-request:rq-1"), "the request is open in the detail pane")
   debug_assert(shows(t, "Please check the changelog against the release.") && shows(t, msg("inbox_request_preview_reply")) && shows(t, "Kai"), "its whole words, the Task it would become, and who asks")
-  debug_assert(shows(t, msg("station_task_workspace_default")) && shows(t, msg("station_task_create")), "where it runs, and Create task")
-  t.click(view::Role::Button, label=msg("station_task_create"))
+  debug_assert(shows(t, msg("station_task_workspace_default")) && shows(t, msg("task_requests_accept")), "where it runs, and Create task")
+  t.click(view::Role::Button, label=msg("task_requests_accept"))
   t.run_for(200.0)
   debug_assert(rp_settings(fx).contains(comma_app_state::SettingsCmd::AcceptTaskRequestOn("rq-1", comma_app_state::RequestPlace::RequestDefault)), "accepted where the workspace's default runs it")
   // The host says the Task it became: it opens where the request was, and Back does not return to the request.
   m.act(comma_app_state::AppAction::InboxRequestAccepted("rq-1", "t1"))
+  t.run_for(400.0)
   debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("t1"), "the new Task opens in the request's place")
   // One accepted while another page shows opens nothing.
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
@@ -383,8 +384,248 @@ test "Inbox: a waiting request opens with its whole words and where its Task run
   debug_assert(rp_settings(fx2).contains(comma_app_state::SettingsCmd::DeclineTaskRequest("rq-1", "")), "declined")
   m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..rp_feed(false, "pending_review"), incoming_requests: Some([]) })))
   t2.run_for(400.0)
-  debug_assert(shows(t2, msg("inbox_no_selection")) && !shows(t2, msg("station_task_create")), "gone from the list: nothing is selected")
+  debug_assert(!shows(t2, msg("task_requests_accept")), "nothing to accept while it is read again")
+  m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..rp_feed(false, "pending_review"), incoming_requests: Some([]), request_results: [comma_app_state::RequestResultRow::{ id: 1, place: "", key: "task_request_lookup:rq-1", failed: "not_found", origins: [], invite: None }] })))
+  t2.run_for(400.0)
+  debug_assert(shows(t2, msg("inbox_no_selection")) && !shows(t2, msg("task_requests_accept")), "gone from the list: nothing is selected")
   t2.dispose()
+}
+
+// (the pane of the waiting request `Audit release notes`, opened)
+fn rp_waiting() -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let (m, fx, t) = rp_inbox(rp_feed(false, "pending_review"))
+  t.click(view::Role::Button, label="Audit release notes")
+  t.run_for(400.0)
+  (m, fx, t)
+}
+
+// (what the host reads once the request is no longer among those that wait)
+fn rp_taken(m : comma_app_state::AppModel) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..rp_feed(false, "pending_review"), incoming_requests: Some([]) })))
+}
+
+fn rp_accepts(fx : Array[comma_app_state::Effect]) -> Int {
+  let mut n = 0
+  for c in rp_settings(fx) {
+    if c is comma_app_state::SettingsCmd::AcceptTaskRequestOn("rq-1", _) {
+      n += 1
+    }
+  }
+  n
+}
+
+// (how strongly the words `w` are drawn; -1 where they are not)
+fn rp_seen(t : ui::Tester, w : String) -> Double {
+  let mut most = -1.0
+  for d in t.drawn() {
+    if d.words == w {
+      let a = dof_seen(d)
+      if a > most {
+        most = a
+      }
+    }
+  }
+  most
+}
+
+// (how much is drawn faint as a whole group: on its way in or out)
+fn rp_faint(t : ui::Tester) -> Int {
+  let mut n = 0
+  for d in t.drawn() {
+    if d.alpha > 0.0 && dof_seen(d) < d.alpha * 0.995 {
+      n += 1
+    }
+  }
+  n
+}
+
+test "Inbox: a waiting request has no Task properties beside it; one answered, or one sent, has" {
+  let (_m, _fx, t) = rp_waiting()
+  debug_assert(t.query(view::Role::Region, label=msg("task_panel_region")) is None, "no Task, no properties")
+  let card = t.get(view::Role::Group, label="Audit release notes").rect
+  let pane = t.get(view::Role::Region, label="Audit release notes").rect
+  let left = card.0 - pane.0
+  let right = pane.0 + pane.2 - (card.0 + card.2)
+  debug_assert((left - right - chat_avatar_gutter).abs() < 1.0 || card.2 < chat_column_max_width - chat_avatar_gutter, "the card in the middle of the pane as a Task's message box: \{left} \{right}")
+  t.dispose()
+  let (_m2, _fx2, t2) = rp_inbox(rp_feed(false, "pending_review"))
+  t2.click(view::Role::Button, label="Book a room")
+  t2.run_for(400.0)
+  debug_assert(t2.query(view::Role::Region, label=msg("task_panel_region")) is Some(_), "a sent request keeps its properties")
+  t2.dispose()
+}
+
+test "Inbox: the waiting request's card: its words are read, never changed; the modifier and Enter create the Task once; a refusal is closed or cleared by another try" {
+  let (m, fx, t) = rp_waiting()
+  let words = t.get(view::Role::TextField, label=msg("station_task_first_message"))
+  debug_assert(words.value == "Please check the changelog against the release.", "the words as sent: " + words.value)
+  t.type_text("x")
+  t.run_for(100.0)
+  debug_assert(t.get(view::Role::TextField, label=msg("station_task_first_message")).value == words.value, "typing changes nothing")
+  let create = t.get(view::Role::Button, label=msg("task_requests_accept")).rect
+  let decline = t.get(view::Role::Button, label=msg("task_requests_decline")).rect
+  let place = t.get(view::Role::Button, label=msg("station_task_workspace_default")).rect
+  debug_assert(decline.0 + decline.2 <= create.0 && place.1 + place.3 <= words.rect.1 && words.rect.1 + words.rect.3 <= create.1, "the place over the words, Decline then Create task under them")
+  let mut glyph = false
+  for d in t.drawn() {
+    if d.tint == comma_ui::colors().text_secondary && d.x >= place.0 && d.x + d.w < place.0 + place.2 / 2.0 && d.y >= place.1 && d.y + d.h <= place.1 + place.3 {
+      glyph = true
+    }
+  }
+  debug_assert(glyph, "the place in one color with its glyph")
+  debug_assert(place.2 > comma_ui::tw(36.0), "its words whole, the chip as wide as they need: \{place.2}")
+  t.key(ui::key_enter, mods=ui::mod_cmd)
+  t.run_for(100.0)
+  debug_assert(rp_accepts(fx) == 1, "\u{2318}\u{21B5} creates the Task from the words' box: \{rp_accepts(fx)}")
+  let refused = fn(id : Int) {
+    let none : Array[String] = []
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..rp_feed(false, "pending_review"), request_results: [comma_app_state::RequestResultRow::{ id, place: "", key: "task_request:rq-1", failed: "task_run_refused:device_offline", origins: none, invite: None }] })))
+    t.run_for(300.0)
+  }
+  refused(1)
+  let why = msg("task_run_refused_offline")
+  debug_assert(shows(t, why), "why it was refused, in the card")
+  t.click(view::Role::Button, label=msg("people_close"))
+  t.run_for(500.0)
+  debug_assert(!shows(t, why) && shows(t, msg("task_requests_accept")), "closed, the request still there")
+  t.click(view::Role::Button, label=msg("task_requests_accept"))
+  t.run_for(100.0)
+  debug_assert(rp_accepts(fx) == 2, "tried again")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..rp_feed(false, "pending_review"), busy: ["task_request:rq-1"] })))
+  t.run_for(100.0)
+  refused(2)
+  debug_assert(shows(t, why), "refused again, said again")
+  t.dispose()
+}
+
+test "Inbox: Create task: the card stays while the request leaves the list, goes, and the Task comes into focus in its place" {
+  ui::set_reduced_motion(Some(false))
+  let (m, _fx, t) = rp_waiting()
+  let accept = msg("task_requests_accept")
+  t.click(view::Role::Button, label=accept)
+  t.run_for(100.0)
+  // The lists are read before the Task is told.
+  rp_taken(m)
+  t.run_for(300.0)
+  debug_assert(shows(t, accept) && !shows(t, msg("inbox_no_selection")), "the card holds its place")
+  m.act(comma_app_state::AppAction::InboxRequestAccepted("rq-1", "t1"))
+  t.run_for(60.0)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("task-request:rq-1"), "the card leaves first")
+  let half = rp_seen(t, accept)
+  debug_assert(half > 0.0 && half < 0.95, "on its way out: \{half}")
+  t.run_for(180.0)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("t1") && !shows(t, accept), "then the Task in its place")
+  let faint = rp_faint(t)
+  debug_assert(m.ui.request_launched.get() == "t1" && faint > 0, "coming into focus: \{faint}")
+  t.run_for(600.0)
+  debug_assert(rp_faint(t) == 0, "there whole")
+  debug_assert(m.ui.request_launched.get() == "" && m.ui.request_accepting.get() == "" && m.ui.request_launch.get() is None, "once")
+  t.dispose()
+  // Motion reduced: the Task at once.
+  let (m2, _fx2, t2) = rp_waiting()
+  ui::set_reduced_motion(Some(true))
+  t2.click(view::Role::Button, label=accept)
+  t2.run_for(100.0)
+  m2.act(comma_app_state::AppAction::InboxRequestAccepted("rq-1", "t1"))
+  t2.run_for(40.0)
+  debug_assert(m2.route.get() == comma_app_state::Route::InboxOpen("t1"), "no way out to wait for")
+  t2.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "Inbox: Create task: another row or another page opened before the card has gone: the other requests can still be answered" {
+  ui::set_reduced_motion(Some(false))
+  for page in [false, true] {
+    let first = rp_feed(false, "pending_review")
+    let second = comma_app_state::IncomingRequestRow::{ avatar: "", id: "rq-2", sender_id: "", task: "", sender: "Noor", email: "noor@example.com", title: "Sort the invoices", content: "Please sort them by month.", status: "pending", task_status: "", created_ms: comma_app_state::fixture_now_ms - 3600000L, decline_reason: "", cft: None }
+    // (both wait from the start: one that arrives now has a toast over the card's buttons)
+    let both : Array[comma_app_state::IncomingRequestRow] = [second]
+    for r in first.incoming_requests.unwrap_or([]) {
+      both.push(r)
+    }
+    let (m, fx, t) = rp_inbox(comma_app_state::SettingsFeed::{ ..first, incoming_requests: Some(both) })
+    t.click(view::Role::Button, label="Audit release notes")
+    t.run_for(400.0)
+    t.click(view::Role::Button, label=msg("task_requests_accept"))
+    t.run_for(100.0)
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..first, incoming_requests: Some([second]) })))
+    t.run_for(100.0)
+    m.act(comma_app_state::AppAction::InboxRequestAccepted("rq-1", "t1"))
+    t.run_for(60.0)
+    debug_assert(m.ui.request_launch.get() == Some(("rq-1", "t1")), "the card is on its way out")
+    if page {
+      m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+      t.run_for(1000.0)
+      debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive), "the page chosen stays")
+      m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+      t.run_for(300.0)
+    }
+    t.click(view::Role::Button, label="Sort the invoices")
+    t.run_for(1000.0)
+    debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("task-request:rq-2"), "the request chosen stays")
+    debug_assert(m.ui.request_launch.get() is None && m.ui.request_accepting.get() == "" && m.ui.request_launched.get() == "", "the launch is over")
+    debug_assert(!t.get(view::Role::Button, label=msg("task_requests_accept")).disabled && !t.get(view::Role::Button, label=msg("task_requests_decline")).disabled, "the other request can be answered")
+    t.click(view::Role::Button, label=msg("task_requests_accept"))
+    t.run_for(100.0)
+    let mut asked = 0
+    for c in rp_settings(fx) {
+      if c is comma_app_state::SettingsCmd::AcceptTaskRequestOn("rq-2", _) {
+        asked += 1
+      }
+    }
+    debug_assert(asked == 1, "asked for once: \{asked}")
+    t.dispose()
+  }
+  ui::set_reduced_motion(None)
+}
+
+test "Inbox: Create task that opens no Task closes the pane; refused, the request waits as before" {
+  let (m, _fx, t) = rp_waiting()
+  t.click(view::Role::Button, label=msg("task_requests_accept"))
+  t.run_for(100.0)
+  rp_taken(m)
+  m.act(comma_app_state::AppAction::InboxRequestAccepted("rq-1", ""))
+  t.run_for(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox) && shows(t, msg("inbox_no_selection")), "nothing to open: nothing is selected")
+  t.dispose()
+  let (m2, _fx2, t2) = rp_waiting()
+  t2.click(view::Role::Button, label=msg("task_requests_accept"))
+  t2.run_for(100.0)
+  let none : Array[String] = []
+  m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..rp_feed(false, "pending_review"), request_results: [comma_app_state::RequestResultRow::{ id: 1, place: "", key: "task_request:rq-1", failed: "server_error", origins: none, invite: None }] })))
+  t2.run_for(300.0)
+  debug_assert(shows(t2, msg("task_requests_accept")), "still there to try again")
+  // Answered elsewhere after that: gone, the card of a refused try holds nothing.
+  rp_taken(m2)
+  t2.run_for(300.0)
+  m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..rp_feed(false, "pending_review"), incoming_requests: Some([]), request_results: [comma_app_state::RequestResultRow::{ id: 2, place: "", key: "task_request_lookup:rq-1", failed: "not_found", origins: [], invite: None }] })))
+  t2.run_for(300.0)
+  debug_assert(shows(t2, msg("inbox_no_selection")), "not held")
+  t2.dispose()
+}
+
+test "Inbox: a request's toast is led by the face of who asks: their initials, then their picture" {
+  let key = "requester-avatar:ws_1:rq-9"
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, incoming_requests: Some([]) })))
+  let t = page(m)
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    incoming_requests: Some([comma_app_state::IncomingRequestRow::{ avatar: key, id: "rq-9", sender_id: "", task: "", sender: "Zoe Quill", email: "zoe@example.com", title: "Check it", content: "Please check it.", status: "pending", task_status: "", created_ms: comma_app_state::fixture_now_ms, decline_reason: "", cft: None }]),
+  })))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("task_requests_arrived", args=[("name", "Zoe Quill")])) && shows(t, comma_ui::initials("Zoe Quill")), "the toast says who, with their face: " + drawn_words(t).join(" | "))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaHere(pixels::png(2, 2, FixedArray::make(16, b'\xFF')), "image/png")))))
+  t.run_for(300.0)
+  let mut pictured = false
+  for d in t.drawn() {
+    if d.image is Some((src, _, _)) && src.contains(key) && d.alpha > 0.5 {
+      pictured = true
+    }
+  }
+  debug_assert(pictured, "their picture once it is here")
+  t.dispose()
 }
 
 test "Inbox: a Comma for Teams request names its source; its held reply is edited and published, or kept back; one of unknown arrival is confirmed" {
@@ -436,7 +677,7 @@ test "Inbox: a request the person sent opens as what came of it: its words, whom
   let row = t2.get(view::Role::Button, label="Review my draft").rect
   t2.right_click(row.0 + row.2 / 2.0, row.1 + row.3 / 2.0)
   t2.run_for(300.0)
-  t2.tap_text(msg("task_requests_withdraw_request"))
+  t2.click(view::Role::MenuItem, label=msg("task_requests_withdraw"))
   t2.run_for(300.0)
   debug_assert(rp_settings(fx2).contains(comma_app_state::SettingsCmd::WithdrawSentRequest("sr-2")), "withdrawn while it waits")
   let _ = fx
@@ -533,7 +774,7 @@ test "Send to collaboration: New collaboration asks who it starts with; with a p
     let out : Array[(String, Array[String], String)] = []
     for e in fx {
       match e {
-        comma_app_state::Effect::More(comma_app_state::MoreCmd::ForwardNew(ws, people, message, _, _)) => out.push((ws, people, message))
+        comma_app_state::Effect::More(comma_app_state::MoreCmd::ForwardNew(ws, people, message, _, _, _, _)) => out.push((ws, people, message))
         _ => ()
       }
     }

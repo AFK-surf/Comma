@@ -1,0 +1,205 @@
+// Click or hold to dictate: the microphone buttons of a composer and of Point to Ask, and Ctrl+D (useVoiceRecording.ts).
+// Old behavior: a press started it only once let go, and nothing but Confirm or Enter ended it.
+
+import "comma_app_state"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+fn vh_act(m : comma_app_state::AppModel, e : comma_app_state::DictationEvent) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(e)))
+}
+
+fn vh_asked(fx : Array[comma_app_state::Effect], cmd : comma_app_state::MoreCmd) -> Int {
+  let mut n = 0
+  for e in fx { if e == comma_app_state::Effect::More(cmd) { n += 1 } }
+  n
+}
+
+fn vh_starts(fx : Array[comma_app_state::Effect]) -> Int { vh_asked(fx, comma_app_state::MoreCmd::StartDictation) }
+fn vh_stops(fx : Array[comma_app_state::Effect]) -> Int { vh_asked(fx, comma_app_state::MoreCmd::StopDictation) }
+
+fn vh_mic(t : ui::Tester) -> (Double, Double) {
+  let (x, y, w, h) = t.get(view::Role::Button, label=msg("ui_ai_voice_input")).rect
+  (x + w / 2.0, y + h / 2.0)
+}
+
+// (`kind`: 0 Home's composer empty, 1 with words, 2 Point to Ask's pill, 3 its pill with words, 4 its card)
+fn vh_open(kind : Int) -> (ui::Tester, comma_app_state::AppModel, Array[comma_app_state::Effect]) {
+  if kind < 2 {
+    let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")], tasks=[])
+    let fx = effects_of(m)
+    let t = cp_page(m)
+    if kind == 1 { t.type_text("hi") }
+    t.run_for(200.0)
+    return (t, m, fx)
+  }
+  let m = comma_app_state::AppModel::new(route=.Home, platform=.MacOS)
+  let fx = effects_of(m)
+  let state = signals::signal(PointAskUiState::{ ..point_ask_closed_ui, question: if kind == 4 { "Why?" } else { "" }, answer: if kind == 4 { "Because." } else { "" } })
+  let t = ui::Tester::tree(fn(root) {
+    point_ask_panel_node(root, state, fn(_) { () }, fn() { () }, fn() { () }, model=Some(m))
+  }, w=548.0, h=580.0)
+  t.run_for(400.0)
+  t.click(view::Role::TextField, label=msg("point_to_ask_question"))
+  if kind == 3 { t.type_text("hi") }
+  t.run_for(400.0)
+  (t, m, fx)
+}
+
+test "each microphone records from the press; held 350 ms and let go anywhere it confirms, sooner it goes on" {
+  for kind in 0..<5 {
+    for how in 0..<4 {
+      // (how it ends: let go off the button, called off, let go too soon, let go on it)
+      let (t, m, fx) = vh_open(kind)
+      let (x, y) = vh_mic(t)
+      t.touch(0, x, y)
+      debug_assert(vh_starts(fx) == 1, "recording from the press itself (\{kind} \{how}): \{vh_starts(fx)}")
+      vh_act(m, comma_app_state::DictationEvent::Ticket)
+      t.run_for(if how == 2 { 300.0 } else { 400.0 })
+      debug_assert(vh_stops(fx) == 0 && dictation_face(m) == 1, "goes on while held (\{kind} \{how})")
+      if how == 0 { t.hold_move(4.0, 4.0) }
+      let (ux, uy) = if how == 0 { (4.0, 4.0) } else { (x, y) }
+      t.touch(if how == 1 { 3 } else { 2 }, ux, uy)
+      t.run_for(100.0)
+      debug_assert(vh_starts(fx) == 1, "the press starts it once (\{kind} \{how})")
+      if how == 2 {
+        debug_assert(vh_stops(fx) == 0 && dictation_face(m) == 1, "a click: it goes on (\{kind})")
+        t.click(view::Role::Button, label=msg("ui_ai_confirm_voice_recording"))
+        t.run_for(100.0)
+      }
+      debug_assert(vh_stops(fx) == 1 && dictation_face(m) == 2, "confirmed (\{kind} \{how}): \{vh_stops(fx)}")
+      t.dispose()
+    }
+  }
+}
+
+test "the button held is not seen under the strip" {
+  for kind in 0..<5 {
+    let (t, m, _fx) = vh_open(kind)
+    let (x, y) = vh_mic(t)
+    // (the round grounds where the microphone is: the strip's own alone, as after a click)
+    let grounds = fn(t : ui::Tester) -> Int {
+      let mut n = 0
+      for r in t.drawn_rect_corners() { if r.2 <= 32.0 && (r.0 + r.2 / 2.0 - x).abs() < 2.0 && (r.1 + r.3 / 2.0 - y).abs() < 2.0 { n += 1 } }
+      n
+    }
+    t.touch(0, x, y)
+    vh_act(m, comma_app_state::DictationEvent::Ticket)
+    t.hold_move(4.0, 4.0)
+    t.run_for(200.0)
+    let held = grounds(t)
+    t.touch(2, 4.0, 4.0)
+    t.run_for(200.0)
+    debug_assert(dictation_face(m) == 1 && held == grounds(t), "\{kind}: \{held} while held, \{grounds(t)} after")
+    t.dispose()
+  }
+}
+
+test "only the finger that pressed the microphone ends it" {
+  for kind in [0, 3] {
+    let (t, m, fx) = vh_open(kind)
+    let (x, y) = vh_mic(t)
+    t.touch_raw(0, 1, x, y, hostapi::now())
+    vh_act(m, comma_app_state::DictationEvent::Ticket)
+    t.run_for(400.0)
+    t.touch_raw(0, 2, 4.0, 4.0, hostapi::now())
+    t.touch_raw(2, 2, 4.0, 4.0, hostapi::now())
+    t.run_for(50.0)
+    debug_assert(vh_starts(fx) == 1 && vh_stops(fx) == 0, "another finger's letting go is not its (\{kind})")
+    t.touch_raw(2, 1, x, y, hostapi::now())
+    t.run_for(50.0)
+    debug_assert(vh_stops(fx) == 1, "its own is (\{kind})")
+    t.dispose()
+  }
+}
+
+test "a screen reader's press starts it and leaves it going" {
+  for kind in 0..<5 {
+    let (t, m, fx) = vh_open(kind)
+    t.act(view::Role::Button, view::Action::Activate, label=msg("ui_ai_voice_input"))
+    vh_act(m, comma_app_state::DictationEvent::Ticket)
+    t.run_for(600.0)
+    debug_assert(vh_starts(fx) == 1 && vh_stops(fx) == 0 && dictation_face(m) == 1, "goes on (\{kind})")
+    t.dispose()
+  }
+}
+
+test "Ctrl+D records from the press; D or Control let go 350 ms after confirms, sooner it goes on" {
+  for kind in 0..<5 {
+    for how in 0..<3 {
+      // (D let go, Control let go, both too soon)
+      let (t, m, fx) = vh_open(kind)
+      t.hold_mods(ui::mod_ctrl)
+      t.key(key_d, mods=ui::mod_ctrl)
+      debug_assert(vh_starts(fx) == 1, "started (\{kind} \{how}): \{vh_starts(fx)}")
+      vh_act(m, comma_app_state::DictationEvent::Ticket)
+      t.run_for(if how == 2 { 200.0 } else { 400.0 })
+      t.key(key_d, mods=ui::mod_ctrl)
+      debug_assert(vh_starts(fx) == 1 && vh_stops(fx) == 0, "its repeat does nothing (\{kind} \{how})")
+      if how != 1 { t.key_release(key_d, mods=ui::mod_ctrl) } else { t.hold_mods(0) }
+      debug_assert(vh_stops(fx) == (if how == 2 { 0 } else { 1 }), "let go (\{kind} \{how}): \{vh_stops(fx)}")
+      t.run_for(400.0)
+      t.hold_mods(0)
+      t.run_for(50.0)
+      debug_assert(vh_stops(fx) == (if how == 2 { 0 } else { 1 }), "the other key's letting go adds nothing (\{kind} \{how})")
+      t.dispose()
+    }
+  }
+}
+
+test "cancelled while held: letting go does nothing, nor does Ctrl+D still repeating" {
+  for kind in [1, 2] {
+    let (t, m, fx) = vh_open(kind)
+    let (x, y) = vh_mic(t)
+    t.touch(0, x, y)
+    vh_act(m, comma_app_state::DictationEvent::Ticket)
+    t.run_for(200.0)
+    vh_act(m, comma_app_state::DictationEvent::Cancel)
+    t.run_for(300.0)
+    t.touch(2, x, y)
+    t.run_for(50.0)
+    debug_assert(vh_starts(fx) == 1 && vh_stops(fx) == 0 && dictation_face(m) == 0, "over (\{kind})")
+    // (nor does it end another started before it is let go)
+    t.touch(0, x, y)
+    vh_act(m, comma_app_state::DictationEvent::Ticket)
+    t.run_for(200.0)
+    vh_act(m, comma_app_state::DictationEvent::Cancel)
+    t.run_for(300.0)
+    t.act(view::Role::Button, view::Action::Activate, label=msg("ui_ai_voice_input"))
+    vh_act(m, comma_app_state::DictationEvent::Ticket)
+    t.run_for(100.0)
+    t.touch(2, x, y)
+    t.run_for(50.0)
+    debug_assert(vh_starts(fx) == 3 && vh_stops(fx) == 0 && dictation_face(m) == 1, "another goes on (\{kind}): \{vh_starts(fx)} \{vh_stops(fx)}")
+    vh_act(m, comma_app_state::DictationEvent::Cancel)
+    t.run_for(300.0)
+    t.click(view::Role::TextField)
+    t.hold_mods(ui::mod_ctrl)
+    t.key(key_d, mods=ui::mod_ctrl)
+    vh_act(m, comma_app_state::DictationEvent::Ticket)
+    t.run_for(200.0)
+    vh_act(m, comma_app_state::DictationEvent::Cancel)
+    t.run_for(200.0)
+    t.key(key_d, mods=ui::mod_ctrl)
+    debug_assert(vh_starts(fx) == 4, "a repeat starts none (\{kind}): \{vh_starts(fx)}")
+    t.key_release(key_d, mods=ui::mod_ctrl)
+    t.key(key_d, mods=ui::mod_ctrl)
+    debug_assert(vh_starts(fx) == 5 && vh_stops(fx) == 0, "pressed again it does (\{kind}): \{vh_starts(fx)}")
+    t.dispose()
+  }
+}
+
+test "let go before the microphone was on: given up, and said" {
+  let (t, m, fx) = vh_open(0)
+  let (x, y) = vh_mic(t)
+  t.touch(0, x, y)
+  t.run_for(400.0)
+  t.touch(2, x, y)
+  t.run_for(50.0)
+  debug_assert(vh_asked(fx, comma_app_state::MoreCmd::CancelDictation) == 1 && vh_stops(fx) == 0 && dictation_face(m) == 0, "given up")
+  guard m.ui.notice.get() is Some(n) else { abort("nothing said") }
+  debug_assert(n.title == dictation_error_text("transcribe:empty"), "said: '\{n.title}'")
+  t.dispose()
+}

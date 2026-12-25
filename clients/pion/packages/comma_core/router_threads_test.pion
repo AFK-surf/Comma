@@ -38,6 +38,7 @@ fn rt_open_user_chat(h : FakeHost, group : String, conv : String, snapshot_json 
   let ev_path = rt_conv_prefix(group, conv) + "/events"
   let _ = h.stream_accept(ev_path, 200, "")
   let _ = h.stream_push(ev_path, "event: snapshot\ndata: " + snapshot_json + "\n\n")
+  reuse_checked(h.core)
   ev_path
 }
 
@@ -244,13 +245,13 @@ test "routerThreads: 16-item LRU cache, 0ms hit, bounded prefetch, reconnect aft
   h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::MarkRead(t_ws1, None, false)))
   debug_assert(h.core.router_threads_last_error() is Some(_) && rt_req_count(h, "POST", "/threads/r_1/read") == reads_before_bad, "MarkRead(None, false) rejected without request")
 
-  // Multi-byte UTF-8 / 4-byte emoji crossing byte 200 truncates cleanly at code-point boundary.
+  // The preview is 200 UTF-16 units (`.slice(0, 200)`): an emoji (two of them) crossing the 200th is left out whole.
   let _ = h.respond("GET", base + "/threads/r_1/messages", 200, "{\"root\":" + rt_msg_json("r_1", 1, "user", "R") + ",\"thread_summary\":" + rt_sum_json("r_1", 1, 1, 2, 1000, false) + ",\"data\":[],\"has_older\":false,\"has_newer\":false}")
   let sb = StringBuilder::new()
-  for _ in 0..<198 { sb.write_string("a") }
+  for _ in 0..<199 { sb.write_string("a") }
   sb.write_string("🚀tail")
   h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(t_ws1, Some(sb.to_string()), Some("crid-emoji"))))
-  debug_assert(match h.core.router_thread_messages(t_ws1).summary { Some(s) => match s.last_reply_preview { Some(p) => p.length() == 198; None => false }; None => false }, "UTF-8 safe preview truncation avoids splitting 4-byte emoji")
+  debug_assert(match h.core.router_thread_messages(t_ws1).summary { Some(s) => match s.last_reply_preview { Some(p) => p.length() == 199; None => false }; None => false }, "UTF-8 safe preview truncation avoids splitting 4-byte emoji")
 
   let threads_reqs_before = rt_req_count(h, "GET", "/threads")
   h.cmd(CoreCmd::SignOut)
@@ -347,4 +348,36 @@ test "routerThreads R3 (P1): SSE event: message retires streaming assistant_draf
   // In scope=all, reply's thread_summary AND unread_thread_count MUST both update on ChatState!
   debug_assert(match h.core.chat_thread_summary(CONV, "m_root") { Some(s) => s.reply_count == 1 && s.unread; None => false }, "scope=all updates chat_thread_summary on thread reply")
   debug_assert(h.core.chat_unread_thread_count(CONV) == Some(1), "scope=all increments chat_unread_thread_count on reply_count=1 unread")
+}
+
+test "P-510: a reply of only full-width or other Unicode spaces is refused; the preview counts characters, not bytes" {
+  let h = pb_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let t = rt_target("ws_1", GROUP, CONV, "r_1")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t)))
+  debug_assert(h.respond("GET", base + "/threads/r_1/messages", 200, "{\"root\":" + rt_msg_json("r_1", 1, "user", "R") + ",\"thread_summary\":" + rt_sum_json("r_1", 1, 1, 2, 1000, false) + ",\"data\":[],\"has_older\":false,\"has_newer\":false}"), "read")
+  let sends = fn() { rt_req_count(h, "POST", base + "/messages") }
+  for blank in ["\u{3000}", "\u{3000}\u{3000}\n", " \u{00A0}\u{2003}\u{FEFF}"] {
+    h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(t, Some(blank), Some("crid-blank"))))
+    debug_assert(sends() == 0 && h.core.router_thread_messages(t).pending.length() == 0, "nothing sent, nothing shown as sending")
+    debug_assert(h.core.router_threads_last_error() == Some("Message text is required."), "refused as it is without words")
+  }
+  let preview = fn() -> String {
+    match h.core.router_thread_messages(t).summary { Some(s) => s.last_reply_preview.unwrap_or(""); None => "" }
+  }
+  let said = fn(n : Int) -> String {
+    let sb = StringBuilder::new()
+    for _ in 0..<n { sb.write_string("好") }
+    sb.to_string()
+  }
+  // (150 characters are 450 bytes: shown whole; the full-width spaces round them are not sent)
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(t, Some("\u{3000}" + said(150) + "\u{3000}"), Some("crid-150"))))
+  debug_assert(preview() == said(150), "150 characters whole: \{preview().length()} bytes")
+  debug_assert(sends() == 1, "sent")
+  match h.find("POST", base + "/messages") {
+    Some(r) => debug_assert(r.req.body.unwrap_or("").contains("\"" + said(150) + "\""), "without the spaces round it")
+    None => panic("no send")
+  }
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(t, Some(said(201)), Some("crid-201"))))
+  debug_assert(preview() == said(200), "201 characters: the first 200")
 }

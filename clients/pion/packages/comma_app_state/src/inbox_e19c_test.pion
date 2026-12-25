@@ -88,6 +88,7 @@ test "P1-229: arrival toasts + sound diffing (first read silent, incoming, sent 
   debug_assert(d_dec.toasts[0].said == "task_requests_declined_by" && d_dec.toasts[0].said_args == [("name", "Kai")], "declined toast")
   debug_assert(d_dec.toasts[0].detail == "Not this sprint", "reply preview")
   debug_assert(d_dec.toasts[0].key == "task-request-result:sr-1", "result key")
+  debug_assert(d_dec.toasts[0].person == "Kai", "led by whom it was sent to")
   let sent_done = SentRequestRow::{ ..sent_pending, id: "sr-2", status: "accepted", sender_status: "replied", task_status: "completed", reply: "All green", updated_ms: 1720000020000L }
   let d_done = diff_request_arrivals(s_before, SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_pending, sent_done]) })
   debug_assert(d_done.toasts.length() == 1 && d_done.toasts[0].said == "task_requests_result" && d_done.toasts[0].said_args == [("name", "Kai"), ("status", "msg:task_requests_status_replied")], "result toast")
@@ -121,6 +122,7 @@ test "P1-229: arrival toasts + sound diffing (first read silent, incoming, sent 
   let d_join = diff_request_arrivals(g_before, g_after)
   debug_assert(d_join.toasts.length() == 1, "one for people joined")
   debug_assert(d_join.toasts[0].said == "people_joined" && d_join.toasts[0].said_args == [("name", "Lin")] && d_join.toasts[0].key == "people-joined:gr-9", "people joined toast")
+  debug_assert(d_join.toasts[0].person == "Lin", "led by who joined")
 
   // 5) Model integration: one RequestsArrived (the host sounds once, with the banners or by itself) and the Notice,
   // and inbox_badge_count includes pending requests + invited collaborations even when inbox_unread is empty (P1-5).
@@ -208,4 +210,12 @@ test "the Inbox before its own list is read never holds a station's Task" {
   }
   let m = AppModel::new(tasks=[t("station:mac-mini-1:42", 3L), t("t-new", 2L), t("t-old", 1L)])
   debug_assert(ids(m.inbox_tasks()) == "t-new,t-old", "the Inbox: " + ids(m.inbox_tasks()))
+}
+
+// CftReplyReview.tsx: `[...new Intl.Segmenter(…).segment(draft.trim())].length`; the server's `String.length(String.trim(…))`
+test "a held reply's length: characters as people see them, the space around it not counted" {
+  debug_assert(cft_reply_length("  abc \n") == 3, "trimmed")
+  debug_assert(cft_reply_length("好的") == 2, "two characters, whatever their bytes")
+  debug_assert(cft_reply_length("👨‍👩‍👧é👍🏽") == 3, "a family, a letter with its accent, a hand with its tone: \{cft_reply_length("👨‍👩‍👧é👍🏽")}")
+  debug_assert(cft_reply_length(" \t ") == 0, "nothing")
 }

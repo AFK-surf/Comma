@@ -1,0 +1,341 @@
+// Which Tasks an open Task's page steps through (taskSequence.tsx, TaskWorkspace.tsx `selectTask`), a column that goes
+// along under a card held at its end (TaskCardReorder.tsx's autoscroll), the Monoid chip's narrowing and when the label
+// catalog is read (useTaskBadges.tsx, useTaskLabelsCatalog.ts), as a person meets them.
+
+import "comma_app_state"
+import "comma_tokens"
+import "ui"
+import "view"
+
+fn tsg_task(id : String, state : comma_app_state::TaskState, back~ : Int64 = 0L) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title: "Task " + id, state, assignee: "p-lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - back, report: "" }
+}
+
+fn tsg_model(view : comma_app_state::TasksView, tasks : Array[comma_app_state::TaskItem]) -> comma_app_state::AppModel {
+  comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(view, None, None), tasks~)
+}
+
+fn tsg_open(m : comma_app_state::AppModel) -> String {
+  match m.route.get() {
+    comma_app_state::Route::Tasks(_, _, Some(id)) => id
+    _ => ""
+  }
+}
+
+fn tsg_key(m : comma_app_state::AppModel, code : String) -> Unit {
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key(code), 0.0, false))
+}
+
+// (the header says the open Task is `at` of `of_`)
+fn tsg_says(t : ui::Tester, at : Int, of_ : Int) -> Bool {
+  t.query(view::Role::Status, label=msg("task_sequence_position", args=[("index", "\{at}"), ("total", "\{of_}")])) is Some(_)
+}
+
+fn tsg_steps(t : ui::Tester) -> Bool {
+  t.query(view::Role::Button, label=msg("task_sequence_next")) is Some(_)
+}
+
+let tsg_working : comma_app_state::TaskState = comma_app_state::TaskState::InProgress
+let tsg_done : comma_app_state::TaskState = comma_app_state::TaskState::Done
+
+test "a Task opened from the board keeps the order it was opened in while the Tasks change; a step takes its place in the history" {
+  let m = tsg_model(comma_app_state::TasksView::Board, [tsg_task("a", tsg_working), tsg_task("b", tsg_working, back=1000L), tsg_task("c", tsg_done, back=2000L)])
+  let t = page(m)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label="Task a")
+  t.run_shown(300.0)
+  debug_assert(tsg_open(m) == "a" && tsg_says(t, 1, 3), "opened first of three")
+  // (one is finished and another comes: neither the count nor the places move)
+  m.act(comma_app_state::AppAction::TasksLoaded([tsg_task("n", tsg_working), tsg_task("b", tsg_working, back=1000L), tsg_task("a", tsg_done), tsg_task("c", tsg_done, back=2000L)]))
+  t.run_shown(300.0)
+  debug_assert(tsg_says(t, 1, 3), "still 1 / 3")
+  t.click(view::Role::Button, label=msg("task_sequence_next"))
+  t.run_shown(300.0)
+  debug_assert(tsg_open(m) == "b" && tsg_says(t, 2, 3), "on to b, 2 / 3")
+  tsg_key(m, "KeyM")
+  t.run_shown(300.0)
+  debug_assert(tsg_open(m) == "c" && tsg_says(t, 3, 3), "M: on to c, the last")
+  // (stepped through, not gone through: Back is the board, Forward the Task stepped to with its steps)
+  m.act(comma_app_state::AppAction::Back)
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), "Back: the board at once")
+  m.act(comma_app_state::AppAction::Forward)
+  t.run_shown(300.0)
+  debug_assert(tsg_open(m) == "c" && tsg_says(t, 3, 3), "Forward: c, 3 / 3 again")
+  t.dispose()
+}
+
+test "a Task opened from the list never steps into a group folded away" {
+  let m = tsg_model(comma_app_state::TasksView::List, [tsg_task("a", tsg_working), tsg_task("b", tsg_working, back=1000L), tsg_task("c", tsg_done, back=2000L), tsg_task("d", tsg_done, back=3000L)])
+  let t = page(m)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("tasks_done"))
+  t.run_shown(500.0)
+  t.click(view::Role::Button, label="Task a")
+  t.run_shown(300.0)
+  debug_assert(tsg_open(m) == "a" && tsg_says(t, 1, 2), "the open group's two alone")
+  tsg_key(m, "KeyM")
+  tsg_key(m, "KeyM")
+  t.run_shown(300.0)
+  debug_assert(tsg_open(m) == "b", "M stops at the open group's end")
+  t.dispose()
+}
+
+test "a Task opened anywhere but the Tasks page's board or list has no steps, and M and K leave it" {
+  let m = tsg_model(comma_app_state::TasksView::Board, [tsg_task("a", tsg_working), tsg_task("b", tsg_working, back=1000L), tsg_task("c", tsg_done, back=2000L)])
+  let t = page(m)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label="Task a")
+  t.run_shown(300.0)
+  debug_assert(tsg_steps(t), "from the board: steps")
+  // (the palette, a notification and a link go straight to the Task)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("b"))))
+  t.run_shown(300.0)
+  debug_assert(tsg_open(m) == "b" && !tsg_steps(t), "no steps for one gone straight to")
+  tsg_key(m, "KeyM")
+  tsg_key(m, "KeyK")
+  debug_assert(tsg_open(m) == "b", "M and K do nothing")
+  m.act(comma_app_state::AppAction::SelectTask(Some("c")))
+  t.run_shown(300.0)
+  debug_assert(tsg_open(m) == "c" && !tsg_steps(t), "nor for one a notice opens")
+  // (Back past both: the one from the board has its steps again)
+  m.act(comma_app_state::AppAction::Back)
+  m.act(comma_app_state::AppAction::Back)
+  t.run_shown(300.0)
+  debug_assert(tsg_open(m) == "a" && tsg_says(t, 1, 3), "Back: a, 1 / 3")
+  t.dispose()
+}
+
+fn tsg_meta(id : String, labels~ : Array[String] = [], runs_on? : String) -> comma_app_state::TaskMeta {
+  comma_app_state::TaskMeta::{ ..tbp_meta(id), labels, runs_on }
+}
+
+test "the Monoid chip narrows the Tasks to those that run there and never opens the card" {
+  let m = tsg_model(comma_app_state::TasksView::Board, [tsg_task("a", tsg_done), tsg_task("b", tsg_done, back=1000L)])
+  more_fed(m, comma_app_state::MoreFeed::TaskMeta([tsg_meta("a", runs_on="Garden"), tsg_meta("b")]))
+  let t = page(m)
+  t.run_shown(300.0)
+  let (x, y) = match t.drawn_of("Garden") { Some(p) => p; None => (0.0, 0.0) }
+  debug_assert(x > 0.0, "the chip names its workspace")
+  t.tap(x + 2.0, y + 2.0)
+  t.run_shown(400.0)
+  debug_assert(m.task_facets.get() == comma_app_state::task_facets_only(comma_app_state::task_by_platform, "monoid"), "narrowed to Monoid")
+  debug_assert(tsg_open(m) == "" && t.query(view::Role::Button, label="Task a") is Some(_) && t.query(view::Role::Button, label="Task b") is None, "only the one that runs there is left, not opened")
+  t.dispose()
+}
+
+fn tsg_catalog(names : Array[String]) -> comma_app_state::AppAction {
+  let rows : Array[comma_app_state::LabelRow] = []
+  for n in names {
+    rows.push(comma_app_state::LabelRow::{ id: "l-" + n, name: n, color: "error", description: "", created_ms: 0L, task_count: None })
+  }
+  comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some(rows) }))
+}
+
+test "the label catalog is read as Tasks comes on show with no Task wearing any, again as one wears a new label, and not for anything else" {
+  let m = tsg_model(comma_app_state::TasksView::Board, [tsg_task("a", tsg_done), tsg_task("b", tsg_done, back=1000L)])
+  let fx = effects_of(m)
+  let reads = fn() {
+    let mut n = 0
+    for e in fx {
+      if e == comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::OpenArea("labels")) { n += 1 }
+    }
+    n
+  }
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(reads() == 1, "read as the page shows: \{reads()}")
+  // (the filter has its Label section with no Task wearing one)
+  m.act(tsg_catalog(["Bug"]))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("tasks_filter_by_status"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("tasks_filter_label")), "the filter offers Label")
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  debug_assert(reads() == 1, "the answer asks for nothing more: \{reads()}")
+  more_fed(m, comma_app_state::MoreFeed::TaskMeta([tsg_meta("a", labels=["l-New"]), tsg_meta("b")]))
+  t.run_shown(300.0)
+  debug_assert(reads() == 2, "a label none wore: read again: \{reads()}")
+  more_fed(m, comma_app_state::MoreFeed::TaskMeta([tsg_meta("a", labels=["l-New"]), tsg_meta("b", labels=["l-New"])]))
+  t.run_shown(300.0)
+  debug_assert(reads() == 2, "another wears the same: not read: \{reads()}")
+  // (left and come back to: read again)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  t.run_shown(300.0)
+  let away = reads()
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  t.run_shown(300.0)
+  debug_assert(reads() == away + 1, "come back to: read again: \{away} -> \{reads()}")
+  t.dispose()
+}
+
+// (the order the board asked to keep for the working column)
+fn tsg_kept(fx : Array[comma_app_state::Effect]) -> Array[String] {
+  let mut out : Array[String] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::SetTaskOrder("in_progress", ids)) => out = ids
+      _ => ()
+    }
+  }
+  out
+}
+
+test "a card held at a column's foot takes the column down along with it, still or not, and lands where it is let go; at the head it goes back up" {
+  let many : Array[comma_app_state::TaskItem] = []
+  for i in 0..<60 {
+    many.push(tsg_task("\{100 + i}", tsg_working, back=i.to_int64() * 1000L))
+  }
+  let m = tsg_model(comma_app_state::TasksView::Board, many)
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(300.0)
+  let col = t.get(view::Role::ScrollArea, label=msg("tasks_in_progress")).rect
+  let at = fn(id : String) { t.get(view::Role::Button, label="Task " + id).rect }
+  let first = at("100")
+  let second = at("101")
+  let (x, y) = (first.0 + first.2 * 0.5, first.1 + first.3 * 0.5)
+  // (in the middle of the column nothing goes by itself)
+  t.hold_drag(x, y, x, col.1 + col.3 * 0.5)
+  t.run_shown(400.0)
+  let still = at("103").1
+  t.run_shown(400.0)
+  debug_assert((at("103").1 - still).abs() < 0.5, "held mid-column the column rests")
+  // (28 into the 56 at the foot: half of 18 a 60 Hz frame, 0.54 a ms, the hand held still)
+  t.hold_move(x, col.1 + col.3 - 28.0)
+  t.run_shown(600.0)
+  let near = fn() {
+    // (a card the held one passed a while ago, done giving way, and where it is)
+    let mut out = ("", 0.0)
+    for i in 0..<60 {
+      match t.query(view::Role::Button, label="Task \{100 + i}") {
+        Some(n) if n.rect.1 > col.1 + col.3 * 0.45 && n.rect.1 < col.1 + col.3 * 0.7 && out.0 == "" => out = ("\{100 + i}", n.rect.1)
+        _ => ()
+      }
+    }
+    out
+  }
+  let (probe, y0) = near()
+  t.run_shown(200.0)
+  let went = y0 - at(probe).1
+  debug_assert((went - 108.0).abs() < 12.0, "half way into the band: about 108 up in 200 ms: \{went}")
+  // (past the foot: the whole speed, and it goes as long as it is held)
+  t.hold_move(x, col.1 + col.3 + 40.0)
+  t.run_shown(900.0)
+  debug_assert(t.query(view::Role::Button, label="Task 101") is None, "the column's head is long gone")
+  // (let go over a card in the middle: it lands there, the column staying where it is)
+  let mid = col.1 + col.3 * 0.5
+  t.hold_move(x, mid)
+  t.run_shown(400.0)
+  // (the last card whose head is over it: the room it lands in is that one's or the next's)
+  let mut under = ""
+  for i in 1..<60 {
+    match t.query(view::Role::Button, label="Task \{100 + i}") {
+      Some(n) if n.rect.1 <= mid => under = "\{100 + i}"
+      _ => ()
+    }
+  }
+  let rest = at(under).1
+  t.run_shown(300.0)
+  debug_assert((at(under).1 - rest).abs() < 0.5, "away from the end the column rests again")
+  t.release(x, mid)
+  t.run_shown(500.0)
+  let kept = tsg_kept(fx)
+  let mut to = -1
+  for i, id in kept {
+    if id == "100" { to = i }
+  }
+  debug_assert(kept.length() == 60 && to > 8, "kept far down the column: at \{to} of \{kept.length()}")
+  let near_id = kept[to - 1] == under || kept[to + 1] == under
+  debug_assert(near_id, "beside the card it was let go over (\{under}): after \{kept[to - 1]}")
+  let landed = at("100")
+  debug_assert(landed.1 < mid && landed.1 + landed.3 + second.1 - first.1 > mid, "and seen where it was let go: \{landed.1} about \{mid}")
+  debug_assert((at(under).1 - rest).abs() < 0.5, "the column where it was scrolled: \{under} at \{at(under).1}, not \{rest}")
+  // (held at the head, back up to the top)
+  let r = at("100")
+  t.hold_drag(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5, x, col.1 - 10.0)
+  t.run_shown(6000.0)
+  t.release(x, col.1 - 10.0)
+  t.run_shown(500.0)
+  debug_assert(tsg_kept(fx)[0] == "100" && (at("100").1 - first.1).abs() < 1.0, "first again, at the top")
+  t.dispose()
+}
+
+fn tsg_menu_archives(t : ui::Tester, title : String) -> Bool {
+  let r = t.get(view::Role::Button, label=title).rect
+  t.right_click(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
+  t.run_shown(300.0)
+  let has = t.query(view::Role::MenuItem, label=msg("tasks_archive")) is Some(_)
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  has
+}
+
+test "a Task's menu offers Archive as the server allows it, not as its state looks; a selection says each reason once" {
+  for view in [comma_app_state::TasksView::Board, comma_app_state::TasksView::List] {
+    let m = tsg_model(view, [tsg_task("run", tsg_working), tsg_task("held", tsg_done, back=1000L), tsg_task("free", tsg_done, back=2000L)])
+    let fx = effects_of(m)
+    let bans = fn(xs : Array[(String, String)]) { more_fed(m, comma_app_state::MoreFeed::TaskArchiveBans(xs)) }
+    bans([("run", comma_app_state::archive_not_finished), ("held", "unavailable")])
+    let t = page(m)
+    t.run_shown(300.0)
+    debug_assert(!tsg_menu_archives(t, "Task held"), "finished, but the server says no: no Archive")
+    debug_assert(!tsg_menu_archives(t, "Task run") && tsg_menu_archives(t, "Task free"), "running: none; finished and allowed: Archive")
+    // (all three checked: the free one goes, the others stay, each reason said)
+    let check = fn(ids : Array[String]) {
+      t.hold_mods(ui::mod_shift_key)
+      for id in ids { t.click(view::Role::Button, label="Task " + id) }
+      t.hold_mods(0)
+      t.run_shown(300.0)
+      debug_assert(shows(t, msg("tasks_selected_count", args=[("count", "\{ids.length()}")])), "all checked: \{joined(drawn_words(t))}")
+    }
+    check(["run", "held", "free"])
+    t.click(view::Role::Button, label=msg("tasks_archive_selected"))
+    t.run_shown(300.0)
+    let mut asked : Array[String] = []
+    for e in fx {
+      match e { comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ArchiveTask(id)) => asked.push(id); _ => () }
+    }
+    debug_assert(asked == ["free"], "the allowed one alone is archived")
+    let both = msg("tasks_archive_not_finished") + " · " + msg("tasks_archive_unavailable")
+    match m.ui.notice.get() {
+      Some(n) => debug_assert(n.title == msg("tasks_archive_selected_skipped", args=[("count", "2"), ("reason", both)]), "two left, and both reasons: \{n.title}")
+      None => debug_assert(false, "the Tasks left in place are said")
+    }
+    // (none of those checked may go: the button is blocked and its tooltip says both)
+    check(["run", "held"])
+    let b = t.get(view::Role::Button, label=msg("tasks_archive_selected")).rect
+    t.move_to(b.0 + b.2 * 0.5, b.1 + b.3 * 0.5)
+    t.run_shown(800.0)
+    debug_assert(shows(t, msg("tasks_archive_not_finished")) && shows(t, msg("tasks_archive_unavailable")), "both reasons under the pointer: \{joined(drawn_words(t))}")
+    t.key(ui::key_escape)
+    t.key(ui::key_escape)
+    t.move_to(1.0, 1.0)
+    t.run_shown(300.0)
+    // (the server's word changes: the menu follows it)
+    bans([("run", comma_app_state::archive_not_finished)])
+    t.run_shown(300.0)
+    debug_assert(tsg_menu_archives(t, "Task held"), "allowed now: Archive")
+    t.dispose()
+  }
+}
+
+test "Home's dock and a notification's menu offer Archive as the server allows it" {
+  let m = comma_app_state::AppModel::new(tasks=[tsg_task("rev", comma_app_state::TaskState::NeedsReview)])
+  more_fed(m, comma_app_state::MoreFeed::TaskArchiveBans([("rev", "unavailable")]))
+  let t = page(m)
+  t.run_shown(500.0)
+  let label = msg("tasks_archive") + ": Task rev"
+  let offered = fn() {
+    for r in inbox_item_actions(m, "rev", false) {
+      if r.label == msg("tasks_archive") { return true }
+    }
+    false
+  }
+  debug_assert(shows(t, "Task rev") && t.query(view::Role::Button, label~) is None && !offered(), "not allowed: neither offers it")
+  more_fed(m, comma_app_state::MoreFeed::TaskArchiveBans([]))
+  t.run_shown(500.0)
+  debug_assert(t.query(view::Role::Button, label~) is Some(_) && offered(), "allowed: both do")
+  t.dispose()
+}

@@ -277,37 +277,10 @@ defmodule SalixAgent.Tools.Schedules do
     # are neither queried nor transferred to this tool.
     case schedules_mod().list_by_agents([ctx.agent_id]) do
       {:ok, scheds} ->
-        scheds
-        |> maybe_mark_operator_paused(ctx)
-        |> Jason.encode!()
+        Jason.encode!(scheds)
 
       {:error, reason} ->
         raise "list schedules failed: #{inspect(reason)}"
-    end
-  end
-
-  defp maybe_mark_operator_paused(scheds, ctx) do
-    agent_id = Map.get(ctx, :agent_id) || Map.get(ctx, "agent_id")
-    group_id = Map.get(ctx, :group_id) || Map.get(ctx, "group_id")
-
-    if SalixAgent.GroupContext.operator_paused_for_agent?(agent_id, group_id) do
-      Enum.map(scheds, fn
-        %{} = sched ->
-          if (Map.get(sched, "status") || "active") == "active" do
-            updated = Map.merge(sched, %{"status" => "paused", "paused_by" => "operator"})
-
-            if Map.has_key?(updated, "next_fire_at"),
-              do: Map.put(updated, "next_fire_at", nil),
-              else: updated
-          else
-            sched
-          end
-
-        other ->
-          other
-      end)
-    else
-      scheds
     end
   end
 

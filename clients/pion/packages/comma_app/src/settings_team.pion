@@ -16,21 +16,21 @@ let team_icon_picking : signals::Signal[String] = signals::signal("")
 
 // --- Shared helpers --------------------------------------------------------------------------------------------------
 
-fn team_admin_now(m : comma_app_state::AppModel) -> comma_app_state::TeamAdminView {
+pub fn team_admin_now(m : comma_app_state::AppModel) -> comma_app_state::TeamAdminView {
   m.settings_net.get().team_admin
 }
 
-fn team_can_update_org(m : comma_app_state::AppModel) -> Bool {
+pub fn team_can_update_org(m : comma_app_state::AppModel) -> Bool {
   let ta = team_admin_now(m)
   if ta.loaded { ta.can_update_org } else { m.more.team.get().can_manage }
 }
 
-fn team_effective_role(m : comma_app_state::AppModel) -> String {
+pub fn team_effective_role(m : comma_app_state::AppModel) -> String {
   let ta = team_admin_now(m)
   if ta.role != "" { ta.role } else { m.more.team.get().role }
 }
 
-fn team_is_sole_owner(m : comma_app_state::AppModel) -> Bool {
+pub fn team_is_sole_owner(m : comma_app_state::AppModel) -> Bool {
   let ta = team_admin_now(m)
   if ta.loaded {
     ta.is_sole_owner
@@ -40,7 +40,7 @@ fn team_is_sole_owner(m : comma_app_state::AppModel) -> Bool {
   }
 }
 
-fn team_save_error(code : String) -> String {
+pub fn team_save_error(code : String) -> String {
   match code {
     "slug_taken" => msg("team_settings_slug_taken")
     "reserved_slug" => msg("team_settings_slug_reserved")
@@ -52,43 +52,53 @@ fn team_save_error(code : String) -> String {
   }
 }
 
-fn team_load_forbidden(code : String) -> Bool {
+pub fn team_load_forbidden(code : String) -> Bool {
   code == "forbidden" || code == "not_team_workspace" || code == "not_member" || code == "not_bound"
 }
 
-// Returns true if the overview is not yet loaded and renders either the loading state or the failed + Retry state
-// (`teamSettingsPrimitives.tsx` `teamStateSections`, P2-260).
-fn render_team_state_if_needed(c : view::View, m : comma_app_state::AppModel) -> Bool {
+// (`teamSettingsPrimitives.tsx` `teamStateSections`, P2-260: while the overview is not read, the one row in the page's
+// place: that it loads, or that it could not (with Retry); none once it is, or nobody has asked)
+fn team_state_words(m : comma_app_state::AppModel) -> Option[(String, Bool)] {
   let ta = team_admin_now(m)
   let t = m.more.team.get()
   if ta.loaded || t.loaded || t.role != "" {
-    return false
+    return None
   }
   let err = if ta.read_failed != "" { ta.read_failed } else { t.load_error }
   if err != "" && !ta.reading {
-    section(c, "", fn(card : view::View) {
-      let title = if team_load_forbidden(err) { msg("team_settings_load_forbidden") } else { msg("team_settings_load_failed") }
-      row(card, title, "", fn(x : view::View) {
-        row_button(x, fn() { msg("common_retry") }, fn() {
-          act_do(m, comma_app_state::SettingsCmd::RefreshTeam)
-          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenTeam(""))))
-        })
-      }, last=true)
-    })
-    return true
+    Some((msg(if team_load_forbidden(err) { "team_settings_load_forbidden" } else { "team_settings_load_failed" }), true))
+  } else if ta.reading || ta.workspace != "" {
+    Some((msg("team_settings_loading"), false))
+  } else {
+    None
   }
-  if ta.reading || ta.workspace != "" {
-    section(c, "", fn(card : view::View) {
-      row(card, msg("team_settings_loading"), "", fn(x : view::View) {
-        let _ = comma_ui::badge_node(x, fn() { msg("common_loading") }, tone=comma_ui::Tone::Gray)
-      }, last=true)
-    })
-    return true
-  }
-  false
 }
 
-fn team_org_icon_src(ta : comma_app_state::TeamAdminView) -> Option[String] {
+// (that row, and whether it is shown)
+fn render_team_state_if_needed(c : view::View, m : comma_app_state::AppModel) -> Bool {
+  match team_state_words(m) {
+    None => false
+    Some((title, failed)) => {
+      section(c, "", fn(card : view::View) {
+        row(card, title, "", fn(x : view::View) {
+          if failed {
+            row_button(x, fn() { msg("common_retry") }, fn() {
+              act_do(m, comma_app_state::SettingsCmd::RefreshTeam)
+              m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenTeam(""))))
+            })
+          } else {
+            let _ = comma_ui::badge_node(x, fn() { msg("common_loading") }, tone=comma_ui::Tone::Gray)
+          }
+        }, last=true)
+      })
+      true
+    }
+  }
+}
+
+///|
+/// The organization's icon as the pages draw it, once it is read.
+pub fn team_org_icon_src(ta : comma_app_state::TeamAdminView) -> Option[String] {
   match ta.icon {
     Some(bytes) if bytes.length() > 0 => {
       let key = "mem:comma-team-icon/" + ta.workspace + "/" + bytes.length().to_string()
@@ -99,7 +109,7 @@ fn team_org_icon_src(ta : comma_app_state::TeamAdminView) -> Option[String] {
   }
 }
 
-fn team_url_host(url : String) -> String {
+pub fn team_url_host(url : String) -> String {
   let s = url.trim().to_string()
   let start = if s.starts_with("https://") {
     8
@@ -172,9 +182,8 @@ fn team_meter_bar(parent : view::View, used : Int64, total : Int64) -> Unit {
 // --- A. Team › General (P1-073, P1-277, P2-259, P2-260, P2-244) -----------------------------------------------------
 
 fn team_general_edit_name_page(page : view::View, m : comma_app_state::AppModel) -> Unit {
-  let ta = signals::untracked(fn() { team_admin_now(m) })
-  let current = if ta.name != "" { ta.name } else { signals::untracked(fn() { team_name(m) }) }
-  let field = ui::Field::new(text=current)
+  let current = fn() { let ta = team_admin_now(m); if ta.name != "" { ta.name } else { team_name(m) } }
+  let field = ui::Field::new(text=signals::untracked(current))
   let error = signals::signal("")
   let submitted = signals::signal(false)
   let back = fn() { let _ = settings_pop_subpage() }
@@ -196,9 +205,9 @@ fn team_general_edit_name_page(page : view::View, m : comma_app_state::AppModel)
       let _ = box.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).gap(view::Live::Is(comma_tokens::space_lg))
       let trimmed = fn() { field.text().trim().to_string() }
       let invalid = fn() { let l = trimmed().length(); l < 2 || l > 80 }
-      let _ = comma_ui::input_field_node(box, field, label=msg("team_settings_name"), invalid=fn() { error.get() != "" || (invalid() && field.text() != current) })
+      let _ = comma_ui::input_field_node(box, field, label=msg("team_settings_name"), invalid=fn() { error.get() != "" || (invalid() && field.text() != current()) }, autofocus=true)
       box.reacts(fn() { field.text() }, fn(_t : String) { error.set("") }, at_start=false)
-      box.show(fn() { error.get() != "" || (invalid() && field.text() != current) }, fn(e : view::View) -> Unit {
+      box.show(fn() { error.get() != "" || (invalid() && field.text() != current()) }, fn(e : view::View) -> Unit {
         let _ = words_node(e, fn() { if error.get() != "" { error.get() } else { msg("team_settings_name_invalid") } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
       })
       let _ = box.box(fn(acts : view::View) -> Unit {
@@ -207,22 +216,21 @@ fn team_general_edit_name_page(page : view::View, m : comma_app_state::AppModel)
         let in_flight = fn() { team_admin_now(m).write("general:name") == "busy" }
         let _ = comma_ui::button_node(acts, fn() { msg("settings_profile_save") }, fn() {
           let v = signals::untracked(trimmed)
-          if signals::untracked(in_flight) || v.length() < 2 || v.length() > 80 || v == current {
+          if signals::untracked(in_flight) || v.length() < 2 || v.length() > 80 || v == signals::untracked(current) {
             return
           }
           error.set("")
           submitted.set(true)
           act_do(m, comma_app_state::SettingsCmd::SaveTeamName(v))
-        }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, disabled=fn() { submitted.get() || in_flight() || invalid() || trimmed() == current })
+        }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, disabled=fn() { submitted.get() || in_flight() || invalid() || trimmed() == current() })
       })
     })
   })
 }
 
 fn team_general_edit_slug_page(page : view::View, m : comma_app_state::AppModel) -> Unit {
-  let ta = signals::untracked(fn() { team_admin_now(m) })
-  let current = if ta.slug != "" { ta.slug } else { signals::untracked(fn() { m.more.team.get().slug }) }
-  let field = ui::Field::new(text=current)
+  let current = fn() { let ta = team_admin_now(m); if ta.slug != "" { ta.slug } else { m.more.team.get().slug } }
+  let field = ui::Field::new(text=signals::untracked(current))
   let error = signals::signal("")
   let submitted = signals::signal(false)
   let back = fn() { let _ = settings_pop_subpage() }
@@ -244,11 +252,11 @@ fn team_general_edit_slug_page(page : view::View, m : comma_app_state::AppModel)
       let _ = box.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).gap(view::Live::Is(comma_tokens::space_lg))
       let normalized = fn() -> String { ascii_lower(field.text().trim().to_string()) }
       let valid = fn() { slug_ok(normalized()) }
-      let _ = comma_ui::input_field_node(box, field, label=msg("team_settings_slug"), placeholder="comma.surf/" + current, invalid=fn() { error.get() != "" || (normalized() != "" && normalized() != current && !valid()) })
+      let _ = comma_ui::input_field_node(box, field, label=msg("team_settings_slug"), placeholder="comma.surf/" + signals::untracked(current), invalid=fn() { error.get() != "" || (normalized() != "" && normalized() != current() && !valid()) }, autofocus=true)
       box.reacts(fn() { field.text() }, fn(_t : String) {
         error.set("")
         let s : String = signals::untracked(normalized)
-        if s != current && slug_ok(s) {
+        if s != signals::untracked(current) && slug_ok(s) {
           m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CheckSlug(s))))
         }
       }, at_start=false)
@@ -257,7 +265,7 @@ fn team_general_edit_slug_page(page : view::View, m : comma_app_state::AppModel)
           return (error.get(), true)
         }
         let s = normalized()
-        if s == "" || s == current {
+        if s == "" || s == current() {
           return (msg("team_settings_slug_rule"), false)
         }
         if !slug_ok(s) {
@@ -288,7 +296,7 @@ fn team_general_edit_slug_page(page : view::View, m : comma_app_state::AppModel)
         let in_flight = fn() { team_admin_now(m).write("general:slug") == "busy" }
         let _ = comma_ui::button_node(acts, fn() { msg("settings_profile_save") }, fn() {
           let v : String = signals::untracked(normalized)
-          if signals::untracked(in_flight) || v == current || !slug_ok(v) {
+          if signals::untracked(in_flight) || v == signals::untracked(current) || !slug_ok(v) {
             return
           }
           error.set("")
@@ -296,7 +304,7 @@ fn team_general_edit_slug_page(page : view::View, m : comma_app_state::AppModel)
           act_do(m, comma_app_state::SettingsCmd::SaveTeamSlug(v))
         }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, disabled=fn() {
           let s = normalized()
-          submitted.get() || in_flight() || s == current || !slug_ok(s) || hint_text().1
+          submitted.get() || in_flight() || s == current() || !slug_ok(s) || hint_text().1
         })
       })
     })
@@ -325,6 +333,8 @@ fn org_general_category(c : view::View, f : Frame) -> Unit {
       }
     }
   })
+  // (another workspace shown: leaving the one before is no longer asked of anyone)
+  gone_with_workspace(c, m, leave_open, fn() { leave_submitted.set(false) })
   c.reacts(fn() { leave_open.get() }, fn(on : Bool) {
     if on {
       leave_blocked.set(false)
@@ -335,6 +345,8 @@ fn org_general_category(c : view::View, f : Frame) -> Unit {
         comma_ui::dialog_node(
         f.layer,
         leave_open,
+        dismiss_while=fn() { !leave_submitted.get() },
+        owner=c,
         fn() { if leave_blocked.get() { msg("team_settings_sole_owner_title") } else { msg("team_settings_leave_title") } },
         description=fn() {
           let org = team_name(m)
@@ -367,7 +379,7 @@ fn org_general_category(c : view::View, f : Frame) -> Unit {
                 leave_blocked.set(false)
                 leave_submitted.set(true)
                 m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LeaveTeam)))
-              }, hierarchy=comma_ui::Hierarchy::Destructive, disabled=fn() { m.more_busy("team:leave") })
+              }, hierarchy=comma_ui::Hierarchy::Destructive, disabled=fn() { leave_submitted.get() })
             }
           })
         },
@@ -376,19 +388,25 @@ fn org_general_category(c : view::View, f : Frame) -> Unit {
     }
   })
 
-  c.switch_by(fn() { (settings_subpage_now(comma_app_state::SettingsTab::TeamGeneral), team_admin_now(m).loaded, team_admin_now(m).read_failed, team_admin_now(m).reading, m.more.team.get().loaded, m.more.team.get().role, locale()) }, fn(page : view::View, k : (Option[SettingsSubpage], Bool, String, Bool, Bool, String, comma_i18n::Locale)) -> Unit {
-    let can_edit_now = signals::untracked(fn() { team_can_update_org(m) })
-    match k.0 {
-      Some(SettingsSubpage::TeamGeneralEditName) if can_edit_now => {
-        team_general_edit_name_page(page, m)
-        return
-      }
-      Some(SettingsSubpage::TeamGeneralEditSlug) if can_edit_now => {
-        team_general_edit_slug_page(page, m)
-        return
-      }
-      _ => ()
+  // (a page being edited is made once: the team read again, or how that went, leaves its words and the focus as they are)
+  let editing = fn() -> Option[SettingsSubpage] {
+    match settings_subpage_now(comma_app_state::SettingsTab::TeamGeneral) {
+      Some(p) if (p == SettingsSubpage::TeamGeneralEditName || p == SettingsSubpage::TeamGeneralEditSlug) && team_can_update_org(m) => Some(p)
+      _ => None
     }
+  }
+  c.switch_by(fn() { (editing(), team_admin_now(m).workspace, locale()) }, fn(at : view::View, k : (Option[SettingsSubpage], String, comma_i18n::Locale)) -> Unit {
+    match k.0 {
+      Some(SettingsSubpage::TeamGeneralEditName) => team_general_edit_name_page(at, m)
+      Some(_) => team_general_edit_slug_page(at, m)
+      None => org_general_page(at, f, leave_open, leave_submitted, leave_blocked, leave_error)
+    }
+  })
+}
+
+fn org_general_page(c : view::View, f : Frame, leave_open : signals::Signal[Bool], leave_submitted : signals::Signal[Bool], leave_blocked : signals::Signal[Bool], leave_error : signals::Signal[String]) -> Unit {
+  let m = f.model
+  c.switch_by(fn() { (team_admin_now(m).loaded, team_admin_now(m).read_failed, team_admin_now(m).reading, m.more.team.get().loaded, m.more.team.get().role) }, fn(page : view::View, _k : (Bool, String, Bool, Bool, String)) -> Unit {
     let _ = page.gap(view::Live::Is(comma_tokens::space_3xl))
     if render_team_state_if_needed(page, m) {
       return
@@ -428,7 +446,7 @@ fn org_general_category(c : view::View, f : Frame) -> Unit {
             let trig = comma_ui::icon_button_node(mo, ic("MoreHorizontalIcon"), fn() { msg("team_settings_icon_actions") }, fn() {
               comma_ui::cause(fn() { icon_menu_open.set(!signals::untracked(fn() { icon_menu_open.get() })) })
             }, size=comma_ui::Size::Medium, disabled=fn() { team_admin_now(m).write("icon") == "busy" })
-            menu_of(f.layer, trig, icon_menu_open, msg("team_settings_icon_actions"), fn() { [("remove", msg("settings_profile_remove_avatar"))] }, fn() { "" }, fn(id : String) {
+            menu_of(f.layer, trig, icon_menu_open, msg("team_settings_icon_actions"), fn() { [("remove", msg("settings_profile_remove_avatar"))] }, fn(id : String) {
               if id == "remove" {
                 act_do(m, comma_app_state::SettingsCmd::SaveTeamIcon(None))
               }
@@ -523,7 +541,7 @@ fn org_general_category(c : view::View, f : Frame) -> Unit {
               leave_blocked.set(false)
               leave_submitted.set(false)
               comma_ui::cause(fn() { leave_open.set(true) })
-            }, hierarchy=comma_ui::Hierarchy::Destructive, busy=fn() { m.more_busy("team:leave") })
+            }, hierarchy=comma_ui::Hierarchy::Destructive)
           }
         })
       }, last=true)
@@ -563,14 +581,14 @@ fn team_model_mark(parent : view::View, m : comma_app_state::AppModel, choice : 
   })
 }
 
-fn team_model_label(o : Option[comma_app_state::TeamModelOption]) -> String {
+pub fn team_model_label(o : Option[comma_app_state::TeamModelOption]) -> String {
   match o {
     None => msg("settings_providers_builtin")
     Some(x) => if x.label != "" { x.label } else if x.model != "" { x.model } else { x.id() }
   }
 }
 
-fn team_policy_error(code : String) -> String {
+pub fn team_policy_error(code : String) -> String {
   match code {
     "default_model_not_allowed" => msg("team_settings_models_default_refused")
     "invalid_model_policy" => msg("team_settings_models_invalid")
@@ -612,6 +630,7 @@ fn org_permissions_category(c : view::View, f : Frame) -> Unit {
     ]
     section(page, msg("team_settings_roles"), fn(card : view::View) {
       let _ = card.box(fn(tb : view::View) -> Unit {
+        settings_row_found(msg("team_settings_capabilities"), tb)
         let _ = tb.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_md)))
         let line = fn(label : () -> String, cells : Array[(String, Bool, Bool)], head : Bool, ruled : Bool) {
           let _ = tb.box(fn(r : view::View) -> Unit {
@@ -815,6 +834,7 @@ fn org_permissions_category(c : view::View, f : Frame) -> Unit {
                   auto: msg("settings_providers_picker_auto"),
                   auto_note: msg("settings_providers_picker_auto_note"),
                   allow_paid: msg("settings_providers_allow_paid"),
+                  allow_paid_hint: msg("settings_providers_allow_paid_on"),
                   allow_paid_auto: msg("settings_providers_allow_paid_auto"),
                   search: msg("settings_providers_picker_search"),
                   no_match: msg("settings_providers_picker_no_match"),
@@ -1185,7 +1205,8 @@ fn org_plugins_category(c : view::View, f : Frame) -> Unit {
           for i, p in ps {
             let id = p.id
             let _ = card.box(fn(r : view::View) -> Unit {
-              let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, comma_tokens::space_md + (if i == ps.length() - 1 { 0.0 } else { comma_tokens::border_width_0_5 }))))
+              settings_row_found(p.name, r)
+              let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::By(fn() { (comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, comma_tokens::space_md + (if i == ps.length() - 1 { 0.0 } else { comma_ui::line_width(r, comma_tokens::border_width_0_5) })) }))
               let _ = r.box(fn(lg : view::View) -> Unit {
                 let _ = lg.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
                 let drawn = match comma_ui::brand_logo_node(lg, brand_export_for(p), comma_tokens::space_xl) { Some(_) => true; None => false }
@@ -1226,100 +1247,45 @@ fn org_mcp_category(c : view::View, f : Frame) -> Unit {
   let more = fn(x : comma_app_state::MoreCmd) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(x))) }
   // Dialog state for Add / Edit / Delete organization MCP definition.
   let add_open = signals::signal(false)
-  let add_name = ui::Field::new()
-  let add_url = ui::Field::new()
-  let add_made = [false]
   let edit_open = signals::signal(false)
   let edit_target : signals::Signal[Option[comma_app_state::McpDefinition]] = signals::signal(None)
-  let edit_name = ui::Field::new()
-  let edit_url = ui::Field::new()
-  let edit_transport = signals::signal("streamable-http")
-  let edit_made = [false]
   let del_open = signals::signal(false)
   let del_target : signals::Signal[Option[comma_app_state::McpDefinition]] = signals::signal(None)
-  let del_made = [false]
-  let wide = comma_tokens::dialog_width_default - 2.0 * comma_tokens::space_xl
-
-  c.reacts(fn() { add_open.get() }, fn(on : Bool) {
-    if on && !add_made[0] {
-      add_made[0] = true
-      comma_ui::dialog_node(f.layer, add_open, fn() { msg("team_settings_mcp_add_organization") }, description=fn() { msg("team_settings_mcp_add_organization_description") }, body=fn(b : view::View) {
-        let _ = b.gap(view::Live::Is(comma_tokens::space_lg))
-        let _ = comma_ui::input_field_node(b, add_name, label=msg("team_settings_name"), placeholder=msg("team_settings_mcp_example"), width=wide)
-        let _ = comma_ui::input_field_node(b, add_url, label=msg("plugins_mcp_url"), placeholder="https://mcp.example.com/sse", width=wide)
-      }, actions=fn(a : view::View) {
-        let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { add_open.set(false) }) })
-        let _ = comma_ui::dialog_action_node(a, fn() { msg("team_settings_mcp_add") }, fn() {
-          let u = add_url.text().trim().to_string()
-          let n = add_name.text().trim().to_string()
-          if u == "" || n == "" {
-            return
-          }
-          more(comma_app_state::MoreCmd::AddMcp(u, n))
-          add_name.set("")
-          add_url.set("")
-          comma_ui::cause(fn() { add_open.set(false) })
-        }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { add_url.text().trim() == "" || add_name.text().trim() == "" })
-      })
+  // (TeamSettingsMcpTab.tsx `definitionError`: a role that may not change them says so, else each dialog its own words)
+  let forbidden_or = fn(code : String, other : String) {
+    match code {
+      "forbidden" | "insufficient_role" | "owner_or_admin_required" | "http_403" => msg("team_settings_save_forbidden")
+      _ => other
     }
-  })
-
-  c.reacts(fn() { edit_open.get() }, fn(on : Bool) {
-    if on && !edit_made[0] {
-      edit_made[0] = true
-      comma_ui::dialog_node(f.layer, edit_open, fn() { msg("team_settings_mcp_edit_organization") }, description=fn() { msg("team_settings_mcp_edit_organization_description") }, body=fn(b : view::View) {
-        let _ = b.gap(view::Live::Is(comma_tokens::space_lg))
-        let _ = comma_ui::input_field_node(b, edit_name, label=msg("team_settings_name"), width=wide)
-        let _ = comma_ui::input_field_node(b, edit_url, label=msg("plugins_mcp_url"), width=wide)
-        let _ = choice(b, f.layer, msg("team_settings_mcp_transport"), fn() { [("streamable-http", "Streamable HTTP"), ("sse", "SSE")] }, fn() { edit_transport.get() }, fn(id : String) { edit_transport.set(id) }, width=wide)
-      }, actions=fn(a : view::View) {
-        let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { edit_open.set(false) }) })
-        let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_save") }, fn() {
-          match signals::untracked(fn() { edit_target.get() }) {
-            Some(d) => {
-              let n = edit_name.text().trim().to_string()
-              let u = edit_url.text().trim().to_string()
-              if n == "" || u == "" {
-                return
-              }
-              more(comma_app_state::MoreCmd::EditMcp(d.id, n, u, signals::untracked(fn() { edit_transport.get() })))
-              comma_ui::cause(fn() { edit_open.set(false) })
-            }
-            None => ()
-          }
-        }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { edit_name.text().trim() == "" || edit_url.text().trim() == "" })
-      })
-    }
-  })
-
-  c.reacts(fn() { del_open.get() }, fn(on : Bool) {
-    if on && !del_made[0] {
-      del_made[0] = true
-      comma_ui::dialog_node(f.layer, del_open, fn() { msg("team_settings_mcp_delete_organization") }, description=fn() {
-        match del_target.get() {
-          Some(d) =>
-            if d.groups == 0 {
-              msg("team_settings_mcp_delete_unused", args=[("name", d.name)])
-            } else if d.groups == 1 {
-              msg("team_settings_mcp_delete_used_one", args=[("name", d.name)])
-            } else {
-              msg("team_settings_mcp_delete_used", args=[("name", d.name), ("count", d.groups.to_string())])
-            }
-          None => ""
+  }
+  mcp_form_dialog(c, m, f.layer, add_open, fn() { msg("team_settings_mcp_add_organization") }, fn() { msg("team_settings_mcp_add_organization_description") }, fn() { msg("team_settings_mcp_add") }, fn() { msg("plugins_mcp_connecting") }, fn(url, name, _transport, ticket) { comma_app_state::MoreCmd::AddMcp(url, name, ticket) }, fn(code) { forbidden_or(code, mcp_add_failure_words(code)) })
+  mcp_form_dialog(c, m, f.layer, edit_open, fn() { msg("team_settings_mcp_edit_organization") }, fn() { msg("team_settings_mcp_edit_organization_description") }, fn() { msg("settings_profile_save") }, fn() { msg("team_settings_mcp_saving") }, fn(url, name, transport, ticket) {
+    comma_app_state::MoreCmd::EditMcp(match signals::untracked(fn() { edit_target.get() }) { Some(d) => d.id; None => "" }, name, url, transport, ticket)
+  }, fn(code) { forbidden_or(code, msg("team_settings_save_failed")) }, name_label=fn() { msg("team_settings_name") }, initial=fn() { edit_target.get() })
+  // (DeleteOrganizationMcpDialog: it stays while the deletion is asked, and says why where it was refused)
+  let (deleting, delete_refused, ask_delete) = mcp_change_of(c, m, del_open)
+  comma_ui::dialog_node(f.layer, del_open, fn() { msg("team_settings_mcp_delete_organization") }, owner=c, dismiss_while=not_waiting(deleting), description=fn() {
+    match del_target.get() {
+      Some(d) =>
+        if d.groups == 0 {
+          msg("team_settings_mcp_delete_unused", args=[("name", d.name)])
+        } else if d.groups == 1 {
+          msg("team_settings_mcp_delete_used_one", args=[("name", d.name)])
+        } else {
+          msg("team_settings_mcp_delete_used", args=[("name", d.name), ("count", d.groups.to_string())])
         }
-      }, actions=fn(a : view::View) {
-        let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { del_open.set(false) }) })
-        let _ = comma_ui::dialog_action_node(a, fn() { msg("team_settings_mcp_delete_confirm") }, fn() {
-          match signals::untracked(fn() { del_target.get() }) {
-            Some(d) => {
-              more(comma_app_state::MoreCmd::RemoveMcpDefinition(d.id))
-              comma_ui::cause(fn() { del_open.set(false) })
-            }
-            None => ()
-          }
-        }, hierarchy=comma_ui::Hierarchy::Destructive)
-      })
+      None => ""
     }
+  }, body=fn(b : view::View) {
+    member_error_line(b, fn() { let code = delete_refused(); if code == "" { "" } else { forbidden_or(code, msg("team_settings_mcp_delete_failed")) } })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { del_open.set(false) }) }, disabled=deleting)
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("team_settings_mcp_delete_confirm") }, fn() {
+      match signals::untracked(fn() { del_target.get() }) {
+        Some(d) => ask_delete(fn(ticket : Int) { comma_app_state::MoreCmd::RemoveMcpDefinition(d.id, ticket) })
+        None => ()
+      }
+    }, hierarchy=comma_ui::Hierarchy::Destructive, disabled=deleting)
   })
 
   let _ = c.box(fn(col : view::View) -> Unit {
@@ -1360,8 +1326,6 @@ fn org_mcp_category(c : view::View, f : Frame) -> Unit {
       section_with(s, msg("team_settings_mcp_organization"), fn(act : view::View) {
         if can_manage {
           let _ = comma_ui::button_node(act, fn() { msg("team_settings_mcp_add_server") }, fn() {
-            add_name.set("")
-            add_url.set("")
             comma_ui::cause(fn() { add_open.set(true) })
           }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, leading=ic("PlusIcon"))
         }
@@ -1389,12 +1353,9 @@ fn org_mcp_category(c : view::View, f : Frame) -> Unit {
                 out.push(("delete", msg("team_settings_mcp_delete")))
                 out
               }
-              menu_of(f.layer, trig, row_menu_open, msg("team_settings_mcp_definition_actions", args=[("name", d.name)]), items, fn() { "" }, fn(act_id : String) {
+              menu_of(f.layer, trig, row_menu_open, msg("team_settings_mcp_definition_actions", args=[("name", d.name)]), items, fn(act_id : String) {
                 if act_id == "edit" {
                   edit_target.set(Some(d))
-                  edit_name.set(d.name)
-                  edit_url.set(d.url)
-                  edit_transport.set(if d.transport == "sse" { "sse" } else { "streamable-http" })
                   comma_ui::cause(fn() { edit_open.set(true) })
                 } else if act_id == "delete" {
                   del_target.set(Some(d))
@@ -1437,7 +1398,7 @@ fn org_mcp_category(c : view::View, f : Frame) -> Unit {
             let trig = comma_ui::icon_button_node(x, ic("MoreHorizontalIcon"), fn() { msg("team_settings_mcp_connection_actions", args=[("name", sv.name)]) }, fn() {
               comma_ui::cause(fn() { conn_menu_open.set(!signals::untracked(fn() { conn_menu_open.get() })) })
             }, size=comma_ui::Size::Medium)
-            menu_of(f.layer, trig, conn_menu_open, msg("team_settings_mcp_connection_actions", args=[("name", sv.name)]), fn() { [("disconnect", msg("team_settings_mcp_disconnect"))] }, fn() { "" }, fn(_id : String) {
+            menu_of(f.layer, trig, conn_menu_open, msg("team_settings_mcp_connection_actions", args=[("name", sv.name)]), fn() { [("disconnect", msg("team_settings_mcp_disconnect"))] }, fn(_id : String) {
               more(comma_app_state::MoreCmd::RemoveMcp(sv.id))
             })
           }, last=i == servers.length() - 1 && (mcp_read == "" || mcp_read == "ready" || mcp_read == "loading"), dense=true, leading=mcp_cube, title_status=fn(b : view::View) {
@@ -1456,6 +1417,14 @@ fn org_mcp_category(c : view::View, f : Frame) -> Unit {
 
 // --- E. Team › Usage (P2-263, P2-369) --------------------------------------------------------------------------------
 
+// (the CFT console a managed or unmanaged org's billing is in; "" another tier's, or none known)
+fn team_pool_console(t : comma_app_state::TeamFeed, ta : comma_app_state::TeamAdminView) -> String {
+  if t.billing_tier != "managed" && t.billing_tier != "unmanaged" {
+    return ""
+  }
+  team_billing_console_url(if ta.console_url != "" { ta.console_url } else { t.console_url }, if ta.slug != "" { ta.slug } else { t.slug })
+}
+
 fn org_usage_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
   let open_url = fn(u : String) { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(u))) }
   let _ = c.box(fn(col : view::View) -> Unit {
@@ -1470,14 +1439,11 @@ fn org_usage_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
       let admin = ta.admin() || t.can_manage
       let pool_exhausted = ta.exhaustion == "team_pool_exhausted"
       let member_exhausted = ta.exhaustion == "member_cap_exhausted"
-      let console_base = if ta.console_url != "" { ta.console_url } else { t.console_url }
-      let slug = if ta.slug != "" { ta.slug } else { t.slug }
       // (TeamSettingsUsageTab.tsx `poolAction`: a self-serve org adds to its pool by seats on the Members tab, shown
       // only to whom may manage them; a CFT-managed (or unmanaged) org's billing is in the CFT console; an unknown tier
       // offers neither)
       let self_serve = t.billing_tier == "self_serve"
-      let console_tier = t.billing_tier == "managed" || t.billing_tier == "unmanaged"
-      let billing_url = if console_tier { team_billing_console_url(console_base, slug) } else { "" }
+      let billing_url = team_pool_console(t, ta)
       let seats_link = self_serve && t.seats_manage
       let p_start = format_team_day(ta.period_start, zh)
       let p_end = format_team_day(ta.period_end, zh)
@@ -1556,7 +1522,8 @@ fn org_usage_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
                 let used_str = msg("team_settings_amount_of", args=[("used", usd_words(used)), ("total", usd_words(cap))])
                 let over = used > cap
                 let _ = card.box(fn(mb : view::View) -> Unit {
-                  let _ = mb.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl + (if over { comma_tokens::border_width_0_5 } else { 0.0 })))).gap(view::Live::Is(comma_tokens::space_md))
+                  settings_row_found(msg("team_settings_my_used"), mb)
+                  let _ = mb.padding(view::Live::By(fn() { (comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl + (if over { comma_ui::line_width(mb, comma_tokens::border_width_0_5) } else { 0.0 })) })).gap(view::Live::Is(comma_tokens::space_md))
                   let _ = mb.box(fn(top : view::View) -> Unit {
                     let _ = top.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl))
                     let _ = top.box(fn(copy : view::View) -> Unit {

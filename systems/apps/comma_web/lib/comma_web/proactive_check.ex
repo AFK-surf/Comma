@@ -17,7 +17,7 @@ defmodule CommaWeb.ProactiveCheck do
     unique: [period: :infinity, fields: [:worker, :args], states: :incomplete]
 
   require Logger
-  import Ecto.Query, only: [from: 2]
+  import Ecto.Query, only: [from: 2, dynamic: 2]
   alias Comma.{MemberSourceItems, Repo}
   alias Comma.Data.RecommendationProfile
 
@@ -1048,16 +1048,10 @@ defmodule CommaWeb.ProactiveCheck do
 
           non_pending =
             Enum.reject(pending_views, fn item ->
-              {_key, expected_obs, entry} = Delivery.resolve_existing_entry(routed, item, owner)
+              {key, obs, entry} = Delivery.resolve_existing_entry(routed, item, owner)
 
-              match?(
-                %{
-                  "owner_id" => ^owner,
-                  "message_id" => ^expected_obs,
-                  "pending" => %{"command" => %{"action" => "present", "direct_home" => %{}}}
-                },
-                entry
-              )
+              get_in(item, ["record", Access.key(:attention), "close_targets"]) != nil or
+                Delivery.pending_present?(entry, key, obs, owner)
             end)
 
           {earlier, fresh} =
@@ -1074,13 +1068,13 @@ defmodule CommaWeb.ProactiveCheck do
 
         true ->
           {recovered_pending, failed_recoveries, remaining_views, conversation} =
-            recover_pending_direct_home(
+            Delivery.recover_pending_present(
               workspace,
               ctx,
               home,
-              owner,
+              profile,
               conversation,
-              pending_views
+              pending_views ++ resolved_present_views(profile, conversation)
             )
 
           routed = MailInteraction.entries(conversation)
@@ -1123,11 +1117,11 @@ defmodule CommaWeb.ProactiveCheck do
           end
 
           {recovered_prep, failed_prep_recoveries, prep_items, conversation} =
-            recover_pending_direct_home(
+            Delivery.recover_pending_present(
               workspace,
               ctx,
               home,
-              owner,
+              profile,
               conversation,
               prep_items
             )
@@ -1199,7 +1193,8 @@ defmodule CommaWeb.ProactiveCheck do
                            now,
                            remaining_handoffs,
                            exclude_fallback_models,
-                           job_deadline_ms
+                           job_deadline_ms,
+                           all_recovered
                          ) do
                       {:ok, rest_outcome} ->
                         if Enum.any?(
@@ -1246,6 +1241,9 @@ defmodule CommaWeb.ProactiveCheck do
     error
   end
 
+  defp finalize_consume_result({:ok, _outcome}, _recovered, [{:router, reason} | _]),
+    do: {:error, reason, nil}
+
   defp finalize_consume_result({:ok, _outcome}, _recovered, [first_error | _rest]),
     do: {:error, {:direct_home_recovery_failed, first_error}, nil}
 
@@ -1263,103 +1261,33 @@ defmodule CommaWeb.ProactiveCheck do
     )
   end
 
-  defp recover_pending_direct_home(_workspace, _ctx, _home, _owner, conversation, []),
-    do: {[], [], [], conversation}
+  # Sources settled by an older worker are outside pending/2. Only look up
+  # exact source keys derived from reserved checks, then verify the observation.
+  defp resolved_present_views(profile, conversation) do
+    owner = profile.user_id
+    entries = MailInteraction.entries(conversation)
 
-  defp recover_pending_direct_home(workspace, ctx, home, owner, conversation, views) do
-    routed = MailInteraction.entries(conversation)
-
-    {recovered_rev, failed_rev, remaining_rev, any_committed?} =
-      Enum.reduce(views, {[], [], [], false}, fn item, {rec, failed, rem, changed?} ->
-        {key, expected_obs, entry} = Delivery.resolve_existing_entry(routed, item, owner)
-
-        case entry do
-          %{
-            "owner_id" => ^owner,
-            "message_id" => ^expected_obs,
-            "pending" => %{"command" => %{"action" => "present", "direct_home" => %{}} = cmd}
-          } ->
-            case ConversationServer.mail_interaction(ctx.group_id, home, owner, ctx.agent_id, cmd) do
-              {:ok, committed} ->
-                dedup_req_id =
-                  case committed["home_message_id"] do
-                    id when is_binary(id) and id != "" -> "direct:" <> id
-                    _ -> cmd["request_id"]
-                  end
-
-                fallback_res =
-                  if is_binary(dedup_req_id) and dedup_req_id != "" do
-                    ProactiveDirectHome.enqueue_unread_fallback(
-                      workspace,
-                      owner,
-                      home,
-                      key,
-                      committed,
-                      dedup_req_id,
-                      Comma.Accounts.present?(owner)
-                    )
-                  else
-                    :skipped
-                  end
-
-                case fallback_res do
-                  {:error, reason} ->
-                    Logger.warning(
-                      "proactive_check pending_direct_fallback_enqueue_failed key=#{key} reason=#{inspect(reason)}"
-                    )
-
-                    {rec, [{key, {:unread_fallback_enqueue_failed, reason}} | failed], rem, true}
-
-                  _ ->
-                    Closure.settle(
-                      [item],
-                      "routed",
-                      committed["urgency"],
-                      committed["assessment"],
-                      pool: committed["pool"],
-                      decision: get_in(committed, ["decision", "decision"]),
-                      reason: get_in(committed, ["decision", "reason"])
-                    )
-
-                    {[item | rec], failed, rem, true}
-                end
-
-              {:error, reason} ->
-                Logger.warning(
-                  "proactive_check pending_direct_replay_failed key=#{key} reason=#{inspect(reason)}"
-                )
-
-                {rec, [{key, reason} | failed], rem, changed?}
-
-              other ->
-                Logger.warning(
-                  "proactive_check pending_direct_replay_failed key=#{key} reason=#{inspect(other)}"
-                )
-
-                {rec, [{key, other} | failed], rem, changed?}
-            end
-
-          _ ->
-            {rec, failed, [item | rem], changed?}
-        end
-      end)
-
-    refreshed_conv =
-      if any_committed? do
-        case Conversations.get_group_conversation_record(ctx.group_id, home) do
-          {:ok, %{} = refreshed} -> refreshed
-          _ -> conversation
-        end
-      else
-        conversation
+    keys =
+      for {key, %{"source_url" => url, "account_id" => source} = entry} <- entries,
+          is_binary(url) and is_binary(source),
+          Delivery.pending_present?(entry, key, entry["message_id"], owner) do
+        digest = Base.encode16(:crypto.hash(:sha256, url), case: :lower)
+        dynamic([i], i.source_id == ^source and i.item_key == ^digest)
       end
 
-    {
-      Enum.reverse(recovered_rev),
-      Enum.reverse(failed_rev),
-      Enum.reverse(remaining_rev),
-      refreshed_conv
-    }
+    if keys == [] do
+      []
+    else
+      filter = Enum.reduce(keys, fn pair, acc -> dynamic([i], ^acc or ^pair) end)
+
+      records =
+        from(i in Comma.Data.MemberSourceItem,
+          where: i.profile_id == ^profile.id and i.attention["outcome"] == "resolved",
+          where: ^filter
+        )
+
+      for record <- Repo.all(records), do: view(record)
+    end
   end
 
   defp route_otp_fast_pass(
@@ -1528,7 +1456,8 @@ defmodule CommaWeb.ProactiveCheck do
          now,
          handoff_limit,
          exclude_fallback_models,
-         job_deadline_ms
+         job_deadline_ms,
+         recovered \\ []
        ) do
     at = DateTime.from_unix!(now, :millisecond)
 
@@ -1645,6 +1574,7 @@ defmodule CommaWeb.ProactiveCheck do
       end
 
       route_opts = [
+        recovered: recovered,
         snapshot_tail_seq: snapshot_tail_seq,
         owner_ctx: owner_ctx,
         now_at: at,

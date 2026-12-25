@@ -3905,7 +3905,7 @@ test "proactivity R2-P1: SSE stream handles >64KiB PRD/Demo/Image, >256KiB cap, 
   debug_assert(sse_img.length() > 300_000, "image SSE payload > 300 KiB")
   let live = Mutex::new(ProactivityLiveGate::{
     auth_epoch: 1, privacy_epoch: 0, workspace_id: "ws-1", proposals_enabled: true, preferences_enabled: true, sse_enabled: true,
-    roots_gen: 0, roots: [], spotlight_id: 0, cli_gen: 0, cli_vetoed: [], closed: false, api_call: None, inline_call: None, preview_cut: 0, preview_keep: [],
+    roots_gen: 0, roots: [], spotlight_id: 0, prewarm_id: 0, prewarm_open: false, cli_gen: 0, cli_vetoed: [], closed: false, api_call: None, inline_call: None, preview_cut: 0, preview_keep: [],
   })
   // (asked under this very account and workspace: a draft call is held to what it was asked under)
   let r2_stamp = Some(LiveStamp::{
@@ -4225,7 +4225,7 @@ test "proactivity R2-P4: open_external_source blocks substring bypass and veto d
           title: "T", body_markdown: "See [trusted](https://evil.com.trusted.org/a) and [wiki](https://en.wikipedia.org/wiki/Foo_(bar)). 详见https://example.org/doc，以及*https://example.org/bold*。",
           artifact_kind: PreviewArtifactKind::Prd, artifact_mime: "", image_base64: "", image_bytes: Bytes::new(0).to_imm(), image_content_hash: "", image_verified_dims: None, demo_html: "",
           snapshot_at_ms: 1000L, valid_until_ms: 60_000L, expires_at_ms: 600_000L,
-          stale_unverified: false, discussion_updated: false, contributing_sources: [].to_imm(),
+          stale_unverified: false, discussion_updated: false, contributing_sources: ImmArray::new(),
         }))
       },
       preview_lease: fn(_, _, _, _, k) { k(Err(PreviewApiError::{ error_code: "unused", retryable: false })) },
@@ -4306,7 +4306,7 @@ test "proactivity R2-P5: reopening draft cancels queued offline discard and hand
       draft_id: did, draft_rev: 1, row_generation: 1, mail_key: "mk-" + did, intent_epoch: "ie", evidence_rev: "ev",
       title: "T", body_markdown: "body", artifact_kind: PreviewArtifactKind::Prd, artifact_mime: "", image_base64: "", image_bytes: Bytes::new(0).to_imm(), image_content_hash: "", image_verified_dims: None, demo_html: "",
       snapshot_at_ms: 1000L, valid_until_ms: 60_000L, expires_at_ms: 600_000L,
-      stale_unverified: false, discussion_updated: false, contributing_sources: [].to_imm(),
+      stale_unverified: false, discussion_updated: false, contributing_sources: ImmArray::new(),
     }
   }
   let mgr = EphemeralPreviewManager::new(EphemeralPreviewDeps::{
@@ -4510,7 +4510,7 @@ test "proactivity R2-P7: DiskFull save error survives worker.drain sync_preview_
     draft_id: "d-save", draft_rev: 1, row_generation: 1, mail_key: "mk", intent_epoch: "ie", evidence_rev: "ev",
     title: "PRD", body_markdown: "content", artifact_kind: PreviewArtifactKind::Prd, artifact_mime: "", image_base64: "", image_bytes: Bytes::new(0).to_imm(), image_content_hash: "", image_verified_dims: None, demo_html: "",
     snapshot_at_ms: now, valid_until_ms: now + 60_000L, expires_at_ms: now + 600_000L,
-    stale_unverified: false, discussion_updated: false, contributing_sources: [].to_imm(),
+    stale_unverified: false, discussion_updated: false, contributing_sources: ImmArray::new(),
   }
   host.open_draft_preview("d-save", Some(1))
   let open_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _, _)) => id; _ => 0 }
@@ -4541,7 +4541,7 @@ test "proactivity R2-P8: PreviewDiscardDone from explicit discard and system win
       draft_id: "d-disc", draft_rev: 2, row_generation: 3, mail_key: "mk", intent_epoch: "ie", evidence_rev: "ev",
       title: "PRD", body_markdown: "content", artifact_kind: PreviewArtifactKind::Prd, artifact_mime: "", image_base64: "", image_bytes: Bytes::new(0).to_imm(), image_content_hash: "", image_verified_dims: None, demo_html: "",
       snapshot_at_ms: now, valid_until_ms: now + 60_000L, expires_at_ms: now + 600_000L,
-      stale_unverified: false, discussion_updated: false, contributing_sources: [].to_imm(),
+      stale_unverified: false, discussion_updated: false, contributing_sources: ImmArray::new(),
     }
     host.open_draft_preview("d-disc", Some(2))
     let open_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _, _)) => id; _ => 0 }
@@ -4610,7 +4610,7 @@ test "proactivity R2-P8: PreviewDiscardDone from explicit discard and system win
       draft_id: "d-old", draft_rev: 1, row_generation: 2, mail_key: "mk", intent_epoch: "ie", evidence_rev: "ev",
       title: "PRD", body_markdown: "content", artifact_kind: PreviewArtifactKind::Prd, artifact_mime: "", image_base64: "", image_bytes: Bytes::new(0).to_imm(), image_content_hash: "", image_verified_dims: None, demo_html: "",
       snapshot_at_ms: now, valid_until_ms: now + 60_000L, expires_at_ms: now + 600_000L,
-      stale_unverified: false, discussion_updated: false, contributing_sources: [].to_imm(),
+      stale_unverified: false, discussion_updated: false, contributing_sources: ImmArray::new(),
     }
     host.open_draft_preview("d-old", Some(1))
     let open_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _, _)) => id; _ => 0 }
@@ -4911,7 +4911,7 @@ fn w2a_draft(rev : Int, body : String, stale : Bool, valid~ : Int64 = 1_000_000L
     expires_at_ms: 0L,
     stale_unverified: stale,
     discussion_updated: false,
-    contributing_sources: [].to_imm(),
+    contributing_sources: ImmArray::new(),
   }
 }
 

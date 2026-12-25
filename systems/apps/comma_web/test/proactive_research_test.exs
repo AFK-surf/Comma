@@ -550,7 +550,7 @@ defmodule CommaWeb.ProactiveResearchTest do
              )
   end
 
-  test "ProactiveCheck.decide/5 requires a non-trivial link for signal handoffs even when matchedPortraitTerms hits" do
+  test "ProactiveCheck.decide/5 requires a non-trivial link for daily signals even when matchedPortraitTerms hits" do
     matter =
       %{
         "id" => "i1",
@@ -586,7 +586,7 @@ defmodule CommaWeb.ProactiveResearchTest do
         "Medalsmith was featured in [DEX #373](https://dexweekly.example/issues/373) and [PR](https://github.com/AFK-surf/Cue/pull/5590)."
     }
 
-    assert {:ok, {:handoff, _item, cleaned}} =
+    assert {:ok, {:settle, "signal", %{"message" => cleaned}}} =
              ProactiveCheck.decide(base_answer, matter, SystemsClock.utc_now(), [],
                related_context: [%{"url" => "https://github.com/AFK-surf/Cue/pull/5590"}]
              )
@@ -2247,7 +2247,7 @@ defmodule CommaWeb.ProactiveResearchTest do
               "cost" => "Comma 1.0.5 (27) TestFlight upload rejected by Apple",
               "due" => nil,
               "reversible" => true,
-              "decision" => "signal",
+              "decision" => "interrupt",
               "reason" =>
                 "ios-testflight.yml restores 1.0.5 (27) on Re-run; fresh workflow_dispatch with version_bump=patch is required.",
               "message" =>
@@ -2262,7 +2262,7 @@ defmodule CommaWeb.ProactiveResearchTest do
 
     assert Enum.all?(blocker["checks"], & &1["pass"])
     assert blocker["judgment"]["outcome"] == "routed"
-    assert blocker["judgment"]["decision"] == "signal"
+    assert blocker["judgment"]["decision"] == "interrupt"
     assert blocker["judgment"]["research"]["rounds"] == 3
     assert length(blocker["judgment"]["research"]["queries"]) == 4
 

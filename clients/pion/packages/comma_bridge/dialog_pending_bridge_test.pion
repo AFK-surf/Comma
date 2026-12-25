@@ -1,0 +1,148 @@
+// The dialogs that closed before the server had answered, held to TeamSettingsMcpTab.tsx (`McpServerFormDialog`,
+// `DeleteOrganizationMcpDialog`) and PersonalMeetingJoinDialog.tsx: each stays while it is asked, keeps what was typed
+// and says why where the server refuses, and closes once it is taken.
+
+import "comma_app"
+import "comma_app_state"
+import "ui"
+import "view"
+
+let DPB_MCP : String = "/v1/comma/workspaces/ws_team/mcp-servers"
+let DPB_DEF : String = "/v1/comma/workspaces/ws_team/mcp-servers/org_1/definition"
+
+fn dpb_list(name : String) -> String {
+  "{\"servers\":[],\"organization_servers\":[" + (if name == "" { "" } else { "{\"id\":\"org_1\",\"name\":\"" + name + "\",\"url\":\"https://mcp.example.com/sse\",\"transport\":\"sse\",\"bound\":false,\"bound_groups_count\":2}" }) + "]}"
+}
+
+// (one request answered, and the page shown again; its list read again answered with `name`)
+fn dpb_answer(r : TmRun, method : String, path : String, status : Int, body : String, name~ : String = "Wiki") -> Unit {
+  debug_assert(r.srv.host.respond(method, path, status, body), method + " " + path + " asked")
+  r.step()
+  let _ = r.srv.host.respond("GET", DPB_MCP, 200, dpb_list(name))
+  r.step()
+}
+
+fn dpb_open(t : ui::Tester, title : String) -> Bool {
+  t.query(view::Role::Dialog, label=comma_app::msg(title)) is Some(_)
+}
+
+// (under way: neither Escape, a press beside it nor Cancel closes it)
+fn dpb_held(t : ui::Tester, title : String) -> Unit {
+  t.run_shown(300.0)
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(dpb_open(t, title), "Escape leaves it: " + title)
+  t.tap(8.0, 450.0)
+  t.run_shown(400.0)
+  debug_assert(dpb_open(t, title), "a press beside it leaves it: " + title)
+  debug_assert(t.get(view::Role::Button, label=comma_app::msg("settings_profile_cancel")).disabled, "Cancel waits: " + title)
+}
+
+fn dpb_mcp() -> TmRun {
+  let r = tm_open("owner", [tm_member("u1", "Lin", "owner", "active")])
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamMcp))
+  r.step()
+  let _ = r.srv.host.respond("GET", DPB_MCP, 200, dpb_list("Wiki"))
+  r.step()
+  debug_assert(tm_shows(r.t, "Wiki"), "the organization's server listed: " + tm_words(r.t))
+  r
+}
+
+fn dpb_row(r : TmRun, item : String) -> Unit {
+  r.t.click(view::Role::Button, label=comma_app::msg("team_settings_mcp_definition_actions", args=[("name", "Wiki")]))
+  r.t.run_shown(300.0)
+  r.t.click(view::Role::MenuItem, label=comma_app::msg(item))
+  r.t.run_shown(400.0)
+}
+
+test "pending dialog: an organization's MCP server added waits for the server; refused, the form is kept and says why; taken, it closes" {
+  let r = dpb_mcp()
+  let t = r.t
+  let title = "team_settings_mcp_add_organization"
+  t.click(view::Role::Button, label=comma_app::msg("team_settings_mcp_add_server"))
+  t.run_shown(400.0)
+  let url = comma_app::msg("plugins_mcp_url")
+  t.act(view::Role::TextField, view::Action::SetText("https://bad.example.com/mcp"), label=url)
+  t.run_shown(100.0)
+  let add = comma_app::msg("team_settings_mcp_add")
+  t.click(view::Role::Button, label=add)
+  dpb_held(t, title)
+  debug_assert(t.get(view::Role::TextField, label=url).disabled && t.get(view::Role::Button, label=comma_app::msg("plugins_mcp_connecting")).disabled, "its field waits, and it says it is connecting")
+  dpb_answer(r, "POST", DPB_MCP, 422, "{\"error\":\"mcp_server_unreachable\"}")
+  debug_assert(dpb_open(t, title) && t.query(view::Role::Alert, label=comma_app::msg("plugins_mcp_error_unreachable")) is Some(_) && t.get(view::Role::TextField, label=url).value == "https://bad.example.com/mcp", "refused: why, over what was typed: " + tm_words(t))
+  t.click(view::Role::Button, label=add)
+  dpb_answer(r, "POST", DPB_MCP, 403, "{\"error\":\"forbidden\"}")
+  debug_assert(t.query(view::Role::Alert, label=comma_app::msg("team_settings_save_forbidden")) is Some(_), "a role that may not: said so: " + tm_words(t))
+  t.click(view::Role::Button, label=add)
+  dpb_answer(r, "POST", DPB_MCP, 200, dpb_list("Wiki"))
+  debug_assert(!dpb_open(t, title), "taken: closed: " + tm_words(t))
+  // (opened again: blank, nothing said of before)
+  t.click(view::Role::Button, label=comma_app::msg("team_settings_mcp_add_server"))
+  t.run_shown(400.0)
+  debug_assert(t.get(view::Role::TextField, label=url).value == "" && t.query(view::Role::Alert, label=comma_app::msg("team_settings_save_forbidden")) is None, "a new form")
+  t.dispose()
+}
+
+test "pending dialog: an organization's MCP server edited and deleted wait for the server, say why where refused, and close once taken" {
+  let r = dpb_mcp()
+  let t = r.t
+  let edit = "team_settings_mcp_edit_organization"
+  let name = comma_app::msg("team_settings_name")
+  dpb_row(r, "team_settings_mcp_edit")
+  debug_assert(t.get(view::Role::TextField, label=name).value == "Wiki" && t.get(view::Role::TextField, label=comma_app::msg("plugins_mcp_url")).value == "https://mcp.example.com/sse", "starts from what it is")
+  t.act(view::Role::TextField, view::Action::SetText("Wiki two"), label=name)
+  t.run_shown(100.0)
+  let save = comma_app::msg("settings_profile_save")
+  t.click(view::Role::Button, label=save)
+  dpb_held(t, edit)
+  debug_assert(t.get(view::Role::Button, label=comma_app::msg("team_settings_mcp_saving")).disabled, "it says it is saving")
+  dpb_answer(r, "PATCH", DPB_DEF, 500, "{\"error\":\"internal\"}")
+  debug_assert(dpb_open(t, edit) && t.query(view::Role::Alert, label=comma_app::msg("team_settings_save_failed")) is Some(_) && t.get(view::Role::TextField, label=name).value == "Wiki two", "refused: why, over what was typed: " + tm_words(t))
+  t.click(view::Role::Button, label=save)
+  dpb_answer(r, "PATCH", DPB_DEF, 200, dpb_list("Wiki"))
+  debug_assert(!dpb_open(t, edit), "saved: closed: " + tm_words(t))
+  let del = "team_settings_mcp_delete_organization"
+  dpb_row(r, "team_settings_mcp_delete")
+  let confirm = comma_app::msg("team_settings_mcp_delete_confirm")
+  t.click(view::Role::Button, label=confirm)
+  dpb_held(t, del)
+  debug_assert(t.get(view::Role::Button, label=confirm).disabled, "asked once")
+  dpb_answer(r, "DELETE", DPB_DEF, 500, "{\"error\":\"internal\"}")
+  debug_assert(dpb_open(t, del) && t.query(view::Role::Alert, label=comma_app::msg("team_settings_mcp_delete_failed")) is Some(_), "refused: why: " + tm_words(t))
+  t.click(view::Role::Button, label=confirm)
+  dpb_answer(r, "DELETE", DPB_DEF, 200, dpb_list(""), name="")
+  debug_assert(!dpb_open(t, del), "deleted: closed: " + tm_words(t))
+  t.dispose()
+}
+
+test "pending dialog: Invite to a meeting waits for the bot; refused, it keeps the link and says why, with no toast besides; joined, it closes" {
+  let (r, t) = mb_run([])
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Meeting))
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::MeetingBotJoin)))
+  t.run_shown(500.0)
+  let title = "personal_meeting_bot_join_title"
+  debug_assert(dpb_open(t, title), "the dialog: " + nt_drawn_list(t))
+  let link = comma_app::msg("personal_meeting_bot_url_label")
+  t.act(view::Role::TextField, view::Action::SetText("abc-defg-hij"), label=link)
+  t.run_shown(100.0)
+  let join = comma_app::msg("personal_meeting_bot_join_action")
+  t.click(view::Role::Button, label=join)
+  dpb_held(t, title)
+  for field in [link, comma_app::msg("personal_meeting_bot_meeting_title_label")] {
+    debug_assert(t.get(view::Role::TextField, label=field).disabled, "its field waits: " + field)
+  }
+  let before = m.ui.notice.get()
+  debug_assert(r.app.host.respond("POST", MB_PREFIX + "/join", 429, "{\"error\":\"personal_meeting_concurrency_limit\"}"), "asked")
+  r.b.sync()
+  t.run_shown(400.0)
+  debug_assert(dpb_open(t, title) && t.query(view::Role::Alert, label=comma_app::msg("personal_meeting_bot_join_limit")) is Some(_) && t.get(view::Role::TextField, label=link).value == "abc-defg-hij", "refused: why, over the link: " + nt_drawn_list(t))
+  debug_assert(m.ui.notice.get() == before, "said once, in the dialog")
+  t.click(view::Role::Button, label=join)
+  t.run_shown(200.0)
+  debug_assert(r.app.host.respond("POST", MB_PREFIX + "/join", 200, "{\"meeting_id\":\"m1\",\"status\":\"joining\"}"), "asked again")
+  r.b.sync()
+  t.run_shown(500.0)
+  debug_assert(!dpb_open(t, title), "joined: closed: " + nt_drawn_list(t))
+  t.dispose()
+}

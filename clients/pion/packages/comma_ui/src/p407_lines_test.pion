@@ -1,7 +1,7 @@
 // P-407 (Wave P-WEB-LINES-2): mathematical alignment at 1x and 2x against Electron 45.0.0 `theme.css`
 // `--border-width-default` (<2x: 1px, >=2x: 0.5px) border-box and Chromium LayoutNG baselines.
-// 1.5x/3x cases only verify the `default_border_width` threshold and linear-scaling formula (not Chromium subpixel parity).
-// 1. `face()` lifts `border_width_default` to 1.0 below 2x and keeps 0.5 at >= 2x, while literal
+// 1.5x/3x cases verify that a border takes the whole device pixels Chromium gives it (words are not held to it there).
+// 1. `face()` lifts `border_width_default` to 1px below 2x and 0.5px from 2x up, on whole device pixels, while literal
 //    `border_width_0_5` stays 0.5 at all scales (preserving `box-shadow: [inset] 0 0 0 0.5px` strokes).
 // 2. `tag_node` includes `default_border_width(b)` in Gray Tag padding so sm/md/lg match Electron `Tag.tsx`.
 // 3. `ai_input_node` includes `default_border_width(shell)` in padding so prompt/placeholder match `AiInputShell.tsx`.
@@ -12,7 +12,10 @@ import "ui"
 import "view"
 
 fn p407_bw(scale : Double) -> Double {
-  if scale >= 2.0 { comma_tokens::border_width_0_5 } else { comma_tokens::border_width_default }
+  // (Chromium lays out a border as its whole device pixels, one at least: 1px is 1 of them at 1.25x and 1.5x, 0.5px 1 at 3x)
+  let said = if scale >= 2.0 { comma_tokens::border_width_0_5 } else { comma_tokens::border_width_default }
+  let px = (said * scale).floor()
+  (if px < 1.0 { 1.0 } else { px }) / scale
 }
 
 fn p407_fmt(v : Double) -> String {

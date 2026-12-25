@@ -1,0 +1,114 @@
+// The window's shortcuts beside what else reads the keys (useAppShortcutListener.ts): an open menu or list has its
+// letters and Escape, a control that shows a shortcut's keys leaves Search alone, Settings steps its own pages.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn wsk_window(r : Run) -> ui::Tester {
+  ui::Tester::tree(fn(root : view::View) {
+    render_app(root, r.b)
+    install_keys(root, r.b)
+  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+}
+
+fn wsk_route(r : Run) -> comma_app_state::Route {
+  signals::untracked(fn() { r.b.model.route.get() })
+}
+
+fn wsk_letters(t : ui::Tester, word : Array[Char]) -> Unit {
+  for c in word {
+    t.key(ui::key_of_char(c))
+    t.run_shown(20.0)
+  }
+}
+
+test "a menu open over a page: its letters are its own, Escape closes it alone; closed, the letters are the window's" {
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  let t = wsk_window(r)
+  t.run_shown(400.0)
+  let filters = comma_app::msg("inbox_filters_actions")
+  t.click(view::Role::Button, label=filters)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Menu, label=filters) is Some(_), "open")
+  wsk_letters(t, ['g', 'd'])
+  debug_assert(wsk_route(r) == comma_app_state::Route::Place(comma_app_state::Nav::Inbox) && t.query(view::Role::Menu, label=filters) is Some(_), "G D is the menu's")
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Menu, label=filters) is None && wsk_route(r) == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "Escape closes the menu alone")
+  wsk_letters(t, ['g', 'd'])
+  debug_assert(wsk_route(r) == comma_app_state::Route::Place(comma_app_state::Nav::Drive), "then G D goes to Drive")
+  t.dispose()
+}
+
+test "Settings: a dropdown's letters are its own; on a shortcut's keys only Search runs; Back steps its pages" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  let t = wsk_window(r)
+  t.run_shown(300.0)
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  t.run_shown(500.0)
+  for b in t.all(view::Role::Button) {
+    // (a dropdown reads its name and its choice)
+    if b.label.contains(": ") && t.query(view::Role::Listbox) is None {
+      let (x, y, w, h) = b.rect
+      t.tap(x + w / 2.0, y + h / 2.0)
+      t.run_shown(400.0)
+    }
+  }
+  debug_assert(t.query(view::Role::Listbox) is Some(_), "General has dropdowns: \{t.semantics_dump()}")
+  wsk_letters(t, ['g', 'd'])
+  debug_assert(wsk_route(r) == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "G D is the list's")
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(signals::untracked(fn() { m.settings.get() }) != None, "Escape closes the list alone")
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+  t.run_shown(400.0)
+  let of = fn(key : String) {
+    let name = comma_app::msg(key)
+    for n in t.all(view::Role::Button) {
+      if n.label.starts_with(name + ": ") { return n.rect }
+    }
+    debug_assert(false, "no " + name)
+    (0.0, 0.0, 0.0, 0.0)
+  }
+  // (pressed, it records; Escape ends that and leaves the focus on it)
+  let (kx, ky, kw, kh) = of("settings_go_drive")
+  t.tap(kx + kw / 2.0, ky + kh / 2.0)
+  t.run_shown(200.0)
+  t.key(ui::key_escape)
+  t.run_shown(200.0)
+  debug_assert(signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::NoDialog && signals::untracked(fn() { m.settings.get() }) != None, "recording ended")
+  wsk_letters(t, ['g', 'd'])
+  t.key(ui::key_of_char('b'), mods=ui::mod_ctrl + ui::mod_alt)
+  debug_assert(wsk_route(r) == comma_app_state::Route::Place(comma_app_state::Nav::Inbox) && !signals::untracked(fn() { m.right_sidebar_open.get() }), "no other shortcut from it")
+  t.key(ui::key_of_char('k'), mods=ui::mod_ctrl)
+  t.run_shown(300.0)
+  debug_assert(signals::untracked(fn() { m.palette.get() }) != None, "Search from it")
+  t.key(ui::key_of_char('k'), mods=ui::mod_ctrl)
+  t.run_shown(300.0)
+  // (General, Keyboard shortcuts, Appearance: a key is one page, never two)
+  let shown = fn(tab : comma_app_state::SettingsTab, why : String) {
+    t.run_shown(300.0)
+    debug_assert(signals::untracked(fn() { m.settings.get() }) == Some(tab) && wsk_route(r) == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), why)
+  }
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
+  shown(comma_app_state::SettingsTab::Appearance, "Appearance")
+  t.key(ui::key_of_char('['), mods=ui::mod_ctrl)
+  shown(comma_app_state::SettingsTab::KeyboardShortcuts, "a page back")
+  r.b.act(comma_app_state::AppAction::Back)
+  shown(comma_app_state::SettingsTab::General, "and to the first")
+  t.key(ui::key_of_char(']'), mods=ui::mod_ctrl)
+  shown(comma_app_state::SettingsTab::KeyboardShortcuts, "a page ahead")
+  r.b.act(comma_app_state::AppAction::Back)
+  shown(comma_app_state::SettingsTab::General, "the first again")
+  r.b.act(comma_app_state::AppAction::Back)
+  t.run_shown(300.0)
+  debug_assert(signals::untracked(fn() { m.settings.get() }) == None && wsk_route(r) == comma_app_state::Route::Home, "past its first page the window's own Back, Settings gone")
+  t.dispose()
+}

@@ -351,6 +351,18 @@ fn Bridge::upload_workspace_for(self : Bridge, thread : String) -> String {
   }
 }
 
+// A file for `thread`'s message sent into its Task's own folder when that is a Task together (chat/http.ts
+// `isTaskTogether`); false: it is none, and the file goes to the workspace's.
+fn Bridge::upload_to_task(self : Bridge, thread : String, key : String, name : String, path : String, size : Int64, bytes : Bytes) -> Bool {
+  match self.ports.core.task_together(self.resolve_thread_conv(thread)) {
+    Some((group, task)) => {
+      (self.ports.dispatch)(comma_core::CoreCmd::UploadTaskFile(key, group, task, name, path, size, to_imm(bytes)))
+      true
+    }
+    None => false
+  }
+}
+
 // Admission failures own no upload, bytes or path. Keep them in the same per-thread draft as
 // failed uploads for removal, workspace teardown and send gating, outside the upload quota.
 let refusal_serial : signals::Ref[Int] = signals::ref_new(0)
@@ -439,6 +451,8 @@ fn Bridge::attach_now(self : Bridge, thread : String, files : Array[(String, Str
       self.more.kept.push(KeptFile::{ key: f.0, name: f.1, bytes: f.2, path: "", size: f.2.length().to_int64(), workspace_id: explicit_ws })
       if station != "" {
         (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(f.0, thread, station, f.1, "", f.2.length().to_int64(), to_imm(f.2)))
+      } else if self.upload_to_task(thread, f.0, f.1, "", f.2.length().to_int64(), f.2) {
+        ()
       } else if explicit_ws != "" {
         (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFileIn(f.0, explicit_ws, f.1, to_imm(f.2)))
       } else {
@@ -460,7 +474,8 @@ pub fn Bridge::attach_paths(self : Bridge, thread : String, files : Array[(Strin
   let start = self.admit_uploads(thread, sizes, false, false, limit)
   let ws = self.upload_workspace_for(thread)
   let explicit_ws = comma_app_state::quick_chat_thread_workspace(thread).unwrap_or("")
-  let use_local_snap = station == "" && self.local_files_ready_for(ws)
+  let together = self.ports.core.task_together(self.resolve_thread_conv(thread)) is Some(_)
+  let use_local_snap = station == "" && !together && self.local_files_ready_for(ws)
   for f in files {
     if start.contains(f.0) {
       if use_local_snap && f.2 != "" && !is_local_image_name(f.1) {
@@ -469,8 +484,8 @@ pub fn Bridge::attach_paths(self : Bridge, thread : String, files : Array[(Strin
       } else {
         self.more.kept.push(KeptFile::{ key: f.0, name: f.1, bytes: Bytes::new(0), path: f.2, size: f.3, workspace_id: explicit_ws })
         if station != "" {
-          (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(f.0, thread, station, f.1, f.2, f.3, [].to_imm()))
-        } else {
+          (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(f.0, thread, station, f.1, f.2, f.3, ImmArray::new()))
+        } else if !self.upload_to_task(thread, f.0, f.1, f.2, f.3, Bytes::new(0)) {
           (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(f.0, ws, f.1, f.2, f.3))
         }
       }
@@ -493,22 +508,28 @@ pub fn Bridge::fail_group_upload(self : Bridge, key : String, reason : String) -
 }
 
 ///|
-/// Uploads prepared bytes directly into `workspace_id` under an already-submitted `key` without touching composer chips.
-pub fn Bridge::upload_queued_bytes(self : Bridge, workspace_id : String, key : String, name : String, bytes : Bytes) -> Unit {
+/// Uploads prepared bytes directly into `workspace_id` (`thread`'s own folder when that is a Task together) under an
+/// already-submitted `key` without touching composer chips.
+pub fn Bridge::upload_queued_bytes(self : Bridge, workspace_id : String, key : String, name : String, bytes : Bytes, thread~ : String = "") -> Unit {
   if self.qc.is_claimed_key(key) {
     self.qc.claimed_files.set(key, KeptFile::{ key, name, bytes, path: "", size: bytes.length().to_int64(), workspace_id })
   }
-  (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFileIn(key, workspace_id, name, to_imm(bytes)))
+  if !self.upload_to_task(thread, key, name, "", bytes.length().to_int64(), bytes) {
+    (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFileIn(key, workspace_id, name, to_imm(bytes)))
+  }
   self.sync()
 }
 
 ///|
-/// Streams a local file path directly into `workspace_id` under an already-submitted `key` without touching composer chips.
-pub fn Bridge::upload_queued_path(self : Bridge, workspace_id : String, key : String, name : String, path : String, size : Int64) -> Unit {
+/// Streams a local file path directly into `workspace_id` (`thread`'s own folder when that is a Task together) under an
+/// already-submitted `key` without touching composer chips.
+pub fn Bridge::upload_queued_path(self : Bridge, workspace_id : String, key : String, name : String, path : String, size : Int64, thread~ : String = "") -> Unit {
   if self.qc.is_claimed_key(key) {
     self.qc.claimed_files.set(key, KeptFile::{ key, name, bytes: Bytes::new(0), path, size, workspace_id })
   }
-  (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(key, workspace_id, name, path, size))
+  if !self.upload_to_task(thread, key, name, path, size, Bytes::new(0)) {
+    (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(key, workspace_id, name, path, size))
+  }
   self.sync()
 }
 
@@ -526,6 +547,8 @@ pub fn Bridge::retry_attachment(self : Bridge, key : String) -> Unit {
         let station = self.attachment_station(t)
         if station != "" {
           (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(key, t, station, f.name, f.path, f.size, to_imm(f.bytes)))
+        } else if self.upload_to_task(t, key, f.name, f.path, f.size, f.bytes) {
+          ()
         } else if f.path != "" {
           (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(key, ws, f.name, f.path, f.size))
         } else if f.workspace_id != "" {
@@ -543,7 +566,9 @@ pub fn Bridge::retry_attachment(self : Bridge, key : String) -> Unit {
               let ws = if f.workspace_id != "" { f.workspace_id } else { self.upload_workspace_for(a.thread) }
               self.surf.sent.set(a.id, key)
               self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AttachmentSaid(a.id, comma_app_state::AttachStage::Attaching)))
-              if f.path != "" {
+              if self.upload_to_task(a.thread, key, f.name, f.path, f.size, f.bytes) {
+                ()
+              } else if f.path != "" {
                 (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(key, ws, f.name, f.path, f.size))
               } else if f.workspace_id != "" {
                 (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFileIn(key, ws, f.name, to_imm(f.bytes)))

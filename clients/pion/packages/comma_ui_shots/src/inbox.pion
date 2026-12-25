@@ -1,0 +1,94 @@
+// The Inbox: a collaboration's invitation, someone's request, and the window bar over them.
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+
+fn inbox_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // (Wave E-19C: Inbox collaboration invitation detail + Loop/requester badges + resized divider, light/dark window
+    // bar hover + right sidebar filled toggle, narrow-window left rail)
+    ("34-e19c-inbox-collab", 1440.0, 900.0, 130),
+    // (the same invitation in a narrow window: its preview's bars follow the narrower column)
+    ("34-e19c-inbox-collab-narrow", 1024.0, 700.0, 130),
+    ("34-e19c-windowbar-hover", 1440.0, 900.0, 131),
+    ("34-inbox-request", 1440.0, 900.0, 1301),
+    ("34-request-arrived", 1440.0, 900.0, 1302),
+    ("34-e19c-collapsed-rail", 450.0, 700.0, 133),
+  ]
+}
+
+// (what the app holds in picture `which`, over the fixture: app_page.pion)
+fn inbox_state(m : comma_app_state::AppModel, which : Int) -> Unit {
+  match which {
+    130 => {
+      let feed = m.settings_feed.get()
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+        ..feed,
+        collabs: Some([
+          comma_app_state::CollabRow::{
+            id: "col-101",
+            invited: true,
+            title: "Q4 Launch Readiness Review",
+            task: "t-collab-1",
+            group: "g-1",
+            workspace: "ws-host",
+            host: "u-maya",
+            host_name: "Maya Lin",
+            host_avatar: "",
+            members: ["u-maya", "u-ray", "u-bo"],
+            member_people: [("u-maya", "Maya Lin", ""), ("u-ray", "Ray Ortiz", ""), ("u-bo", "Bo Chen", "")],
+            at_ms: comma_app_state::fixture_now_ms - 1800000L,
+            task_status: "",
+          },
+        ]),
+        // (People with their pictures, as the account's People reads them: Maya and Ray with a photo; Bo, not among
+        // them, keeps his initials)
+        people: Some([
+          comma_app_state::PersonRow::{ id: "u-maya", name: "Maya Lin", email: "maya@example.com", sends: None, receives: "", blocked: false, avatar: comma_app::person_avatar_key("u-maya", "p1") },
+          comma_app_state::PersonRow::{ id: "u-ray", name: "Ray Ortiz", email: "ray@example.com", sends: None, receives: "", blocked: false, avatar: comma_app::person_avatar_key("u-ray", "p2") },
+        ]),
+      })))
+      let photo = fn(key : String, picture : Bytes) {
+        let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaHere(picture, "image/png")))))
+      }
+      photo(comma_app::person_avatar_key("u-maya", "p1"), comma_app::sample_portrait(0xC9D8F2, 0xF1C7A8, 0x2B1D16, 0x3E5C8A))
+      photo(comma_app::person_avatar_key("u-ray", "p2"), comma_app::sample_portrait(0xE7DCC8, 0xB98563, 0x1C1C1C, 0x8A4B3E))
+      // (the Task Ray asked for: his avatar read as the request's sender's file)
+      photo(comma_app::sender_avatar_key("ws-1", "rq-smoke", "p2"), comma_app::sample_portrait(0xE7DCC8, 0xB98563, 0x1C1C1C, 0x8A4B3E))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
+        comma_app_state::TaskMeta::{ requested_by_avatar: comma_app::sender_avatar_key("ws-1", "rq-smoke", "p2"), host: None, id: "t-smoke", activity: "", labels: [], origin: "task_request", pull: None, repeats: None, together: [], together_count: 0, runs_on: None, requested_by: "Ray Ortiz", requested_by_id: "u-ray", created_ms: 0L, client_platform: "" },
+        comma_app_state::TaskMeta::{ requested_by_avatar: "", host: None, id: "t-q4", activity: "", labels: [], origin: "", pull: None, repeats: Some(comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::EveryMinutes(60), next_run_ms: 0L }), together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" },
+      ]))))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("inboxRailWidth", "360"))))
+    }
+    // (someone's Task request that waits: open in the Inbox with an invitation to a workspace waiting too (1301), and
+    // just arrived over Home (1302); who asks has a picture. Made-up people)
+    1301 | 1302 => {
+      let face = comma_app::sender_avatar_key("ws-1", "rq-ray", "p2")
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(face, comma_app_state::MediaState::MediaHere(comma_app::sample_portrait(0xE7DCC8, 0xB98563, 0x1C1C1C, 0x8A4B3E), "image/png")))))
+      let request = comma_app_state::IncomingRequestRow::{ avatar: face, id: "rq-ray", sender_id: "u-ray", task: "", sender: "Ray Ortiz", email: "ray@example.com", title: "Check the release notes", content: "Please check the changelog against the release branch, and list anything that shipped without a note.", status: "pending", task_status: "", created_ms: comma_app_state::fixture_now_ms - 1800000L, decline_reason: "", cft: None }
+      let feed = m.settings_feed.get()
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, incoming_requests: Some([]), sent_requests: Some([]) })))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, incoming_requests: Some([request]), sent_requests: Some([]) })))
+      if which == 1301 {
+        m.ui.notice_queue.set([])
+        let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Invitations([
+          comma_app_state::TeamInvitationRow::{ binding_id: "b-1", binding_version: 1L, org_name: "Acme Lab", invited_by: "Maya Lin", comma_email: "lin@example.com", invited_by_email: "maya@example.com" },
+        ], []))))
+      }
+    }
+    131 => {
+      let _ = m.dispatch(comma_app_state::AppAction::ToggleRightSidebar)
+    }
+    _ => ()
+  }
+}
+
+// (what is done to picture `name` before it is taken, as a person would; "" nothing)
+fn inbox_script(name : String) -> String {
+  match name {
+    "34-e19c-windowbar-hover" => "move 1384 22\nwait 300"
+    _ => ""
+  }
+}

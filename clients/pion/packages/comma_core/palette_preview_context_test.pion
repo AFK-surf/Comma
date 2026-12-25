@@ -60,7 +60,7 @@ fn w28b_task_row(group : String, id : String, status : String, updated : Double)
     last_message_text: None, latest_agent_text: None, origin_thread_preview: None,
     origin_thread_root_message_id: None, latest_collab_message: None,
     together: [], together_count: None, task_loop: None, pull_request: None,
-    runs_on: None, station_host: None, run_started_at: None,
+    runs_on: None, station_host: None, archive_availability: None, run_started_at: None,
   }
 }
 

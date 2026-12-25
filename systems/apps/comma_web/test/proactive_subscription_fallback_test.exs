@@ -643,14 +643,12 @@ defmodule CommaWeb.ProactiveSubscriptionFallbackTest do
     assert :counters.get(calls, 1) == 2
   end
 
-  test "handing over fits the job's time: late matters skip the briefing, then stay pending" do
+  test "screened items skip rewriting and stay pending when the commit budget expires" do
     {_owner, workspace, profile, ctx, home} =
       setup_owner_with_source("gmail", "src_gmail_deadline")
 
     test_pid = self()
 
-    # Hands over three fresh matters with `left_ms` of the job left, while each
-    # briefing takes `brief_ms`. Returns the outcomes of the matters in order.
     hand_over = fn round, left_ms, brief_ms ->
       now = SystemsClock.utc_now()
       keys = for n <- 1..3, do: "#{round}_#{n}"
@@ -704,17 +702,9 @@ defmodule CommaWeb.ProactiveSubscriptionFallbackTest do
       {result, for(record <- records, do: Repo.reload!(record).attention["outcome"])}
     end
 
-    # 29 s: the first briefing takes 12 s, which leaves the next two no time for
-    # theirs, but time to be sent with the screening's message.
     assert {{:ok, :routed}, ["routed", "routed", "routed"]} = hand_over.("a", 29_000, 12_000)
-    assert_received {:briefed, "a"}
     refute_received {:briefed, "a"}
 
-    # 21 s: after the first only 9 s are left, too little to start another.
-    assert {{:ok, :routed}, ["routed", nil, nil]} = hand_over.("b", 21_000, 12_000)
-
-    # Too little time to commit after the reads: nothing is sent or settled.
-    assert {{:ok, :deferred}, [nil, nil, nil]} = hand_over.("c", 21_000, 17_000)
     assert {{:ok, :deferred}, [nil, nil, nil]} = hand_over.("d", 9_000, 0)
     assert MemberSourceItems.ready_followup_pending?(profile.id)
   end
@@ -751,7 +741,14 @@ defmodule CommaWeb.ProactiveSubscriptionFallbackTest do
       left = :atomics.new(1, signed: false)
 
       handler = fn _event, _measurements, %{query: query}, _config ->
-        if self() == test_pid and burn_ms > 0 do
+        if self() == test_pid do
+          if :atomics.get(left, 1) == 0 and query =~ "FOR SHARE" do
+            {:ok, _} =
+              SalixIM.RouterConversationInput.append_user_message(ctx.group_id, %{
+                "content" => "On it"
+              })
+          end
+
           now? =
             case {moment, :atomics.get(left, 1)} do
               {:lock, 0} -> query =~ "FOR SHARE"
@@ -777,18 +774,7 @@ defmodule CommaWeb.ProactiveSubscriptionFallbackTest do
           DateTime.to_unix(now, :millisecond),
           3,
           snapshot_tail_seq: tail_seq,
-          job_deadline_ms: SystemsClock.monotonic_time(:millisecond) + 30_000,
-          gather_fn: fn _item, _evidence ->
-            %{thread: [], research: [%{"source" => "pool", "query" => "q", "matches" => ["m"]}]}
-          end,
-          brief_fn: fn _input, _locale, _now ->
-            {:ok, _} =
-              SalixIM.RouterConversationInput.append_user_message(ctx.group_id, %{
-                "content" => "On it"
-              })
-
-            {:error, :unused}
-          end
+          job_deadline_ms: SystemsClock.monotonic_time(:millisecond) + 30_000
         )
 
       :telemetry.detach({__MODULE__, key})
@@ -1198,7 +1184,7 @@ defmodule CommaWeb.ProactiveSubscriptionFallbackTest do
     assert reloaded.attention["reason"] =~ "expired"
   end
 
-  test "signal carrying code: true and direct code both settle quietly when crossing 10m before delivery" do
+  test "signals carrying a code stay quiet and out of the daily brief" do
     {_owner, workspace, profile, ctx, home} =
       setup_owner_with_source("gmail", "src_gmail_sig_exp")
 
@@ -1233,32 +1219,39 @@ defmodule CommaWeb.ProactiveSubscriptionFallbackTest do
       "message" => "Your verification code is 615243."
     }
 
-    assert {:ok, {:handoff, signal_item, signal_msg}} =
+    assert {:ok, {:settle, "signal", %{"code" => false, "code_expiry_guard" => true}}} =
+             result =
              ProactiveCheck.decide(signal_answer, matter, batch_start)
 
-    assert signal_item["assessment"]["code"] == false
-    assert signal_item["assessment"]["code_expiry_guard"] == true
-
-    # Advance 25s past the 10m expiry window before Delivery.dispose.
     SystemsClock.advance(25_000)
     {:ok, conv} = Conversations.get_group_conversation_record(ctx.group_id, home)
 
-    assert {:ok, :quiet} ==
-             Delivery.dispose(
+    assert {:ok, :quiet} =
+             ProactiveCheck.route_screened(
                workspace,
                ctx,
                home,
                profile,
                conv,
-               signal_item,
-               signal_msg,
-               batch_start_ms,
-               :free
+               [{matter, result}],
+               batch_start_ms
              )
 
-    reloaded = Repo.get!(MemberSourceItem, record.id)
-    assert reloaded.attention["outcome"] == "quiet"
-    assert reloaded.attention["reason"] =~ "expired"
+    assert Repo.reload!(record).attention["outcome"] == "quiet"
+    now = SystemsClock.utc_now()
+
+    sections =
+      CommaWeb.ProactiveMorningBrief.gather_sections(
+        profile,
+        conv,
+        now,
+        DateTime.to_unix(now, :millisecond),
+        now,
+        "Etc/UTC"
+      )
+
+    assert sections.pending_decisions == []
+    assert sections.brief_only_items == []
   end
 
   test "normal job failing on provider error enqueues otp_only when a fresh OTP is pending" do

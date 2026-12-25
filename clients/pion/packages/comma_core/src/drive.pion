@@ -38,29 +38,35 @@ pub fn Core::drive(self : Core) -> DriveView {
   for f in d.hosted {
     files.push(f)
   }
+  // (System Files once they were listed whole: a listing that failed shows the one before, or no such space
+  // (drive/index.ts `#loadSystem`))
+  let system = d.system_group != "" && d.system_group == d.group
+  if system {
+    for f in d.system {
+      files.push(f)
+    }
+  }
   for f in d.tasks {
     files.push(f)
   }
+  // The hosted space (named after the organization for Team Workspaces, writable when the server says so;
+  // drive/index.ts:1179), System Files (`SYSTEM_SPACE_ROW`) and the Task Files space (:127).
+  let spaces = [
+    DriveSpace::{
+      id: comma_protocol::DRIVE_HOSTED_SPACE,
+      name: d.hosted_name,
+      remote: true,
+      writable: d.hosted_writable,
+      truncated: d.truncated,
+    },
+  ]
+  let own = if system { [comma_protocol::DRIVE_SYSTEM_FILES_SPACE, comma_protocol::DRIVE_TASK_FILES_SPACE] } else { [comma_protocol::DRIVE_TASK_FILES_SPACE] }
+  for id in own {
+    spaces.push(DriveSpace::{ id, name: "", remote: true, writable: false, truncated: false })
+  }
   DriveView::{
     workspace_id: self.current_workspace,
-    // The hosted space (named after the organization for Team Workspaces, writable when the server says so;
-    // drive/index.ts:1179) and the Task Files space (:127).
-    spaces: [
-      DriveSpace::{
-        id: comma_protocol::DRIVE_HOSTED_SPACE,
-        name: d.hosted_name,
-        remote: true,
-        writable: d.hosted_writable,
-        truncated: d.truncated,
-      },
-      DriveSpace::{
-        id: comma_protocol::DRIVE_TASK_FILES_SPACE,
-        name: "",
-        remote: true,
-        writable: false,
-        truncated: false,
-      },
-    ],
+    spaces,
     files,
     truncated: d.truncated,
     loading: d.loading_tree || d.loading_tasks,
@@ -141,7 +147,9 @@ fn Core::refresh_drive(self : Core) -> Unit {
   d.epoch = d.epoch + 1
   d.error = None
   let key = snapshot_key(w.id, "drive", w.group_id)
-  if d.hosted.length() == 0 && self.snapshot(key) is Some(v) && comma_protocol::decode_drive_tree(v, "$") is Ok(tree) &&
+  // (kept names stand in only until the server has answered: an empty Drive it said takes files stays writable while it is
+  // read again)
+  if d.hosted.length() == 0 && !d.hosted_writable && self.snapshot(key) is Some(v) && comma_protocol::decode_drive_tree(v, "$") is Ok(tree) &&
     tree.next_cursor.unwrap_or("") == "" {
     self.on_drive_tree(d.epoch, "", Ok(v), cached=true)
   }
@@ -355,42 +363,19 @@ fn Core::drive_file(self : Core, id : String) -> Option[DriveFile] {
       return Some(f)
     }
   }
+  if self.live.drive.system_group == self.live.drive.group {
+    for f in self.live.drive.system {
+      if f.id == id {
+        return Some(f)
+      }
+    }
+  }
   for f in self.live.drive.tasks {
     if f.id == id {
       return Some(f)
     }
   }
   None
-}
-
-///|
-/// Where a locate request (`/drive?space=&path=`) lands: the one file at `path` in space `space` (its id, which the
-/// listing and the model share), as `drive.reveal` finds it (drive/index.ts `#reveal`): a path is relative, its parts
-/// neither empty nor a dot step; a space the core does not serve or a path no file is at fails, said, never waited on.
-pub fn Core::drive_reveal(self : Core, space : String, path : String) -> Result[String, String] {
-  if path == "" || path.starts_with("/") {
-    return Err("invalid")
-  }
-  for part in path.split("/") {
-    let p = part.to_string()
-    if p == "" || p == "." || p == ".." {
-      return Err("invalid")
-    }
-  }
-  if space != comma_protocol::DRIVE_HOSTED_SPACE && space != comma_protocol::DRIVE_TASK_FILES_SPACE {
-    return Err("not_found")
-  }
-  let at = match folder_of(path) {
-    Some(f) => (Some(f), path.slice(f.length() + 1, path.length()))
-    None => (None, path)
-  }
-  let listed = if space == comma_protocol::DRIVE_HOSTED_SPACE { self.live.drive.hosted } else { self.live.drive.tasks }
-  for f in listed {
-    if f.space_id == space && f.folder_path == at.0 && f.name == at.1 {
-      return Ok(f.id)
-    }
-  }
-  Err("not_found")
 }
 
 fn Core::read_drive_file(self : Core, id : String) -> Unit {
@@ -417,6 +402,7 @@ fn Core::read_drive_file(self : Core, id : String) -> Unit {
   }
   let path = match f.source {
     DriveSource::Hosted(p) => comma_protocol::drive_file_path(d.group, p)
+    DriveSource::System(p) => self.sys_read_path(d.group, p).unwrap_or("")
     // (a station's file is never asked of the server's conversation (`comma_protocol::attachment_owner`))
     DriveSource::TaskFile(conv, _, _) if comma_protocol::attachment_owner(conv) != comma_protocol::AttachmentOwner::CommaServer => {
       d.reads.set(id, DriveRead::ReadFailed(comma_protocol::STATION_MESH_UNAVAILABLE))
@@ -426,10 +412,20 @@ fn Core::read_drive_file(self : Core, id : String) -> Unit {
     }
     DriveSource::TaskFile(conv, msg, index) => comma_protocol::message_attachment_path(d.group, conv, msg, index.to_int())
   }
+  if path == "" {
+    d.reads.set(id, DriveRead::ReadFailed("not_found"))
+    keep_read(d, id)
+    self.bump_drive()
+    return
+  }
   let seq = d.read_next
   d.read_next = seq + 1
   d.read_seq.set(id, seq)
-  if self.live_request("GET", path, None, LiveReq::DriveRead(id, seq)) {
+  let req = match f.source {
+    DriveSource::System(p) => LiveReq::DriveSystemRead(id, seq, p)
+    _ => LiveReq::DriveRead(id, seq)
+  }
+  if self.live_request("GET", path, None, req) {
     d.reads.set(id, DriveRead::Reading)
   } else {
     d.reads.set(id, DriveRead::ReadFailed("signed_out"))
@@ -530,6 +526,99 @@ fn Core::on_drive_read(self : Core, id : String, seq : Int, r : Result[Bytes, St
   self.bump_drive()
 }
 
+// (a System File's text (JSON, `readSystemFile`) as the file's bytes; read under a newer hash than it was listed with, it
+// takes that hash and size (drive/index.ts `#putSystem`): a change made next starts from the text shown)
+fn Core::on_drive_system_read(self : Core, id : String, seq : Int, path : String, r : Result[json::Json, String]) -> Unit {
+  let d = self.live.drive
+  if d.read_seq.get(id) != Some(seq) {
+    return
+  }
+  let read = match r {
+    Ok(v) =>
+      match sys_read_of(path, v) {
+        Some(x) => Ok(x)
+        None => Err("bad_response")
+      }
+    Err(code) => Err(code)
+  }
+  match read {
+    Ok((text, hash)) => {
+      self.sys_read_taken(path, text, hash)
+      self.drive_system_follow(kept=id)
+      self.on_drive_read(id, seq, Ok(text.to_bytes()))
+    }
+    Err(code) => self.on_drive_read(id, seq, Err(code))
+  }
+}
+
+///|
+/// A System File's id in Drive's listing: `sys:` and its path (`/memory/index.md`).
+pub fn drive_system_id(path : String) -> String {
+  "sys:" + path
+}
+
+// (System Files as Drive lists them (system-files.ts `systemFileFor`), taken once a load of them is whole and again as one
+// of them changes; a file listed changed or no more has its read let go, but `kept`'s, just read)
+fn Core::drive_system_follow(self : Core, kept~ : String = "") -> Unit {
+  let listed = match self.system_files().files {
+    Some(fs) => fs
+    None => return
+  }
+  let group = match self.current_ws() {
+    Some(w) => w.group_id
+    None => return
+  }
+  let d = self.live.drive
+  let was : Map[String, (Int64, Int64, Option[String])] = Map::new()
+  for f in d.system {
+    was.set(f.id, (f.size, f.modified_at, f.etag))
+  }
+  let next : Array[DriveFile] = []
+  let mut same = d.system_group == group && listed.length() == d.system.length()
+  for f in listed {
+    let rel = f.path.slice(1, f.path.length())
+    let folder_path = folder_of(rel)
+    let name = match folder_path {
+      Some(dir) => rel.slice(dir.length() + 1, rel.length())
+      None => rel
+    }
+    let id = drive_system_id(f.path)
+    let size = f.size.to_int64()
+    let modified_at = (f.modified_at.unwrap_or(0.0) * 1000.0).to_int64()
+    match was.get(id) {
+      Some(x) if x == (size, modified_at, f.hash) => ()
+      _ => {
+        same = false
+        if id != kept {
+          drop_read(d, id)
+        }
+      }
+    }
+    was.remove(id)
+    next.push(DriveFile::{
+      id,
+      space_id: comma_protocol::DRIVE_SYSTEM_FILES_SPACE,
+      name,
+      folder_path,
+      size,
+      modified_at,
+      writable: false,
+      media_type: "text/markdown",
+      source: DriveSource::System(f.path),
+      etag: f.hash,
+    })
+  }
+  for id in was.keys() {
+    drop_read(d, id)
+  }
+  if same {
+    return
+  }
+  d.system = next
+  d.system_group = group
+  self.bump_drive()
+}
+
 fn Core::upload_drive_file(self : Core, key : String, path : String, data : ImmArray[Byte], expected_etag : Option[String]) -> Unit {
   let d = self.live.drive
   if !d.hosted_writable {
@@ -604,6 +693,10 @@ fn Core::delete_drive_file(self : Core, key : String, id : String, expected_etag
   }
   let rel_path = match file.source {
     DriveSource::Hosted(p) => p
+    DriveSource::System(p) => {
+      self.delete_drive_system_file(key, id, p, match expected_etag { Some(e) if e != "" => Some(e); _ => file.etag })
+      return
+    }
     DriveSource::TaskFile(_, _, _) => {
       d.writes.set(key, DriveWriteState::WriteFailed("read_only"))
       self.bump_drive()
@@ -633,6 +726,48 @@ fn Core::delete_drive_file(self : Core, key : String, id : String, expected_etag
   self.bump_drive()
 }
 
+// (`deleteSystemFile` (system-files.ts): a memory file deleted under the hash it was listed with; the instructions
+// replaced by no text, what deletes them)
+fn Core::delete_drive_system_file(self : Core, key : String, id : String, path : String, hash : Option[String]) -> Unit {
+  let d = self.live.drive
+  if path.starts_with(SYSTEM_SKILLS_DIR) {
+    d.writes.set(key, DriveWriteState::WriteFailed("read_only"))
+    self.bump_drive()
+    return
+  }
+  let (method, url, body) = if path == SYSTEM_INSTRUCTIONS_PATH {
+    ("PUT", comma_protocol::router_instructions_path(d.group), Some(comma_protocol::instructions_body("", hash)))
+  } else {
+    ("DELETE", comma_protocol::system_file_content_path(d.group, path, hash), None)
+  }
+  let sent = self.live_request(method, url, body, LiveReq::DriveDelete(key, id, snapshot_key(self.current_workspace.unwrap_or(""), "drive", d.group)))
+  d.writes.set(key, if sent { DriveWriteState::Writing } else { DriveWriteState::WriteFailed("signed_out") })
+  self.bump_drive()
+}
+
+// (deleted, or changed since it was listed: System Files read again)
+fn Core::on_drive_system_delete(self : Core, key : String, id : String, r : Result[Unit, comma_protocol::ApiError]) -> Unit {
+  let d = self.live.drive
+  let path = id.slice(4, id.length())
+  match r {
+    Ok(_) => {
+      self.sys_forgotten(path)
+      drop_read(d, id)
+      d.writes.set(key, DriveWriteState::Written(id))
+      self.drive_system_follow()
+      self.on_team_cmd(TeamCmd::LoadSystemFiles)
+    }
+    Err(e) => {
+      let changed = e.code == "changed" || e.status == Some(409)
+      d.writes.set(key, DriveWriteState::WriteFailed(if changed { "changed" } else { e.code }))
+      if changed {
+        self.on_team_cmd(TeamCmd::LoadSystemFiles)
+      }
+    }
+  }
+  self.bump_drive()
+}
+
 fn Core::on_drive_delete(self : Core, key : String, id : String, owner : String, r : Result[Unit, comma_protocol::ApiError]) -> Unit {
   let d = self.live.drive
   // The delete may finish after a workspace switch. Only its original tree owns it.
@@ -644,6 +779,10 @@ fn Core::on_drive_delete(self : Core, key : String, id : String, owner : String,
     self.keep_drive_list(owner, comma_protocol::jobj([("entries", json::Json::Array(keep)), ("truncated", tree.get("truncated").unwrap_or(json::Json::Bool(false)))]))
   }
   if owner != snapshot_key(self.current_workspace.unwrap_or(""), "drive", d.group) { return }
+  if id.starts_with("sys:") {
+    self.on_drive_system_delete(key, id, r)
+    return
+  }
   match r {
     Ok(_) => {
       let next : Array[DriveFile] = []

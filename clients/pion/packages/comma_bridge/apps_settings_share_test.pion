@@ -132,6 +132,7 @@ test "apps P1-085: App settings from a card's menu: a preview-wide dialog titled
   as_settings(r, t, "a_two", status=500)
   debug_assert(as_shows(t, comma_app::msg("mini_apps_load_failed")) && as_visibility(t) is None, "not read: why, nothing else")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "apps P1-086: who can open it: the owner's dropdown at the app's value; Anyone with the link updates it, then makes the link" {
@@ -143,7 +144,7 @@ test "apps P1-086: who can open it: the owner's dropdown at the app's value; Any
   }
   t.click(view::Role::Button, label=as_visibility_label(t))
   t.run_shown(300.0)
-  t.click(view::Role::MenuItemRadio, label=comma_app::msg("mini_app_visibility_link"))
+  t.click(view::Role::Option, label=comma_app::msg("mini_app_visibility_link"))
   (r.settle)()
   debug_assert(as_body(r, "PATCH", AS_LIST + "/a_one").contains("\"visibility\":\"link\""), "PATCH visibility link: " + as_body(r, "PATCH", AS_LIST + "/a_one"))
   debug_assert(r.asks("PUT", AS_LIST + "/a_one/link") == 0, "the link after the update")
@@ -153,6 +154,7 @@ test "apps P1-086: who can open it: the owner's dropdown at the app's value; Any
   t.run_shown(300.0)
   debug_assert(t.get(view::Role::TextField, label=comma_app::msg("mini_app_share_link_label")).value == "https://comma.example/apps/link/tok_1", "its link")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "apps P1-086: a team Workspace's dropdown has no link and says why; another Workspace's app shows no access" {
@@ -162,7 +164,7 @@ test "apps P1-086: a team Workspace's dropdown has no link and says why; another
   debug_assert(as_shows(t, comma_app::msg("team_workspace_public_link_unavailable")), "why there is no link")
   t.click(view::Role::Button, label=as_visibility_label(t))
   t.run_shown(300.0)
-  debug_assert(t.query(view::Role::MenuItemRadio, label=comma_app::msg("mini_app_visibility_workspace")) is Some(_) && t.query(view::Role::MenuItemRadio, label=comma_app::msg("mini_app_visibility_link")) is None, "no Anyone with the link")
+  debug_assert(t.query(view::Role::Option, label=comma_app::msg("mini_app_visibility_workspace")) is Some(_) && t.query(view::Role::Option, label=comma_app::msg("mini_app_visibility_link")) is None, "no Anyone with the link")
   t.key(ui::key_escape)
   t.run_shown(300.0)
   t.key(ui::key_escape)
@@ -170,6 +172,7 @@ test "apps P1-086: a team Workspace's dropdown has no link and says why; another
   as_settings(r, t, "a_far", detail=as_app("a_far", "Far", ws="ws_2"))
   debug_assert(as_visibility(t) is None && t.query(view::Role::Button, label=comma_app::msg("mini_app_remove")) is Some(_), "not the owner's: no access, Remove")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "apps P1-082: the link made, copied, reset and stopped; a refusal said" {
@@ -205,6 +208,7 @@ test "apps P1-082: the link made, copied, reset and stopped; a refusal said" {
   t.run_shown(300.0)
   debug_assert(as_said(r) == "mini_app_share_failed", "refused: " + as_said(r))
   t.dispose()
+  r.b.assert_current()
 }
 
 test "apps P1-087: disable puts Disabled first on its card and offers Enable; delete asks first, then the card goes and the running panel closes" {
@@ -239,6 +243,7 @@ test "apps P1-087: disable puts Disabled first on its card and offers Enable; de
   debug_assert(t.query(view::Role::Group, label="apps-card:a_one") is None, "its card gone")
   debug_assert(r.b.model.app_running.get() == None, "the running panel closed")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "apps P2-161: a backend secret set through a password field (Save off while empty) and deleted" {
@@ -252,7 +257,7 @@ test "apps P2-161: a backend secret set through a password field (Save off while
   let title = comma_app::msg("mini_app_secret_value", args=[("name", "KEY")])
   debug_assert(t.query(view::Role::Dialog, label=title) is Some(_), "its value asked for")
   debug_assert(t.query(view::Role::Button, label=comma_app::msg("mini_app_save"), disabled=true) is Some(_), "Save off while empty")
-  t.click(view::Role::TextField, label=title)
+  // (no press: the field has the focus as the dialog opens)
   t.type_text("s3cret")
   t.run_shown(200.0)
   t.click(view::Role::Button, label=comma_app::msg("mini_app_save"))
@@ -266,6 +271,7 @@ test "apps P2-161: a backend secret set through a password field (Save off while
   (r.settle)()
   debug_assert(r.asks("DELETE", AS_LIST + "/a_one/secrets/KEY") == 1, "DELETE the secret")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "apps P2-162: six of eight screenshots 240 high in a row that scrolls across; a Version's line is its short commit and notes" {
@@ -299,6 +305,7 @@ test "apps P2-162: six of eight screenshots 240 high in a row that scrolls acros
   debug_assert(shots[5].rect.0 + shots[5].rect.2 > d.rect.0 + d.rect.2, "past the dialog's edge: it scrolls across")
   debug_assert(as_shows(t, "abcdef1 · Fix"), "the Version's line")
   t.dispose()
+  r.b.assert_current()
 }
 
 fn as_png() -> Bytes {
@@ -329,7 +336,7 @@ test "apps P2-163: the running app's menu ends with Report (destructive) over wh
   t.run_shown(400.0)
   debug_assert(t.query(view::Role::Dialog, label=comma_app::msg("mini_app_report_title", args=[("name", "One")])) is Some(_), "why asked")
   debug_assert(t.query(view::Role::Button, label=comma_app::msg("mini_app_report_send"), disabled=true) is Some(_), "Send off while empty")
-  t.click(view::Role::TextField, label=comma_app::msg("mini_app_report_reason"))
+  // (no press: the field has the focus as the dialog opens)
   t.type_text("Spam")
   t.run_shown(200.0)
   t.click(view::Role::Button, label=comma_app::msg("mini_app_report_send"))
@@ -339,6 +346,7 @@ test "apps P2-163: the running app's menu ends with Report (destructive) over wh
   t.run_shown(200.0)
   debug_assert(as_said(r) == "mini_app_report_sent", "sent: " + as_said(r))
   t.dispose()
+  r.b.assert_current()
 }
 
 test "apps P2-290: a rollback refused leaves the live Version and says so; every rollback is off while it is asked; another Workspace's app has none" {
@@ -366,6 +374,7 @@ test "apps P2-290: a rollback refused leaves the live Version and says so; every
   as_settings(r, t, "a_far", detail=as_app("a_far", "Far", ws="ws_2", versions=AS_VERSIONS))
   debug_assert(!as_shows(t, comma_app::msg("mini_app_rollback")) && t.query(view::Role::Button, label=comma_app::msg("mini_app_rollback")) is None, "no rollback")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "apps P1-184: New tab beside a running app adds a tab and leaves the app running" {
@@ -384,4 +393,5 @@ test "apps P1-184: New tab beside a running app adds a tab and leaves the app ru
   debug_assert(r.asks("POST", "/v1/comma/apps/a_one/open") == closes, "not opened again")
   debug_assert(t.query(view::Role::Tab, label=comma_app::msg("chat_browser_new_tab")) is Some(_) && t.query(view::Role::Tab, label="One") is Some(_), "a new tab beside the app's")
   t.dispose()
+  r.b.assert_current()
 }

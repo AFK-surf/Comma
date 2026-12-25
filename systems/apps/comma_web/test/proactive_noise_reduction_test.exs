@@ -22,7 +22,7 @@ defmodule CommaWeb.ProactiveNoiseReductionTest do
   }
 
   alias CommaWeb.ProactiveCheck.{Delivery, Pipeline, Screening}
-  alias SalixIM.{Conversations, ConversationServer, MailInteraction}
+  alias SalixIM.Conversations
 
   setup_all do
     unless SystemsRuntime.Proc.whereis(BillingCore.Repo), do: start_supervised!(BillingCore.Repo)
@@ -880,231 +880,6 @@ defmodule CommaWeb.ProactiveNoiseReductionTest do
     end
   end
 
-  describe "signal priority and uncapped delivery" do
-    test "prioritizes named signals under handoff_limit=1 and routes multiple non-named signals without a 24h cap across direct_home and Router paths" do
-      {:ok, owner} =
-        Accounts.create_user(%{
-          "email" =>
-            "signal-uncapped-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
-        })
-
-      workspace = create_ready_workspace!(owner, %{"name" => "Signal Uncapped Test"})
-      {:ok, profile} = Recommendations.ensure_runtime_profile(workspace["id"], owner["id"])
-      profile = profile |> Ecto.Changeset.change(timezone: "Asia/Singapore") |> Repo.update!()
-
-      {:ok, workspace, ctx, home} = HomeMail.context(owner, %{}, workspace["default_group_id"])
-      group_id = workspace["default_group_id"]
-      owner_id = owner["id"]
-
-      day1_dt = advance_to_local_time!("Asia/Singapore", 14, 0)
-      day1_ms = DateTime.to_unix(day1_dt, :millisecond)
-
-      Repo.insert!(%MemberSourceState{
-        profile_id: profile.id,
-        source_id: "src-slack",
-        toolkit: "slack",
-        app: "Slack",
-        current_keys:
-          ~w(sig-prio-amb sig-prio-named sig-batch-portrait sig-batch-authored sig-batch-account sig-router-2 sig-later-1 int-1),
-        attempted_at: day1_dt,
-        collected_at: day1_dt,
-        baseline_at: day1_dt
-      })
-
-      # A. `handoff_limit: 1` proves `link == "named"` sorts ahead of an older non-named signal.
-      rec_prio_amb = insert_pool_item!(profile.id, "sig-prio-amb", "Older bot update", day1_dt)
-
-      rec_prio_named =
-        insert_pool_item!(profile.id, "sig-prio-named", "Newer human mention", day1_dt)
-
-      {:ok, conv_prio} = Conversations.get_group_conversation_record(group_id, home)
-      {:ok, _hist, snap_prio} = ProactiveDirectHome.snapshot_history(group_id, home)
-
-      assert {:ok, :routed} =
-               Delivery.route_screened(
-                 workspace,
-                 ctx,
-                 home,
-                 profile,
-                 conv_prio,
-                 [
-                   signal_handoff(
-                     rec_prio_amb,
-                     "portrait",
-                     "Older ambient update.",
-                     DateTime.add(day1_dt, -600, :second)
-                   ),
-                   signal_handoff(
-                     rec_prio_named,
-                     "named",
-                     "Human mentioned your fix.",
-                     DateTime.add(day1_dt, -60, :second)
-                   )
-                 ],
-                 day1_ms,
-                 1,
-                 snapshot_tail_seq: snap_prio
-               )
-
-      assert Repo.get!(MemberSourceItem, rec_prio_named.id).attention["outcome"] == "routed"
-      assert is_nil(Repo.get!(MemberSourceItem, rec_prio_amb.id).attention)
-
-      # B. Same check batch: multiple non-named signals (`portrait`, `authored`, `account`) all route.
-      rec_batch_portrait =
-        insert_pool_item!(profile.id, "sig-batch-portrait", "Portrait rollout update", day1_dt)
-
-      rec_batch_authored =
-        insert_pool_item!(profile.id, "sig-batch-authored", "Authored rollout update", day1_dt)
-
-      rec_batch_account =
-        insert_pool_item!(profile.id, "sig-batch-account", "Account rollout update", day1_dt)
-
-      {:ok, conv_batch} = Conversations.get_group_conversation_record(group_id, home)
-      {:ok, _hist, snap_batch} = ProactiveDirectHome.snapshot_history(group_id, home)
-
-      assert {:ok, :routed} =
-               Delivery.route_screened(
-                 workspace,
-                 ctx,
-                 home,
-                 profile,
-                 conv_batch,
-                 [
-                   signal_handoff(
-                     rec_batch_portrait,
-                     "portrait",
-                     "Portrait signal landed.",
-                     DateTime.add(day1_dt, -300, :second)
-                   ),
-                   signal_handoff(
-                     rec_batch_authored,
-                     "authored",
-                     "Authored signal landed.",
-                     DateTime.add(day1_dt, -240, :second)
-                   ),
-                   signal_handoff(
-                     rec_batch_account,
-                     "account",
-                     "Account signal landed.",
-                     DateTime.add(day1_dt, -180, :second)
-                   )
-                 ],
-                 day1_ms,
-                 3,
-                 snapshot_tail_seq: snap_batch
-               )
-
-      assert Repo.get!(MemberSourceItem, rec_batch_portrait.id).attention["outcome"] == "routed"
-      assert Repo.get!(MemberSourceItem, rec_batch_authored.id).attention["outcome"] == "routed"
-      assert Repo.get!(MemberSourceItem, rec_batch_account.id).attention["outcome"] == "routed"
-
-      assert_direct_home_signal_persisted!(group_id, home, rec_batch_portrait)
-      assert_direct_home_signal_persisted!(group_id, home, rec_batch_authored)
-      assert_direct_home_signal_persisted!(group_id, home, rec_batch_account)
-
-      # C. Post-admission Router in-flight non-named signal does not cap subsequent non-named signals.
-      router_key = MailInteraction.key("src-slack", "slack:C0FARVIEW/router-inflight")
-
-      assert {:ok, _presented_router} =
-               ConversationServer.mail_interaction(
-                 group_id,
-                 home,
-                 owner_id,
-                 workspace["router_agent_id"],
-                 %{
-                   "action" => "present",
-                   "automatic" => true,
-                   "pool" => "signal",
-                   "assessment" => %{
-                     "link" => "portrait",
-                     "signal" => true,
-                     "role" => "reference"
-                   },
-                   "key" => router_key,
-                   "request_id" => "req-router-inflight-1",
-                   "text" => "Router-mode non-named signal",
-                   "subject" => "Router signal #1",
-                   "account_id" => "src-slack",
-                   "thread_id" => "slack:C0FARVIEW/router-inflight",
-                   "message_id" => "v1",
-                   "source_url" => "https://acme.slack.com/archives/C0FARVIEW/p999"
-                 }
-               )
-
-      assert {:ok, conv_inflight} = Conversations.get_group_conversation_record(group_id, home)
-      inflight_entry = MailInteraction.entries(conv_inflight)[router_key]
-      assert inflight_entry["state"] == "active"
-      assert is_nil(inflight_entry["decision"])
-      assert is_nil(inflight_entry["pending"])
-
-      rec_router_2 =
-        insert_pool_item!(
-          profile.id,
-          "sig-router-2",
-          "Second signal during Router in-flight",
-          day1_dt
-        )
-
-      {:ok, _hist, snap_r2} = ProactiveDirectHome.snapshot_history(group_id, home)
-
-      assert {:ok, :routed} =
-               Delivery.route_screened(
-                 workspace,
-                 ctx,
-                 home,
-                 profile,
-                 conv_inflight,
-                 [
-                   signal_handoff(
-                     rec_router_2,
-                     "portrait",
-                     "Routes alongside Router in-flight signal.",
-                     day1_dt
-                   )
-                 ],
-                 day1_ms,
-                 3,
-                 snapshot_tail_seq: snap_r2
-               )
-
-      assert Repo.get!(MemberSourceItem, rec_router_2.id).attention["outcome"] == "routed"
-      assert_direct_home_signal_persisted!(group_id, home, rec_router_2)
-
-      # D. 2 hours later (still within 24h): another non-named signal and an interrupt both route cleanly.
-      SystemsClock.advance(2 * 3_600_000)
-      later_dt = SystemsClock.utc_now()
-      later_ms = DateTime.to_unix(later_dt, :millisecond)
-
-      {:ok, conv_later} = Conversations.get_group_conversation_record(group_id, home)
-      {:ok, _hist, snap_later} = ProactiveDirectHome.snapshot_history(group_id, home)
-
-      rec_later_1 = insert_pool_item!(profile.id, "sig-later-1", "Later rollout update", later_dt)
-
-      rec_int =
-        insert_pool_item!(profile.id, "int-1", "Your Claude subscription ends Dec 24", later_dt)
-
-      assert {:ok, :routed} =
-               Delivery.route_screened(
-                 workspace,
-                 ctx,
-                 home,
-                 profile,
-                 conv_later,
-                 [
-                   signal_handoff(rec_later_1, "portrait", "Later signal landed.", later_dt),
-                   interrupt_handoff(rec_int, "Your Claude subscription ends Dec 24.", later_dt)
-                 ],
-                 later_ms,
-                 3,
-                 snapshot_tail_seq: snap_later
-               )
-
-      assert Repo.get!(MemberSourceItem, rec_int.id).attention["outcome"] == "routed"
-      assert Repo.get!(MemberSourceItem, rec_later_1.id).attention["outcome"] == "routed"
-      assert_direct_home_signal_persisted!(group_id, home, rec_later_1)
-    end
-  end
-
   test "the log says why each matter was disposed of, without the matter's text" do
     {:ok, owner} =
       Accounts.create_user(%{
@@ -1165,7 +940,7 @@ defmodule CommaWeb.ProactiveNoiseReductionTest do
       log.(
         [
           signal_handoff(unlinked, "none", "Private message", day),
-          signal_handoff(named, "named", "Private message", day),
+          interrupt_handoff(named, "Private message", day),
           {Delivery.view(unclear), {:ok, :unclear}}
         ],
         day,
@@ -1205,7 +980,7 @@ defmodule CommaWeb.ProactiveNoiseReductionTest do
         )
 
       late_log =
-        log.([signal_handoff(late, "named", "Private message", day)], day,
+        log.([interrupt_handoff(late, "Private message", day)], day,
           job_deadline_ms: SystemsClock.monotonic_time(:millisecond) + left_ms
         )
 
@@ -1218,7 +993,7 @@ defmodule CommaWeb.ProactiveNoiseReductionTest do
 
     # A failed Home call returns an error that names the matter it was given.
     failing = insert_pool_item!(profile.id, "failing", "Private title", day)
-    {matter, {:ok, {:handoff, item, message}}} = signal_handoff(failing, "named", "Private", day)
+    {matter, {:ok, {:handoff, item, message}}} = interrupt_handoff(failing, "Private", day)
     item = Map.put(item, "reason", {"Private secret payload"})
     failed_log = log.([{matter, {:ok, {:handoff, item, message}}}], day, [])
 
@@ -1228,24 +1003,10 @@ defmodule CommaWeb.ProactiveNoiseReductionTest do
 
     night = advance_to_local_time!("Asia/Singapore", 23, 30)
     held = insert_pool_item!(profile.id, "night", "Private title", night)
-    night_log = log.([signal_handoff(held, "named", "Private message", night)], night, [])
+    night_log = log.([interrupt_handoff(held, "Private message", night)], night, [])
 
     assert night_log =~ "outcome=:deferred reason=quiet_hours"
     refute night_log =~ "Private"
-  end
-
-  defp assert_direct_home_signal_persisted!(group_id, home, rec) do
-    {:ok, conv} = Conversations.get_group_conversation_record(group_id, home)
-
-    entry =
-      conv
-      |> MailInteraction.entries()
-      |> Enum.find_value(fn {_k, v} -> if v["source_url"] == rec.url, do: v end)
-
-    assert is_map(entry), "expected MailInteraction entry for #{rec.item_key}"
-    assert entry["pool"] == "signal"
-    assert get_in(entry, ["decision", "decision"]) == "notify"
-    assert is_binary(entry["home_message_id"]) and entry["home_message_id"] != ""
   end
 
   defp insert_pool_item!(profile_id, key, title, dt) do
@@ -1315,8 +1076,8 @@ defmodule CommaWeb.ProactiveNoiseReductionTest do
           "role" => "act",
           "link" => "account",
           "cost" => "Subscription expires Dec 24",
-          "due" => "2026-12-24T00:00:00Z",
-          "reversible" => false,
+          "due" => nil,
+          "reversible" => true,
           "repeats" => false,
           "code" => false,
           "signal" => false

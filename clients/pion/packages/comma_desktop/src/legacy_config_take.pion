@@ -1,0 +1,544 @@
+// What the Electron app kept on this computer in small files of its own, taken into this app's files of the same kind
+// (beside legacy_settings_take.pion's preferences and electron_handoff.pion's folders). On each launch of an inheriting
+// build's main instance, whatever the takeover's journal says (one committed long ago too), each part goes by itself:
+// - `desk`: the desktop's keys of `app-preferences.json` (menu bar, lid, AirDrop and its name, the Notch and its width)
+//   into `desktop-prefs.json`, each key this app does not keep yet;
+// - `mac-apps`: `mac-apps/switches.json`; `blender-switch`, `blender-apps`: `blender/switch.json`, `blender/apps.json`;
+// - `compute`: each account's `compute-node-intent.json.accounts/<sha256>.json`, as it is. The file without an account
+//   beside it (`compute-node-intent.json`) is no one's: the Electron app does not read it either;
+// - `local-disposals`: this computer's own compute environments being deleted (`local-compute-disposals`): each record
+//   this app does not have, the pointer to the current one last;
+// - `local-files`: the local file snapshots (`local-file-index`), copied a few at a time on the station's worker
+//   (`LegacySnapshots`), the one thread that writes that store.
+// The Electron core's databases are legacy_core_take.pion's, by the same rules and in the same record.
+// The rules of every part: what this app already keeps is never written over; the Electron app's files are only read;
+// what cannot be told (a file that does not read, a write that fails) leaves the part for the next launch; a part that
+// was settled (taken, or nothing there to take) is written down in `electron-config-import.json` and never looked at
+// again, so what the person removes or resets here later does not come back. A record that does not read takes nothing.
+// Logs name parts and counts, never a value.
+
+import "comma_app_state"
+import "comma_net"
+import "comma_protocol"
+import "hostapi"
+import "json"
+
+///|
+/// The record's file in this app's data directory: `{"v":1,"done":[<part>…],"tries":{<name>:<count>}}`: the parts
+/// settled, and how often what is limited was tried (a part's own names begin with it; they go once it is settled).
+pub let LEGACY_CONFIG_RECORD : String = "electron-config-import.json"
+
+///|
+/// The record's word that the person reset this app (desk.pion): what a new install holds is what it holds from then on,
+/// so nothing of the Electron app's is taken again, whatever was still to take.
+pub let LEGACY_ENDED : String = "reset"
+
+// (the record is read and written whole, on the window's, the desk's and the station's threads: one at a time)
+let legacy_record_turn : Mutex[Array[Int]] = Mutex::new([])
+
+// (one tick's work at most: records looked at, and bytes copied before no further one is begun)
+let LEGACY_SNAPSHOTS_NAMES : Int = 64
+let LEGACY_SNAPSHOTS_BYTES : Int64 = 33554432L
+
+///|
+/// The parts settled as the record in `dir` says (none where there is no record), or None when it cannot be told.
+pub fn legacy_config_done(dir : String) -> Option[Array[String]] {
+  let text = match legacy_read(dir + "/" + LEGACY_CONFIG_RECORD) {
+    LegacyRead::There(t) => t
+    LegacyRead::NotThere => return Some([])
+    LegacyRead::CannotTell => return None
+  }
+  match json::parse(text) {
+    Ok(v) if v.get_i64("v") == Some(1L) =>
+      match v.get("done") {
+        Some(json::Json::Array(xs)) => {
+          let out : Array[String] = []
+          for x in xs {
+            match x {
+              json::Json::Str(s) => out.push(s)
+              _ => return None
+            }
+          }
+          Some(out)
+        }
+        _ => None
+      }
+    _ => None
+  }
+}
+
+// (the counts kept; none where they do not read)
+fn legacy_counts(dir : String) -> Array[(String, Int64)] {
+  let out : Array[(String, Int64)] = []
+  match legacy_read(dir + "/" + LEGACY_CONFIG_RECORD) {
+    LegacyRead::There(t) =>
+      match json::parse(t) {
+        Ok(v) =>
+          match v.get("tries") {
+            Some(json::Json::Object(o)) => {
+              for k in o.keys() {
+                match o.get(k) {
+                  Some(json::Json::Int(n)) if n > 0L => out.push((k, n))
+                  _ => ()
+                }
+              }
+            }
+            _ => ()
+          }
+        Err(_) => ()
+      }
+    _ => ()
+  }
+  out
+}
+
+fn legacy_record_write(dir : String, done : Array[String], tries : Array[(String, Int64)]) -> Bool {
+  let xs : Array[json::Json] = []
+  for d in done {
+    xs.push(json::Json::Str(d))
+  }
+  let fields = [("v", json::Json::Int(1L)), ("done", json::Json::Array(xs))]
+  if tries.length() > 0 {
+    let ns : Array[(String, json::Json)] = []
+    for t in tries {
+      ns.push((t.0, json::Json::Int(t.1)))
+    }
+    fields.push(("tries", json::Json::obj(ns)))
+  }
+  fs_write_atomic(dir + "/" + LEGACY_CONFIG_RECORD, comma_protocol::encode(json::Json::obj(fields)))
+}
+
+// (`part` added to the record as it is on the disk now, its counts gone)
+fn legacy_config_settle(dir : String, part : String) -> Bool {
+  legacy_record_turn.with_lock(fn(_ : Array[Int]) -> Bool {
+    let done = match legacy_config_done(dir) {
+      Some(d) => d
+      None => return false
+    }
+    if done.contains(part) {
+      return true
+    }
+    done.push(part)
+    let tries : Array[(String, Int64)] = []
+    for t in legacy_counts(dir) {
+      if t.0 != part && !t.0.starts_with(part + ":") {
+        tries.push(t)
+      }
+    }
+    legacy_record_write(dir, done, tries)
+  })
+}
+
+// (how often `name` was tried)
+fn legacy_tries(dir : String, name : String) -> Int64 {
+  for t in legacy_counts(dir) {
+    if t.0 == name {
+      return t.1
+    }
+  }
+  0L
+}
+
+// (one more try of `name` written down: how many now, or None where it was not written)
+fn legacy_tried(dir : String, name : String) -> Option[Int64] {
+  legacy_record_turn.with_lock(fn(_ : Array[Int]) -> Option[Int64] {
+    let done = legacy_config_done(dir)?
+    let mut n = 1L
+    let tries : Array[(String, Int64)] = []
+    for t in legacy_counts(dir) {
+      if t.0 == name { n = t.1 + 1L } else { tries.push(t) }
+    }
+    tries.push((name, n))
+    if legacy_record_write(dir, done, tries) { Some(n) } else { None }
+  })
+}
+
+// (`name` went well: only tries that failed one after another count)
+fn legacy_tries_gone(dir : String, name : String) -> Unit {
+  legacy_record_turn.with_lock(fn(_ : Array[Int]) -> Unit {
+    let tries : Array[(String, Int64)] = []
+    let mut there = false
+    for t in legacy_counts(dir) {
+      if t.0 == name { there = true } else { tries.push(t) }
+    }
+    if there {
+      match legacy_config_done(dir) {
+        Some(done) => {
+          let _ = legacy_record_write(dir, done, tries)
+        }
+        None => ()
+      }
+    }
+  })
+}
+
+///|
+/// Writes down that nothing of the Electron app's is taken from now on (`LEGACY_ENDED`), over a record that does not
+/// read too. False: not written.
+pub fn legacy_import_end(dir : String) -> Bool {
+  legacy_record_turn.with_lock(fn(_ : Array[Int]) -> Bool {
+    let done = legacy_config_done(dir).unwrap_or([])
+    if done.contains(LEGACY_ENDED) {
+      return true
+    }
+    done.push(LEGACY_ENDED)
+    legacy_record_write(dir, done, [])
+  })
+}
+
+///|
+/// Whether the person reset this app since (`legacy_import_end`); None: it cannot be told now.
+pub fn legacy_import_ended(dir : String) -> Option[Bool] {
+  match legacy_config_done(dir) {
+    Some(d) => Some(d.contains(LEGACY_ENDED))
+    None => None
+  }
+}
+
+// (what a part came to: settled with what is said of it, or left for the next launch)
+enum LegacyPart {
+  Settled(String)
+  Later(String)
+}
+
+fn legacy_put(path : String, text : String) -> LegacyPart {
+  let parent = parent_of_path(path)
+  if (ls_fs_kind(parent) == "dir" || fs_mkdir_private(parent)) && fs_write_atomic(path, text) {
+    LegacyPart::Settled("taken")
+  } else {
+    LegacyPart::Later("not written")
+  }
+}
+
+// (one file `from` into `to` as `make` reads it (None: nothing in it to take), only where nothing is at `to`)
+fn legacy_file(from : String, to : String, make : (String) -> Option[String]) -> LegacyPart {
+  match ls_fs_kind(to) {
+    "none" => ()
+    "unknown" => return LegacyPart::Later("this app's file not readable")
+    _ => return LegacyPart::Settled("this app has its own")
+  }
+  match legacy_read(from) {
+    LegacyRead::There(t) =>
+      match make(t) {
+        Some(x) => legacy_put(to, x)
+        None => LegacyPart::Settled("nothing to take")
+      }
+    LegacyRead::NotThere => LegacyPart::Settled("nothing to take")
+    LegacyRead::CannotTell => LegacyPart::Later("not readable")
+  }
+}
+
+// (the desktop's keys: each one this app's file does not name yet added, the file's own kept as they are)
+fn legacy_desk(from : String, to : String) -> LegacyPart {
+  let keys = match legacy_read(from) {
+    LegacyRead::There(t) => comma_app_state::legacy_settings(t).desk
+    LegacyRead::NotThere => []
+    LegacyRead::CannotTell => return LegacyPart::Later("not readable")
+  }
+  let fields : Array[(String, json::Json)] = []
+  match legacy_read(to) {
+    LegacyRead::NotThere => ()
+    LegacyRead::CannotTell => return LegacyPart::Later("this app's file not readable")
+    LegacyRead::There(t) =>
+      match json::parse(t) {
+        Ok(json::Json::Object(o)) => {
+          for k in o.keys() {
+            match o.get(k) {
+              Some(x) => fields.push((k, x))
+              None => ()
+            }
+          }
+        }
+        _ => return LegacyPart::Later("this app's file not readable")
+      }
+  }
+  let own = fields.length()
+  for kv in keys {
+    let mut named = false
+    for f in fields {
+      if f.0 == kv.0 {
+        named = true
+      }
+    }
+    if !named {
+      fields.push(kv)
+    }
+  }
+  if fields.length() == own {
+    return LegacyPart::Settled(if own > 0 { "this app has its own" } else { "nothing to take" })
+  }
+  legacy_put(to, comma_protocol::encode(json::Json::obj(fields)))
+}
+
+// (the Mac apps turned on, as both apps read the file: one naming anything else is no file, every app off)
+fn legacy_mac_apps(text : String) -> Option[String] {
+  let on = mac_switches_of(text)
+  if on.length() > 0 { Some(mac_switches_json(on)) } else { None }
+}
+
+fn legacy_blender_switch(text : String) -> Option[String] {
+  match json::parse(text) {
+    Ok(v) =>
+      match v.get("enabled") {
+        Some(json::Json::Bool(b)) => Some(comma_protocol::encode(json::Json::obj([("enabled", json::Json::Bool(b))])) + "\n")
+        _ => None
+      }
+    Err(_) => None
+  }
+}
+
+// (the Blenders the person chose, the newest last, eight at most as `chooseApp` keeps them)
+fn legacy_blender_apps(text : String) -> Option[String] {
+  let all : Array[json::Json] = []
+  match json::parse(text) {
+    Ok(v) =>
+      match v.get("apps") {
+        Some(json::Json::Array(xs)) => {
+          for x in xs {
+            match x {
+              json::Json::Str(p) => all.push(json::Json::Str(p))
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+    Err(_) => ()
+  }
+  let kept : Array[json::Json] = []
+  for i, p in all {
+    if i >= all.length() - 8 {
+      kept.push(p)
+    }
+  }
+  if kept.length() == 0 {
+    return None
+  }
+  Some(comma_protocol::encode(json::Json::obj([("apps", json::Json::Array(kept))])) + "\n")
+}
+
+// (an account's intent as it is, only one this app reads, and whose owner, where it names one, is the account its file
+// is named for: the Electron app shows any other as unreadable)
+fn legacy_intent(text : String, name : String) -> Option[String] {
+  match parse_compute_intent(text) {
+    Ok(i) =>
+      match i.account_owner {
+        Some(a) => if compute_intent_path("", a.0, a.1).ends_with("/" + name) { Some(text) } else { None }
+        None => Some(text)
+      }
+    Err(_) => None
+  }
+}
+
+fn legacy_compute(from : String, sep : String, to : String) -> LegacyPart {
+  match ls_fs_kind(from) {
+    "none" => return LegacyPart::Settled("nothing to take")
+    "dir" => ()
+    _ => return LegacyPart::Later("not readable")
+  }
+  let names = match ls_fs_list_dir_whole(from) {
+    Some(ns) => ns
+    None => return LegacyPart::Later("not readable")
+  }
+  let mut taken = 0
+  let mut waits = 0
+  for name in names {
+    // (`<64 hex>.json`; not one being written, `<name>.<…>.tmp`)
+    if name.length() != 69 || !name.ends_with(".json") {
+      continue
+    }
+    match legacy_file(from + sep + name, to + "/" + name, fn(t : String) { legacy_intent(t, name) }) {
+      LegacyPart::Settled(said) => if said == "taken" { taken = taken + 1 }
+      LegacyPart::Later(_) => waits = waits + 1
+    }
+  }
+  let said = taken.to_string() + " taken"
+  if waits > 0 { LegacyPart::Later(said + ", " + waits.to_string() + " not") } else { LegacyPart::Settled(said) }
+}
+
+// (a local disposal's record as it is: at most 16 KiB, as both apps read one)
+fn legacy_disposal(text : String) -> Option[String] {
+  match json::parse(text) {
+    Ok(json::Json::Object(_)) if text.length() <= compute_record_limit => Some(text)
+    _ => None
+  }
+}
+
+// (`<request>.json`, `superseded/<request>.json` and `current.json`, which names a request: it goes last, and only once
+// every record is here)
+fn legacy_disposals(from : String, sep : String, to : String) -> LegacyPart {
+  let mut taken = 0
+  for sub in ["superseded", ""] {
+    let (src, dst) = if sub == "" { (from, to) } else { (from + sep + sub, to + "/" + sub) }
+    match ls_fs_kind(src) {
+      "none" => continue
+      "dir" => ()
+      "unknown" => return LegacyPart::Later("not readable")
+      _ => continue
+    }
+    let names = match ls_fs_list_dir_whole(src) {
+      Some(ns) => ns
+      None => return LegacyPart::Later("not readable")
+    }
+    let last = names.contains("current.json") && sub == ""
+    let all : Array[String] = []
+    for n in names {
+      if n.ends_with(".json") && uuid_ok(n.slice(0, n.length() - 5).to_string()) {
+        all.push(n)
+      }
+    }
+    if last { all.push("current.json") }
+    for n in all {
+      // (a link or a folder by that name is no record)
+      if ["dir", "other"].contains(ls_fs_kind(src + sep + n)) {
+        continue
+      }
+      match legacy_file(src + sep + n, dst + "/" + n, legacy_disposal) {
+        LegacyPart::Settled(said) => if said == "taken" { taken = taken + 1 }
+        LegacyPart::Later(why) => return LegacyPart::Later(why)
+      }
+    }
+  }
+  LegacyPart::Settled(taken.to_string() + " taken")
+}
+
+// (one part, unless it was settled: what it came to said, and written down once settled)
+fn legacy_part(dir : String, done : Array[String], name : String, log : (String) -> Unit, take : () -> LegacyPart) -> Unit {
+  if done.contains(name) {
+    return
+  }
+  match take() {
+    LegacyPart::Settled(said) =>
+      log("config import: " + name + ": " + said + (if legacy_config_settle(dir, name) { "" } else { " (not written down: looked at again next launch)" }))
+    LegacyPart::Later(why) => log("config import: " + name + ": " + why + ": tried again next launch")
+  }
+}
+
+///|
+/// Takes over what is still to take, before anything of this app reads its files. Only from a profile that is there
+/// (`legacy_profile`); `sep` the path separator, `dir` this app's data directory. Returns the Electron app's data folder
+/// where its local file snapshots are still to be copied (`LegacySnapshots`), else "".
+pub fn legacy_config_take(profile : LegacyProfile, sep : String, dir : String, log~ : (String) -> Unit = fn(l : String) { hostapi::log(l) }) -> String {
+  let electron = match profile {
+    LegacyProfile::ProfileThere(d) => d
+    _ => return ""
+  }
+  let done = match legacy_config_done(dir) {
+    Some(d) => d
+    None => {
+      log("config import: its record does not read: nothing taken")
+      return ""
+    }
+  }
+  let part = fn(name : String, take : () -> LegacyPart) { legacy_part(dir, done, name, log, take) }
+  part("desk", fn() { legacy_desk(electron + sep + "app-preferences.json", dir + "/desktop-prefs.json") })
+  part("mac-apps", fn() { legacy_file(electron + sep + "mac-apps" + sep + "switches.json", mac_switches_path(dir), legacy_mac_apps) })
+  part("blender-switch", fn() { legacy_file(electron + sep + "blender" + sep + "switch.json", dir + "/blender/switch.json", legacy_blender_switch) })
+  part("blender-apps", fn() { legacy_file(electron + sep + "blender" + sep + "apps.json", dir + "/blender/apps.json", legacy_blender_apps) })
+  part("compute", fn() { legacy_compute(electron + sep + "compute-node-intent.json.accounts", sep, dir + "/compute-node-intent.json.accounts") })
+  part("local-disposals", fn() { legacy_disposals(electron + sep + "local-compute-disposals", sep, dir + "/local-compute-disposals") })
+  if done.contains("local-files") { "" } else { electron }
+}
+
+///|
+/// The Electron app's local file snapshots copied into this app's store (`LocalFileSnapshotStore::take_from`) on the
+/// station's worker, a bounded part each `step`, once a launch: every record that is there and still within its time, so
+/// a message sent from the Electron app with a file of this computer still opens it.
+pub struct LegacySnapshots {
+  from : LocalFileSnapshotStore
+  dir : String
+  log : (String) -> Unit
+  mut names : Option[Array[String]]
+  mut next : Int
+  mut taken : Int
+  mut waits : Int
+  pub mut finished : Bool
+}
+
+///|
+/// From the Electron app's data folder `electron` into this app's data directory `dir`.
+pub fn LegacySnapshots::new(electron : String, dir : String, log~ : (String) -> Unit = fn(_ : String) { () }) -> LegacySnapshots {
+  LegacySnapshots::{ from: LocalFileSnapshotStore::new(electron), dir, log, names: None, next: 0, taken: 0, waits: 0, finished: false }
+}
+
+///|
+/// The next part at `now_ms`, into `store`. A name that cannot be told now is left for the next launch, the others go on;
+/// once all are passed over with none left, the part is written down as done.
+pub fn LegacySnapshots::step(self : LegacySnapshots, store : LocalFileSnapshotStore, now_ms : Int64) -> Unit {
+  if self.finished {
+    return
+  }
+  // (the app reset since: none after it)
+  if !(legacy_import_ended(self.dir) is Some(false)) {
+    self.finished = true
+    return
+  }
+  let names = match self.names {
+    Some(ns) => ns
+    None => {
+      let ns = match self.from.record_names() {
+        Some(ns) => ns
+        None => {
+          self.finished = true
+          (self.log)("config import: local-files: not readable: tried again next launch")
+          return
+        }
+      }
+      self.names = Some(ns)
+      ns
+    }
+  }
+  let mut looked = 0
+  let mut bytes = 0L
+  while self.next < names.length() && looked < LEGACY_SNAPSHOTS_NAMES && bytes < LEGACY_SNAPSHOTS_BYTES {
+    match store.take_from(self.from, names[self.next], now_ms) {
+      LfsTaken::Copied(n) => {
+        self.taken = self.taken + 1
+        bytes = bytes + n
+      }
+      LfsTaken::Passed => ()
+      LfsTaken::Later => self.waits = self.waits + 1
+    }
+    self.next = self.next + 1
+    looked = looked + 1
+  }
+  if self.next < names.length() {
+    return
+  }
+  self.finished = true
+  let kept = self.waits == 0 && legacy_config_settle(self.dir, "local-files")
+  (self.log)("config import: local-files: " + self.taken.to_string() + " taken" + (if kept { "" } else { ", " + self.waits.to_string() + " not: looked at again next launch" }))
+}
+
+///|
+/// What one launch still takes from the Electron app: `files` its data folder while its local file snapshots are still to
+/// be copied (else ""), `rows` its core's and `settings` its settings, the start entries for this app's core.
+pub struct LegacyTaken {
+  files : String
+  rows : Option[String]
+  settings : Option[String]
+}
+
+///|
+/// All that is still to take on this launch, each part by itself (legacy_config_take, legacy_core_take,
+/// legacy_settings_take); nothing at all once the person reset this app, or while it cannot be told whether they did.
+pub fn legacy_take(
+  w : World,
+  profile : LegacyProfile,
+  sep : String,
+  dir : String,
+  secrets : dyn comma_net::SecretStore,
+  open : (Bytes) -> Result[Option[String], String],
+  log~ : (String) -> Unit = fn(l : String) { hostapi::log(l) },
+) -> LegacyTaken {
+  match legacy_import_ended(dir) {
+    Some(false) => ()
+    ended => {
+      log("config import: " + (if ended is None { "its record does not read" } else { "this app was reset" }) + ": nothing taken")
+      return LegacyTaken::{ files: "", rows: None, settings: None }
+    }
+  }
+  let files = legacy_config_take(profile, sep, dir, log~)
+  let rows = legacy_core_take(w, profile, sep, dir, secrets, open, log~)
+  LegacyTaken::{ files, rows, settings: legacy_settings_take(profile, sep, log~) }
+}

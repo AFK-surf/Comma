@@ -247,6 +247,69 @@ defmodule SalixIM.ConversationPrivateStoreTest do
     assert_received {:local_file_bind, _}
   end
 
+  test "an unknown Participant commit does not block the Conversation after recovery",
+       context do
+    actor = conversation_actor(context)
+
+    Repo.query!("""
+    CREATE FUNCTION conversation_participant_disconnect() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.participant_id = '#{context.participant_id}' THEN
+        PERFORM pg_terminate_backend(pg_backend_pid());
+      END IF;
+      RETURN NEW;
+    END $$
+    """)
+
+    Repo.query!(
+      "CREATE TRIGGER conversation_participant_disconnect BEFORE UPDATE ON salix_conversation_participants FOR EACH ROW EXECUTE FUNCTION conversation_participant_disconnect()"
+    )
+
+    on_exit(fn ->
+      Repo.query!(
+        "DROP TRIGGER IF EXISTS conversation_participant_disconnect ON salix_conversation_participants"
+      )
+
+      Repo.query!("DROP FUNCTION IF EXISTS conversation_participant_disconnect()")
+    end)
+
+    assert {:error, :commit_indeterminate} =
+             ConversationServer.deactivate_group_conversation_participant(
+               context.group_id,
+               context.conversation_id,
+               context.participant_id
+             )
+
+    assert :sys.get_state(actor, :infinity).commit_indeterminate?
+    settle_until(fn -> not :sys.get_state(actor, :infinity).commit_indeterminate? end)
+
+    # The Participant outcome is still unknown here, so the stored row is active.
+    assert Map.has_key?(
+             :sys.get_state(actor, :infinity).memberships,
+             context.participant_id
+           )
+
+    assert {:ok, %{"title" => "Accepted"}} =
+             ConversationServer.update_group_conversation(
+               context.group_id,
+               context.conversation_id,
+               %{"title" => "Accepted"}
+             )
+
+    Repo.query!(
+      "DROP TRIGGER conversation_participant_disconnect ON salix_conversation_participants"
+    )
+
+    Repo.query!("DROP FUNCTION conversation_participant_disconnect()")
+
+    settle_until(fn ->
+      not Map.has_key?(
+        :sys.get_state(actor, :infinity).memberships,
+        context.participant_id
+      )
+    end)
+  end
+
   test "a committed cold retry returns its identity without rebinding files or loading its body",
        context do
     binding_port!(false)

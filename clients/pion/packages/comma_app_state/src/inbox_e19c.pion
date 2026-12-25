@@ -57,8 +57,12 @@ pub struct ArrivalToast {
   pub said : String
   pub said_args : Array[(String, String)]
   pub detail : String
+  // A message key said under it instead of `detail` ("" none).
+  pub said_detail : String
   pub actions : Array[(String, AppAction)]
   pub key : String
+  // Whose face leads it (`UserAvatar size="compact"`: their name, else their email; never a picture, as in React).
+  pub person : String
 }
 
 ///|
@@ -277,8 +281,10 @@ pub fn diff_request_arrivals(was : SettingsFeed, now : SettingsFeed, suppressed~
             said,
             said_args,
             detail: truncate_arrival_preview(reply, 160),
+            said_detail: "",
             actions: [("task_requests_view", AppAction::Navigate(Route::InboxOpen(inbox_sent_id(r.id))))],
             key: "task-request-result:" + r.id,
+            person: if r.to != "" { r.to } else { r.email },
           })
         }
       }
@@ -299,10 +305,12 @@ pub fn diff_request_arrivals(was : SettingsFeed, now : SettingsFeed, suppressed~
         if !seen {
           toasts.push(ArrivalToast::{
             said: "people_joined",
-            said_args: [("name", g.2)],
+            said_args: [("name", if g.2 != "" { g.2 } else { "msg:task_requests_unknown_person" })],
             detail: "",
-            actions: [("task_requests_view", AppAction::Navigate(Route::Place(Nav::People)))],
+            said_detail: "people_joined_detail",
+            actions: [("task_requests_view", AppAction::OpenPeopleAt(g.1))],
             key: "people-joined:" + g.0,
+            person: g.2,
           })
         }
       }

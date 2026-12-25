@@ -43,6 +43,7 @@ test "follow-ups: a settled task turn's suggestions reach the model; a chip send
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-trip"))))
   debug_assert(!m.chat_loading.get(), "the demo answers at once: known by the end of the sync")
   debug_assert(m.suggestions_of("t-smoke").length() == 0, "suggestions follow the open thread: the Task left has none")
+  r.b.assert_current()
 }
 
 test "follow-ups: a reply target goes with the next send of its thread" {
@@ -52,6 +53,7 @@ test "follow-ups: a reply target goes with the next send of its thread" {
   r.b.act(comma_app_state::AppAction::SendTo("t-smoke", "Thanks"))
   debug_assert(fu_body(r, "POST", "/v1/comma/groups/g_demo/conversations/t-smoke/messages").contains("\"reply_to_message_id\":\"m-t2\""), "sent as a reply")
   debug_assert(r.b.model.reply_target.get() == None, "used")
+  r.b.assert_current()
 }
 
 test "follow-ups: task_turn_failed and legacy station warning notices are excluded from settled_reply and mapped to Part::TurnFailed" {
@@ -114,6 +116,7 @@ test "follow-ups: InboxOpen route projects task_detail for the open task" {
     Some(d) => debug_assert(d.id == "t-smoke", "InboxOpen projects task_detail for t-smoke")
     None => debug_assert(false, "InboxOpen must project task_detail")
   }
+  r.b.assert_current()
 }
 
 test "follow-ups: Home's Routines read while Home shows; a handled row leaves and is marked on the server" {
@@ -130,6 +133,7 @@ test "follow-ups: Home's Routines read while Home shows; a handled row leaves an
   r.b.act(comma_app_state::AppAction::RefreshRecommendations)
   debug_assert(asked(r, "POST", "/v1/comma/workspaces/ws_demo/recommendations/refresh") == 1, "refreshed")
   debug_assert(!m.recommendations.get().refreshing && m.recommendations.get().cards[0].items.length() == 1, "refresh answered; the handled row still hidden")
+  r.b.assert_current()
 }
 
 test "follow-ups: a new Task on a station of the device's workspace; its devices listed when the panel opens" {
@@ -143,6 +147,7 @@ test "follow-ups: a new Task on a station of the device's workspace; its devices
   r.b.act(comma_app_state::AppAction::NewTaskSubmit)
   debug_assert(fu_body(r, "POST", "/v1/comma/workspaces/ws_demo/tasks").contains("\"runs_on\":{\"kind\":\"station\",\"device_id\":\"dev_demo\",\"station\":\"st_b\"}"), "station body")
   debug_assert(m.new_task.get() == None, "made and opened")
+  r.b.assert_current()
 }
 
 test "follow-ups: an OAuth handle is scrubbed from the URL and resumed only on the configured API origin" {
@@ -157,6 +162,7 @@ test "follow-ups: an OAuth handle is scrubbed from the URL and resumed only on t
   for u in r.opened {
     debug_assert(!u.contains("evil.example"), "never the URL's host")
   }
+  r.b.assert_current()
 }
 
 // The demo signed in with one more Task whose history the demo never answers (`t-cold`).
@@ -195,6 +201,7 @@ test "follow-ups: a task switched to loads until its history comes; a failed rea
     Some(v) => debug_assert(v.error == Some("network"), "the error kept for the page")
     None => debug_assert(false, "no chat")
   }
+  r.b.assert_current()
 }
 
 test "follow-ups: no suggestions under an unanswered question or a request the Router brought" {
@@ -238,6 +245,7 @@ test "follow-ups: no suggestions under an unanswered question or a request the R
     request_failures: [],
   }
   debug_assert(settled_reply(view, cards) == None, "a Router's task request is no reply")
+  r.b.assert_current()
 }
 
 test "follow-ups: Channels and a channel's return read the bindings into the model, Plugins never visited; Revisit reaches the core" {
@@ -256,6 +264,40 @@ test "follow-ups: Channels and a channel's return read the bindings into the mod
   let others = sent(r, "other")
   r.b.act(comma_app_state::AppAction::RevisitRecommendations)
   debug_assert(sent(r, "other") == others + 1, "revisit sent to the core")
+  r.b.assert_current()
+  r2.b.assert_current()
+}
+
+// (RouteScreens.tsx `revisit`: the window's focus, while Home is the page, Settings over it)
+test "follow-ups: the window come back to over Home reads the briefing Home and Settings show again, once, when a minute old; over another page, not" {
+  let r = fu_run()
+  let m = r.b.model
+  let path = "/v1/comma/workspaces/ws_demo/recommendations"
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  let back = fn() -> Int {
+    let before = asked(r, "GET", path)
+    t.app_state(true, false)
+    t.run_shown(100.0)
+    t.app_state(true, true)
+    t.run_shown(100.0)
+    r.app.settle()
+    asked(r, "GET", path) - before
+  }
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Briefing))
+  r.app.settle()
+  t.run_shown(300.0)
+  debug_assert(back() == 0, "just read")
+  r.app.host.advance(61000L)
+  let again = back()
+  debug_assert(again == 1, "one read for the two: \{again}")
+  r.b.act(comma_app_state::AppAction::CloseSettings)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None)))
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Briefing))
+  r.app.settle()
+  t.run_shown(300.0)
+  r.app.host.advance(61000L)
+  debug_assert(back() == 0, "not over another page")
+  t.dispose()
 }
 
 // The demo signed in with one more Task carrying a label, an origin and a client platform.
@@ -313,6 +355,7 @@ test "follow-ups: Plugins opened lists the workspace's MCP servers in the model"
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
   let xs = m.mcp_servers.get()
   debug_assert(xs.length() == 2 && xs[0].name == "Docs search" && xs[0].status == "connected" && xs[0].tools == 4 && xs[1].status == "needs_authorization", "servers: \{xs.length()}")
+  r.b.assert_current()
 }
 
 test "in the window, Tab in the empty composer of a task takes its first follow-up in" {
@@ -329,6 +372,7 @@ test "in the window, Tab in the empty composer of a task takes its first follow-
   debug_assert(t.field_words() == "Summarize the result in three bullets", "taken in: \{t.field_words()}")
   debug_assert(m.suggestions_of("t-smoke").length() == 0, "the chips go")
   t.dispose()
+  r.b.assert_current()
 }
 
 fn br_rec_envelope(n : Int, generation : Int) -> String {
@@ -351,26 +395,22 @@ fn br_rec_envelope(n : Int, generation : Int) -> String {
   sb.to_string()
 }
 
-fn br_confetti_count(t : ui::Tester) -> Int {
-  let c = comma_ui::colors()
-  let tones = [c.utility_blue_300, c.utility_pink_300, c.utility_warning_300, c.utility_success_300, c.utility_purple_300, c.utility_orange_300]
-  let rgb : Array[Int64] = []
-  for x in tones {
-    rgb.push(x & 0xFFFFFF00L)
-  }
-  let mut n = 0
-  for d in t.drawn() {
-    if d.alpha <= 0.0 {
-      continue
-    }
-    for sh in d.shapes {
-      let ink = if (sh.fill & 0xFFL) != 0L { sh.fill } else { sh.stroke }
-      if (ink & 0xFFL) != 0L && rgb.contains(ink & 0xFFFFFF00L) {
-        n += 1
+// (whether the cleared words are ever drawn seen-through over the next `ms`: fading in, as clearing the last by hand has
+// them do once; there at once otherwise)
+fn br_rises(t : ui::Tester, ms : Double) -> Bool {
+  let title = comma_app::msg("home_deck_cleared_title")
+  let mut rose = false
+  let mut left = ms
+  while left > 0.0 {
+    t.run_shown(16.0)
+    left -= 16.0
+    for d in t.drawn() {
+      if d.words == title && d.alpha > 0.02 && d.alpha < 0.98 {
+        rose = true
       }
     }
   }
-  n
+  rose
 }
 
 fn br_count_requests(host : comma_core::FakeHost, method : String, prefix : String) -> Int {
@@ -391,7 +431,7 @@ fn br_feed_items(m : comma_app_state::AppModel) -> Int {
   n
 }
 
-test "Home revisit e2e: Home (4 cards) -> Tasks -> Home never empties, never fires cold HTTP in 60s, never bursts confetti; WS A -> empty WS B clears with 0 confetti" {
+test "Home revisit e2e: Home (4 cards) -> Tasks -> Home never empties, never fires cold HTTP in 60s, never has the cleared words fade in; WS A -> empty WS B clears with nothing fading in" {
   ui::set_reduced_motion(Some(false))
   let host = comma_core::FakeHost::new(test_info())
   let sig = comma_core::CoreSignals::new(host.core)
@@ -431,7 +471,7 @@ test "Home revisit e2e: Home (4 cards) -> Tasks -> Home never empties, never fir
   t.run_shown(400.0)
   debug_assert(br_feed_items(m) == 4 && m.recommendations.get().has_snapshot, "4 cards loaded with snapshot")
   let reqs_before = br_count_requests(host, "GET", "/v1/comma/workspaces/ws_a/recommendations")
-  // Home (4 cards) -> Tasks -> Home within 60s: 0 HTTP requests, 0 drops to 0 cards, 0 confetti.
+  // Home (4 cards) -> Tasks -> Home within 60s: 0 HTTP requests, 0 drops to 0 cards, nothing fading in.
   host.advance(5000L)
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
   settle()
@@ -440,10 +480,9 @@ test "Home revisit e2e: Home (4 cards) -> Tasks -> Home never empties, never fir
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   settle()
   debug_assert(br_feed_items(m) == 4 && m.recommendations.get().has_snapshot, "returning to Home never empties feed")
-  t.run_shown(300.0)
-  debug_assert(br_confetti_count(t) == 0, "0 confetti on Home revisit within 60s")
+  debug_assert(!br_rises(t, 300.0), "nothing fading in on Home revisit within 60s")
   debug_assert(br_count_requests(host, "GET", "/v1/comma/workspaces/ws_a/recommendations") == reqs_before, "0 redundant GET within 60s")
-  // Advance > 60s -> Tasks -> Home: silent background GET runs while keeping all 4 cards and 0 confetti.
+  // Advance > 60s -> Tasks -> Home: silent background GET runs while keeping all 4 cards and nothing fading in.
   host.advance(60000L)
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
   settle()
@@ -452,31 +491,28 @@ test "Home revisit e2e: Home (4 cards) -> Tasks -> Home never empties, never fir
   settle()
   debug_assert(br_count_requests(host, "GET", "/v1/comma/workspaces/ws_a/recommendations") == reqs_before + 1, "background GET after 60s")
   debug_assert(br_feed_items(m) == 4 && m.recommendations.get().has_snapshot, "4 cards kept while background GET is in flight")
-  t.run_shown(300.0)
-  debug_assert(br_confetti_count(t) == 0, "0 confetti during background refresh")
+  debug_assert(!br_rises(t, 300.0), "nothing fading in during background refresh")
   debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_a/recommendations", 200, br_rec_envelope(4, 2)), "background reply")
   settle()
-  t.run_shown(300.0)
-  debug_assert(br_feed_items(m) == 4 && br_confetti_count(t) == 0, "4 cards updated, 0 confetti")
+  debug_assert(!br_rises(t, 300.0) && br_feed_items(m) == 4, "4 cards updated, nothing fading in")
   br_open_reel(t, m)
   debug_assert(r2_card_visible(t), "A card present before switching")
-  // Switch WS A (4 cards) -> empty WS B: old cards cleared immediately, 0 confetti.
+  // Switch WS A (4 cards) -> empty WS B: old cards cleared immediately, nothing fading in.
   b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_b")))
   settle()
   debug_assert(br_feed_items(m) == 0 && !m.recommendations.get().has_snapshot, "WS A cards cleared immediately on switch")
   t.run_shown(16.0)
   debug_assert(!r2_card_visible(t), "WS A text still drawn in WS B after switch")
-  t.run_shown(284.0)
-  debug_assert(br_confetti_count(t) == 0, "0 confetti when switching from WS A to empty WS B (loading)")
+  debug_assert(!br_rises(t, 284.0), "nothing fading in when switching from WS A to empty WS B (loading)")
   debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_b/recommendations", 200, br_rec_envelope(0, 1)), "ws_b empty snapshot")
   settle()
-  t.run_shown(300.0)
-  debug_assert(br_feed_items(m) == 0 && m.recommendations.get().has_snapshot && br_confetti_count(t) == 0, "0 confetti when empty WS B snapshot arrives")
+  debug_assert(!br_rises(t, 300.0) && br_feed_items(m) == 0 && m.recommendations.get().has_snapshot, "nothing fading in when empty WS B snapshot arrives")
   t.dispose()
   ui::set_reduced_motion(None)
+  b.assert_current()
 }
 
-test "Home revisit e2e: background refresh delivering 0-card fresh snapshot in same workspace never triggers confetti; Drive and Plugins revisits keep cache" {
+test "Home revisit e2e: background refresh delivering 0-card fresh snapshot in same workspace never has the cleared words fade in; Drive and Plugins revisits keep cache" {
   ui::set_reduced_motion(Some(false))
   let host = comma_core::FakeHost::new(test_info())
   let sig = comma_core::CoreSignals::new(host.core)
@@ -514,7 +550,7 @@ test "Home revisit e2e: background refresh delivering 0-card fresh snapshot in s
   settle()
   t.run_shown(400.0)
   let reqs_before = br_count_requests(host, "GET", "/v1/comma/workspaces/ws_a/recommendations")
-  // Home -> Drive -> Home and Home -> Plugins -> Home within 60s: 0 cold HTTP, 4 cards kept, 0 confetti.
+  // Home -> Drive -> Home and Home -> Plugins -> Home within 60s: 0 cold HTTP, 4 cards kept, nothing fading in.
   for nav in [comma_app_state::Nav::Drive, comma_app_state::Nav::Plugins] {
     host.advance(5000L)
     b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(nav)))
@@ -522,11 +558,10 @@ test "Home revisit e2e: background refresh delivering 0-card fresh snapshot in s
     t.run_shown(150.0)
     b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
     settle()
-    t.run_shown(250.0)
-    debug_assert(br_feed_items(m) == 4 && m.recommendations.get().has_snapshot && br_confetti_count(t) == 0, "revisit via nav keeps 4 cards with 0 confetti")
+    debug_assert(!br_rises(t, 250.0) && br_feed_items(m) == 4 && m.recommendations.get().has_snapshot, "revisit via nav keeps 4 cards with nothing fading in")
     debug_assert(br_count_requests(host, "GET", "/v1/comma/workspaces/ws_a/recommendations") == reqs_before, "0 cold GET within 60s")
   }
-  // Overdue revisit (>60s) where background refresh returns a 0-card fresh snapshot in the SAME workspace: 0 confetti!
+  // Overdue revisit (>60s) where background refresh returns a 0-card fresh snapshot in the SAME workspace: nothing fading in!
   host.advance(60000L)
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
   settle()
@@ -534,13 +569,13 @@ test "Home revisit e2e: background refresh delivering 0-card fresh snapshot in s
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   settle()
   debug_assert(br_count_requests(host, "GET", "/v1/comma/workspaces/ws_a/recommendations") == reqs_before + 1, "overdue background GET started")
-  debug_assert(br_feed_items(m) == 4 && br_confetti_count(t) == 0, "4 cards kept during in-flight GET")
+  debug_assert(br_feed_items(m) == 4, "4 cards kept during in-flight GET")
   debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_a/recommendations", 200, br_rec_envelope(0, 2)), "background empty fresh snapshot")
   settle()
-  t.run_shown(300.0)
-  debug_assert(br_feed_items(m) == 0 && m.recommendations.get().has_snapshot && br_confetti_count(t) == 0, "background 0-card fresh snapshot must not burst confetti: \{br_confetti_count(t)}")
+  debug_assert(!br_rises(t, 300.0) && br_feed_items(m) == 0 && m.recommendations.get().has_snapshot, "background 0-card fresh snapshot must not celebrate")
   t.dispose()
   ui::set_reduced_motion(None)
+  b.assert_current()
 }
 
 fn br_open_reel(t : ui::Tester, m : comma_app_state::AppModel) -> Unit {
@@ -626,6 +661,7 @@ test "R3 bridge edited card switch B item-2" {
   debug_assert(shown == "Draft B", "B editor actually contains [" + shown + "]")
   t.dispose()
   ui::set_reduced_motion(None)
+  b.assert_current()
 }
 
 test "R3 bridge edited card switch B item-1" {
@@ -682,6 +718,7 @@ test "R3 bridge edited card switch B item-1" {
   debug_assert(shown == "Draft B", "B editor actually contains [" + shown + "]")
   t.dispose()
   ui::set_reduced_motion(None)
+  b.assert_current()
 }
 
 test "R4 review: empty refresh through bridge does not replay completed animation" {
@@ -726,10 +763,8 @@ test "R4 review: empty refresh through bridge does not replay completed animatio
   t.tap(mark.0 + mark.2 / 2.0, mark.1 + mark.3 / 2.0)
   settle()
   settle()
-  t.run_shown(300.0)
-  debug_assert(br_confetti_count(t) > 0, "genuine celebration")
-  t.run_shown(3200.0)
-  debug_assert(br_confetti_count(t) == 0, "animation ended")
+  debug_assert(br_rises(t, 300.0), "genuine celebration")
+  debug_assert(!br_rises(t, 3200.0), "animation ended")
   t.click(view::Role::Button, label=comma_app::msg("home_review_refresh_briefing"))
   settle()
   t.run_shown(180.0)
@@ -741,9 +776,10 @@ test "R4 review: empty refresh through bridge does not replay completed animatio
   settle()
   t.run_shown(300.0)
   debug_assert(!m.recommendations.get().refreshing && br_feed_items(m) == 0, "empty and settled")
-  debug_assert(br_confetti_count(t) == 0, "completed celebration replayed: " + br_confetti_count(t).to_string())
+  debug_assert(!br_rises(t, 100.0), "completed celebration replayed")
   t.dispose()
   ui::set_reduced_motion(None)
+  b.assert_current()
 }
 
 fn r8_offhome_rows(state : String) -> (Int, Int, Bool, Bool) {

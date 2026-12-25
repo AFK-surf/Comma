@@ -1,0 +1,136 @@
+///| People: a team's members with their roles; else who may send the person tasks and whom the person may send them to.
+
+import "comma_app"
+import "comma_app_state"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "view"
+
+///| One line of the page: a group's name, or a person with what is said of them.
+#derive(Eq)
+enum PeopleLine {
+  Group(String)
+  Person(String, String)
+}
+
+fn role_name(role : String) -> String {
+  match role {
+    "owner" => comma_app::msg("team_settings_role_owner")
+    "admin" => comma_app::msg("team_settings_role_admin")
+    "member" => comma_app::msg("team_settings_role_member")
+    other => other
+  }
+}
+
+// The page as it is (followed): the people, or None while they are read, or why they could not be.
+fn people_lines(m : comma_app_state::AppModel) -> (Option[Array[(String, PeopleLine)]], String) {
+  let feed = m.settings_feed.get()
+  let out : Array[(String, PeopleLine)] = []
+  if feed.team {
+    let team = m.more.team.get()
+    if team.members.length() == 0 {
+      return (None, team.failed)
+    }
+    out.push(("g:team", PeopleLine::Group(comma_app::msg("team_settings_organization"))))
+    for i, p in team.members {
+      out.push(("m:\{i}:" + p.name, PeopleLine::Person(p.name, role_name(p.role))))
+    }
+    return (Some(out), "")
+  }
+  match feed.people {
+    None => (None, feed.people_failed)
+    Some(people) => {
+      let to_me : Array[(String, PeopleLine)] = []
+      let from_me : Array[(String, PeopleLine)] = []
+      for p in people {
+        match p.sends {
+          Some((_, by_itself)) => {
+            let words = if p.blocked {
+              comma_app::msg("people_blocked", args=[("name", p.name)])
+            } else {
+              comma_app::msg(if by_itself { "task_requests_mode_auto" } else { "task_requests_mode_review" })
+            }
+            to_me.push(("s:" + p.email, PeopleLine::Person(p.name, words)))
+          }
+          None => ()
+        }
+        if p.receives != "" {
+          from_me.push(("r:" + p.email, PeopleLine::Person(p.name, p.email)))
+        }
+      }
+      if to_me.length() > 0 {
+        out.push(("g:senders", PeopleLine::Group(comma_app::msg("task_requests_senders"))))
+        for x in to_me { out.push(x) }
+      }
+      if from_me.length() > 0 {
+        out.push(("g:targets", PeopleLine::Group(comma_app::msg("task_requests_targets"))))
+        for x in from_me { out.push(x) }
+      }
+      (Some(out), "")
+    }
+  }
+}
+
+fn people_bar(layer : view::View, phone : Phone) -> Unit {
+  let sc = phone.scrolls[tab_people]
+  let _ = mobile_ui::NavBar(layer, title=said("nav_people"), mode=mobile_ui::TitleMode::Large, scrolled=fn() { sc.scrolled() }, scroll=fn() { sc.scroll() })
+}
+
+///| People's page down `col`.
+fn people_page(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let now = col.memo(fn() { people_lines(m) })
+  // (0 being read, 1 could not be, 2 nobody, 3 people)
+  let phase = fn() {
+    match now() {
+      (None, "") => 0
+      (None, _) => 1
+      (Some(ls), _) => if ls.length() == 0 { 2 } else { 3 }
+    }
+  }
+  let retry = fn() {
+    if signals::untracked(fn() { m.settings_feed.get().team }) {
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenTeam(""))))
+    } else {
+      m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::OpenArea("people"))))
+    }
+  }
+  col.switch_by(phase, fn(v : view::View, p : Int) -> Unit {
+    match p {
+      0 => loading_rows(v)
+      1 => empty_page(v, "users", said("people_load_failed"), action=(said("tasks_archive_retry"), retry))
+      2 => empty_page(v, "users", said("task_requests_senders_empty"))
+      _ => {
+        let paging = Paging::new()
+        let all = fn() { match now().0 { Some(ls) => ls; None => [] } }
+        paging.follow(v, fn() { phone.scrolls[tab_people].scroll() }, fn() { all().length() })
+        v.each(fn() { paging.cut(all()) }, fn(l : (String, PeopleLine)) -> String { l.0 }, fn(row : view::View, l : signals::Signal[(String, PeopleLine)]) -> Unit { people_line(row, l) })
+      }
+    }
+  })
+}
+
+fn people_line(row : view::View, l : signals::Signal[(String, PeopleLine)]) -> Unit {
+  let words = fn() { match l.get().1 { PeopleLine::Group(n) => (n, ""); PeopleLine::Person(n, w) => (n, w) } }
+  match signals::untracked(fn() { l.get().1 }) {
+    PeopleLine::Group(_) => { let _ = mobile_ui::GroupHeader(row, title=fn() { words().0 }) }
+    PeopleLine::Person(name, _) => {
+      let _ = mobile_ui::ListRow(row, title=fn() { words().0 }, subtitle=fn() { words().1 }, lead_centred=true, leading=fn(a) {
+        let _ = mobile_ui::Avatar(a, content=fn() { mobile_ui::AvatarContent::Initials(mobile_ui::avatar_initials(words().0)) }, tint=mobile_ui::avatar_tint_of(name))
+      })
+    }
+  }
+}
+
+///| Rows while a list is read the first time.
+fn loading_rows(v : view::View) -> Unit {
+  let _ = mobile_ui::PageInset(v, children=fn(p : view::View) -> Unit {
+    let _ = mobile_ui::SkeletonGroup(p, label=said("common_loading"), children=fn(g : view::View) -> Unit {
+      for _i in 0..<4 {
+        let _ = mobile_ui::SkeletonCard(g, lines=2)
+        gap(g, mobile_tokens::Spacing::Xl)
+      }
+    })
+  })
+}

@@ -961,6 +961,13 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   margin-top: var(--spacing-2xl);
 }
 
+/* A heading belongs to what it opens: far less room under it than over it. */
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-router-thread-pane)
+  .markdown-stream-bubble-block[data-node-type="heading"]
+  + .markdown-stream-bubble-block {
+  margin-top: var(--spacing-sm);
+}
+
 :is(.comma-chat-thread, .comma-chat-reply-thread, .comma-router-thread-pane)
   .markdown-stream-bubble:not([data-kind="table"])
   > .markdown-stream-bubble-block

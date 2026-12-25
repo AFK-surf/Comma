@@ -294,6 +294,21 @@ test "P2-205 and P1-114: signing out, a sign-out finishing, and a session proble
   t.dispose()
 }
 
+test "a server not reached: a spinner said Connecting while it is tried again; the words and Try again only once given up" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[])
+  let t = login_page_of(m)
+  m.act(comma_app_state::AppAction::SessionShown(comma_app_state::SessionGate::GateConnecting, false))
+  t.run_for(300.0)
+  let r = t.get(view::Role::Status, label=msg("auth_connecting")).rect
+  debug_assert((r.0 + r.2 / 2.0 - 720.0).abs() < 1.0, "in the middle: \{r.0} \{r.2}")
+  debug_assert(!shows(t, msg("auth_connection_unavailable")) && t.query(view::Role::Button, label=msg("auth_try_again")) is None && !shows(t, msg("auth_welcome_title")), "nothing to press, no error, no sign-in: \{joined(drawn_words(t))}")
+  m.act(comma_app_state::AppAction::SessionShown(comma_app_state::SessionGate::GateOffline, false))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("auth_connection_unavailable")) && t.query(view::Role::Alert, label=msg("auth_connection_help")) is Some(_) && t.query(view::Role::Button, label=msg("auth_try_again")) is Some(_), "given up")
+  debug_assert(t.query(view::Role::Status, label=msg("auth_connecting")) is None, "no spinner")
+  t.dispose()
+}
+
 test "P2-408: the code step crosses in over the address step; with motion reduced at once" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[])
   let t = login_page_of(m)

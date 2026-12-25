@@ -28,9 +28,419 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
     :ok
   end
 
+  describe "daily review boundaries" do
+    setup do
+      {owner, workspace, profile, _, _} = setup_owner_workspace("Etc/UTC")
+
+      sources =
+        for id <- ~w(github gmail),
+            do: %{"connectionId" => id, "toolkit" => id, "enabled" => true}
+
+      profile = Repo.update!(Ecto.Changeset.change(profile, sources: sources))
+      at = ~U[2026-12-24 10:00:00.000000Z]
+      now = ~U[2026-12-25 08:00:00.000000Z]
+      ms = DateTime.to_unix(at, :millisecond)
+
+      for id <- ~w(github gmail) do
+        Repo.insert!(%MemberSourceState{
+          profile_id: profile.id,
+          source_id: id,
+          toolkit: id,
+          current_keys: ~w(one two three),
+          attempted_at: at,
+          collected_at: at,
+          baseline_at: at
+        })
+      end
+
+      insert = fn source, key, attention ->
+        url =
+          if source == "gmail",
+            do: "https://mail.google.com/mail/u/0/#inbox/abc123",
+            else: "https://github.com/acme/repo/issues/#{key}"
+
+        Repo.insert!(%MemberSourceItem{
+          profile_id: profile.id,
+          source_id: source,
+          toolkit: source,
+          app: source,
+          item_key: key,
+          fingerprint: key,
+          title: "Review the plan",
+          url: url,
+          first_seen_at: at,
+          last_seen_at: at,
+          changed_at: at,
+          baseline: false,
+          facts: %{"from" => "alice@example.com", "occurredAt" => DateTime.to_iso8601(at)},
+          attention:
+            Map.merge(
+              %{
+                "decision" => "briefing",
+                "role" => "act",
+                "outcome" => "quiet",
+                "assessment" => %{"link" => "assigned"},
+                "at" => ms,
+                "reason" => "Review the plan"
+              },
+              attention
+            )
+        })
+      end
+
+      review = fn profile, conv ->
+        ProactiveMorningBrief.gather_sections(
+          profile,
+          conv,
+          now,
+          DateTime.to_unix(now, :millisecond),
+          now,
+          "Etc/UTC"
+        )
+      end
+
+      home = fn url ->
+        %{
+          "metadata" => %{
+            "mail_interactions" => %{
+              "key" => %{
+                "owner_id" => profile.user_id,
+                "automatic" => true,
+                "state" => "active",
+                "account_id" => "github",
+                "pool" => "ordinary",
+                "source_url" => url,
+                "subject" => "Review",
+                "changed_at" => ms
+              }
+            }
+          }
+        }
+      end
+
+      thread = fn row ->
+        assert {:ok, _} =
+                 OpenThreads.upsert_assigned(
+                   profile.id,
+                   %{
+                     "thread_key" => row.item_key,
+                     "source_id" => row.source_id,
+                     "toolkit" => row.toolkit,
+                     "summary" => row.title,
+                     "url" => row.url,
+                     "due_on" => ~D[2026-12-27]
+                   },
+                   now: DateTime.add(at, -3600)
+                 )
+
+        [thread] = OpenThreads.list(profile.id, now)
+        thread
+      end
+
+      %{
+        profile: profile,
+        owner: owner,
+        workspace: workspace,
+        at: at,
+        ms: ms,
+        insert: insert,
+        review: review,
+        home: home,
+        thread: thread
+      }
+    end
+
+    test "dismissed URLs including a prior location stay out of daily review", c do
+      row = c.insert.("github", "one", %{})
+      old = "https://github.com/acme/old/issues/1"
+      Repo.update!(Ecto.Changeset.change(row, provider_ids: %{"_prior_urls" => [old]}))
+      assert [_] = c.review.(c.profile, %{}).pending_decisions
+      assert {:ok, _} = Recommendations.dismiss(c.owner, %{}, c.workspace["id"], "github", old)
+
+      assert %{pending_decisions: [], recent_activity: []} =
+               c.review.(Repo.reload!(c.profile), %{})
+    end
+
+    test "a handled source hides the current version but permits a new one", c do
+      row = c.insert.("github", "one", %{})
+
+      assert {:ok, _} =
+               Recommendations.dismiss(c.owner, %{}, c.workspace["id"], "github", row.url,
+                 reason: "handled"
+               )
+
+      profile = Repo.reload!(c.profile)
+      [{key, entry}] = Map.to_list(profile.dismissed_items)
+      profile = %{profile | dismissed_items: %{key => %{entry | "at" => c.ms}}}
+      assert c.review.(profile, %{}).pending_decisions == []
+      Repo.update!(Ecto.Changeset.change(row, changed_at: DateTime.add(c.at, 7200)))
+      assert [_] = c.review.(profile, %{}).pending_decisions
+    end
+
+    test "a manual correction covers earlier evidence but allows a newer version", c do
+      row = c.insert.("github", "one", %{})
+      thread = c.thread.(row)
+
+      Repo.update!(
+        Ecto.Changeset.change(thread, status: "dismissed", corrected_at: DateTime.add(c.at, 3600))
+      )
+
+      assert c.review.(c.profile, %{}).pending_decisions == []
+      noon = DateTime.add(c.at, 7200)
+
+      Repo.update!(
+        Ecto.Changeset.change(row,
+          changed_at: noon,
+          facts: %{"occurredAt" => DateTime.to_iso8601(noon)}
+        )
+      )
+
+      assert [_] = c.review.(c.profile, %{}).pending_decisions
+    end
+
+    test "handling a version hides only its assignment until a newer version arrives", c do
+      row = c.insert.("github", "one", %{"decision" => "signal"})
+      thread = c.thread.(row)
+      assert [_] = c.review.(c.profile, %{}).open_threads
+
+      assert {:ok, _} =
+               Recommendations.dismiss(c.owner, %{}, c.workspace["id"], "github", row.url,
+                 reason: "handled"
+               )
+
+      profile = Repo.reload!(c.profile)
+      [{key, entry}] = Map.to_list(profile.dismissed_items)
+      profile = %{profile | dismissed_items: %{key => %{entry | "at" => c.ms}}}
+      assert %{open_threads: [], review_open_threads: []} = c.review.(profile, %{})
+      assert Repo.reload!(thread).status == "open"
+
+      for kind <- ~w(promised blocked) do
+        Repo.update!(Ecto.Changeset.change(Repo.reload!(thread), kind: kind))
+        assert [%{"kind" => ^kind}] = c.review.(profile, %{}).open_threads
+      end
+
+      Repo.update!(Ecto.Changeset.change(Repo.reload!(thread), kind: "assigned"))
+      Repo.update!(Ecto.Changeset.change(row, changed_at: DateTime.add(c.at, 7200)))
+      assert %{open_threads: [_], review_open_threads: [_]} = c.review.(profile, %{})
+    end
+
+    test "a muted sender stays hidden after a message relocates even if another row reuses its URL",
+         c do
+      row = c.insert.("gmail", "one", %{"decision" => "signal"})
+      thread = c.thread.(row)
+      other = c.insert.("gmail", "two", %{"decision" => "signal"})
+      Repo.update!(Ecto.Changeset.change(other, facts: %{"from" => "bob@example.com"}))
+      rules = %{"mail_sender:alice@example.com" => %{"mode" => "muted"}}
+      conv = %{"metadata" => %{"proactive" => %{c.profile.user_id => %{"scope_rules" => rules}}}}
+
+      for field <- [:provider_ids, :facts] do
+        attrs = %{url: row.url <> "-new", facts: row.facts, provider_ids: %{}}
+        attrs = put_in(attrs, [field, "_prior_urls"], [row.url])
+        Repo.update!(Ecto.Changeset.change(Repo.reload!(row), attrs))
+        assert [_] = c.review.(c.profile, %{}).open_threads
+        assert %{open_threads: [], review_open_threads: []} = c.review.(c.profile, conv)
+        assert Repo.reload!(thread).status == "open"
+      end
+    end
+
+    test "a muted sender cannot reappear through an assigned thread", c do
+      row = c.insert.("gmail", "one", %{"due_at" => c.ms + 3 * 86_400_000})
+      thread = c.thread.(row)
+      assert [_] = c.review.(c.profile, %{}).pending_decisions
+      rules = %{"mail_sender:alice@example.com" => %{"mode" => "muted"}}
+      conv = %{"metadata" => %{"proactive" => %{c.profile.user_id => %{"scope_rules" => rules}}}}
+      sections = c.review.(c.profile, conv)
+
+      for key <-
+            ~w(open_threads review_open_threads pending_decisions brief_only_items recent_activity)a do
+        assert sections[key] == []
+      end
+
+      assert Repo.reload!(thread).status == "open"
+    end
+
+    test "act signals remain updates and never duplicate a pending or open URL", c do
+      row = c.insert.("github", "one", %{"decision" => "signal"})
+      assert %{pending_decisions: [], brief_only_items: [_]} = c.review.(c.profile, %{})
+      assert c.review.(c.profile, c.home.(row.url)).brief_only_items == []
+      c.thread.(row)
+      assert %{open_threads: [_], brief_only_items: []} = c.review.(c.profile, %{})
+    end
+
+    test "Home leads equal-risk actions and timestamps sort numerically", c do
+      a = c.insert.("github", "one", %{"at" => to_string(c.ms + 1)})
+      b = c.insert.("github", "two", %{"at" => c.ms + 2})
+      url = "https://github.com/acme/repo/issues/three"
+      rows = c.review.(c.profile, c.home.(url)).pending_decisions
+      assert Enum.map(rows, & &1["url"]) == [url, b.url, a.url]
+      assert Enum.all?(rows, &is_integer(&1["at"]))
+    end
+
+    test "explicit brief-only rules include only settled quiet items through the review time",
+         c do
+      att = %{"assessment" => %{"scope_brief_only" => true}}
+      one = c.insert.("github", "one", att)
+      c.insert.("github", "two", Map.put(att, "outcome", "deferred"))
+      c.insert.("github", "three", Map.put(att, "at", c.ms + 86_400_000))
+      assert Enum.map(c.review.(c.profile, %{}).brief_only_items, & &1["url"]) == [one.url]
+    end
+  end
+
+  test "verified updates and open actions reach the daily brief unless muted after screening" do
+    alias CommaWeb.ProactiveCheck.Delivery
+
+    {_, workspace, profile, ctx, home} = setup_owner_workspace("Etc/UTC")
+    source = %{"connectionId" => "github", "toolkit" => "github", "enabled" => true}
+    profile = Repo.update!(Ecto.Changeset.change(profile, sources: [source]))
+    now = SystemsClock.utc_now()
+    ms = DateTime.to_unix(now, :millisecond)
+    keys = ~w(client muted action)
+
+    Repo.insert!(%MemberSourceState{
+      profile_id: profile.id,
+      source_id: "github",
+      toolkit: "github",
+      current_keys: keys,
+      attempted_at: now,
+      collected_at: now,
+      baseline_at: now
+    })
+
+    screened =
+      for key <- keys do
+        row =
+          Repo.insert!(%MemberSourceItem{
+            profile_id: profile.id,
+            source_id: "github",
+            toolkit: "github",
+            app: "GitHub",
+            item_key: key,
+            fingerprint: "fp-#{key}",
+            title: "Release plan",
+            url: "https://github.com/acme/#{key}/pull/42",
+            relationship: "open_in_your_repo",
+            facts: %{"occurredAt" => DateTime.to_iso8601(now)},
+            first_seen_at: now,
+            last_seen_at: now,
+            changed_at: now,
+            baseline: false
+          })
+
+        matter = Delivery.view(row)
+
+        answer =
+          if key == "action" do
+            %{
+              "decision" => "briefing",
+              "role" => "act",
+              "link" => "assigned",
+              "quietReason" => nil,
+              "reason" => "Review next week"
+            }
+          else
+            %{
+              "decision" => "signal",
+              "link" => "portrait",
+              "role" => "reference",
+              "reason" => "Plan changed",
+              "message" => "The fix ships tomorrow."
+            }
+          end
+
+        {matter, ProactiveCheck.decide(Map.put(answer, "id", matter["id"]), matter, now)}
+      end
+
+    {:ok, conv} = Conversations.get_group_conversation_record(ctx.group_id, home)
+
+    assert {:ok, :quiet} =
+             Delivery.route_screened(workspace, ctx, home, profile, conv, screened, ms)
+
+    {:ok, conv} = Conversations.get_group_conversation_record(ctx.group_id, home)
+    assert MailInteraction.entries(conv) == %{}
+    [{client, _}, {muted, _}, {action, _}] = screened
+
+    assert %{
+             "decision" => "signal",
+             "outcome" => "quiet",
+             "role" => "reference",
+             "reason" => "Plan changed",
+             "assessment" =>
+               %{"link" => "portrait", "message" => "The fix ships tomorrow."} = assessment
+           } =
+             Repo.reload!(client["record"]).attention
+
+    refute assessment["scope_brief_only"]
+
+    rules = %{"github_repo:acme/muted" => %{"mode" => "muted"}}
+
+    conversation = %{
+      "metadata" => %{"proactive" => %{profile.user_id => %{"scope_rules" => rules}}}
+    }
+
+    morning = DateTime.add(now, 3600)
+
+    sections =
+      ProactiveMorningBrief.gather_sections(
+        profile,
+        conversation,
+        morning,
+        DateTime.to_unix(morning, :millisecond),
+        morning,
+        "Etc/UTC"
+      )
+
+    assert Enum.map(sections.brief_only_items, & &1["url"]) == [client["url"]]
+    assert Enum.map(sections.pending_decisions, & &1["url"]) == [action["url"]]
+    assert Enum.any?(sections.recent_activity, &(&1["url"] == client["url"]))
+    refute Enum.any?(sections.recent_activity, &(&1["url"] == muted["url"]))
+
+    handled = %{
+      "owner_id" => profile.user_id,
+      "state" => "handled",
+      "account_id" => "github",
+      "source_url" => action["url"],
+      "changed_at" => ms + 1
+    }
+
+    done = put_in(conversation, ["metadata", "mail_interactions"], %{"done" => handled})
+
+    review = fn conv ->
+      ProactiveMorningBrief.gather_sections(
+        profile,
+        conv,
+        morning,
+        DateTime.to_unix(morning, :millisecond),
+        morning,
+        "Etc/UTC"
+      )
+    end
+
+    assert review.(done).pending_decisions == []
+
+    entry = %{
+      "thread_key" => "release",
+      "kind" => "promised",
+      "status" => "open",
+      "summary" => "Review release",
+      "url" => action["url"],
+      "evidence_at" => now
+    }
+
+    assert {:ok, _} = OpenThreads.record(profile.id, "github", "github", [entry], now: now)
+    [thread] = OpenThreads.list(profile.id, now)
+
+    assert {:ok, _} =
+             OpenThreads.record(profile.id, "github", "github", [],
+               now: morning,
+               closed: [thread.id]
+             )
+
+    assert review.(conversation).pending_decisions == []
+  end
+
   describe "dated open thread reviews" do
     setup do
-      {owner, workspace, profile, _, home} = setup_owner_workspace("Asia/Shanghai")
+      {owner, workspace, profile, ctx, home} = setup_owner_workspace("Asia/Shanghai")
 
       source = %{
         "connectionId" => "shared",
@@ -41,7 +451,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
 
       profile = Repo.update!(Ecto.Changeset.change(profile, sources: [source]))
       now = ~U[2026-12-17 16:00:00.000000Z]
-      {:ok, owner: owner, workspace: workspace, profile: profile, now: now, home: home}
+      {:ok, owner: owner, workspace: workspace, profile: profile, now: now, home: home, ctx: ctx}
     end
 
     test "only the lines that fit in a skipped review defer their threads", c do
@@ -58,6 +468,19 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
           {:ok, %{"message" => "", "closes" => "not reviewed"}}
         end
       )
+    end
+
+    test "malformed closes do not cool threads outside the selection", c do
+      shown = assign!(c.profile, "shown", ~D[2026-12-18], c.now)
+      hidden = assign!(c.profile, "hidden", ~D[2026-12-18], c.now)
+      llm = fn _, _ -> {:ok, %{"message" => "", "show" => [shown.id], "closes" => [nil]}} end
+
+      assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
+      text = hd(posted_brief(c)["content"])["text"]
+      assert text =~ shown.url
+      refute text =~ hidden.url
+      assert [pending] = OpenThreads.due_for_recheck(c.profile, c.now)
+      assert pending.id == hidden.id
     end
 
     test "polish without a review covers only the linked thread", c do
@@ -280,26 +703,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       seed_healthy_source_states!(profile.id, ["shared"], now)
       closed = assign!(profile, "closed", ~D[2026-12-17], DateTime.add(now, -1, :hour))
       open = assign!(profile, "open", ~D[2026-12-18], now)
-      url = "https://example.com/confirmed"
-
-      Repo.insert!(%MemberSourceItem{
-        profile_id: profile.id,
-        source_id: "shared",
-        toolkit: "slack",
-        item_key: "confirmation",
-        url: url,
-        app: "Slack",
-        title: "Release confirmed",
-        excerpt: "Done",
-        relationship: "mentioned",
-        facts: %{"messageTimestamp" => DateTime.to_iso8601(now)},
-        fingerprint: "v1:confirmation",
-        baseline: false,
-        attention: %{"outcome" => "quiet", "at" => DateTime.to_unix(now, :millisecond)},
-        first_seen_at: now,
-        last_seen_at: now,
-        changed_at: now
-      })
+      url = insert_confirmation!(profile, now)
 
       llm = fn [system, user], _ ->
         schema = review_schema(system)
@@ -329,6 +733,224 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
 
       assert candidate["id"] == open.id
       assert %{status: "resolved", next_recheck_at: nil, corrected_at: nil} = Repo.reload!(closed)
+    end
+
+    test "the brief keeps selected follow-ups after a verified closure without settling omissions",
+         c do
+      seed_healthy_source_states!(c.profile.id, ["shared"], c.now)
+      earlier = DateTime.add(c.now, -6, :day)
+      missed = assign!(c.profile, "entry", ~D[2026-12-13], earlier)
+      for n <- 1..2, do: assign!(c.profile, "other-#{n}", ~D[2026-12-13], earlier)
+      risk = assign!(c.profile, "access", ~D[2026-12-14], earlier)
+      finished = assign!(c.profile, "confirmed", ~D[2026-12-15], earlier)
+      promise = assign!(c.profile, "notes", ~D[2026-12-17], earlier)
+      Repo.update!(Ecto.Changeset.change(missed, summary: "Enter before the session ends"))
+      Repo.update!(Ecto.Changeset.change(risk, summary: "Export records before access ends"))
+
+      Repo.update!(
+        Ecto.Changeset.change(promise,
+          kind: "promised",
+          summary: "Send notes",
+          quote: "I will send the notes"
+        )
+      )
+
+      url = insert_confirmation!(c.profile, c.now)
+
+      llm = fn [_, user], _ ->
+        threads = Jason.decode!(user.content)["openThreads"]
+        assert Enum.any?(threads, &(&1["id"] == missed.id))
+
+        assert Enum.any?(
+                 threads,
+                 &(&1["id"] == promise.id and &1["quote"] == "I will send the notes")
+               )
+
+        {:ok,
+         %{
+           "message" => "Stale [entry](#{missed.url})",
+           "show" => [risk.id, finished.id, promise.id],
+           "closes" => [%{"id" => finished.id, "evidence_url" => url}]
+         }}
+      end
+
+      assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
+      assert Repo.reload!(finished).status == "resolved"
+      for thread <- [missed, risk, promise], do: assert(Repo.reload!(thread).status == "open")
+      assert [] = OpenThreads.due_for_recheck(c.profile, c.now)
+      brief = posted_brief(c)
+      text = hd(brief["content"])["text"]
+      assert text =~ "[Source](#{risk.url})"
+      assert text =~ promise.url
+      refute text =~ missed.url
+      refute text =~ finished.url
+      shown = brief["metadata"]["proactive_router_context"]["open_threads"]
+      assert Enum.map(shown, & &1["id"]) == [risk.id, promise.id]
+      refute Enum.any?(shown, &Map.has_key?(&1, "quote"))
+    end
+
+    test "an empty selection stands without message text", c do
+      t = assign!(c.profile, "session", ~D[2026-12-15], DateTime.add(c.now, -5, :day))
+      llm = fn _, _ -> {:ok, %{"show" => [], "closes" => []}} end
+      assert {:ok, :empty} = deliver_review(c, llm_fn: llm)
+      assert Repo.reload!(t).status == "open"
+      assert [pending] = OpenThreads.due_for_recheck(c.profile, c.now)
+      assert pending.id == t.id
+    end
+
+    test "an empty selection cannot hide a promise added during review", c do
+      old = assign!(c.profile, "entry", ~D[2026-12-15], DateTime.add(c.now, -5, :day))
+
+      llm = fn _, _ ->
+        t = assign!(c.profile, "notes", ~D[2026-12-18], c.now)
+        Repo.update!(Ecto.Changeset.change(t, kind: "promised", summary: "Share the notes"))
+        {:ok, %{"show" => [], "message" => "", "closes" => []}}
+      end
+
+      assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
+      text = hd(posted_brief(c)["content"])["text"]
+      assert text =~ "Share the notes"
+      refute text =~ old.url
+      assert Repo.reload!(old).status == "open"
+    end
+
+    test "a changed quote invalidates the polished brief even when the visible fields match", c do
+      t = assign!(c.profile, "notes", ~D[2026-12-18], c.now)
+      t = Repo.update!(Ecto.Changeset.change(t, kind: "promised", quote: "I will send Alpha"))
+
+      llm = fn [_, input], _ ->
+        assert [%{"quote" => "I will send Alpha"}] = Jason.decode!(input.content)["openThreads"]
+
+        Repo.update!(
+          Ecto.Changeset.change(t,
+            quote: "I will send Beta",
+            changed_at: DateTime.add(c.now, 1, :second)
+          )
+        )
+
+        {:ok,
+         %{"message" => "Please [send Alpha](#{t.url}) today.", "show" => [t.id], "closes" => []}}
+      end
+
+      assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
+      text = hd(posted_brief(c)["content"])["text"]
+      refute text =~ "Alpha"
+      assert text =~ t.summary
+      assert text =~ t.url
+      assert Repo.reload!(t).quote == "I will send Beta"
+    end
+
+    test "due review deduplicates against the three newest decisions even when the brief promotes a risk",
+         c do
+      now = SystemsClock.utc_now()
+      today = now |> DateTime.shift_zone!(c.profile.timezone) |> DateTime.to_date()
+      risk = assign!(c.profile, "records", today, now)
+      recent = assign!(c.profile, "c", today, now)
+      present_decision!(c, "records", risk.url, false)
+      present_decision!(c, "c", recent.url, true)
+      for id <- ~w(b a), do: present_decision!(c, id, "https://example.com/release/#{id}", true)
+
+      now = SystemsClock.utc_now()
+
+      assert {:ok, [candidate]} =
+               ProactiveMorningBrief.review_due_threads(c.workspace, c.profile, "en",
+                 now: now,
+                 use_llm: false
+               )
+
+      assert candidate["id"] == risk.id
+
+      llm = fn [_, input], _ ->
+        brief = Jason.decode!(input.content)
+        assert hd(brief["pendingDecisions"])["url"] == risk.url
+        assert Enum.map(brief["openThreads"], & &1["id"]) == [recent.id]
+        {:error, :timeout}
+      end
+
+      assert {:ok, :delivered} = deliver_review(%{c | now: now}, llm_fn: llm)
+    end
+
+    for count <- [1, 12] do
+      test "an irreversible pending decision survives #{count} expired opportunities on timeout",
+           c do
+        now = SystemsClock.utc_now()
+        today = now |> DateTime.shift_zone!(c.profile.timezone) |> DateTime.to_date()
+        earlier = DateTime.add(now, -6, :day)
+        risk = assign!(c.profile, "records", Date.add(today, -2), earlier)
+        url = String.pad_trailing(risk.url, 424, "a")
+        Repo.update!(Ecto.Changeset.change(risk, url: url))
+        present_decision!(c, "records", url, false)
+        now = SystemsClock.utc_now()
+
+        old =
+          for n <- 1..unquote(count) do
+            t = assign!(c.profile, "old-#{n}", Date.add(today, -4), earlier)
+            Repo.update!(Ecto.Changeset.change(t, url: String.pad_trailing(t.url, 423, "b")))
+          end
+
+        promise =
+          if unquote(count) > 1 do
+            t = assign!(c.profile, "notes", Date.add(today, -1), earlier)
+
+            Repo.update!(
+              Ecto.Changeset.change(t, kind: "promised", summary: "I will send the notes")
+            )
+          end
+
+        llm = fn [_, input], _ ->
+          assert [%{"url" => ^url}] = Jason.decode!(input.content)["pendingDecisions"]
+          {:error, :timeout}
+        end
+
+        assert {:ok, :delivered} = deliver_review(%{c | now: now}, llm_fn: llm)
+        text = hd(posted_brief(c)["content"])["text"]
+        assert text =~ url
+        if promise, do: assert(text =~ promise.url)
+        refute Enum.any?(old, &String.contains?(text, &1.url))
+        assert String.length(text) <= 900
+      end
+    end
+
+    test "older assignments cannot crowd promises or renewed risks out of review or fallback",
+         c do
+      for n <- 1..12,
+          do: assign!(c.profile, "old-#{n}", ~D[2026-12-13], DateTime.add(c.now, -6, :day))
+
+      risk = assign!(c.profile, "access", ~D[2026-12-14], c.now)
+      promise = assign!(c.profile, "notes", ~D[2026-12-17], DateTime.add(c.now, -3, :day))
+
+      Repo.update!(
+        Ecto.Changeset.change(promise, kind: "promised", quote: "I will send the notes")
+      )
+
+      llm = fn [_, user], _ ->
+        threads = Jason.decode!(user.content)["openThreads"]
+        assert length(threads) == 12
+        assert Enum.any?(threads, &(&1["id"] == promise.id))
+        assert Enum.any?(threads, &(&1["id"] == risk.id))
+        {:error, :timeout}
+      end
+
+      assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
+      text = hd(posted_brief(c)["content"])["text"]
+      assert text =~ risk.url
+      assert text =~ promise.url
+    end
+
+    test "a stale selection cannot hide a changed thread", c do
+      t = assign!(c.profile, "entry", ~D[2026-12-13], DateTime.add(c.now, -6, :day))
+
+      llm = fn _, _ ->
+        Repo.update!(
+          Ecto.Changeset.change(t, summary: "Confirm the new slot", due_on: ~D[2026-12-18])
+        )
+
+        {:ok, %{"show" => [], "closes" => [], "message" => ""}}
+      end
+
+      assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
+      assert hd(posted_brief(c)["content"])["text"] =~ "Confirm the new slot"
+      assert Repo.reload!(t).status == "open"
     end
 
     test "the morning review also covers threads beyond the three visible entries",
@@ -392,6 +1014,31 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
     end
   end
 
+  defp insert_confirmation!(profile, now) do
+    url = "https://example.com/confirmed"
+
+    Repo.insert!(%MemberSourceItem{
+      profile_id: profile.id,
+      source_id: "shared",
+      toolkit: "slack",
+      item_key: "confirmation",
+      url: url,
+      app: "Slack",
+      title: "Release confirmed",
+      excerpt: "Done",
+      relationship: "mentioned",
+      facts: %{"messageTimestamp" => DateTime.to_iso8601(now)},
+      fingerprint: "v1:confirmation",
+      baseline: false,
+      attention: %{"outcome" => "quiet", "at" => DateTime.to_unix(now, :millisecond)},
+      first_seen_at: now,
+      last_seen_at: now,
+      changed_at: now
+    })
+
+    url
+  end
+
   defp review_schema(system) do
     [json] = Regex.run(~r/\{.*\}/s, system.content)
     Jason.decode!(json)
@@ -414,6 +1061,50 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
              )
   end
 
+  defp present_decision!(c, id, url, reversible) do
+    group = c.workspace["default_group_id"]
+    key = MailInteraction.key("shared", id)
+
+    assert {:ok, _} =
+             ConversationServer.mail_interaction(
+               group,
+               c.home,
+               c.owner["id"],
+               c.ctx.agent_id,
+               %{
+                 "action" => "present",
+                 "key" => key,
+                 "account_id" => "shared",
+                 "owner_id" => c.owner["id"],
+                 "channel" => "slack",
+                 "thread_id" => id,
+                 "message_id" => "warning-#{id}",
+                 "subject" => "Review #{id}",
+                 "text" => "Review #{id}",
+                 "source_url" => url,
+                 "automatic" => true,
+                 "assessment" => %{"reversible" => reversible},
+                 "urgency" => "high",
+                 "pool" => "ordinary",
+                 "request_id" => "present-#{id}"
+               }
+             )
+
+    {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+    entry = MailInteraction.entries(conv)[key]
+    assert %{"state" => "active", "automatic" => true, "changed_at" => at} = entry
+    now = SystemsClock.utc_now()
+    assert (DateTime.to_unix(now, :millisecond) - at) in 0..86_399_999
+  end
+
+  defp posted_brief(c) do
+    {:ok, messages} =
+      Conversations.list_group_conversation_messages(c.workspace["default_group_id"], c.home)
+
+    [brief] = Enum.filter(messages, &get_in(&1, ["metadata", "proactive_morning_brief"]))
+    brief
+  end
+
   defp assert_fallback_coverage(c, opts) do
     threads =
       for n <- 1..3 do
@@ -423,11 +1114,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
 
     assert {:ok, :delivered} = deliver_review(c, opts)
 
-    {:ok, messages} =
-      Conversations.list_group_conversation_messages(c.workspace["default_group_id"], c.home)
-
-    [brief] = Enum.filter(messages, &get_in(&1, ["metadata", "proactive_morning_brief"]))
-    text = hd(brief["content"])["text"]
+    text = hd(posted_brief(c)["content"])["text"]
     assert [shown] = Enum.filter(threads, &String.contains?(text, &1.url))
     pending = OpenThreads.due_for_recheck(c.profile, c.now)
 
@@ -1952,6 +2639,37 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       assert Enum.map(sections.brief_only_items, & &1["title"]) == ["Plan the 2026 rollout"]
     end
 
+    test "a second selected thread fits before a second verbose decision" do
+      url = "https://example.com/" <> String.duplicate("a", 225)
+
+      sections = %{
+        pending_decisions: for(n <- 1..2, do: %{"title" => "Decide", "url" => "#{url}/#{n}"}),
+        meetings: [%{"title" => "Planning", "url" => "https://example.com/plan"}],
+        open_threads: [
+          %{"kind" => "assigned", "summary" => "Check access", "url" => "#{url}/access"},
+          %{"kind" => "promised", "summary" => "Send notes (draft)", "url" => "#{url}/notes"}
+        ],
+        brief_only_items: []
+      }
+
+      assert {:ok, text} =
+               ProactiveMorningBrief.render_deterministic(sections, "2026-12-18", false)
+
+      assert String.length(text) <= 900
+      assert text =~ "#{url}/access"
+      assert text =~ "#{url}/notes"
+      assert text =~ "Send notes (draft)"
+      assert text =~ "Planning"
+
+      older = %{"kind" => "assigned", "summary" => "Earlier slot", "url" => "#{url}/first"}
+      crowded = %{sections | open_threads: [older | sections.open_threads]}
+
+      assert {:ok, text} =
+               ProactiveMorningBrief.render_deterministic(crowded, "2026-12-18", false)
+
+      assert text =~ "#{url}/notes"
+    end
+
     test "render_deterministic balances budget across non-empty sections so verbose decisions never crowd out meetings or open_threads" do
       long_summary =
         "Detailed review context that fills the 70-character summary cap cleanly for budget testing"
@@ -2193,7 +2911,8 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
           })
       end
 
-      # brief_only_items: dismissed_url excluded, kept_url retained
+      update_url = "https://afk-ai.slack.com/archives/C0CS287C316/p1797583807334800"
+
       Repo.insert!(%MemberSourceState{
         profile_id: profile.id,
         source_id: "src_slack",
@@ -2220,6 +2939,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
           changed_at: now,
           attention: %{
             "decision" => "briefing",
+            "outcome" => "quiet",
             "reason" => "scope_brief_only",
             "assessment" => %{"scope_brief_only" => true},
             "at" => now_ms
@@ -2235,12 +2955,13 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
           item_key: "brief_kept",
           fingerprint: "fp_brief_kept",
           title: "Brief item still relevant",
-          url: kept_url,
+          url: update_url,
           first_seen_at: now,
           last_seen_at: now,
           changed_at: now,
           attention: %{
             "decision" => "briefing",
+            "outcome" => "quiet",
             "reason" => "scope_brief_only",
             "assessment" => %{"scope_brief_only" => true},
             "at" => now_ms
@@ -2263,7 +2984,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
       assert Enum.any?(sections2.pending_decisions, &(&1["url"] == feishu_b))
       assert Enum.any?(sections2.pending_decisions, &(&1["url"] == gmail_b))
       refute Enum.any?(sections2.brief_only_items, &(&1["url"] == dismissed_url))
-      assert Enum.any?(sections2.brief_only_items, &(&1["url"] == kept_url))
+      assert Enum.any?(sections2.brief_only_items, &(&1["url"] == update_url))
     end
 
     test "follows owner's most recent typed Home message language over fallback UI locale" do
@@ -2484,6 +3205,20 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
 
     SystemsClock.advance(ends_ms + after_ms - SystemsClock.system_time(:millisecond))
     morning = SystemsClock.utc_now()
+    assert held["outcome"] == "deferred"
+    ms = DateTime.to_unix(morning, :millisecond)
+
+    assert [] ==
+             Comma.MemberSourceItems.daily_review_items(
+               profile.id,
+               ["src_slack"],
+               ms - 86_400_000,
+               ms,
+               40
+             )
+
+    assert Repo.reload!(record).attention["next_at"] == ends_ms
+
     page = if name =~ "off the latest page", do: [], else: ["held" | newer]
 
     Repo.update_all(from(s in MemberSourceState, where: s.profile_id == ^profile.id),
@@ -3575,7 +4310,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
               facts: %{"updated_at" => DateTime.to_iso8601(t1)},
               fingerprint: "v3:briefdup",
               attention: %{
-                "outcome" => "briefing",
+                "outcome" => "quiet",
                 "at" => now_ms - 3_600_000,
                 "assessment" => %{
                   "scope_brief_only" => true,
@@ -3610,6 +4345,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
                Comma.MemberSourceItems.recent_brief_only_items(
                  profile.id,
                  now_ms - 86_400_000,
+                 now_ms,
                  8
                ),
                &(&1.item_key == "brief_dup_closed")
@@ -4011,7 +4747,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         fingerprint: "v3:safebrief",
         baseline: false,
         attention: %{
-          "outcome" => "briefing",
+          "outcome" => "quiet",
           "at" => now_ms - 3_600_000,
           "assessment" => %{"scope_brief_only" => true, "scope_label" => "#ops"}
         },
@@ -4053,7 +4789,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         fingerprint: "v3:fragbrief",
         baseline: false,
         attention: %{
-          "outcome" => "briefing",
+          "outcome" => "quiet",
           "at" => now_ms - 3_600_000,
           "assessment" => %{"scope_brief_only" => true, "scope_label" => "#ops"}
         },
@@ -4458,7 +5194,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         fingerprint: "v3:brold",
         baseline: false,
         attention: %{
-          "outcome" => "briefing",
+          "outcome" => "quiet",
           "at" => now_ms - 3_600_000,
           "assessment" => %{"scope_brief_only" => true, "scope_label" => "#eng"}
         },
@@ -4481,7 +5217,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         fingerprint: "v3:brnew",
         baseline: false,
         attention: %{
-          "outcome" => "briefing",
+          "outcome" => "quiet",
           "at" => now_ms - 1_800_000,
           "assessment" => %{"scope_brief_only" => true, "scope_label" => "#eng"}
         },
@@ -4910,7 +5646,7 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
         fingerprint: "v3:br_t3",
         baseline: false,
         attention: %{
-          "outcome" => "briefing",
+          "outcome" => "quiet",
           "at" => now_ms - 1_800_000,
           "assessment" => %{"scope_brief_only" => true, "scope_label" => "#eng"}
         },

@@ -211,7 +211,7 @@ test "People & Chat Sidebar journey: personal vs team Add button, Block/Unblock 
     blocked: true,
     avatar: "",
   }
-  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::People))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::People), people=[])
   let fx = effects_of(m)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
@@ -240,7 +240,7 @@ test "People & Chat Sidebar journey: personal vs team Add button, Block/Unblock 
   // People empty & load-failed states
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
-    people: Some([]),
+    people: None,
     people_failed: "network_error",
   })))
   t.run_for(200.0)

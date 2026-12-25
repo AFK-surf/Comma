@@ -108,6 +108,7 @@ test "quick chat bridge: dictation ticket ready and fallback clip transcription 
   let _ = r.app.signals.apply(r.app.host.core)
   r.b.sync()
   debug_assert(clip_err == "" && clip_words == "Fallback clip words", "fallback clip transcribed: '\{clip_words}' err='\{clip_err}'")
+  r.b.assert_current()
 }
 
 test "quick chat bridge: prepareMessage, sendMessage, failure retains draft, and logout resets cleanly" {
@@ -174,6 +175,7 @@ test "quick chat bridge: prepareMessage, sendMessage, failure retains draft, and
     }
   }
   debug_assert(saw_reset, "shell received ResetSession on sign-out")
+  r.b.assert_current()
 }
 
 test "quick chat bridge P1-1 & P2-3: frozen workspace refuses reroute to A on removal, retry reuses exact client_request_id, and Dismiss preserves draft" {
@@ -234,6 +236,7 @@ test "quick chat bridge P1-1 & P2-3: frozen workspace refuses reroute to A on re
     }
     None => debug_assert(false, "expected retry POST /messages")
   }
+  r.b.assert_current()
 }
 
 test "quick chat bridge R3 P1-1, P1-2, P1-3, P1-4: frozen PendingPrep, edit/external-close fail prep once, immutable per-id records (both orders + voice edit), and MicDenied in QcSending" {
@@ -667,6 +670,7 @@ test "quick chat R4 P1-1, P1-2 & P2-5: post-prepare final rewrite allocates fres
     Some(comma_core::QuickChatSendStatus::QuickChatFailed(_, _, _)) => ()
     _ => debug_assert(false, "undelivered real terminal failure must never be evicted under 65+ backlog before observer reads it")
   }
+  r.b.assert_current()
 }
 
 test "quick chat bridge R9/R10 P2-4 & P2-3: stored Quick Chat user message retains inline & non-inline agent_task refs with dedup, excludes user_chat & unavailable" {

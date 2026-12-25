@@ -144,6 +144,22 @@ test "profile e2e: the account's deletion stops for a renewing subscription or a
   debug_assert(h.core.extra().deletion == Some("del_1"), "the code sent")
   h.cmd(CoreCmd::Extra(ExtraCmd::ResetFlow("deletion")))
   debug_assert(h.core.extra().deletion is None, "cancelled and reopened: back to the first step")
+  // (closed while a code was asked for: what comes then is not the new dialog's, which may ask at once)
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestDeletionCode))
+  h.cmd(CoreCmd::Extra(ExtraCmd::ResetFlow("deletion")))
+  debug_assert(h.core.extra().busy.length() == 0, "nothing waited on")
+  debug_assert(h.respond("POST", "/v1/comma/me/account-deletion/code", 200, "{\"challenge_id\":\"del_old\"}"), "the older code")
+  debug_assert(h.core.extra().deletion is None, "still at its first step")
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestDeletionCode))
+  h.cmd(CoreCmd::Extra(ExtraCmd::ResetFlow("deletion")))
+  debug_assert(h.respond("POST", "/v1/comma/me/account-deletion/code", 409, "{\"error\":\"subscription_active\"}"), "the older refusal")
+  debug_assert(h.core.extra().deletion_block is None && h.core.extra().failed is None, "nor stopped")
+  // (`run`: the deletion itself refused so goes to the same steps)
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestDeletionCode))
+  debug_assert(h.respond("POST", "/v1/comma/me/account-deletion/code", 200, "{\"challenge_id\":\"del_2\"}"), "mailed")
+  h.cmd(CoreCmd::Extra(ExtraCmd::DeleteAccount("123456")))
+  debug_assert(h.respond("POST", "/v1/comma/me/account-deletion", 409, "{\"error\":\"sole_owner_must_transfer\",\"orgs\":[\"Acme\"]}"), "refused")
+  debug_assert(h.core.extra().deletion_block == Some(("sole_owner", ["Acme"])), "the organization named")
 }
 
 test "profile e2e: the email change goes back where its refusal says; reopened, it starts over" {

@@ -20,7 +20,7 @@ test "P-401 dictation mid-stream read failure emits SavedInterrupted and exits t
     open: fn(_dev : String, _rate : Int, _ch : Int) { 1 },
     rate: fn(_h : Int) { 16000 },
     channels: fn(_h : Int) { 1 },
-    read: fn(_h : Int, out : Ptr, max_frames : Int, _timeout_ms : Int) {
+    read: fn(_h : Int, out : MicSamples, max_frames : Int, _timeout_ms : Int) {
       let n = reads.v
       reads.v = n + 1
       if n == 0 {
@@ -28,8 +28,8 @@ test "P-401 dictation mid-stream read failure emits SavedInterrupted and exits t
         for i in 0..<frames {
           // Write a non-zero 16-bit LE PCM sample (0x1000 = 4096) so the recording has valid audio.
           let off = i.to_int64() * 2L
-          ptr_write_u8(out, off, 0x00)
-          ptr_write_u8(out, off + 1L, 0x10)
+          ptr_write_u8(out.at, off, 0x00)
+          ptr_write_u8(out.at, off + 1L, 0x10)
         }
         frames
       } else {
@@ -122,7 +122,7 @@ test "audio: told to end before the device opens, or while it does, it keeps no 
       open: fn(_dev : String, _rate : Int, _ch : Int) { opens.v = opens.v + 1; on_open(); 1 },
       rate: fn(_h : Int) { 16000 },
       channels: fn(_h : Int) { 1 },
-      read: fn(_h : Int, _out : Ptr, _max : Int, _ms : Int) { -1 },
+      read: fn(_h : Int, _out : MicSamples, _max : Int, _ms : Int) { -1 },
       close: fn(_h : Int) { closes.v = closes.v + 1 },
     }
   }
@@ -162,7 +162,7 @@ test "audio: a dictation given up as its capture ends leaves no file, and quitti
     let slept = signals::ref_new(0)
     debug_assert(audio.shutdown_and_wait_with(fn(ms : Int) { slept.v = slept.v + ms }) && slept.v == 0, "nothing to wait for (\{slept.v} ms)")
     debug_assert(audio.ctl.load() == 4 && !ls_fs_exists(path), "still told as ended, its file gone")
-    audio.heard(AudioEv::Saved(path, 100L, [].to_imm()))
+    audio.heard(AudioEv::Saved(path, 100L, ImmArray::new()))
     debug_assert(audio.phase.get() == RecPhase::RecIdle && audio.last_said == "cancelled", "over")
   }
   t.dispose()

@@ -122,7 +122,7 @@ fn Core::station_upload_answer(self : Core, u : StationUpload, r : Result[json::
   let path = station_str(receipt, "path")
   let name = station_str(receipt, "name")
   if path == "" || path.length() > 8192 || !station_leaf(name) || (match receipt.get("size") { Some(json::Json::Int(n)) => n != u.size; _ => true }) { return fail("bad_response") }
-  u.data = [].to_imm()
+  u.data = ImmArray::new()
   u.receipt = Some(json::Json::obj([("name", json::Json::Str(name)), ("path", json::Json::Str(path)), ("size", json::Json::Int(u.size))]))
   d.uploads.set(u.key, GroupUpload::Uploaded(u.key))
   d.upload_progress.remove(u.key)

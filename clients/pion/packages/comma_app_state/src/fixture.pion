@@ -539,6 +539,13 @@ pub fn drive_stamp_short(ms : Int64, zh : Bool) -> String {
 }
 
 ///|
+/// A sync history line's time (DriveSyncHistoryDialog.tsx: `dateStyle: "short", timeStyle: "short", hourCycle: "h23"`):
+/// "12/7/26, 08:30", or in Chinese "2026/12/7 08:30".
+pub fn drive_stamp_short_time(ms : Int64, zh : Bool) -> String {
+  drive_stamp_short(ms, zh) + (if zh { " " } else { ", " }) + time_of_day(local_ms(ms), true)
+}
+
+///|
 /// A chat message's time label (ConversationTimestamp.tsx, messageTimestamp.ts `formatConversationTimestamp`) on this
 /// machine's clock, `now` the moment it is read at: today "Today 9:46 AM" / "今天 09:46"; another day "Dec 6, 9:46 AM"
 /// / "12月6日 09:46", another year's too (its `formatDate` asks for no year).

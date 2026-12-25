@@ -100,6 +100,7 @@ test "w28b1 bridge: closed chat lingering in model.threads is omitted from threa
       debug_assert(txt == "fresh v2 text" && msgs.length() == 1 && msgs[0].id == "m_v2", "slot updated to fresh v2")
     _ => debug_assert(false, "t_r4 preview slot must be Ready v2")
   }
+  b.assert_current()
 }
 
 test "w28b bridge: real OpenPalette -> PaletteType -> nested content_match -> cloud & station preview -> Enter" {
@@ -192,6 +193,7 @@ test "w28b bridge: real OpenPalette -> PaletteType -> nested content_match -> cl
   settle()
   debug_assert(signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("station:st_b:9")), "Enter navigated to station task")
   debug_assert(host.core.chat_open("station:st_b:9"), "station task opened via Enter")
+  b.assert_current()
 }
 
 test "w28b bridge: closed palette does not rebuild task_groups or thread_groups on unrelated core syncs" {
@@ -220,6 +222,7 @@ test "w28b bridge: closed palette does not rebuild task_groups or thread_groups 
   settle()
   debug_assert(signals::untracked(fn() { m.more.task_groups.get() }).length() == 1, "task_groups synced on open")
   debug_assert(signals::untracked(fn() { m.thread_group_of("t_idle") }) == "g_1", "thread_groups synced on open")
+  b.assert_current()
 }
 
 test "w28b1 R6 bridge: Enter on same-workspace task B at width 800 emits CloseChat(A), WatchActiveTaskWorker(B), and OpenTask(B)" {
@@ -294,4 +297,5 @@ test "w28b1 R6 bridge: Enter on same-workspace task B at width 800 emits CloseCh
   debug_assert(cmds.contains("WatchActiveTaskWorker:t_b"), "emitted WatchActiveTaskWorker(t_b)")
   debug_assert(cmds.contains("OpenTask:t_b"), "emitted OpenTask(t_b)")
   debug_assert(!cmds.contains("OpenTaskIn:g_1:t_b"), "did NOT bypass Navigate via OpenTaskIn")
+  b.assert_current()
 }

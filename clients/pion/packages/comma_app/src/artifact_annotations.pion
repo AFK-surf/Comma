@@ -185,6 +185,25 @@ fn note_marked_runs(line : String, at : Int, notes : Array[ArtifactNote], mark :
   out
 }
 
+// (the runs of a line, which starts at `at` in the text, marked where the notes quote it, as `note_marked_runs` marks one
+// ink's words)
+fn note_marks_over(runs : Array[text::Run], at : Int, notes : Array[ArtifactNote], mark : Int64, focus~ : String = "", focused~ : Int64 = 0L) -> Array[text::Run] {
+  if notes.length() == 0 {
+    return runs
+  }
+  let out : Array[text::Run] = []
+  let mut from = at
+  for r in runs {
+    if r.text != "" {
+      for x in note_marked_runs(r.text, from, notes, mark, r.color, focus~, focused~) {
+        out.push(text::Run::{ ..r, text: x.text, bg: x.bg })
+      }
+      from += r.text.length()
+    }
+  }
+  out
+}
+
 ///|
 /// A note's comment as kept: 4,000 characters at most, never a character cut in two.
 pub fn note_comment_kept(body : String) -> String {
@@ -210,8 +229,8 @@ struct NoteDraft {
 ///|
 /// The annotations of the file `file_name` previewed as `text` in `parent`, kept under `key` (`storageKey`); `send`
 /// takes what the agent reads (the conversation's own send). Floating parts (the selection's Annotate selection, the
-/// note being written) in `layer`.
-pub fn artifact_annotations_node(parent : view::View, layer : comma_ui::Layer, key : String, file_name : String, text_ : String, send : (String) -> Unit) -> Unit {
+/// note being written) in `layer`. `cut`: the text is the file's start alone, and that is said under it.
+pub fn artifact_annotations_node(parent : view::View, layer : comma_ui::Layer, key : String, file_name : String, text_ : String, send : (String) -> Unit, cut~ : Bool = false) -> Unit {
   let notes : signals::Signal[Array[ArtifactNote]] = signals::signal(artifact_notes_of(key))
   let draft : signals::Signal[Option[NoteDraft]] = signals::signal(None)
   let focused : signals::Signal[String] = signals::signal("")
@@ -241,38 +260,52 @@ pub fn artifact_annotations_node(parent : view::View, layer : comma_ui::Layer, k
     let _ = words_node(col, fn() { msg("artifact_notes_hint") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
     // (the file's words, a line a row: what the notes quote marked, a note's number at the end of the line it starts in)
     let content = col.box(fn(c : view::View) -> Unit {
-      let _ = c.min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+      let _ = c.min_width(view::Live::Is(Some(0.0)))
       ui::words_picked(c, apart=true)
+      let over = fn(at : Int, runs : Array[text::Run]) -> Array[text::Run] {
+        note_marks_over(runs, at, notes.get(), comma_ui::alpha(comma_ui::colors().bg_warning_solid, 0.2), focus=focused.get(), focused=comma_ui::alpha(comma_ui::colors().bg_brand_solid, 0.25))
+      }
+      let row_made = fn(li : Int, row : view::View, w : view::View) -> Unit {
+        line_nodes.set(li, w.id())
+        // (each note that starts in this line: its number, a secondary-gray sm button that edits it)
+        row.switch_by(fn() {
+          let out : Array[(Int, ArtifactNote)] = []
+          for i, n in notes.get() {
+            if line_of(n.start) == li {
+              out.push((i, n))
+            }
+          }
+          out
+        }, fn(b : view::View, here : Array[(Int, ArtifactNote)]) -> Unit {
+          // (over the line's end, `absolute right-0`: the words keep the whole width)
+          let _ = b.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), None)).row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xxs))
+          for h in here {
+            let (i, n) = h
+            let _ = comma_ui::button_node(b, fn() { msg("artifact_notes_edit") + " \{i + 1}" }, fn() {
+              open_draft(NoteDraft::{ start: n.start, end: n.end, quote: n.quote, id: n.id, line: li }, n.body)
+            }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, words_shown=fn() { (i + 1).to_string() })
+          }
+        })
+      }
+      if !prose_text_file(file_name) {
+        skill_source(c, file_name, text_, over~, row_made~)
+        return
+      }
       for li, l in lines {
         let (at, words) = l
         let _ = c.box(fn(row : view::View) -> Unit {
           let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
           let w = row.box(fn(t : view::View) -> Unit {
             let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-            .words_runs(view::Live::By(fn() { note_marked_runs(words, at, notes.get(), comma_ui::alpha(comma_ui::colors().bg_warning_solid, 0.2), comma_ui::colors().text_primary, focus=focused.get(), focused=comma_ui::alpha(comma_ui::colors().bg_brand_solid, 0.25)) }), look=comma_ui::words_in(comma_ui::with_line(comma_tokens::type_small, comma_tokens::space_2xl), wrap=true))
+            .words_runs(view::Live::By(fn() { over(at, [mono_run(if words == "" { " " } else { words })]) }), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
           })
-          line_nodes.set(li, w.id())
-          // (each note that starts in this line: its number, a secondary-gray sm button that edits it)
-          row.switch_by(fn() {
-            let out : Array[(Int, ArtifactNote)] = []
-            for i, n in notes.get() {
-              if line_of(n.start) == li {
-                out.push((i, n))
-              }
-            }
-            out
-          }, fn(b : view::View, here : Array[(Int, ArtifactNote)]) -> Unit {
-            let _ = b.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xxs)).shrink(view::Live::Is(0.0))
-            for h in here {
-              let (i, n) = h
-              let _ = comma_ui::button_node(b, fn() { msg("artifact_notes_edit") + " \{i + 1}" }, fn() {
-                open_draft(NoteDraft::{ start: n.start, end: n.end, quote: n.quote, id: n.id, line: li }, n.body)
-              }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, words_shown=fn() { (i + 1).to_string() })
-            }
-          })
+          row_made(li, row, w)
         })
       }
     })
+    if cut {
+      text_cut_note(col)
+    }
     // (words picked in them, no note being written: Annotate selection beside where the pick ends, the selection
     // action pill's look (selectionActionBarChrome))
     let pick = fn() -> Option[ui::WordsPicked] {

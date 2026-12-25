@@ -1082,7 +1082,7 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
       allow_investigate: can_investigate?,
       allowed_research_sources: permitted_sources,
       reply_draft:
-        files(all_findings) != [] and matter["toolkit"] in ~w(gmail slack) and
+        ProactiveBriefing.reply_target?(matter) and
           not ProactiveTrust.untrusted?(matter)
     ]
 
@@ -1109,17 +1109,21 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
                  else: nil
                )
            ) do
-      {decision, ports, all_findings, query_outcomes} =
+      max_rounds =
+        if max_rounds == 1 and match?({:handoff, _, _}, decision), do: 2, else: max_rounds
+
+      {decision, all_findings, query_outcomes} =
         prepare_verification(
           decision,
+          matter,
           ports,
           all_findings,
           query_outcomes,
-          can_investigate?,
+          allow_investigate? and round < max_rounds and time_left?(ports, deadline_ms),
           deadline_ms
         )
 
-      decision = verified_decision(decision, ports, query_outcomes, all_findings, now)
+      decision = verified_decision(decision, query_outcomes, all_findings)
 
       case decision do
         :unclear when can_investigate? ->
@@ -1296,14 +1300,20 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
   defp research_time(_ports, :infinity), do: :infinity
   defp research_time(ports, deadline), do: deadline - clock_monotonic_ms(ports)
 
-  defp prepare_verification(
-         {:handoff, item, message} = proposal,
-         ports,
-         findings,
-         outcomes,
-         allowed?,
-         deadline
-       ) do
+  defp prepare_verification(proposal, matter, ports, findings, outcomes, allowed?, deadline) do
+    {item, message} =
+      case proposal do
+        {:handoff, item, message} ->
+          {item, message}
+
+        {:settle, "signal", assessment} ->
+          {Map.merge(matter, %{"decision" => "signal", "assessment" => assessment}),
+           assessment["message"]}
+
+        _ ->
+          {nil, nil}
+      end
+
     missing =
       if ProactiveBriefing.eligible?(item, message) do
         ProactiveBriefing.file_queries(item)
@@ -1316,13 +1326,14 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
       end
 
     cond do
-      missing == [] ->
-        {proposal, ports, findings, outcomes}
+      missing == [] or
+          (match?({:settle, "signal", _}, proposal) and passive_repo_only_matter?(matter)) ->
+        {proposal, findings, outcomes}
 
       not allowed? ->
         failed = ProactiveResearch.failed_queries(missing, :timeout)
 
-        {proposal, ports, ProactiveResearch.merge_findings(findings, failed),
+        {proposal, ProactiveResearch.merge_findings(findings, failed),
          Map.merge(outcomes, ProactiveResearch.batch(missing, failed).query_outcomes)}
 
       true ->
@@ -1339,100 +1350,39 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
 
         thread_outcomes = ProactiveResearch.batch(thread, thread).query_outcomes
 
-        {{:investigate, queries}, Map.put(ports, :proposal, item),
-         ProactiveResearch.merge_findings(findings, thread), Map.merge(outcomes, thread_outcomes)}
+        {{:investigate, queries}, ProactiveResearch.merge_findings(findings, thread),
+         Map.merge(outcomes, thread_outcomes)}
     end
   end
-
-  defp prepare_verification(decision, ports, findings, outcomes, _, _),
-    do: {decision, ports, findings, outcomes}
 
   defp files(entries), do: Enum.filter(entries, &(&1["source"] == "github_file"))
-  defp repo(query), do: query |> String.split(["@", ":"], parts: 2) |> hd() |> String.downcase()
-
   defp failed?(outcomes), do: Enum.any?(outcomes, fn {_, status} -> status != :ok end)
 
-  defp verified_decision({:investigate, _} = decision, _, _, _, _), do: decision
+  defp verified_decision({:investigate, _} = decision, _, _), do: decision
 
-  defp verified_decision(decision, ports, outcomes, findings, now) do
-    cond do
-      match?({:handoff, %{"assessment" => %{"code" => true}}, _}, decision) ->
-        decision
+  defp verified_decision({:handoff, %{"assessment" => %{"code" => true}}, _} = decision, _, _),
+    do: decision
 
-      failed?(outcomes) ->
-        unavailable(decision, ports, outcomes, now)
+  defp verified_decision({:settle, "briefing", _} = decision, _, _), do: decision
 
-      length(files(findings)) <
-        Enum.count(outcomes, fn {{source, _}, _} -> source == "github_file" end) or
-          Enum.any?(files(findings), &(&1["matches"] == [])) ->
-        :unclear
+  defp verified_decision(decision, outcomes, findings) do
+    outcomes =
+      case decision do
+        {:handoff, item, _} ->
+          if Enum.any?(findings, &(&1["source"] == "slack_thread")),
+            do: outcomes,
+            else: Map.drop(outcomes, Map.keys(linked_outcomes(item)))
 
-      true ->
-        decision
-    end
-  end
+        _ ->
+          outcomes
+      end
 
-  defp file_failed?(outcomes) do
-    Enum.any?(outcomes, fn {{source, _}, status} -> source == "github_file" and status != :ok end)
-  end
-
-  defp unavailable(decision, ports, outcomes, now) do
-    candidates = for {:handoff, item, _} <- [decision], do: item
-
-    item =
-      Enum.find(
-        candidates ++ List.wrap(ports[:proposal]),
-        &(ProactiveCheck.pool_for(&1, now) == "reserve")
-      )
-
-    cond do
-      match?(
-        {:settle, reason, %{"veto" => veto}} when reason != "resolved" and veto != "unroutable",
-        decision
-      ) ->
-        decision
-
-      is_map(item) ->
-        zh? = is_binary(ports[:locale]) and String.starts_with?(ports[:locale], "zh")
-
-        scope =
-          for {{source, target}, status} <- outcomes,
-              status != :ok,
-              String.starts_with?(source, "github_"),
-              do: repo(target)
-
-        scope =
-          case Enum.uniq(scope) do
-            [] -> if zh?, do: "关联事项", else: "the linked item"
-            repos -> Enum.join(repos, ", ")
-          end
-
-        denied? = Enum.any?(outcomes, fn {_, status} -> status in [:denied, :no_grant] end)
-
-        message =
-          case {zh?, denied?} do
-            {true, true} ->
-              "读取 #{scope} 时访问被拒，无法核实最新状态。能确认读取权限吗？"
-
-            {true, false} ->
-              "无法核实 #{scope} 的最新状态。能确认是否仍有阻塞吗？"
-
-            {false, true} ->
-              "Access denied. I could not verify #{scope}. Can you confirm read access?"
-
-            {false, false} ->
-              "I could not verify #{scope}. Is this still blocked?"
-          end
-
-        {:handoff, Map.put(item, "reason", message), message}
-
-      match?({:settle, "resolved", _}, decision) or
-          (match?({:handoff, _, _}, decision) and file_failed?(outcomes)) ->
-        :unclear
-
-      true ->
-        decision
-    end
+    if failed?(outcomes) or
+         length(files(findings)) <
+           Enum.count(outcomes, fn {{source, _}, _} -> source == "github_file" end) or
+         Enum.any?(files(findings), &(&1["matches"] == [])),
+       do: :unclear,
+       else: decision
   end
 
   @tr_state_bytes 12_000

@@ -164,61 +164,6 @@ defmodule BridgeForTeams.GroupTriageScopeTest do
     assert {:ok, %{project_id: ^pid}} =
              Triage.resolve_workspace_knowledge_read_scope(org.salix_tenant_id, group_id)
 
-    # Active operator swarm -> :none (resolve_scope/3 remains unaffected).
-    role_template = hd(BridgeForTeams.Operators.role_templates())
-
-    {:ok, op_project} =
-      project
-      |> Ecto.Changeset.change(operator_role_template: role_template, operator_paused_at: nil)
-      |> Repo.update()
-
-    assert {:ok, _} = Triage.resolve_scope(org.salix_tenant_id, group_id, router_salix_id)
-
-    assert :none ==
-             Triage.resolve_workspace_knowledge_scope(
-               org.salix_tenant_id,
-               group_id,
-               router_salix_id
-             )
-
-    assert :none == Triage.resolve_workspace_knowledge_read_scope(org.salix_tenant_id, group_id)
-
-    # Paused operator swarm -> :none.
-    {:ok, paused_op} =
-      op_project
-      |> Ecto.Changeset.change(operator_paused_at: SystemsClock.utc_now())
-      |> Repo.update()
-
-    assert :none ==
-             Triage.resolve_workspace_knowledge_scope(
-               org.salix_tenant_id,
-               group_id,
-               router_salix_id
-             )
-
-    assert :none == Triage.resolve_workspace_knowledge_read_scope(org.salix_tenant_id, group_id)
-
-    # Paused non-operator -> :none.
-    {:ok, paused_std} =
-      paused_op
-      |> Ecto.Changeset.change(operator_role_template: nil)
-      |> Repo.update()
-
-    assert :none ==
-             Triage.resolve_workspace_knowledge_scope(
-               org.salix_tenant_id,
-               group_id,
-               router_salix_id
-             )
-
-    assert :none == Triage.resolve_workspace_knowledge_read_scope(org.salix_tenant_id, group_id)
-
-    # Restore active standard project for storage-error verification.
-    {:ok, _active_std} =
-      paused_std
-      |> Ecto.Changeset.change(operator_paused_at: nil)
-      |> Repo.update()
-
     # BFT Repo storage failure returns {:error, :unavailable}, never :none.
     {:error, :rolled_back} =
       Repo.transaction(fn ->

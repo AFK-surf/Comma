@@ -115,6 +115,9 @@ test "plugins P1-130: still.fail's page lists its workspaces, says none or a fai
   pdt_answer(f, ft, "GET", PDT_SF + "/stillfail-stations", 500, "")
   debug_assert(pdt_shown(ft, comma_app::msg("plugins_stations_load_failed")) && !pdt_shown(ft, comma_app::msg("plugins_stations_none")), "failed")
   ft.dispose()
+  r.b.assert_current()
+  e.b.assert_current()
+  f.b.assert_current()
 }
 
 test "plugins P1-131: an offline workspace is said under the list; Disconnect is asked first, sends its own DELETE, and a refusal is a toast" {
@@ -135,6 +138,7 @@ test "plugins P1-131: an offline workspace is said under the list; Disconnect is
   pdt_answer(r, t, "DELETE", PDT_SF + "/stillfail-stations/d1", 500, "")
   debug_assert(r.toast() == (comma_app::msg("plugins_station_disconnect_failed", args=[("name", "Lab")]), "", true), "refused: " + r.toast().0)
   t.dispose()
+  r.b.assert_current()
 }
 
 let PDT_PH : String = "/v1/comma/workspaces/ws_1/plugins/posthog"
@@ -157,6 +161,7 @@ test "plugins P1-132: PostHog's tool groups under their categories; a switch wai
   debug_assert(t.get(view::Role::Switch, label=named("Funnels")).check == Some(view::Check::Off) && t.all(view::Role::Switch, disabled=true).length() == 0, "as it was, free")
   debug_assert(r.toast() == (comma_app::msg("plugins_tool_group_save_failed", args=[("name", "Funnels")]), "", true), "refused: " + r.toast().0)
   t.dispose()
+  r.b.assert_current()
 }
 
 let PDT_GO : String = "/v1/comma/workspaces/ws_1/plugins/google"
@@ -200,6 +205,8 @@ test "plugins P1-133: Google's sources each a row; one missing a scope says so a
   pdt_click(f, ft, view::Role::Button, comma_app::msg("common_retry"))
   debug_assert(f.asks("GET", PDT_GO + "/personal-sources") == 2, "read again")
   ft.dispose()
+  r.b.assert_current()
+  f.b.assert_current()
 }
 
 test "plugins P1-134: another account of a source is asked about, shown, confirmed, and let go as the page is left" {
@@ -226,6 +233,7 @@ test "plugins P1-134: another account of a source is asked about, shown, confirm
   pdt_frame(r, t)
   debug_assert(r.asks("POST", PDT_GO + "/personal-sources/cancel") == 1 && pdt_body(r, "POST", PDT_GO + "/personal-sources/cancel") == "{\"state\":\"pc_2\"}", "let go")
   t.dispose()
+  r.b.assert_current()
 }
 
 let PDT_LI : String = "/v1/comma/workspaces/ws_1/plugins/linear"
@@ -240,6 +248,7 @@ test "plugins P1-135: Linear's MCP its grant authorizes reconnects from its row,
   pdt_click(r, t, view::Role::Button, named)
   debug_assert(pdt_body(r, "POST", PDT_LI + "/reauthorize").contains("\"connection_id\":\"c-lin\"") && t.get(view::Role::Button, label=named).disabled, "asked, waiting")
   t.dispose()
+  r.b.assert_current()
 }
 
 let PDT_X : String = "/v1/comma/workspaces/ws_1/plugins/x-twitter"
@@ -291,6 +300,7 @@ test "plugins P1-136: an API key plugin says its credential, and Update key asks
   t.run_shown(500.0)
   debug_assert(!pdt_shown(t, comma_app::msg("plugins_credentials_update_title", args=[("name", "X")])), "done: closed")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "plugins P2-216: a plugin's skills are their own section after its MCPs, each with the cube" {
@@ -312,6 +322,8 @@ test "plugins P2-216: a plugin's skills are their own section after its MCPs, ea
   debug_assert(!pdt_shown(et, comma_app::msg("plugins_mcps")) && pdt_shown(et, "Beta skill"), "no MCPs heading without MCPs")
   et.dispose()
   let _ = e
+  r.b.assert_current()
+  e.b.assert_current()
 }
 
 test "plugins P2-217: a locked plugin installed has no Uninstall" {
@@ -334,6 +346,7 @@ test "plugins P2-345: Colab's Uninstall is asked first, with where its Google ac
   pdt_frame(r, t)
   debug_assert(r.asks("DELETE", at) == 1, "then sent")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "plugins multi-account: per-account rows render email labels with Add account, Reconnect, and Remove" {
@@ -362,4 +375,5 @@ test "plugins multi-account: per-account rows render email labels with Add accou
   pdt_answer(r, t, "DELETE", PDT_GO + "/personal-sources/accounts/ca_personal?toolkit=gmail", 200, "{\"removed\":true,\"toolkit\":\"gmail\",\"accountId\":\"ca_personal\",\"remoteDeleted\":true}")
   debug_assert(r.asks("GET", PDT_GO + "/personal-sources") == 3, "reloaded after remove")
   t.dispose()
+  r.b.assert_current()
 }

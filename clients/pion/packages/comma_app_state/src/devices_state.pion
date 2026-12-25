@@ -53,10 +53,27 @@ pub struct DeviceRow {
 }
 
 ///|
+/// This computer as the app on it knows it, its server's list read or not (useCommaConnectorScope): whether its own
+/// connection to the workspace is up, the access it gives the Agents (`read`, `full`), and whether a change to that is
+/// under way.
+#derive(Eq)
+pub struct LocalComputer {
+  pub available : Bool
+  pub access : String
+  pub pending : Bool
+}
+
+///|
+/// The id this computer's card goes by while the workspace does not list it (useDeviceSettingsCategory.tsx `card`:
+/// `device?.device_id ?? "local"`).
+pub let unlisted_local_id : String = "local"
+
+///|
 /// Settings › Devices as the core read it: the workspace, this computer's id ("" none), the computers, the Cloud VM,
 /// whether more pages follow, the reads' state (`loaded`: read once), each runtime check by device (`pending`,
 /// `failed`), the access changes under way, whether the last was refused, the rename or removal under way (its device,
-/// "" none), how many were done and the last refusal's code ("" none).
+/// "" none), how many were done and the last refusal's code ("" none). `this_app`: this computer as the app on it knows
+/// it, where it runs on one (the desktop app); its card is then always in the list.
 #derive(Eq)
 pub struct DevicesFeed {
   pub workspace : String
@@ -76,6 +93,7 @@ pub struct DevicesFeed {
   pub manage_busy : String
   pub manage_done : Int
   pub manage_error : String
+  pub this_app : Option[LocalComputer]
 }
 
 ///|
@@ -98,6 +116,7 @@ pub let devices_feed_empty : DevicesFeed = DevicesFeed::{
   manage_busy: "",
   manage_done: 0,
   manage_error: "",
+  this_app: None,
 }
 
 ///|
@@ -112,6 +131,18 @@ pub fn DevicesFeed::row(self : DevicesFeed, id : String) -> Option[DeviceRow] {
     Some(c) if c.id == id => Some(c)
     _ => None
   }
+}
+
+///|
+/// Whether `id` is this computer's card: its row's id, or, on it and not listed, `unlisted_local_id`.
+pub fn DevicesFeed::is_local(self : DevicesFeed, id : String) -> Bool {
+  (self.local != "" && id == self.local) || self.unlisted_local(id)
+}
+
+///|
+/// Whether `id` is this computer's card while the workspace does not list this computer.
+pub fn DevicesFeed::unlisted_local(self : DevicesFeed, id : String) -> Bool {
+  id == unlisted_local_id && self.this_app is Some(_) && self.row(id) is None && (self.local == "" || self.row(self.local) is None)
 }
 
 ///|
@@ -190,8 +221,12 @@ fn AppModel::devices_dialog(self : AppModel, prev : SettingsDialog, d : Settings
 // Local Connector setScope settled for an offline local computer (useDeviceSettingsCategory.tsx:181-185).
 fn AppModel::devices_local_access_result(self : AppModel, id : String, access : String, err : String) -> Unit {
   let was = signals::untracked(fn() { self.devices.get() })
+  let this_app = match was.this_app {
+    Some(l) => Some(LocalComputer::{ ..l, pending: false, access: if err == "" && access != "" { access } else { l.access } })
+    None => None
+  }
   if err != "" {
-    self.devices.set(DevicesFeed::{ ..was, access_failed: true, access_error: err })
+    self.devices.set(DevicesFeed::{ ..was, access_failed: true, access_error: err, this_app })
     return
   }
   let rows : Array[DeviceRow] = []
@@ -202,7 +237,25 @@ fn AppModel::devices_local_access_result(self : AppModel, id : String, access : 
       rows.push(r)
     }
   }
-  self.devices.set(DevicesFeed::{ ..was, rows, access_failed: false, access_error: "" })
+  self.devices.set(DevicesFeed::{ ..was, rows, access_failed: false, access_error: "", this_app })
+}
+
+// This computer's access changed while the workspace does not list it connected (useDeviceSettingsCategory.tsx
+// `changeAccess`): Off is refused here; Read and Full go to its own connection, the control held till it answers.
+fn AppModel::devices_local_access(self : AppModel, feed : DevicesFeed, now : String, level : String) -> Array[Effect] {
+  if feed.this_app is Some(l) && l.pending {
+    return []
+  }
+  if level == "off" {
+    self.devices.set(DevicesFeed::{ ..feed, access_failed: true, access_error: "" })
+    return []
+  }
+  if now == level {
+    return []
+  }
+  let this_app = match feed.this_app { Some(l) => Some(LocalComputer::{ ..l, pending: true }); None => None }
+  self.devices.set(DevicesFeed::{ ..feed, access_failed: false, access_error: "", this_app })
+  [Effect::Settings(SettingsCmd::SetLocalConnectorScope(if level == "full" { "" } else { "local_file_read" }))]
 }
 
 // What a device command shows at once, and whether it is intercepted (`Some(fx)` replaces the default `Effect::Settings(c)`).
@@ -217,20 +270,8 @@ fn AppModel::devices_do(self : AppModel, c : SettingsCmd) -> Option[Array[Effect
       }
       match feed.row(id) {
         Some(r) => {
-          // Offline local computer (useDeviceSettingsCategory.tsx:181): reject "off" locally; route "read"/"full" to
-          // local Connector setScope (0 remote PUTs).
-          let is_local = feed.local != "" && id == feed.local
-          if is_local && !r.connected {
-            if level == "off" {
-              self.devices.set(DevicesFeed::{ ..feed, access_failed: true, access_error: "" })
-              return Some([])
-            }
-            if r.access == level {
-              return Some([])
-            }
-            self.devices.set(DevicesFeed::{ ..feed, access_failed: false, access_error: "" })
-            let sc = if level == "full" { "" } else { "local_file_read" }
-            return Some([Effect::Settings(SettingsCmd::SetLocalConnectorScope(sc))])
+          if feed.is_local(id) && !r.connected {
+            return Some(self.devices_local_access(feed, r.access, level))
           }
           if r.access == level {
             Some([])
@@ -242,7 +283,11 @@ fn AppModel::devices_do(self : AppModel, c : SettingsCmd) -> Option[Array[Effect
             None
           }
         }
-        None => Some([])
+        None =>
+          match feed.this_app {
+            Some(l) if feed.unlisted_local(id) => Some(self.devices_local_access(feed, l.access, level))
+            _ => Some([])
+          }
       }
     }
     _ => None
@@ -267,6 +312,10 @@ fn AppModel::set_settings_tab(self : AppModel, next : Option[SettingsTab]) -> Un
   // (Model & API's own page goes with it: shown again, the rows)
   if signals::untracked(fn() { self.models_page.get() }) != ModelsPage::ModelsRoot {
     self.models_page.set(ModelsPage::ModelsRoot)
+  }
+  // (Settings put away: what it said went wrong is not said again)
+  if next is None {
+    self.models_refusals.set(models_refusals_none)
   }
   if next != Some(SettingsTab::Devices) {
     self.devices_router.set(RouterAsk::AskIdle)

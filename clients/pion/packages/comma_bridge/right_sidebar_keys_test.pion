@@ -39,4 +39,5 @@ test "P2-145: Ctrl+Tab, Ctrl+Shift+Tab and Ctrl+W go to the sidebar's tabs; with
   debug_assert(files().tabs == ["b.pdf", "c.pdf"], "closed")
   debug_assert(!handle_window_key(at[1], r.b, ui::key_tab, 0) && files().active == Some("b.pdf"), "Tab alone is the focus's")
   t.dispose()
+  r.b.assert_current()
 }

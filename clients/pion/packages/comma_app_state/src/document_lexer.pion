@@ -1,0 +1,2215 @@
+// A document's Markdown as tokens, read the way the other clients read it: a port of marked 17's `Lexer` and
+// `Tokenizer` (gfm) with the syntax `@comma/core/markdown` (syntax.ts, @incremark/core) adds to it. What an edit saves
+// is the whole document written anew (document_tree.pion), so a file two clients read differently is a file one of
+// them damages. The chat's `markdown` package follows CommonMark, which marked leaves in many places a document holds
+// (an item's lazy lines, tables, delimiter runs beside CJK); hence a reader of its own here.
+//
+// A block is read where it starts, the text of a container (a quote, an item) on its own; inline text waits in a queue
+// until every link definition is known. Offsets are UTF-8 bytes; whether a letter takes one UTF-16 unit or two only
+// matters where marked looks at the last unit (`prev`).
+
+import "markdown"
+import "utf16"
+
+///|
+/// The inline marks around a run of text.
+#derive(Eq)
+pub enum MdMark {
+  MarkBold
+  MarkItalic
+  MarkStrike
+  MarkHighlight
+  MarkInsert
+  MarkSubscript
+  MarkSuperscript
+}
+
+// (an inline token; `InLink`: its words where a definition names it, else "", its address and its title; `InRef`:
+// whether of a picture, its words, its label as written, and how: 0 `[a]`, 1 `[a][]`, 2 `[a][b]`)
+enum InTok {
+  InText(String)
+  InEscape(String)
+  InTag(String)
+  InLink(String, String, String, Array[InTok])
+  InImage(String, String, String)
+  InMarked(MdMark, Array[InTok])
+  InCode(String)
+  InBreak
+  InMath(String)
+  InRef(Bool, String, String, Int)
+  // Markdown past what is read (`Lex::spend`), as written.
+  InKept(String)
+}
+
+// (a block's inline Markdown, read once the document's definitions are known)
+struct InWords {
+  mut src : String
+  mut toks : Array[InTok]
+}
+
+enum BlockKind {
+  BSpace
+  BWords
+  BCode
+  BHeading
+  BRule
+  BQuote
+  BList
+  BHtml
+  BDef
+  BTable
+  BMath
+  BFoot
+  BGroup
+  // (a block kept as written: past what is read, or a line no reader has a block for)
+  BKept
+}
+
+// (a block token: `raw` its source, `text` a code's, HTML's or equation's text, a definition's address or a
+// footnote's name; `label` a definition's name, or what a fence says after its marks; `kids` a quote's or a footnote's blocks; `start` an ordered list's first number, -1 for bullets)
+struct BlockTok {
+  kind : BlockKind
+  mut raw : String
+  words : InWords
+  text : String
+  label : String
+  title : String
+  depth : Int
+  start : Int
+  kids : Array[BlockTok]
+  items : Array[ItemTok]
+  cells : Array[Array[InWords]]
+  aligns : Array[String]
+}
+
+struct ItemTok {
+  raw : String
+  mut text : String
+  // (-1 no task, 0 open, 1 done)
+  task : Int
+  mut kids : Array[BlockTok]
+}
+
+// (one reading: `comma` with what syntax.ts adds, `breaks` each line break a hard one (a footnote's text), `defs`
+// whether link definitions and footnotes are read; `links` the definitions read so far)
+struct Lex {
+  comma : Bool
+  breaks : Bool
+  defs : Bool
+  links : Map[String, (String, String)]
+  // (the texts within this one read on their own terms, a footnote's: their words wait for its definitions too)
+  later : Array[Lex]
+  queue : Array[InWords]
+  mut top : Bool
+  mut in_link : Bool
+  // (the definitions a link or a picture has been read by)
+  used : Map[String, Bool]
+  // (how deep in one another the blocks or spans being read are, and what reading them may still cost)
+  mut deep : Int
+  mut left : Int
+  // (what reading has cost so far, this one's and those within it)
+  spent : Array[Int64]
+}
+
+// A file of a few kilobytes can nest thousands of blocks (`- - - …`), or make each of its marks look through all of
+// what follows (`[a]([a](…`): read to its end it takes the stack, or seconds. So one block, and one text, is read to
+// this depth and at a cost in proportion to its length; past either it is kept whole, as it was written.
+let most_deep : Int = 64
+
+fn cost_of(length : Int) -> Int {
+  4096 + (if length > 30000000 { 30000000 } else { length }) * 32
+}
+
+fn Lex::spend(self : Lex, n : Int) -> Unit {
+  self.spent[0] += n.to_int64()
+  self.left = if self.left > n { self.left - n } else { 0 }
+}
+
+// (`find_str`, its cost counted)
+fn Lex::find(self : Lex, s : String, from : Int, lit : String) -> Int {
+  let e = find_str(s, from, lit)
+  self.spend((if e < 0 { s.length() } else { e }) - from)
+  e
+}
+
+// (the first place from `from` on that `is_it`, where every search of one text goes on from the last or starts
+// between it and what it found: each letter is looked at once however many blocks ask)
+struct Seek {
+  mut from : Int
+  mut at : Int
+  mut to : Int
+}
+
+fn Seek::first(self : Seek, from : Int, to : Int, is_it : (Int) -> Bool) -> Int {
+  if self.to == to && from >= self.from && (self.at < 0 || from <= self.at) {
+    return self.at
+  }
+  let mut i = from
+  while i < to && !is_it(i) {
+    i += 1
+  }
+  self.from = from
+  self.to = to
+  self.at = if i < to { i } else { -1 }
+  self.at
+}
+
+// (what the blocks of one text look ahead for)
+struct Seeks {
+  square : Seek
+  dollars : Seek
+  bracket : Seek
+  line : Seek
+  tex : Seek
+  quote : Seek
+  dollar : Seek
+  // (from here to there no line underlines a heading)
+  mut plain_from : Int
+  mut plain_to : Int
+  // (the last `}` before here)
+  mut brace_to : Int
+  mut brace : Int
+}
+
+fn seeks() -> Seeks {
+  let new = fn() -> Seek { Seek::{ from: 0, at: -1, to: -1 } }
+  Seeks::{ square: new(), dollars: new(), bracket: new(), line: new(), tex: new(), quote: new(), dollar: new(), plain_from: 0, plain_to: 0, brace_to: -1, brace: -1 }
+}
+
+fn Lex::new(comma~ : Bool = true, breaks~ : Bool = false, defs~ : Bool = true) -> Lex {
+  Lex::{ comma, breaks, defs, links: Map::new(), later: [], queue: [], top: true, in_link: false, used: Map::new(), deep: 0, left: 0, spent: [0L] }
+}
+
+// (another reading of a text within this one: by the same definitions, each of them it uses used)
+fn Lex::within(self : Lex, comma~ : Bool = true, breaks~ : Bool = false) -> Lex {
+  Lex::{ ..Lex::new(comma~, breaks~), links: self.links, used: self.used, spent: self.spent }
+}
+
+fn in_text(src : String) -> InWords {
+  InWords::{ src, toks: [] }
+}
+
+fn block_tok(kind : BlockKind, raw : String) -> BlockTok {
+  BlockTok::{ kind, raw, words: in_text(""), text: "", label: "", title: "", depth: 0, start: -1, kids: [], items: [], cells: [], aligns: [] }
+}
+
+// --- Characters --------------------------------------------------------------------------------------------------
+
+fn byte_at(s : String, i : Int) -> Int {
+  if i >= 0 && i < s.length() { s.code_unit_at(i) } else { -1 }
+}
+
+fn str_at(s : String, i : Int, lit : String) -> Bool {
+  if i < 0 || i + lit.length() > s.length() {
+    return false
+  }
+  for k in 0..<lit.length() {
+    if s.code_unit_at(i + k) != lit.code_unit_at(k) {
+      return false
+    }
+  }
+  true
+}
+
+fn lower_byte(c : Int) -> Int {
+  if c >= 0x41 && c <= 0x5A { c + 32 } else { c }
+}
+
+// (`lit` in lower case)
+fn str_at_any_case(s : String, i : Int, lit : String) -> Bool {
+  if i < 0 || i + lit.length() > s.length() {
+    return false
+  }
+  for k in 0..<lit.length() {
+    if lower_byte(s.code_unit_at(i + k)) != lit.code_unit_at(k) {
+      return false
+    }
+  }
+  true
+}
+
+fn find_str(s : String, from : Int, lit : String) -> Int {
+  let mut i = from
+  while i + lit.length() <= s.length() {
+    if str_at(s, i, lit) {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+fn part(s : String, a : Int, b : Int) -> String {
+  let from = if a < 0 { 0 } else { a }
+  let to = if b > s.length() { s.length() } else { b }
+  if to <= from { "" } else { s.slice(from, to).to_string() }
+}
+
+fn is_letter_byte(c : Int) -> Bool {
+  (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+}
+
+fn is_digit_byte(c : Int) -> Bool {
+  c >= 0x30 && c <= 0x39
+}
+
+fn is_alnum_byte(c : Int) -> Bool {
+  is_letter_byte(c) || is_digit_byte(c)
+}
+
+// (`\w`)
+fn is_name_byte(c : Int) -> Bool {
+  is_alnum_byte(c) || c == 0x5F
+}
+
+// (the letter at byte `i` and its length; (-1, 0) past the end)
+fn letter_at(s : String, i : Int) -> (Int, Int) {
+  let c = byte_at(s, i)
+  if c < 0 { (-1, 0) } else if c < 0x80 { (c, 1) } else { markdown::utf8_decode(s, i) }
+}
+
+// (JavaScript's `\s`; the parser hides no-break and zero-width spaces from marked, so they are letters to it:
+// `written` counts the no-break ones too, as the writer's own patterns do)
+fn is_space_letter(cp : Int, written~ : Bool = false) -> Bool {
+  if cp <= 0x20 {
+    return cp == 0x20 || (cp >= 0x09 && cp <= 0x0D)
+  }
+  if cp < 0xA0 {
+    return false
+  }
+  cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF || (written && (cp == 0xA0 || cp == 0x202F))
+}
+
+// (past the first `n` letters of `s`; past its end where it has fewer)
+fn after_letters(s : String, n : Int) -> Int {
+  let mut i = 0
+  for _k in 0..<n {
+    i += if i < s.length() { letter_at(s, i).1 } else { 1 }
+  }
+  i
+}
+
+fn skip_space(s : String, from : Int, written~ : Bool = false) -> Int {
+  let mut i = from
+  while i < s.length() {
+    let (cp, n) = letter_at(s, i)
+    if !is_space_letter(cp, written~) {
+      break
+    }
+    i += n
+  }
+  i
+}
+
+fn space_before(s : String, to : Int, written~ : Bool = false) -> Int {
+  let mut i = to
+  while i > 0 {
+    let (cp, at) = markdown::utf8_decode_prev(s, i)
+    if !is_space_letter(cp, written~) {
+      break
+    }
+    i = at
+  }
+  i
+}
+
+fn trim_right(s : String, written~ : Bool = false) -> String {
+  part(s, 0, space_before(s, s.length(), written~))
+}
+
+fn trim_all(s : String, written~ : Bool = false) -> String {
+  let a = skip_space(s, 0, written~)
+  part(s, a, space_before(s, s.length(), written~))
+}
+
+fn trim_newlines(s : String) -> String {
+  let mut n = s.length()
+  while n > 0 && s.code_unit_at(n - 1) == 0x0A {
+    n -= 1
+  }
+  part(s, 0, n)
+}
+
+// (`[\p{P}\p{S}]`)
+fn is_mark_letter(cp : Int) -> Bool {
+  // (the parser of the other clients reads its two private letters as U+FFFD, a symbol)
+  cp >= 0 && (markdown::is_unicode_punct(cp) || cp == 0xE000 || cp == 0xE001)
+}
+
+// (`[\p{L}\p{N}]`: what is no space, no punctuation, no control, no combining mark and no private letter)
+fn is_word_letter(cp : Int) -> Bool {
+  if cp < 0x80 {
+    return is_alnum_byte(cp)
+  }
+  !(is_space_letter(cp, written=true) || is_mark_letter(cp) || cp < 0xA0 || cp == 0xAD || (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x200B && cp <= 0x200F) || (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2060 && cp <= 0x206F) || (cp >= 0x20D0 && cp <= 0x20FF) || (cp >= 0x302A && cp <= 0x302F) || (cp >= 0x3099 && cp <= 0x309A) || (cp >= 0xD800 && cp <= 0xF8FF) || (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xFE20 && cp <= 0xFE2F) || cp >= 0xE0000)
+}
+
+// (a letter of Han, Hiragana, Katakana or Hangul)
+// (`：`, `。`, `）`)
+fn is_cjk_stop(cp : Int) -> Bool {
+  (cp >= 0x3001 && cp <= 0x303F) || (cp >= 0xFF01 && cp <= 0xFF65)
+}
+
+fn is_cjk_letter(cp : Int) -> Bool {
+  if cp < 0x1100 {
+    return false
+  }
+  cp <= 0x11FF || (cp >= 0x2E80 && cp <= 0x2FD5) || cp == 0x3005 || cp == 0x3007 || (cp >= 0x3021 && cp <= 0x3029) || (cp >= 0x3038 && cp <= 0x303B) || (cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x309D && cp <= 0x309F) || (cp >= 0x30A1 && cp <= 0x30FA) || (cp >= 0x30FD && cp <= 0x30FF) || (cp >= 0x3131 && cp <= 0x318E) || (cp >= 0x31F0 && cp <= 0x321E) || (cp >= 0x3260 && cp <= 0x327E) || (cp >= 0x32D0 && cp <= 0x32FE) || (cp >= 0x3300 && cp <= 0x3357) || (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xA960 && cp <= 0xA97C) || (cp >= 0xAC00 && cp <= 0xD7FB) || (cp >= 0xF900 && cp <= 0xFAD9) || (cp >= 0xFF66 && cp <= 0xFF6F) || (cp >= 0xFF71 && cp <= 0xFF9D) || (cp >= 0xFFA0 && cp <= 0xFFDC) || (cp >= 0x1B000 && cp <= 0x1B167) || (cp >= 0x20000 && cp <= 0x323AF)
+}
+
+// (`\\(punct)` as the punctuation alone)
+fn unescaped(s : String) -> String {
+  if !s.contains("\\") {
+    return s
+  }
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < s.length() {
+    if s.code_unit_at(i) == 0x5C {
+      let (cp, n) = letter_at(s, i + 1)
+      if is_mark_letter(cp) {
+        sb.write_string(part(s, i + 1, i + 1 + n))
+        i += 1 + n
+        continue
+      }
+    }
+    sb.write_byte(s.code_unit_at(i).to_byte())
+    i += 1
+  }
+  sb.to_string()
+}
+
+// (runs of white space as one space each)
+fn single_spaced(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < s.length() {
+    let e = skip_space(s, i)
+    if e > i {
+      sb.write_string(" ")
+      i = e
+    } else {
+      sb.write_byte(s.code_unit_at(i).to_byte())
+      i += 1
+    }
+  }
+  sb.to_string()
+}
+
+// --- Lines -------------------------------------------------------------------------------------------------------
+
+fn line_end(s : String, from : Int) -> Int {
+  let mut i = from
+  while i < s.length() && s.code_unit_at(i) != 0x0A {
+    i += 1
+  }
+  i
+}
+
+// (past up to `most` spaces)
+fn skip_indent(s : String, from : Int, most : Int) -> Int {
+  let mut i = from
+  while i - from < most && byte_at(s, i) == 0x20 {
+    i += 1
+  }
+  i
+}
+
+fn skip_spaces(s : String, from : Int) -> Int {
+  let mut i = from
+  while byte_at(s, i) == 0x20 {
+    i += 1
+  }
+  i
+}
+
+fn skip_blanks(s : String, from : Int) -> Int {
+  let mut i = from
+  while byte_at(s, i) == 0x20 || byte_at(s, i) == 0x09 {
+    i += 1
+  }
+  i
+}
+
+fn skip_newlines(s : String, from : Int) -> Int {
+  let mut i = from
+  while byte_at(s, i) == 0x0A {
+    i += 1
+  }
+  i
+}
+
+fn at_line_end(s : String, i : Int) -> Bool {
+  i >= s.length() || s.code_unit_at(i) == 0x0A
+}
+
+fn run_from(s : String, from : Int, c : Int) -> Int {
+  let mut i = from
+  while byte_at(s, i) == c {
+    i += 1
+  }
+  i - from
+}
+
+// (a rule at the line starting at `from`: `tabs` between its marks too)
+fn rule_at(s : String, from : Int, indent~ : Int = 3, tabs~ : Bool = true) -> Bool {
+  let mut i = skip_indent(s, from, indent)
+  let c = byte_at(s, i)
+  if c != 0x2D && c != 0x5F && c != 0x2A {
+    return false
+  }
+  let mut n = 0
+  while byte_at(s, i) == c {
+    n += 1
+    i = if tabs { skip_blanks(s, i + 1) } else { skip_spaces(s, i + 1) }
+  }
+  n >= 3 && at_line_end(s, i)
+}
+
+// (a heading's `#`s at the line starting at `from`: how many, and where they end; 0 none)
+fn hashes_at(s : String, from : Int) -> (Int, Int) {
+  let i = skip_indent(s, from, 3)
+  let n = run_from(s, i, 0x23)
+  if n < 1 || n > 6 {
+    return (0, i)
+  }
+  let (cp, _) = letter_at(s, i + n)
+  if cp >= 0 && !is_space_letter(cp) { (0, i) } else { (n, i + n) }
+}
+
+fn quote_mark_at(s : String, from : Int, indent~ : Int = 3) -> Bool {
+  byte_at(s, skip_indent(s, from, indent)) == 0x3E
+}
+
+// (a list's marker at the line starting at `from`: where it ends, -1 none)
+fn bullet_at(s : String, from : Int, indent~ : Int = 3) -> Int {
+  let i = skip_indent(s, from, indent)
+  let c = byte_at(s, i)
+  if c == 0x2A || c == 0x2B || c == 0x2D {
+    return i + 1
+  }
+  let mut j = i
+  while j - i < 9 && is_digit_byte(byte_at(s, j)) {
+    j += 1
+  }
+  if j > i && (byte_at(s, j) == 0x2E || byte_at(s, j) == 0x29) { j + 1 } else { -1 }
+}
+
+// (a fence that ends a paragraph: a whole line, no backtick after its own)
+fn fence_cuts(s : String, from : Int) -> Bool {
+  let i = skip_indent(s, from, 3)
+  let e = line_end(s, i)
+  if e >= s.length() {
+    return false
+  }
+  if run_from(s, i, 0x7E) >= 3 {
+    return true
+  }
+  let n = run_from(s, i, 0x60)
+  if n < 3 {
+    return false
+  }
+  for k in (i + n)..<e {
+    if s.code_unit_at(k) == 0x60 {
+      return false
+    }
+  }
+  true
+}
+
+// (only a list from 1 ends a paragraph)
+fn list_cuts(s : String, from : Int) -> Bool {
+  let i = skip_indent(s, from, 3)
+  let c = byte_at(s, i)
+  let e = if c == 0x2A || c == 0x2B || c == 0x2D {
+    i + 1
+  } else if c == 0x31 && (byte_at(s, i + 1) == 0x2E || byte_at(s, i + 1) == 0x29) {
+    i + 2
+  } else {
+    return false
+  }
+  byte_at(s, e) == 0x20 || byte_at(s, e) == 0x09
+}
+
+fn is_block_tag(name : String) -> Bool {
+  match name {
+    "address" | "article" | "aside" | "base" | "basefont" | "blockquote" | "body" | "caption" | "center" | "col" | "colgroup" | "dd" | "details" | "dialog" | "dir" | "div" | "dl" | "dt" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "frame" | "frameset" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "header" | "hr" | "html" | "iframe" | "legend" | "li" | "link" | "main" | "menu" | "menuitem" | "meta" | "nav" | "noframes" | "ol" | "optgroup" | "option" | "p" | "param" | "search" | "section" | "summary" | "table" | "tbody" | "td" | "tfoot" | "th" | "thead" | "title" | "tr" | "track" | "ul" => true
+    _ => false
+  }
+}
+
+// (a block element's tag opening at `<`: where what follows its name ends, -1 none)
+fn block_tag_at(s : String, at : Int, any_case~ : Bool) -> Int {
+  if byte_at(s, at) != 0x3C {
+    return -1
+  }
+  let a = if byte_at(s, at + 1) == 0x2F { at + 2 } else { at + 1 }
+  let mut b = a
+  while is_alnum_byte(byte_at(s, b)) {
+    b += 1
+  }
+  let name = part(s, a, b)
+  if !is_block_tag(if any_case { utf16::to_lower(name) } else { name }) {
+    return -1
+  }
+  match byte_at(s, b) {
+    0x20 => skip_spaces(s, b)
+    0x0A => b + 1
+    0x3E => b + 1
+    0x2F => if byte_at(s, b + 1) == 0x3E { b + 2 } else { -1 }
+    _ => -1
+  }
+}
+
+fn html_cuts(s : String, from : Int) -> Bool {
+  byte_at(s, from) == 0x3C && (block_tag_at(s, from, any_case=false) >= 0 || str_at(s, from + 1, "script") || str_at(s, from + 1, "pre") || str_at(s, from + 1, "style") || str_at(s, from + 1, "textarea") || str_at(s, from + 1, "!--"))
+}
+
+fn spaces_only(s : String, from : Int) -> Bool {
+  byte_at(s, skip_spaces(s, from)) == 0x0A
+}
+
+// (what ends a paragraph or a table's rows at the line starting at `from`)
+fn block_cuts(s : String, from : Int) -> Bool {
+  rule_at(s, from) || hashes_at(s, from).0 > 0 || quote_mark_at(s, from) || fence_cuts(s, from) || list_cuts(s, from) || html_cuts(s, from)
+}
+
+// (a paragraph's end: its first line, and each after it that starts nothing else, looked for as far as `cut`)
+fn words_end(s : String, from : Int, tables~ : Bool, cut~ : Int = -1) -> Int {
+  let mut e = line_end(s, from)
+  while e < s.length() && (cut < 0 || e < cut) {
+    let next = e + 1
+    if at_line_end(s, next) || spaces_only(s, next) || block_cuts(s, next) || (tables && table_head_at(s, next) is Some(_)) {
+      break
+    }
+    e = line_end(s, next)
+  }
+  e
+}
+
+// --- Tables ------------------------------------------------------------------------------------------------------
+
+// (a delimiter row from `from` to its line's end: its columns' alignments, and whether it holds a pipe or a colon)
+fn delimiter_row_at(s : String, from : Int) -> Option[(Array[String], Bool)] {
+  let mut i = skip_indent(s, from, 3)
+  let aligns : Array[String] = []
+  let mut told = false
+  if byte_at(s, i) == 0x7C {
+    told = true
+    i = skip_spaces(s, i + 1)
+  }
+  while true {
+    let left = byte_at(s, i) == 0x3A
+    if left {
+      i += 1
+    }
+    let n = run_from(s, i, 0x2D)
+    if n == 0 {
+      return None
+    }
+    i += n
+    let right = byte_at(s, i) == 0x3A
+    if right {
+      i += 1
+    }
+    told = told || left || right
+    aligns.push(if left && right { "center" } else if right { "right" } else if left { "left" } else { "" })
+    i = skip_spaces(s, i)
+    if byte_at(s, i) == 0x7C {
+      told = true
+      i = skip_spaces(s, i + 1)
+      if at_line_end(s, i) {
+        break
+      }
+      continue
+    }
+    break
+  }
+  if at_line_end(s, i) { Some((aligns, told)) } else { None }
+}
+
+// (a table's header row and the delimiter row under it)
+fn table_head_at(s : String, from : Int) -> Option[(Array[String], Bool)] {
+  if at_line_end(s, skip_spaces(s, from)) {
+    return None
+  }
+  let e = line_end(s, from)
+  if e >= s.length() { None } else { delimiter_row_at(s, e + 1) }
+}
+
+// (a row's cells, `count` of them at least; more only where the last says something: no column holds it, and the save
+// keeps it)
+fn table_cells(row : String, count~ : Int = 0) -> Array[String] {
+  let cells : Array[String] = []
+  let mut a = 0
+  let mut slashes = 0
+  for i in 0..<row.length() {
+    let c = row.code_unit_at(i)
+    if c == 0x7C && slashes % 2 == 0 {
+      cells.push(part(row, a, i))
+      a = i + 1
+    }
+    slashes = if c == 0x5C { slashes + 1 } else { 0 }
+  }
+  cells.push(part(row, a, row.length()))
+  let out : Array[String] = []
+  for i, c in cells {
+    let t = trim_all(c)
+    if t == "" && (i == 0 || i == cells.length() - 1) {
+      continue
+    }
+    out.push(t.replace("\\|", "|"))
+  }
+  if count > 0 {
+    while out.length() > count && out[out.length() - 1] == "" {
+      let _ = out.pop()
+    }
+    while out.length() < count {
+      out.push("")
+    }
+  }
+  out
+}
+
+fn Lex::wait(self : Lex, src : String) -> InWords {
+  let t = in_text(src)
+  self.queue.push(t)
+  t
+}
+
+// (a table whose header ends at `head_end` and whose rows start at `rows`)
+fn Lex::table_from(self : Lex, s : String, at : Int, head_end : Int, rows : Int, aligns : Array[String]) -> Option[(BlockTok, Int)] {
+  let head = table_cells(part(s, skip_spaces(s, at), head_end))
+  if head.length() != aligns.length() {
+    return None
+  }
+  let mut e = rows
+  while e < s.length() && !spaces_only(s, e) && !block_cuts(s, e) && !code_line_at(s, e) {
+    let le = line_end(s, e)
+    e = if le < s.length() { le + 1 } else { le }
+  }
+  let body = part(s, rows, e)
+  let cells : Array[Array[InWords]] = []
+  let row_of = fn(words : Array[String]) {
+    let row : Array[InWords] = []
+    for w in words {
+      row.push(self.wait(w))
+    }
+    cells.push(row)
+  }
+  row_of(head)
+  if trim_all(body) != "" {
+    // (its last line's break, and the blanks after it, are no row)
+    let mut b = body.length()
+    while b > 0 && (body.code_unit_at(b - 1) == 0x20 || body.code_unit_at(b - 1) == 0x09) {
+      b -= 1
+    }
+    let kept = if b > 0 && body.code_unit_at(b - 1) == 0x0A { part(body, 0, b - 1) } else { body }
+    for row in kept.split("\n") {
+      row_of(table_cells(row.to_string(), count=head.length()))
+    }
+  }
+  let end = skip_newlines(s, e)
+  Some((BlockTok::{ ..block_tok(BlockKind::BTable, part(s, at, end)), cells, aligns }, end))
+}
+
+fn Lex::table(self : Lex, s : String, at : Int) -> Option[(BlockTok, Int)] {
+  match table_head_at(s, at) {
+    Some((aligns, true)) => {
+      let head_end = line_end(s, at)
+      let under = line_end(s, head_end + 1)
+      self.table_from(s, at, head_end, if under < s.length() { under + 1 } else { under }, aligns)
+    }
+    _ => None
+  }
+}
+
+// (a row that opens and closes with a pipe: its cells, 0 for no such row or a delimiter row)
+fn pipe_row_cells(s : String, from : Int) -> Int {
+  let a = skip_indent(s, from, 3)
+  if byte_at(s, a) != 0x7C {
+    return 0
+  }
+  let e = line_end(s, a)
+  let mut b = e
+  while b > a && (s.code_unit_at(b - 1) == 0x20 || s.code_unit_at(b - 1) == 0x09) {
+    b -= 1
+  }
+  if b - 1 <= a || s.code_unit_at(b - 1) != 0x7C || s.code_unit_at(b - 2) == 0x5C {
+    return 0
+  }
+  let mut dashes = 0
+  let mut other = false
+  let mut cells = 1
+  let mut cell_ok = true
+  let mut stage = 0
+  // (`:?-+:?` in every cell is a delimiter row)
+  for i in (a + 1)..<(b - 1) {
+    let c = s.code_unit_at(i)
+    if c == 0x7C {
+      if s.code_unit_at(i - 1) != 0x5C {
+        cells += 1
+      }
+      cell_ok = cell_ok && stage >= 2
+      stage = 0
+      continue
+    }
+    if c == 0x20 || c == 0x09 {
+      stage = if stage == 1 { 9 } else if stage == 2 || stage == 3 { 4 } else { stage }
+    } else if c == 0x3A {
+      stage = if stage == 0 { 1 } else if stage == 2 { 3 } else { 9 }
+    } else if c == 0x2D {
+      dashes += 1
+      stage = if stage <= 2 { 2 } else { 9 }
+    } else {
+      other = true
+    }
+    if stage == 9 {
+      cell_ok = false
+    }
+  }
+  if !other && dashes > 0 && cell_ok && stage >= 2 { 0 } else { cells }
+}
+
+// (a table written without its `| --- |` row: how many cells, 0 none)
+fn headless_table_at(s : String, from : Int) -> Int {
+  let n = pipe_row_cells(s, from)
+  if n < 2 {
+    return 0
+  }
+  let e = line_end(s, from)
+  if e < s.length() && pipe_row_cells(s, e + 1) == n { n } else { 0 }
+}
+
+// --- What Comma adds between blocks ------------------------------------------------------------------------------
+
+// (a math block: `$$`, `\[ \]`, or bare brackets around TeX, on lines of their own: where its TeX starts and ends,
+// and its own end)
+fn math_block_at(s : String, from : Int, ahead : Seeks) -> Option[(Int, Int, Int)] {
+  let i = skip_indent(s, from, 3)
+  let closed = fn(open : Int, close : String, seek : Seek) -> Option[(Int, Int, Int)] {
+    let e = seek.first(open + 1, s.length(), fn(k : Int) -> Bool { str_at(s, k, close) && at_line_end(s, skip_blanks(s, k + close.length())) })
+    if e < 0 { None } else { Some((open, e, skip_newlines(s, skip_blanks(s, e + close.length())))) }
+  }
+  if str_at(s, i, "$$") {
+    return closed(i + 2, "$$", ahead.dollars)
+  }
+  if str_at(s, i, "\\[") {
+    return closed(i + 2, "\\]", ahead.bracket)
+  }
+  if byte_at(s, i) != 0x5B {
+    return None
+  }
+  let mut found : Option[(Int, Int, Int)] = None
+  let first = skip_blanks(s, i + 1)
+  if byte_at(s, first) == 0x0A {
+    // (a `]` alone on a line closes it, after a line at least)
+    let mut le = line_end(s, first + 1)
+    if le == first + 1 && le < s.length() {
+      le = line_end(s, le + 1)
+    }
+    le = ahead.line.first(le, s.length(), fn(k : Int) -> Bool {
+      if s.code_unit_at(k) != 0x0A {
+        return false
+      }
+      let c = skip_indent(s, k + 1, 3)
+      byte_at(s, c) == 0x5D && at_line_end(s, skip_blanks(s, c + 1))
+    })
+    if le >= 0 {
+      found = Some((first + 1, le, skip_indent(s, le + 1, 3) + 1))
+    }
+  }
+  if found is None && byte_at(s, i + 1) != 0x5E {
+    let mut c = i + 1
+    while c < s.length() && s.code_unit_at(c) != 0x0A && s.code_unit_at(c) != 0x5D {
+      c += 1
+    }
+    if c > i + 1 && byte_at(s, c) == 0x5D && at_line_end(s, skip_blanks(s, c + 1)) {
+      found = Some((i + 1, c, c + 1))
+    }
+  }
+  match found {
+    Some((a, b, e)) => {
+      // (brackets are also around JSON and quoted data)
+      let known = if ahead.brace_to >= 0 && ahead.brace_to <= b { ahead.brace_to } else { 0 }
+      let shut_since = last_brace(s, known, b)
+      ahead.brace = if shut_since >= 0 { shut_since } else if known > 0 { ahead.brace } else { -1 }
+      ahead.brace_to = b
+      let shut = ahead.brace
+      let tex = ahead.tex.first(a, b, fn(k : Int) -> Bool { is_tex_at(s, k, a, b, shut) }) >= 0
+      let quoted = ahead.quote.first(a, b, fn(k : Int) -> Bool { s.code_unit_at(k) == 0x22 }) >= 0
+      let dollar = ahead.dollar.first(a, b, fn(k : Int) -> Bool { s.code_unit_at(k) == 0x24 && byte_at(s, k - 1) != 0x5C }) >= 0
+      if tex && !quoted && !dollar { Some((a, b, skip_newlines(s, skip_blanks(s, e)))) } else { None }
+    }
+    None => None
+  }
+}
+
+// (the last `}` from `a` to `b`, -1 none)
+fn last_brace(s : String, a : Int, b : Int) -> Int {
+  let mut i = b - 1
+  while i >= a && s.code_unit_at(i) != 0x7D {
+    i -= 1
+  }
+  if i >= a { i } else { -1 }
+}
+
+// (at `i` of what is from `a` to `b`, its last `}` at `shut`: a command of two letters or more, or a letter's sub- or
+// superscript)
+fn is_tex_at(s : String, i : Int, a : Int, b : Int, shut : Int) -> Bool {
+  let at = fn(k : Int) -> Int { if k >= a && k < b { s.code_unit_at(k) } else { -1 } }
+  let c = at(i)
+  if c == 0x5C && is_letter_byte(at(i + 1)) && is_letter_byte(at(i + 2)) {
+    return true
+  }
+  if !is_letter_byte(c) || (at(i + 1) != 0x5F && at(i + 1) != 0x5E) {
+    return false
+  }
+  let before = at(i - 1)
+  if before >= 0 && (is_name_byte(before) || before == 0x5C) {
+    return false
+  }
+  let next = at(i + 2)
+  is_alnum_byte(next) || next == 0x5C || (next == 0x7B && at(i + 3) != 0x7D && shut >= i + 3)
+}
+
+fn holds_tex(t : String) -> Bool {
+  let shut = last_brace(t, 0, t.length())
+  for i in 0..<t.length() {
+    if is_tex_at(t, i, 0, t.length(), shut) {
+      return true
+    }
+  }
+  false
+}
+
+// (inline: two words in a row with no TeX and no `=` are prose)
+fn is_inline_tex(t : String) -> Bool {
+  if holds_tex(t) || t.contains("=") {
+    return true
+  }
+  let mut i = 0
+  while i < t.length() {
+    let mut a = i
+    while is_letter_byte(byte_at(t, a)) {
+      a += 1
+    }
+    if a - i >= 2 {
+      let b = skip_space(t, a)
+      if b > a && is_letter_byte(byte_at(t, b)) && is_letter_byte(byte_at(t, b + 1)) {
+        return false
+      }
+    }
+    i = if a > i { a } else { i + 1 }
+  }
+  true
+}
+
+// (a link's or a footnote's definition starts here: `[name]:`)
+fn definition_at(s : String, from : Int, ahead : Seeks) -> Bool {
+  let i = skip_indent(s, from, 3)
+  if byte_at(s, i) != 0x5B {
+    return false
+  }
+  let a = if byte_at(s, i + 1) == 0x5E { i + 2 } else { i + 1 }
+  let e = ahead.square.first(a, s.length(), fn(k : Int) -> Bool { s.code_unit_at(k) == 0x5D })
+  e > a && byte_at(s, e + 1) == 0x3A
+}
+
+fn is_note_byte(c : Int) -> Bool {
+  is_name_byte(c) || c == 0x2D
+}
+
+fn starts_deep(line : String) -> Bool {
+  line.starts_with("    ") || line.starts_with("\t")
+}
+
+// (the first definition of a name is the one it goes by)
+fn Lex::define(self : Lex, label : String, href : String, title : String) -> Unit {
+  let key = definition_key(label)
+  if self.links.get(key) is None {
+    self.links.set(key, (href, title))
+  }
+}
+
+// (a footnote's definition: its name, its text, and its end)
+fn footnote_at(s : String, from : Int) -> Option[(String, String, Int)] {
+  let i = skip_indent(s, from, 3)
+  if !str_at(s, i, "[^") {
+    return None
+  }
+  let mut e = i + 2
+  while is_note_byte(byte_at(s, e)) {
+    e += 1
+  }
+  if e == i + 2 || !str_at(s, e, "]:") {
+    return None
+  }
+  let name = part(s, i + 2, e)
+  let a = skip_space(s, e + 2)
+  let first_end = line_end(s, a)
+  let content = StringBuilder::new()
+  content.write_string(part(s, a, first_end))
+  if first_end >= s.length() {
+    return Some((name, trim_newlines(content.to_string()), first_end))
+  }
+  content.write_string("\n")
+  // (the line at `end`, and each blank one with a deep one after it)
+  let mut end = first_end + 1
+  let mut told = end
+  while end <= s.length() {
+    let e = line_end(s, end)
+    if end >= told {
+      let mut j = end
+      while j <= s.length() && trim_all(part(s, j, line_end(s, j))) == "" {
+        j = line_end(s, j) + 1
+      }
+      if j > s.length() || !starts_deep(part(s, j, line_end(s, j))) {
+        break
+      }
+      told = line_end(s, j) + 1
+    }
+    content.write_string("\n" + part(s, end, e))
+    if e >= s.length() {
+      end = e
+      break
+    }
+    end = e + 1
+  }
+  Some((name, trim_newlines(content.to_string()), if end > s.length() { s.length() } else { end }))
+}
+
+// (the last line of a heading's text is nothing but a web address)
+fn ends_in_address(t : String) -> Bool {
+  let mut a = t.length()
+  while a > 0 && t.code_unit_at(a - 1) != 0x0A {
+    a -= 1
+  }
+  a = skip_blanks(t, a)
+  if byte_at(t, a) == 0x3C {
+    a += 1
+  }
+  if !str_at(t, a, "http://") && !str_at(t, a, "https://") {
+    return false
+  }
+  a = find_str(t, a, "://") + 3
+  let from = a
+  while a < t.length() {
+    let (cp, n) = letter_at(t, a)
+    if is_space_letter(cp) || cp == 0x3C || cp == 0x3E {
+      break
+    }
+    a += n
+  }
+  if a == from {
+    return false
+  }
+  if byte_at(t, a) == 0x3E {
+    a += 1
+  }
+  skip_blanks(t, a) == t.length()
+}
+
+// --- Blocks ------------------------------------------------------------------------------------------------------
+
+fn code_indent_end(s : String, from : Int) -> Int {
+  let i = skip_indent(s, from, 4)
+  if i - from == 4 { i } else if byte_at(s, i) == 0x09 { i + 1 } else { -1 }
+}
+
+fn code_line_at(s : String, from : Int) -> Bool {
+  let i = code_indent_end(s, from)
+  i >= 0 && !at_line_end(s, i)
+}
+
+fn blank_lines_end(s : String, from : Int) -> Int {
+  let mut e = from
+  while e < s.length() {
+    let i = skip_blanks(s, e)
+    if i >= s.length() {
+      return i
+    }
+    if s.code_unit_at(i) != 0x0A {
+      break
+    }
+    e = i + 1
+  }
+  e
+}
+
+fn Lex::indented_code(self : Lex, s : String, at : Int) -> Option[(BlockTok, Int)] {
+  let _ = self
+  let mut e = at
+  while e < s.length() && code_line_at(s, e) {
+    let le = line_end(s, e)
+    e = if le < s.length() { blank_lines_end(s, le + 1) } else { le }
+  }
+  if e == at {
+    return None
+  }
+  let raw = part(s, at, e)
+  let lines : Array[String] = []
+  for l in raw.split("\n") {
+    let line = l.to_string()
+    let i = skip_indent(line, 0, 4)
+    lines.push(part(line, if i > 0 { i } else if byte_at(line, 0) == 0x09 { 1 } else { 0 }, line.length()))
+  }
+  Some((BlockTok::{ ..block_tok(BlockKind::BCode, raw), text: trim_newlines(lines.join("\n")) }, e))
+}
+
+fn Lex::fenced_code(self : Lex, s : String, at : Int) -> Option[(BlockTok, Int)] {
+  let _ = self
+  let i = skip_indent(s, at, 3)
+  let c = byte_at(s, i)
+  if c != 0x60 && c != 0x7E {
+    return None
+  }
+  let n = run_from(s, i, c)
+  if n < 3 {
+    return None
+  }
+  let info_end = line_end(s, i)
+  if c == 0x60 {
+    for k in (i + n)..<info_end {
+      if s.code_unit_at(k) == 0x60 {
+        return None
+      }
+    }
+  }
+  let from = if info_end < s.length() { info_end + 1 } else { info_end }
+  // (its closing line: as long a fence, whatever marks follow it)
+  let mut p = from
+  let mut code_end = -1
+  let mut end = s.length()
+  while p <= s.length() && from > info_end {
+    let j = skip_indent(s, p, 3)
+    let m = run_from(s, j, c)
+    if m >= n {
+      let mut k = j + m
+      while byte_at(s, k) == 0x60 || byte_at(s, k) == 0x7E {
+        k += 1
+      }
+      k = skip_spaces(s, k)
+      if at_line_end(s, k) {
+        code_end = if p > from { p - 1 } else { from }
+        end = k
+        break
+      }
+    }
+    let le = line_end(s, p)
+    if le >= s.length() {
+      break
+    }
+    p = le + 1
+  }
+  if code_end < 0 {
+    code_end = if s.length() > from && s.code_unit_at(s.length() - 1) == 0x0A { s.length() - 1 } else { s.length() }
+  }
+  let raw = part(s, at, end)
+  let mut text = part(s, from, code_end)
+  let deep = i - at
+  if deep > 0 && c == 0x60 {
+    // (the fence's own indent taken off every line that has as much)
+    let lines : Array[String] = []
+    for l in text.split("\n") {
+      let line = l.to_string()
+      let i = after_letters(line, deep)
+      lines.push(if i <= skip_space(line, 0) { part(line, i, line.length()) } else { line })
+    }
+    text = lines.join("\n")
+  }
+  Some((BlockTok::{ ..block_tok(BlockKind::BCode, raw), text, label: trim_all(part(s, i + n, info_end)) }, end))
+}
+
+fn Lex::heading(self : Lex, s : String, at : Int) -> Option[(BlockTok, Int)] {
+  let (depth, i) = hashes_at(s, at)
+  if depth == 0 {
+    return None
+  }
+  let e = line_end(s, i)
+  let mut text = trim_all(part(s, i, e))
+  let mut b = text.length()
+  while b > 0 && text.code_unit_at(b - 1) == 0x23 {
+    b -= 1
+  }
+  if b < text.length() && (b == 0 || text.code_unit_at(b - 1) == 0x20) {
+    text = trim_all(part(text, 0, b))
+  }
+  let end = skip_newlines(s, e)
+  Some((BlockTok::{ ..block_tok(BlockKind::BHeading, part(s, at, end)), words: self.wait(text), depth }, end))
+}
+
+// (what no line of a heading over its `===` or `---` may start with)
+fn under_cuts(s : String, from : Int) -> Bool {
+  let b = bullet_at(s, from)
+  if b >= 0 && byte_at(s, b) == 0x20 {
+    return true
+  }
+  if code_indent_end(s, from) >= 0 || quote_mark_at(s, from) {
+    return true
+  }
+  let i = skip_indent(s, from, 3)
+  if run_from(s, i, 0x60) >= 3 || run_from(s, i, 0x7E) >= 3 || byte_at(s, i) == 0x23 {
+    return true
+  }
+  if byte_at(s, i) == 0x3C {
+    let mut e = i + 1
+    while !at_line_end(s, e) && s.code_unit_at(e) != 0x3E {
+      e += 1
+    }
+    if e > i + 1 && byte_at(s, e) == 0x3E && byte_at(s, e + 1) == 0x0A {
+      return true
+    }
+  }
+  // (a table's delimiter row)
+  let mut e = i
+  let mut pipes = false
+  while byte_at(s, e) == 0x3A || byte_at(s, e) == 0x2D || byte_at(s, e) == 0x20 || byte_at(s, e) == 0x7C {
+    pipes = pipes || s.code_unit_at(e) == 0x7C
+    e += 1
+  }
+  pipes && byte_at(s, e) == 0x0A
+}
+
+// (a heading over its underline: its text, its level, where the underline starts, and its end)
+fn underlined_at(s : String, at : Int, ahead : Seeks) -> Option[(String, Int, Int, Int)] {
+  if under_cuts(s, at) || at_line_end(s, at) || (at >= ahead.plain_from && at < ahead.plain_to) {
+    return None
+  }
+  let plain = fn(to : Int) -> Option[(String, Int, Int, Int)] {
+    ahead.plain_from = at
+    ahead.plain_to = to
+    None
+  }
+  let mut e = line_end(s, at)
+  while e < s.length() {
+    let i = skip_indent(s, e + 1, 3)
+    let c = byte_at(s, i)
+    if c == 0x3D || c == 0x2D {
+      let after = skip_spaces(s, i + run_from(s, i, c))
+      if at_line_end(s, after) {
+        return Some((trim_all(part(s, at, e)), if c == 0x3D { 1 } else { 2 }, e + 1, skip_newlines(s, after)))
+      }
+    }
+    let next = line_end(s, e + 1)
+    let blank = next < s.length() && trim_all(part(s, e + 1, next)) == ""
+    if blank || under_cuts(s, e + 1) {
+      return plain(e + 1)
+    }
+    e = line_end(s, e + 1)
+  }
+  plain(s.length())
+}
+
+// (the end of HTML that goes on to a blank line)
+fn to_blank_line(s : String, from : Int) -> Int {
+  let mut i = from
+  while i < s.length() {
+    if s.code_unit_at(i) == 0x0A {
+      let mut e = -1
+      let mut j = skip_blanks(s, i + 1)
+      while byte_at(s, j) == 0x0A {
+        e = j + 1
+        j = skip_blanks(s, j + 1)
+      }
+      if e >= 0 {
+        return e
+      }
+    }
+    i += 1
+  }
+  s.length()
+}
+
+// (a tag's attributes and its close from `from`: where it ends, -1 none; a tag that opens a block is on one line)
+fn Lex::tag_end(self : Lex, s : String, from : Int, one_line~ : Bool) -> Int {
+  let gap = fn(i : Int) -> Int { if one_line { skip_spaces(s, i) } else { skip_space(s, i, written=false) } }
+  let mut q = from
+  while true {
+    let g = gap(q)
+    let c = byte_at(s, g)
+    if c == 0x3E {
+      return g + 1
+    }
+    if c == 0x2F && byte_at(s, g + 1) == 0x3E {
+      return g + 2
+    }
+    if g == q || !(is_letter_byte(c) || c == 0x3A || c == 0x5F) {
+      return -1
+    }
+    let mut n = g + 1
+    while is_name_byte(byte_at(s, n)) || byte_at(s, n) == 0x2E || byte_at(s, n) == 0x3A || byte_at(s, n) == 0x2D {
+      n += 1
+    }
+    q = n
+    let eq = gap(n)
+    if byte_at(s, eq) == 0x3D {
+      let v = gap(eq + 1)
+      let m = byte_at(s, v)
+      if m == 0x22 || m == 0x27 {
+        let mut e = v + 1
+        while e < s.length() && s.code_unit_at(e) != m && !(one_line && s.code_unit_at(e) == 0x0A) {
+          e += 1
+        }
+        self.spend(e - v)
+        if byte_at(s, e) == m {
+          q = e + 1
+        }
+      } else {
+        let mut e = v
+        while e < s.length() {
+          let (cp, w) = letter_at(s, e)
+          if is_space_letter(cp) || cp == 0x22 || cp == 0x27 || cp == 0x3D || cp == 0x3C || cp == 0x3E || cp == 0x60 {
+            break
+          }
+          e += w
+        }
+        if e > v {
+          q = e
+        }
+      }
+    }
+  }
+  -1
+}
+
+fn tag_name_end(s : String, from : Int) -> Int {
+  if !is_letter_byte(byte_at(s, from)) {
+    return -1
+  }
+  let mut e = from + 1
+  while is_name_byte(byte_at(s, e)) || byte_at(s, e) == 0x2D {
+    e += 1
+  }
+  e
+}
+
+fn Lex::html_block_end(self : Lex, s : String, at : Int) -> Int {
+  let i = skip_indent(s, at, 3)
+  if byte_at(s, i) != 0x3C {
+    return -1
+  }
+  // (a script's, a style's or preformatted text: to the line its closing tag is on)
+  for name in ["script", "pre", "style", "textarea"] {
+    if str_at_any_case(s, i + 1, name) {
+      let after = i + 1 + name.length()
+      let (cp, n) = letter_at(s, after)
+      if cp == 0x3E || is_space_letter(cp) {
+        let mut e = after + n
+        while e < s.length() {
+          if str_at_any_case(s, e, "</" + name + ">") {
+            let le = line_end(s, e)
+            return if le < s.length() { skip_newlines(s, le) } else { le }
+          }
+          e += 1
+        }
+        return s.length()
+      }
+    }
+  }
+  if str_at(s, i, "<!--") {
+    let close = if str_at(s, i + 4, ">") {
+      i + 5
+    } else if str_at(s, i + 4, "->") {
+      i + 6
+    } else {
+      let e = find_str(s, i + 4, "-->")
+      if e < 0 { s.length() } else { e + 3 }
+    }
+    return skip_newlines(s, line_end(s, close))
+  }
+  let until = fn(from : Int, lit : String) -> Int {
+    let e = find_str(s, from, lit)
+    if e < 0 { s.length() } else { skip_newlines(s, e + lit.length()) }
+  }
+  if str_at(s, i, "<?") {
+    return until(i + 2, "?>")
+  }
+  if str_at(s, i, "<!") && is_letter_byte(byte_at(s, i + 2)) {
+    return until(i + 3, ">")
+  }
+  if str_at_any_case(s, i, "<![cdata[") {
+    return until(i + 9, "]]>")
+  }
+  let block = block_tag_at(s, i, any_case=true)
+  if block >= 0 {
+    return to_blank_line(s, block)
+  }
+  let closing = byte_at(s, i + 1) == 0x2F
+  let a = if closing { i + 2 } else { i + 1 }
+  for name in ["script", "pre", "style", "textarea"] {
+    if str_at_any_case(s, a, name) {
+      return -1
+    }
+  }
+  let n = tag_name_end(s, a)
+  if n < 0 {
+    return -1
+  }
+  let e = if closing {
+    let g = skip_space(s, n)
+    if byte_at(s, g) == 0x3E { g + 1 } else { -1 }
+  } else {
+    self.tag_end(s, n, one_line=true)
+  }
+  if e < 0 || !at_line_end(s, skip_blanks(s, e)) {
+    return -1
+  }
+  to_blank_line(s, e)
+}
+
+fn Lex::quote(self : Lex, s : String, at : Int) -> Option[(BlockTok, Int)] {
+  let mut q = at
+  while q < s.length() && quote_mark_at(s, q) {
+    let mut a = skip_indent(s, q, 3) + 1
+    if byte_at(s, a) == 0x20 {
+      a += 1
+    }
+    let e = if at_line_end(s, a) { a } else { words_end(s, a, tables=false) }
+    q = if e < s.length() { e + 1 } else { e }
+  }
+  if q == at {
+    return None
+  }
+  if self.deep == 0 {
+    self.left = cost_of(q - at)
+  }
+  self.deep += 1
+  let out = self.quote_to(s, at, q)
+  self.deep -= 1
+  Some(out)
+}
+
+// (the quote from `at` whose lines, and those that go on from its paragraphs, end at `q`)
+fn Lex::quote_to(self : Lex, s : String, at : Int, q : Int) -> (BlockTok, Int) {
+  let mut lines : Array[String] = []
+  for l in trim_newlines(part(s, at, q)).split("\n") {
+    lines.push(l.to_string())
+  }
+  let raw = StringBuilder::new()
+  let toks : Array[BlockTok] = []
+  let mut from = 0
+  while from < lines.length() {
+    if self.left == 0 {
+      return (block_tok(BlockKind::BKept, part(s, at, q)), q)
+    }
+    let mut quoted = false
+    let now : Array[String] = []
+    let mut i = from
+    while i < lines.length() {
+      if quote_mark_at(lines[i], 0) {
+        quoted = true
+      } else if quoted {
+        break
+      }
+      now.push(lines[i])
+      i += 1
+    }
+    from = i
+    let text : Array[String] = []
+    for k, line in now {
+      let from = skip_indent(line, 0, 3)
+      let c = byte_at(line, from)
+      if c == 0x3E {
+        let b = byte_at(line, from + 1)
+        text.push(part(line, if b == 0x20 || b == 0x09 { from + 2 } else { from + 1 }, line.length()))
+      } else if k > 0 && (c == 0x3D || c == 0x2D) && skip_spaces(line, from + run_from(line, from, c)) == line.length() {
+        // (an underline that goes on from the quote's paragraph is no heading's)
+        text.push("    " + part(line, from, line.length()))
+      } else {
+        text.push(line)
+      }
+    }
+    if raw.length() > 0 {
+      raw.write_string("\n")
+    }
+    raw.write_string(now.join("\n"))
+    let top = self.top
+    self.top = true
+    self.blocks(text.join("\n"), toks, clipped=true)
+    self.top = top
+    if from >= lines.length() {
+      break
+    }
+    if toks.length() == 0 {
+      continue
+    }
+    let rest = fn() -> String {
+      let sb = StringBuilder::new()
+      for k in from..<lines.length() {
+        sb.write_string("\n" + lines[k])
+      }
+      self.spend(sb.length())
+      sb.to_string()
+    }
+    // (lines without their mark go on from what the quote ends in)
+    let last = toks[toks.length() - 1]
+    let ends_in = fn(next : BlockTok) {
+      toks[toks.length() - 1] = next
+      let all = raw.to_string()
+      raw.reset()
+      raw.write_string(part(all, 0, all.length() - last.raw.length()) + next.raw)
+    }
+    match last.kind {
+      BlockKind::BCode => break
+      BlockKind::BQuote => {
+        match self.quote(last.raw + rest(), 0) {
+          Some((next, _)) => ends_in(next)
+          None => ()
+        }
+        break
+      }
+      BlockKind::BList => {
+        let text = last.raw + rest()
+        match self.list(text, 0) {
+          Some((next, _)) => {
+            ends_in(next)
+            lines = []
+            from = 0
+            for l in part(text, next.raw.length(), text.length()).split("\n") {
+              lines.push(l.to_string())
+            }
+          }
+          None => break
+        }
+      }
+      _ => ()
+    }
+  }
+  (BlockTok::{ ..block_tok(BlockKind::BQuote, raw.to_string()), kids: toks }, at + raw.length())
+}
+
+fn tabs_expanded(line : String, indent : Int) -> String {
+  if !line.contains("\t") {
+    return line
+  }
+  let sb = StringBuilder::new()
+  let mut col = indent
+  let mut i = 0
+  while i < line.length() {
+    let (cp, n) = letter_at(line, i)
+    if cp == 0x09 {
+      let more = 4 - col % 4
+      for _k in 0..<more {
+        sb.write_string(" ")
+      }
+      col += more
+    } else {
+      sb.write_string(part(line, i, i + n))
+      col += 1
+    }
+    i += n
+  }
+  sb.to_string()
+}
+
+// (an item's box: whether done, and where its text starts)
+fn task_at(t : String) -> Option[(Bool, Int)] {
+  if byte_at(t, 0) != 0x5B || byte_at(t, 2) != 0x5D || byte_at(t, 3) != 0x20 {
+    return None
+  }
+  let c = byte_at(t, 1)
+  if c != 0x20 && c != 0x78 && c != 0x58 {
+    return None
+  }
+  let a = skip_spaces(t, 3)
+  let (cp, _) = letter_at(t, a)
+  if cp < 0 || is_space_letter(cp) { None } else { Some((c != 0x20, a)) }
+}
+
+// (HTML that ends an item)
+fn html_begins(line : String, indent : Int) -> Bool {
+  let i = skip_indent(line, 0, indent)
+  if byte_at(line, i) != 0x3C {
+    return false
+  }
+  str_at(line, i + 1, "!--") || (is_letter_byte(byte_at(line, i + 1)) && find_str(line, i + 2, ">") >= 0)
+}
+
+fn Lex::list(self : Lex, s : String, at : Int) -> Option[(BlockTok, Int)] {
+  let mark = bullet_at(s, at)
+  if mark < 0 {
+    return None
+  }
+  let after = byte_at(s, mark)
+  // (a first item of `- ` alone is an empty one; the other clients read the word `-`, and lose the item)
+  if !(at_line_end(s, mark) || after == 0x20 || after == 0x09) {
+    return None
+  }
+  let kind = s.code_unit_at(mark - 1)
+  let first = skip_indent(s, at, 3)
+  let ordered = is_digit_byte(byte_at(s, first))
+  let mut start = -1
+  if ordered {
+    start = 0
+    for k in first..<(mark - 1) {
+      start = start * 10 + (s.code_unit_at(k) - 0x30)
+    }
+  }
+  let items : Array[ItemTok] = []
+  let list_raw = StringBuilder::new()
+  let mut p = at
+  let line_at = fn(i : Int) -> String { part(s, i, line_end(s, i)) }
+  let past = fn(i : Int) -> Int { let e = line_end(s, i); if e < s.length() { e + 1 } else { e } }
+  while p < s.length() {
+    let b = bullet_at(s, p)
+    if b < 0 || s.code_unit_at(b - 1) != kind || is_digit_byte(byte_at(s, skip_indent(s, p, 3))) != ordered || !(at_line_end(s, b) || s.code_unit_at(b) == 0x20 || s.code_unit_at(b) == 0x09) || rule_at(s, p) {
+      break
+    }
+    let wide = b - p
+    let raw = StringBuilder::new()
+    raw.write_string(part(s, p, past(p)))
+    let mut line = tabs_expanded(line_at(b), wide)
+    p = past(p)
+    let mut blank = trim_all(line) == ""
+    let text = StringBuilder::new()
+    let mut indent = wide + 1
+    if !blank {
+      let deep = skip_spaces(line, 0)
+      let lead = if deep > 4 { 1 } else { deep }
+      text.write_string(part(line, lead, line.length()))
+      indent = wide + lead
+    }
+    let next = line_at(p)
+    if blank && skip_blanks(next, 0) == next.length() {
+      raw.write_string(next + "\n")
+      p = past(p)
+    } else {
+      let near = if indent - 1 < 3 { indent - 1 } else { 3 }
+      let fences = fn(l : String) -> Bool { let i = skip_indent(l, 0, near); str_at(l, i, "```") || str_at(l, i, "~~~") }
+      let hashes = fn(l : String) -> Bool { byte_at(l, skip_indent(l, 0, near)) == 0x23 }
+      while p < s.length() {
+        let raw_line = line_at(p)
+        if fences(raw_line) || hashes(raw_line) || html_begins(raw_line, near) || quote_mark_at(raw_line, 0, indent=near) {
+          break
+        }
+        let nb = bullet_at(raw_line, 0, indent=near)
+        if nb >= 0 && (nb == raw_line.length() || raw_line.code_unit_at(nb) == 0x20 || raw_line.code_unit_at(nb) == 0x09) {
+          break
+        }
+        if rule_at(raw_line, 0, indent=near, tabs=false) {
+          break
+        }
+        let flat = raw_line.replace("\t", "    ")
+        let empty = trim_all(raw_line) == ""
+        if empty || skip_spaces(flat, 0) >= indent {
+          text.write_string("\n" + part(flat, after_letters(flat, indent), flat.length()))
+        } else {
+          // (a line that goes on from the item's paragraph)
+          if blank || skip_spaces(line.replace("\t", "    "), 0) >= 4 || fences(line) || hashes(line) || rule_at(line, 0, indent=near, tabs=false) {
+            break
+          }
+          text.write_string("\n" + raw_line)
+        }
+        blank = empty
+        raw.write_string(raw_line + "\n")
+        p = past(p)
+        line = part(flat, after_letters(flat, indent), flat.length())
+      }
+    }
+    let words = text.to_string()
+    let item_raw = raw.to_string()
+    list_raw.write_string(item_raw)
+    items.push(ItemTok::{ raw: item_raw, text: words, task: match task_at(words) { Some((done, _)) => if done { 1 } else { 0 }; None => -1 }, kids: [] })
+  }
+  if items.length() == 0 {
+    return None
+  }
+  items[items.length() - 1].text = trim_right(items[items.length() - 1].text)
+  let raw = trim_right(list_raw.to_string())
+  if self.deep == 0 {
+    self.left = cost_of(raw.length())
+  }
+  self.deep += 1
+  for item in items {
+    if self.left == 0 {
+      break
+    }
+    self.top = false
+    let kids : Array[BlockTok] = []
+    self.blocks(item.text, kids)
+    if item.task >= 0 && kids.length() > 0 && kids[0].kind is BlockKind::BWords {
+      // (the box is no text of the item)
+      let mut k = self.queue.length() - 1
+      while k >= 0 {
+        match task_at(self.queue[k].src) {
+          Some((_, a)) => {
+            self.queue[k].src = part(self.queue[k].src, a, self.queue[k].src.length())
+            break
+          }
+          None => k -= 1
+        }
+      }
+    }
+    item.kids = kids
+  }
+  self.deep -= 1
+  Some((BlockTok::{ ..block_tok(BlockKind::BList, raw), items, start }, at + raw.length()))
+}
+
+// (`[label]: address "title"`: its label, address and title, and its end; as Comma reads it first)
+fn plain_definition_at(s : String, at : Int, ahead : Seeks) -> Option[(String, String, String, Int)] {
+  let i = skip_indent(s, at, 3)
+  if byte_at(s, i) != 0x5B || byte_at(s, i + 1) == 0x5E {
+    return None
+  }
+  let e = ahead.square.first(i + 1, s.length(), fn(k : Int) -> Bool { s.code_unit_at(k) == 0x5D })
+  if e <= i + 1 || byte_at(s, e + 1) != 0x3A {
+    return None
+  }
+  let end = skip_newlines(s, line_end(s, e + 2))
+  let raw = part(s, at, end)
+  let a = skip_space(raw, e + 2 - at)
+  let mut b = a
+  while b < raw.length() {
+    let (cp, n) = letter_at(raw, b)
+    if is_space_letter(cp) {
+      break
+    }
+    b += n
+  }
+  if b == a {
+    return Some(("", "", "", end))
+  }
+  let mut title = ""
+  let t = skip_space(raw, b)
+  let open = byte_at(raw, t)
+  if t > b && (open == 0x22 || open == 0x27 || open == 0x28) {
+    let mut c = t + 1
+    while c < raw.length() && raw.code_unit_at(c) != 0x0A {
+      let m = raw.code_unit_at(c)
+      if m == 0x22 || m == 0x27 || m == 0x29 {
+        title = part(raw, t + 1, c)
+        break
+      }
+      c += 1
+    }
+  }
+  Some((utf16::to_lower(part(s, i + 1, e)), part(raw, a, b), title, end))
+}
+
+// (marked's own rule for one, which a footnote's name of other letters falls to)
+fn Lex::definition_token(self : Lex, s : String, at : Int) -> Option[(String, String, String, Int)] {
+  let i = skip_indent(s, at, 3)
+  if byte_at(s, i) != 0x5B {
+    return None
+  }
+  let e = self.label_end(s, i + 1)
+  if e < 0 || byte_at(s, e + 1) != 0x3A {
+    return None
+  }
+  let mut a = skip_spaces(s, e + 2)
+  if byte_at(s, a) == 0x0A {
+    a = skip_blanks(s, a + 1)
+  }
+  let mut b = a
+  if byte_at(s, a) == 0x3C {
+    b = a + 1
+    while !at_line_end(s, b) && s.code_unit_at(b) != 0x3E {
+      b += 1
+    }
+    if byte_at(s, b) != 0x3E {
+      return None
+    }
+    b += 1
+  } else {
+    while b < s.length() {
+      let (cp, n) = letter_at(s, b)
+      if is_space_letter(cp) {
+        break
+      }
+      b += n
+    }
+    if b == a {
+      return None
+    }
+  }
+  let bare = skip_spaces(s, b)
+  let mut end = if at_line_end(s, bare) { skip_newlines(s, bare) } else { -1 }
+  let mut title = ""
+  let mut t = bare
+  if byte_at(s, t) == 0x0A {
+    t = skip_blanks(s, t + 1)
+  }
+  if t > b {
+    let m = byte_at(s, t)
+    let mut c = -1
+    if m == 0x22 {
+      c = t + 1
+      while c < s.length() && s.code_unit_at(c) != 0x22 {
+        c += if s.code_unit_at(c) == 0x5C { 2 } else { 1 }
+      }
+    } else if m == 0x27 {
+      c = t + 1
+      while c < s.length() && s.code_unit_at(c) != 0x27 && !str_at(s, c, "\n\n") {
+        c += 1
+      }
+    } else if m == 0x28 {
+      c = t + 1
+      while c < s.length() && s.code_unit_at(c) != 0x28 && s.code_unit_at(c) != 0x29 {
+        c += 1
+      }
+    }
+    if c > 0 && byte_at(s, c) == (if m == 0x28 { 0x29 } else { m }) {
+      let after = skip_spaces(s, c + 1)
+      if at_line_end(s, after) {
+        title = unescaped(part(s, t + 1, c))
+        end = skip_newlines(s, after)
+      }
+    }
+  }
+  if end < 0 {
+    return None
+  }
+  let mut href = part(s, a, b)
+  if href.starts_with("<") && href.ends_with(">") {
+    href = part(href, 1, href.length() - 1)
+  }
+  Some((single_spaced(utf16::to_lower(part(s, i + 1, e))), unescaped(href), title, end))
+}
+
+// (a reference's label from `from`: where its `]` is; -1 for none, or one of spaces alone)
+fn Lex::label_end(self : Lex, s : String, from : Int) -> Int {
+  if byte_at(s, skip_space(s, from)) == 0x5D {
+    return -1
+  }
+  let mut i = from
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 0x5C {
+      i += 1 + letter_at(s, i + 1).1
+      continue
+    }
+    if c == 0x5D {
+      return i
+    }
+    if c == 0x5B {
+      return -1
+    }
+    self.spend(1)
+    i += 1
+  }
+  -1
+}
+
+// (a block of Comma's own syntax at `at`)
+fn Lex::own_block(self : Lex, s : String, at : Int, ahead : Seeks) -> Option[(BlockTok, Int)] {
+  // (`*[HTML]: Hyper Text`, an abbreviation: the other clients read its brackets as a definition and drop its words)
+  let star = skip_indent(s, at, 3)
+  if self.defs && self.top && byte_at(s, star) == 0x2A && byte_at(s, star + 1) == 0x5B && byte_at(s, star + 2) != 0x5E && definition_at(s, star + 1, ahead) {
+    let e = line_end(s, at)
+    return Some((block_tok(BlockKind::BKept, part(s, at, e)), e))
+  }
+  if self.defs {
+    match footnote_at(s, at) {
+      Some((name, text, end)) => {
+        let kids : Array[BlockTok] = []
+        if trim_all(text) != "" {
+          let lines : Array[String] = []
+          for k, l in text.split("\n") {
+            let line = l.to_string()
+            lines.push(if k == 0 { line } else if line.starts_with("    ") { part(line, 4, line.length()) } else if line.starts_with("\t") { part(line, 1, line.length()) } else { line })
+          }
+          let own = self.within(comma=false, breaks=true)
+          own.blocks(lines.join("\n"), kids)
+          self.later.push(own)
+        }
+        return Some((BlockTok::{ ..block_tok(BlockKind::BFoot, part(s, at, end)), text: name, kids }, end))
+      }
+      None => ()
+    }
+    match plain_definition_at(s, at, ahead) {
+      Some((label, href, title, end)) => {
+        if label != "" {
+          self.define(label, href, title)
+        }
+        return Some((BlockTok::{ ..block_tok(BlockKind::BDef, part(s, at, end)), label, text: href, title }, end))
+      }
+      None => ()
+    }
+  }
+  match math_block_at(s, at, ahead) {
+    Some((a, b, end)) => return Some((BlockTok::{ ..block_tok(BlockKind::BMath, part(s, at, end)), text: trim_all(part(s, a, b)) }, end))
+    None => ()
+  }
+  // (`---` under a line that is only a web address is a rule, not that address as a heading)
+  if !rule_at(s, at) {
+    match underlined_at(s, at, ahead) {
+      Some((text, 2, under, _)) if ends_in_address(text) => return Some((BlockTok::{ ..block_tok(BlockKind::BWords, part(s, at, under)), words: self.wait(text) }, under))
+      _ => ()
+    }
+  }
+  let cells = headless_table_at(s, at)
+  if cells > 0 {
+    let aligns : Array[String] = []
+    for _k in 0..<cells {
+      aligns.push("")
+    }
+    let e = line_end(s, at)
+    return self.table_from(s, at, e, e + 1, aligns)
+  }
+  None
+}
+
+// (where a block of Comma's own syntax cuts a paragraph)
+fn Lex::own_starts(self : Lex, s : String, at : Int, ahead : Seeks) -> Bool {
+  let c = byte_at(s, skip_indent(s, at, 3))
+  match c {
+    0x5B => (self.defs && definition_at(s, at, ahead)) || math_block_at(s, at, ahead) is Some(_)
+    0x24 | 0x5C => math_block_at(s, at, ahead) is Some(_)
+    0x7C => headless_table_at(s, at) > 0
+    _ => false
+  }
+}
+
+// (the paragraph the tokens end in while more lines are read into it, put together once it ends)
+struct Growing {
+  mut on : Bool
+  mut line_ended : Bool
+  raw : StringBuilder
+  words : StringBuilder
+  mut queued : Int
+}
+
+fn Growing::more(self : Growing, last : BlockTok, queue : Array[InWords], raw : String, text : String) -> Unit {
+  if !self.on {
+    self.on = true
+    self.line_ended = last.raw.ends_with("\n")
+    self.raw.write_string(last.raw)
+    self.words.write_string(last.words.src)
+    self.queued = queue.length() - 1
+  }
+  if !self.line_ended {
+    self.raw.write_string("\n")
+  }
+  self.raw.write_string(raw)
+  self.line_ended = if raw == "" { true } else { raw.ends_with("\n") }
+  self.words.write_string("\n" + text)
+}
+
+// (a line break after the last block)
+fn Growing::line_break(self : Growing, last : BlockTok) -> Unit {
+  if self.on {
+    self.raw.write_string("\n")
+    self.line_ended = true
+  } else {
+    last.raw = last.raw + "\n"
+  }
+}
+
+fn Growing::end(self : Growing, out : Array[BlockTok], queue : Array[InWords]) -> Unit {
+  if self.on {
+    let last = out[out.length() - 1]
+    last.raw = self.raw.to_string()
+    last.words.src = self.words.to_string()
+    queue[self.queued].src = last.words.src
+    self.raw.reset()
+    self.words.reset()
+    self.on = false
+  }
+}
+
+fn Lex::blocks(self : Lex, s : String, out : Array[BlockTok], clipped~ : Bool = false) -> Unit {
+  if self.deep > 0 {
+    self.spend(s.length())
+    if self.deep > most_deep {
+      self.left = 0
+    }
+    if self.left == 0 {
+      self.top = true
+      return
+    }
+  }
+  let growing = Growing::{ on: false, line_ended: false, raw: StringBuilder::new(), words: StringBuilder::new(), queued: 0 }
+  let ahead = seeks()
+  let mut clip = clipped
+  // (where Comma's own blocks start, in order)
+  let starts : Array[Int] = []
+  if self.comma {
+    let mut p = 0
+    while p < s.length() {
+      if self.own_starts(s, p, ahead) {
+        starts.push(p)
+      }
+      p = line_end(s, p) + 1
+    }
+  }
+  // (asked again from the first line on)
+  let ahead = seeks()
+  let mut next_start = 0
+  let mut i = 0
+  while i < s.length() {
+    if self.deep > 0 && self.left == 0 {
+      break
+    }
+    let queued = self.queue.length()
+    let blank = blank_lines_end(s, i)
+    if blank > i {
+      // (one line break only ends the line before it)
+      if blank == i + 1 && out.length() > 0 {
+        growing.line_break(out[out.length() - 1])
+      } else {
+        growing.end(out, self.queue)
+        out.push(block_tok(BlockKind::BSpace, part(s, i, blank)))
+      }
+      i = blank
+      continue
+    }
+    let mut found : Option[(BlockTok, Int)] = None
+    if self.comma {
+      found = self.own_block(s, i, ahead)
+    }
+    if found is None {
+      found = self.indented_code(s, i)
+      match found {
+        Some((code, end)) if out.length() > 0 && out[out.length() - 1].kind is BlockKind::BWords => {
+          growing.more(out[out.length() - 1], self.queue, code.raw, code.text)
+          i = end
+          continue
+        }
+        _ => ()
+      }
+    }
+    if found is None {
+      found = self.fenced_code(s, i)
+    }
+    if found is None {
+      found = self.heading(s, i)
+    }
+    if found is None && rule_at(s, i) {
+      let e = line_end(s, i)
+      found = Some((block_tok(BlockKind::BRule, part(s, i, e)), e))
+    }
+    if found is None {
+      found = self.quote(s, i)
+    }
+    if found is None {
+      found = self.list(s, i)
+    }
+    if found is None {
+      let e = self.html_block_end(s, i)
+      if e >= 0 {
+        found = Some((BlockTok::{ ..block_tok(BlockKind::BHtml, part(s, i, e)), text: part(s, i, e) }, e))
+      }
+    }
+    if found is None && self.defs {
+      match self.definition_token(s, i) {
+        Some((label, href, title, end)) => {
+          if out.length() > 0 && out[out.length() - 1].kind is BlockKind::BWords {
+            growing.more(out[out.length() - 1], self.queue, part(s, i, end), part(s, i, end))
+          } else {
+            growing.end(out, self.queue)
+            self.define(label, href, title)
+            out.push(BlockTok::{ ..block_tok(BlockKind::BDef, part(s, i, end)), label, text: href, title })
+          }
+          i = end
+          continue
+        }
+        None => ()
+      }
+    }
+    if found is None {
+      found = self.table(s, i)
+    }
+    if found is None {
+      match underlined_at(s, i, ahead) {
+        Some((text, depth, _, end)) => found = Some((BlockTok::{ ..block_tok(BlockKind::BHeading, part(s, i, end)), words: self.wait(text), depth }, end))
+        None => ()
+      }
+    }
+    match found {
+      Some((tok, end)) => {
+        growing.end(out, self.queue)
+        if self.deep == 0 && self.left == 0 && (tok.kind is BlockKind::BList || tok.kind is BlockKind::BQuote || tok.kind is BlockKind::BKept) {
+          while self.queue.length() > queued {
+            let _ = self.queue.pop()
+          }
+          out.push(block_tok(BlockKind::BKept, part(s, i, end)))
+        } else {
+          out.push(tok)
+        }
+        i = end
+        continue
+      }
+      None => ()
+    }
+    let last_words = out.length() > 0 && out[out.length() - 1].kind is BlockKind::BWords
+    let mut end = 0
+    let mut joins = false
+    if self.top {
+      while next_start < starts.length() && starts[next_start] <= i {
+        next_start += 1
+      }
+      let mut cut = if next_start < starts.length() { starts[next_start] } else { -1 }
+      if self.comma {
+        // (marked looks for a start from the second letter on, taking it for a line's first)
+        let (cp, n) = letter_at(s, i)
+        if cp < 0x10000 && i + n < s.length() && self.own_starts(s, i + n, ahead) {
+          cut = i + n
+        }
+      }
+      end = words_end(s, i, tables=true, cut~)
+      if cut >= 0 && cut <= end {
+        end = if s.code_unit_at(cut - 1) == 0x0A { cut - 1 } else { cut }
+      }
+      joins = clip && last_words
+      clip = cut >= 0
+    } else {
+      end = line_end(s, i)
+      joins = last_words
+    }
+    let text = part(s, i, end)
+    if joins {
+      growing.more(out[out.length() - 1], self.queue, text, text)
+    } else {
+      growing.end(out, self.queue)
+      out.push(BlockTok::{ ..block_tok(BlockKind::BWords, text), words: self.wait(text) })
+    }
+    i = end
+  }
+  growing.end(out, self.queue)
+  self.top = true
+}
+
+// (a text's blocks, their inline Markdown read)
+fn Lex::read(self : Lex, src : String) -> Array[BlockTok] {
+  let out : Array[BlockTok] = []
+  self.blocks(if src.contains("\r") { src.replace("\r\n", "\n").replace("\r", "\n") } else { src }, out)
+  self.read_words()
+  out
+}
+
+fn Lex::read_words(self : Lex) -> Unit {
+  for t in self.queue {
+    t.toks = self.inline(t.src)
+  }
+  self.queue.clear()
+  for within in self.later {
+    within.read_words()
+  }
+  self.later.clear()
+}
+
+// (`:::note` … `:::` blocks, and what a paragraph opens as a footnote inside one: @incremark/core's
+// `preprocessTokens`)
+fn Lex::grouped_blocks(self : Lex, toks : Array[BlockTok]) -> Array[BlockTok] {
+  let lex = self.within(comma=false)
+  let mut length = 0
+  for t in toks {
+    length += t.raw.length()
+  }
+  lex.left = cost_of(length)
+  lex.grouped(toks, 0)
+}
+
+fn Lex::grouped(self : Lex, toks : Array[BlockTok], deep : Int) -> Array[BlockTok] {
+  let mut any = false
+  for t in toks {
+    any = any || (t.kind is BlockKind::BWords && (t.words.src.starts_with(":::") || t.words.src.starts_with("[^")))
+  }
+  if !any {
+    return toks
+  }
+  let out : Array[BlockTok] = []
+  let mut i = 0
+  while i < toks.length() {
+    let t = toks[i]
+    if !(t.kind is BlockKind::BWords) {
+      out.push(t)
+      i += 1
+      continue
+    }
+    let text = t.words.src
+    if text.starts_with("[^") {
+      let mut e = 2
+      while is_note_byte(byte_at(text, e)) {
+        e += 1
+      }
+      let a = skip_space(text, e + 2)
+      if e > 2 && str_at(text, e, "]:") && a > e + 2 {
+        let words = in_text(part(text, a, text.length()))
+        words.toks = self.within(comma=false).inline(words.src)
+        out.push(BlockTok::{ ..block_tok(BlockKind::BFoot, t.raw), text: part(text, 2, e), kids: [BlockTok::{ ..block_tok(BlockKind::BWords, words.src), words }] })
+        i += 1
+        continue
+      }
+    }
+    if group_opens(text) && self.left > 0 {
+      let all = StringBuilder::new()
+      let mut j = i
+      let mut closed = false
+      while j < toks.length() && !closed {
+        all.write_string(toks[j].raw)
+        self.spend(8 + toks[j].raw.length())
+        // (only a block with a `:::` can close it)
+        if !toks[j].raw.contains(":::") {
+          j += 1
+          continue
+        }
+        self.spend(all.length() * 4)
+        if self.left == 0 {
+          break
+        }
+        let lines : Array[String] = []
+        for l in all.to_string().split("\n") {
+          lines.push(l.to_string())
+        }
+        let mut depth = 0
+        let mut from = -1
+        let mut to = -1
+        for k, line in lines {
+          if group_opens(line) {
+            if depth == 0 && from == -1 {
+              from = k
+            }
+            depth += 1
+          } else if trim_all(line) == ":::" {
+            depth -= 1
+            if depth == 0 {
+              to = k
+              break
+            }
+          }
+        }
+        if to >= 0 {
+          closed = true
+          let own : Array[String] = []
+          let inner : Array[String] = []
+          let rest : Array[String] = []
+          for k, line in lines {
+            if k <= to {
+              own.push(line)
+            }
+            if k > from && k < to {
+              inner.push(line)
+            } else if k > to {
+              rest.push(line)
+            }
+          }
+          let within = inner.join("\n")
+          let kids = if deep < most_deep { self.grouped(self.within(comma=false).read(within), deep + 1) } else { [block_tok(BlockKind::BKept, within)] }
+          out.push(BlockTok::{ ..block_tok(BlockKind::BGroup, own.join("\n")), kids })
+          let after = rest.join("\n")
+          if trim_all(after) != "" {
+            for x in (if deep < most_deep { self.grouped(self.within(comma=false).read(after), deep + 1) } else { [block_tok(BlockKind::BKept, after)] }) {
+              out.push(x)
+            }
+          }
+          break
+        }
+        j += 1
+      }
+      if closed {
+        i = j + 1
+        continue
+      }
+    }
+    out.push(t)
+    i += 1
+  }
+  out
+}
+
+fn group_opens(line : String) -> Bool {
+  line.starts_with(":::") && is_note_byte(byte_at(line, skip_space(line, 3)))
+}

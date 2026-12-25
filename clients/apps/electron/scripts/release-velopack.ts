@@ -7,7 +7,6 @@ import {
   renameSync,
   rmSync,
   statSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { basename, join, resolve } from "node:path";
@@ -205,14 +204,13 @@ async function createDmg() {
   const keychainProfile = signing.notaryProfile!;
 
   const tempDir = mkdtempSync(join(tmpdir(), "comma-dmg-"));
-  const stagingDir = resolve(tempDir, "staging");
   const portableDir = resolve(tempDir, "portable");
   const tempDmgPath = resolve(tempDir, `${releaseConfig.productName}.dmg`);
 
   try {
     const portableZip = findPortableZip();
 
-    run("mkdir", ["-p", portableDir, stagingDir]);
+    run("mkdir", ["-p", portableDir]);
     run("unzip", ["-q", portableZip, "-d", portableDir]);
 
     const portableApp = findExtractedApp(portableDir);
@@ -220,20 +218,16 @@ async function createDmg() {
     if (!singleNotarize) run("xcrun", ["stapler", "validate", portableApp]);
     run("codesign", ["--verify", "--deep", "--strict", "--verbose=2", portableApp]);
 
-    const appCopyPath = resolve(stagingDir, basename(portableApp));
-    run("ditto", [portableApp, appCopyPath]);
-    symlinkSync("/Applications", resolve(stagingDir, "Applications"));
-
     console.log(`Creating DMG ${tempDmgPath}`);
-    run("hdiutil", [
-      "create",
-      "-volname",
-      releaseConfig.productName,
-      "-srcfolder",
-      stagingDir,
-      "-ov",
-      "-format",
+    run("bash", [
+      resolve(appDir, "native/macos/Installer/build-dmg.sh"),
+      "--app",
+      portableApp,
+      "--channel",
+      releaseConfig.releaseChannel,
+      "--format",
       getDmgFormat(releaseConfig.releaseChannel),
+      "--out",
       tempDmgPath,
     ]);
 

@@ -61,7 +61,7 @@ test "filters: one section's panel and one lit section at a time, down each filt
   }
   labels.push(msg("tasks_filter_dates"))
   debug_assert(labels.length() >= 6, "the recording's sections: \{joined(labels)}")
-  fs_sweep(t, msg("tasks_filter"), labels, comma_ui::colors().bg_quaternary)
+  fs_sweep(t, msg("tasks_filter"), labels, comma_ui::colors().bg_secondary_hover)
   t.dispose()
   let m2 = ib_model([ib_row("a", "Weekly report", comma_app_state::TaskState::NeedsReview, 60000L), ib_row("b", "Nightly run", comma_app_state::TaskState::Done, 120000L)], [])
   let t2 = page(m2)

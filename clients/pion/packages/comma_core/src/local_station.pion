@@ -238,6 +238,7 @@ fn Core::send_local_files(self : Core, conv : String, text : String, files : Arr
   let display = if trimmed != "" { trimmed } else { comma_protocol::ATTACHED_ONLY_TEXT }
   c.sends.push(PendingSend::{ client_request_id: crid, text: display, status: SendStatus::Sending, created_at: self.now, message_type: None })
   self.await_reply(c, crid)
+  self.clear_activity(c)
   match c.participant_status {
     Some(ps) if ps.state != "active" => c.participant_status = None
     _ => ()

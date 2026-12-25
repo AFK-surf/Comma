@@ -231,7 +231,7 @@ fn Core::read_close(self : Core, c : ChatState) -> Unit {
     c.release_timer = -1
   }
   self.set_shown(c, task_shown_none)
-  c.activity = None
+  self.clear_activity(c)
   reset_activity_cursor(c)
   c.detail_round = c.detail_round + 1
 }
@@ -367,6 +367,7 @@ fn Core::took_detail(self : Core, c : ChatState, v : json::Json, etag : String) 
     Ok(conversation) => {
       // (what it says first, then its messages, then its etag)
       record_detail(c, conversation, v, etag)
+      self.settle_activity(c)
       // (a coding Task's detail carries its run: shown with the transcript, before the stream's first frame)
       self.took_shown_run(c, comma_protocol::conversation_run(v))
       // Clear any prior refusal before releasing queued uploads or restored sends.
@@ -915,6 +916,54 @@ fn Core::on_reply_wait(self : Core, conv : String, id : Int) -> Unit {
     Some(c) if c.reply_timer == id => {
       c.reply_timer = -1
       self.note_awaiting(c)
+      self.ver_chats = self.ver_chats + 1
+    }
+    _ => ()
+  }
+}
+
+// How long an activity stays with no other frame of it (conversationChannel.ts `ACTIVITY_TTL_MS`): one whose end never
+// came is not shown for ever.
+pub let ACTIVITY_TTL_MS : Int64 = 150000L
+
+// (`isFailedActivity`)
+fn failed_activity(a : comma_protocol::ChatActivity) -> Bool {
+  a.status == "failed" || a.status == "error"
+}
+
+// (`applyActivity`: a frame is shown from now, a failed one till something ends it)
+fn Core::show_activity(self : Core, c : ChatState, a : comma_protocol::ChatActivity) -> Unit {
+  self.clear_activity(c)
+  c.activity = Some(a)
+  if !failed_activity(a) {
+    c.activity_timer = self.set_timer(Timer::ActivityTtl(c.conversation_id), ACTIVITY_TTL_MS)
+  }
+}
+
+// (`clearActivity`)
+fn Core::clear_activity(self : Core, c : ChatState) -> Unit {
+  if c.activity_timer >= 0 {
+    self.cancel_timer(c.activity_timer)
+    c.activity_timer = -1
+  }
+  c.activity = None
+}
+
+// A read of the conversation that says its activity settled (`isSettledActivityStatus`) ends the one shown; a failed
+// one stays, its round's only word.
+fn Core::settle_activity(self : Core, c : ChatState) -> Unit {
+  let settled = c.activity_status == "idle" || c.activity_status == "paused" || c.activity_status == "failed"
+  match c.activity {
+    Some(a) if settled && !failed_activity(a) => self.clear_activity(c)
+    _ => ()
+  }
+}
+
+fn Core::on_activity_ttl(self : Core, conv : String, id : Int) -> Unit {
+  match self.chats.get(conv) {
+    Some(c) if c.activity_timer == id => {
+      c.activity_timer = -1
+      self.clear_activity(c)
       self.ver_chats = self.ver_chats + 1
     }
     _ => ()

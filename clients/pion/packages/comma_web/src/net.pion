@@ -383,6 +383,7 @@ pub fn WebApp::on_lifecycle_message(self : WebApp, raw : String) -> Unit {
     Err(_) => return
   }
   match v.get_str("kind") {
+    Some("online") => self.dispatch(comma_core::CoreCmd::NetworkBack)
     Some("reconcile") => self.dispatch(comma_core::CoreCmd::ReconcileSession)
     Some("settings") =>
       match v.get_str("value") {

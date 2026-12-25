@@ -787,8 +787,8 @@ fn duv_hairline(parent : view::View) -> Unit {
 // --- Materials: a widget, its graphic ink and the one warm accent (DeclarativeUiView.tsx's classes) ----------------
 //
 // A generated card is a widget, as comma.surf draws them: a clean `bg-popup-secondary` face with a generous
-// `rounded-4xl` corner, lifted off the chat's ground by a soft diffuse shadow and an edge barely there (a light along
-// its top in the dark). What it holds breathes on that face: no box inside it; regions part on a hairline (`divider`)
+// `rounded-4xl` corner, set on the chat's ground by a 0.5 px `border-primary` edge and `shadow-xs` (a light along its
+// top in the dark). What it holds breathes on that face: no box inside it; regions part on a hairline (`divider`)
 // and on room. Its graphics are drawn in the ink (`text-primary`), bold and plain, with one warm vermilion accent for
 // what matters now (the latest point, the peak, an overlap, the sun).
 
@@ -1030,6 +1030,48 @@ pub fn duv_monotone_path(pts : Array[(Double, Double)]) -> String {
   b.to_string()
 }
 
+fn duv_max(a : Double, b : Double) -> Double {
+  if a > b { a } else { b }
+}
+
+fn duv_sum(xs : Array[Double]) -> Double {
+  let mut out = 0.0
+  for x in xs { out += x }
+  out
+}
+
+// (a table's columns in `room`, as a `table-auto` table's `w-full` shares it: every column its whole width and the rest
+// by those widths; else each word whole and the rest by what more each would take; else only heads and figures whole,
+// long words broken; past that their sum, wider than the room, and the table scrolls across)
+fn duv_column_widths(least : Array[Double], worded : Array[Double], whole : Array[Double], room : Double) -> Array[Double] {
+  let toward = fn(from : Array[Double], by : Array[Double]) -> Array[Double] {
+    let spare = room - duv_sum(from)
+    let want = duv_sum(by)
+    let out : Array[Double] = []
+    for i, x in from {
+      out.push(if want > 0.0 { x + spare * by[i] / want } else { x })
+    }
+    out
+  }
+  let more = fn(from : Array[Double], to : Array[Double]) -> Array[Double] {
+    let out : Array[Double] = []
+    for i, x in from { out.push(to[i] - x) }
+    out
+  }
+  if duv_sum(whole) <= room {
+    toward(whole, whole)
+  } else if duv_sum(worded) <= room {
+    toward(worded, more(worded, whole))
+  } else if duv_sum(least) <= room {
+    toward(least, more(least, worded))
+  } else {
+    least
+  }
+}
+
+// (the latest point's soft halo: `size-4.5` across)
+let duv_halo_r : Double = 9.0
+
 // (a table cell that is a figure: a number, or text such as `42`, `$1,200`, `-3.5%`, `18 min`)
 fn duv_is_figure(v : Option[json::Json]) -> Bool {
   match v {
@@ -1263,8 +1305,8 @@ fn duv_chart_node(parent : view::View, node : json::Json, state : signals::Signa
           return
         }
         let x0 = gutter
-        // (a line keeps its last point's ring inside; bars fill to the edge)
-        let x1 = if is_line { w - comma_tokens::space_md } else { w }
+        // (a line keeps its last point's halo inside; bars fill to the edge)
+        let x1 = if is_line { w - duv_halo_r } else { w }
         let slot = (x1 - x0) / n.to_double()
         let bar_grid = !is_line && n <= 8 && slot >= comma_ui::tw(9.0)
         let bar_two_line = bar_grid && any_wrappable && max_lab_disp.to_double() * comma_tokens::type_micro.size * 0.56 > slot - comma_tokens::space_xs
@@ -1315,7 +1357,7 @@ fn duv_chart_node(parent : view::View, node : json::Json, state : signals::Signa
                 // (only the latest point is marked: a vermilion dot ringed in the face, a soft halo round it)
                 if si_ == 0 && last >= 0 && last < pts.length() {
                   let p = pts[last]
-                  b.write_string("<circle cx=\"" + f(p.0) + "\" cy=\"" + f(p.1) + "\" r=\"9\"" + duv_svg_paint("fill", comma_ui::alpha(accent, 0.18)) + "/>")
+                  b.write_string("<circle cx=\"" + f(p.0) + "\" cy=\"" + f(p.1) + "\" r=\"" + f(duv_halo_r) + "\"" + duv_svg_paint("fill", comma_ui::alpha(accent, 0.18)) + "/>")
                   b.write_string("<circle cx=\"" + f(p.0) + "\" cy=\"" + f(p.1) + "\" r=\"4.5\"" + duv_svg_paint("fill", accent) + duv_svg_paint("stroke", face) + " stroke-width=\"2\"/>")
                 }
               }
@@ -1401,7 +1443,18 @@ fn duv_chart_node(parent : view::View, node : json::Json, state : signals::Signa
         if mark >= 0 && mark < first_vals.length() {
           let v = first_vals[mark]
           let cx = at_x(mark)
-          let y = at_y(v) - comma_tokens::type_mini.line - (if is_line { comma_tokens::space_sm } else { comma_tokens::space_xxs })
+          // (under a point its line falls into, clear of the line, where there is room and no other line:
+          // DeclarativeUiView.tsx)
+          let mut under = is_line && mark > 0 && first_vals[mark - 1] > v && plot_h - at_y(v) >= (plot_h - head_room) * 0.25
+          for si in 1..<series_arr.length() {
+            let vals = series_arr[si].1
+            if mark < vals.length() && vals[mark] < v { under = false }
+          }
+          let y = if under {
+            at_y(v) + comma_tokens::space_sm
+          } else {
+            at_y(v) - comma_tokens::type_mini.line - (if is_line { comma_tokens::space_sm } else { comma_tokens::space_xxs })
+          }
           let (left, along) = clamp_lab(cx, lab_w)
           place(left, y, lab_w, along, duv_format_double(v), fn() { comma_ui::colors().text_primary }, comma_tokens::type_mini, comma_tokens::weight_semibold, false, 1, false)
         }
@@ -1617,16 +1670,16 @@ fn duv_render_typed(
   }
   if kind == "surface" {
     parent.box(fn(s : view::View) -> Unit {
-      // (DeclarativeUiView.tsx surface, a widget: `rounded-4xl bg-popup-secondary p-2xl shadow-lg`, an edge barely
-      // there (`border-black/5`), a 0.5 px light along its top in the dark; its head `gap-xxs`, its body `gap-xl`, its
+      // (DeclarativeUiView.tsx surface, a widget: `rounded-4xl border-[0.5px] border-primary bg-popup-secondary
+      // p-2xl shadow-xs`, a 0.5 px light along its top in the dark; its head `gap-xxs`, its body `gap-xl`, its
       // foot quiet)
       let _ = s.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_2xl, comma_tokens::space_2xl, comma_tokens::space_2xl, comma_tokens::space_2xl)))
       comma_ui::face(
         s,
         fn() { comma_tokens::radius_4xl },
         duv_card_ground,
-        edge=fn() { (comma_tokens::border_width_0_5, duv_ink(if comma_ui::is_dark() { 0.08 } else { 0.05 })) },
-        shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) },
+        edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+        shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
         insets=fn() { if comma_ui::is_dark() { [paint::inset_shadow(color=duv_ink(0.06), dy=comma_tokens::border_width_0_5)] } else { [] } },
       )
       let title = node.get_str("title")
@@ -1758,7 +1811,8 @@ fn duv_render_typed(
       }
       if delta_words is Some(_) || caption is Some(_) {
         m.box(fn(foot : view::View) -> Unit {
-          let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0)))
+          // (`flex-wrap gap-x-sm gap-y-xxs`: the caption goes under the pill where both do not fit a line)
+          let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).wraps(view::Live::Is(Some(comma_tokens::space_xxs))).padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0)))
           match (delta, delta_words) {
             (Some(dj), Some(dv)) => {
               let dir = dj.get_str("direction").unwrap_or("up")
@@ -1946,66 +2000,153 @@ fn duv_render_typed(
         let _ = cell.lines_up(view::Live::Is(Some(view::Along::Middle)))
       }
     }
+    // (what a body cell says, `{text, tone?, mono?, badge?}` or a bare value)
+    let cell_words = fn(cell_j : json::Json) -> String {
+      match cell_j.as_obj() {
+        Some(_) => duv_interpolate(cell_j.get_str("text").unwrap_or(""), state.get())
+        None =>
+          match cell_j {
+            json::Json::Null => "—"
+            json::Json::Str(s) => duv_interpolate(s, state.get())
+            _ => duv_format_json_scalar(Some(cell_j))
+          }
+      }
+    }
+    let body : Array[Array[json::Json]] = []
+    for row in rows {
+      match row {
+        json::Json::Array(cells) => body.push(cells)
+        _ => ()
+      }
+    }
+    let mut n = cols.length()
+    for cells in body {
+      if cells.length() > n { n = cells.length() }
+    }
+    if n == 0 {
+      return
+    }
+    let head_words = fn(ci : Int) -> String {
+      if ci < cols.length() { match cols[ci] { json::Json::Str(s) => duv_interpolate(s, state.get()); _ => "" } } else { "" }
+    }
+    // (every cell measured as it is drawn: the head's row, the body's, then a row of badges for each of the body's)
+    let runs_look = view::RunsLook::{ link: 0L, pressed: 0L, code_ink: 0L, code_ground: 0L, code_scale: 1.0, words: false, cjk: None, code_cjk: None }
+    let said = fn(words : String, role : comma_tokens::TypeRole, weight : Int, mono : Bool) {
+      if words == "" {
+        view::TrackCell::Wide(0.0)
+      } else {
+        view::TrackCell::Said([text::span(words, mono~)], comma_ui::words_in(role, weight~, wrap=true, tabular=mono), runs_look)
+      }
+    }
+    let track_rows = fn() -> Array[Array[view::TrackCell]] {
+      let out : Array[Array[view::TrackCell]] = []
+      let head : Array[view::TrackCell] = []
+      for ci in 0..<n {
+        head.push(said(head_words(ci), comma_tokens::type_mini, comma_tokens::weight_medium, false))
+      }
+      out.push(head)
+      for cells in body {
+        let line : Array[view::TrackCell] = []
+        for c in cells {
+          let mono = c.get_bool("mono").unwrap_or(false)
+          line.push(said(cell_words(c), if mono { comma_tokens::type_mini } else { comma_tokens::type_small }, comma_tokens::weight_regular, mono))
+        }
+        out.push(line)
+      }
+      for cells in body {
+        let line : Array[view::TrackCell] = []
+        for c in cells {
+          line.push(said(duv_interpolate(c.get_str("badge").unwrap_or(""), state.get()), comma_tokens::type_mini, comma_tokens::weight_medium, false))
+        }
+        out.push(line)
+      }
+      out
+    }
+    let gaps = comma_tokens::space_lg * (n - 1).to_double()
+    let share = fn(ext : Array[Array[view::TrackExtent]], room : Double) -> (Array[Double], Double) {
+      let least : Array[Double] = []
+      let worded : Array[Double] = []
+      let whole : Array[Double] = []
+      for ci in 0..<n {
+        let mut lo = ext[0][ci].least
+        let mut mid = lo
+        let mut hi = ext[0][ci].whole
+        for ri, cells in body {
+          if ci < cells.length() {
+            let e = ext[1 + ri][ci]
+            // (a badge beside its words, `gap-sm`, `px-2` in it)
+            let badge = ext[1 + body.length() + ri][ci].whole
+            let more = if badge > 0.0 { comma_tokens::space_sm + badge + 2.0 * comma_ui::tw(2.0) } else { 0.0 }
+            let c = cells[ci]
+            if duv_is_figure(match c.as_obj() { Some(_) => c.get("text"); None => Some(c) }) { lo = duv_max(lo, e.least) }
+            mid = duv_max(mid, e.least + more)
+            hi = duv_max(hi, e.whole + more)
+          }
+        }
+        least.push(lo.ceil())
+        worded.push(mid.ceil())
+        whole.push(hi.ceil())
+      }
+      let widths = duv_column_widths(least, worded, whole, room - gaps)
+      (widths, duv_sum(widths) + gaps)
+    }
     parent.box(fn(t : view::View) -> Unit {
       let _ = t.min_width(view::Live::Is(Some(0.0)))
-      t.box(fn(hr : view::View) -> Unit {
-        let _ = hr.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_sm)))
-        for ci, c in cols {
-          let col_str = match c { json::Json::Str(s) => s; _ => "" }
-          hr.box(fn(cell : view::View) -> Unit {
-            let _ = cell.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-            place(cell, ci)
-            let _ = words_node(cell, fn() { duv_interpolate(col_str, state.get()) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium)
-          })
-        }
-      })
-      for row in rows {
-        duv_hairline(t)
-        match row {
-          json::Json::Array(cells) => {
-            let _ = t.box(fn(dr : view::View) -> Unit {
-              let _ = dr.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
-              for ci, cell_j in cells {
-                dr.box(fn(cell : view::View) -> Unit {
-                  let _ = cell.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                  place(cell, ci)
-                  let tone = cell_j.get_str("tone")
-                  let words = fn() {
-                    match cell_j.as_obj() {
-                      Some(_) => duv_interpolate(cell_j.get_str("text").unwrap_or(""), state.get())
-                      None =>
-                        match cell_j {
-                          json::Json::Null => "—"
-                          json::Json::Str(s) => duv_interpolate(s, state.get())
-                          _ => duv_format_json_scalar(Some(cell_j))
-                        }
-                    }
-                  }
-                  let ink = fn() {
-                    if tone is Some(_) && tone != Some("neutral") { duv_tone_ink(tone, false) } else if ci == 0 { comma_ui::colors().text_primary } else { comma_ui::colors().text_secondary }
-                  }
-                  let mono = cell_j.get_bool("mono").unwrap_or(false)
-                  let badge = cell_j.get_str("badge")
-                  // (a cell `{text, tone?, mono?, badge?}`: its words, then its badge)
-                  let _ = cell.box(fn(line : view::View) -> Unit {
-                    let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).wraps(view::Live::Is(Some(comma_tokens::space_xxs))).min_width(view::Live::Is(Some(0.0)))
-                    if mono {
-                      let _ = duv_figure_node(line, words, comma_tokens::type_mini, ink, mono=true)
-                    } else {
-                      let _ = words_node(line, words, comma_tokens::type_small, ink, wrap=true)
-                    }
-                    match badge {
-                      Some(b) => { let _ = comma_ui::badge_node(line, fn() { duv_interpolate(b, state.get()) }, tone=duv_badge_tone(tone)) }
-                      None => ()
-                    }
-                  })
+      let tracks = t.tracks(track_rows, fn() { match t.laid_size_told() { Some((w, _)) => w; None => 0.0 } }, share)
+      let across = view::Scroll::across()
+      let _ = t.box(fn(sx : view::View) -> Unit {
+        let _ = sx.min_width(view::Live::Is(Some(0.0))).scrolls(across, fn(inner : view::View) {
+          let _ = inner.box(fn(tb : view::View) -> Unit {
+            let _ = tb.width(view::Live::By(fn() { Some((tracks.widths)().1) })).shrink(view::Live::Is(0.0))
+            let cell_box = fn(line : view::View, ci : Int, fill : (view::View) -> Unit) {
+              let _ = line.box(fn(cell : view::View) -> Unit {
+                let _ = cell.width(view::Live::By(fn() { Some((tracks.widths)().0[ci]) })).shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0)))
+                place(cell, ci)
+                fill(cell)
+              })
+            }
+            tb.box(fn(hr : view::View) -> Unit {
+              let _ = hr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_sm)))
+              for ci in 0..<n {
+                cell_box(hr, ci, fn(cell : view::View) {
+                  // (`wrap-normal`: a head goes on to a next line between its words, never inside one)
+                  let _ = words_node(cell, fn() { head_words(ci) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, wrap=true)
                 })
               }
             })
-          }
-          _ => ()
-        }
-      }
+            for cells in body {
+              duv_hairline(tb)
+              let _ = tb.box(fn(dr : view::View) -> Unit {
+                let _ = dr.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
+                for ci, cell_j in cells {
+                  cell_box(dr, ci, fn(cell : view::View) {
+                    let tone = cell_j.get_str("tone")
+                    let words = fn() { cell_words(cell_j) }
+                    let ink = fn() {
+                      if tone is Some(_) && tone != Some("neutral") { duv_tone_ink(tone, false) } else if ci == 0 { comma_ui::colors().text_primary } else { comma_ui::colors().text_secondary }
+                    }
+                    let mono = cell_j.get_bool("mono").unwrap_or(false)
+                    let badge = cell_j.get_str("badge")
+                    // (its words, then its badge)
+                    let _ = cell.box(fn(line : view::View) -> Unit {
+                      let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).wraps(view::Live::Is(Some(comma_tokens::space_xxs))).min_width(view::Live::Is(Some(0.0)))
+                      if mono {
+                        let _ = duv_figure_node(line, words, comma_tokens::type_mini, ink, mono=true, wrap=true)
+                      } else {
+                        let _ = words_node(line, words, comma_tokens::type_small, ink, wrap=true)
+                      }
+                      match badge {
+                        Some(b) => { let _ = comma_ui::badge_node(line, fn() { duv_interpolate(b, state.get()) }, tone=duv_badge_tone(tone)) }
+                        None => ()
+                      }
+                    })
+                  })
+                }
+              })
+            }
+          })
+        }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar())
+      })
     })
     return
   }

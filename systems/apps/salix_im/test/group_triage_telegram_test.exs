@@ -453,48 +453,6 @@ defmodule SalixIM.GroupTriageTelegramTest do
     refute_received :handed_off
   end
 
-  defmodule OperatorVoice do
-    @moduledoc false
-    def triage_voice(_group_id), do: {:ok, :operator}
-  end
-
-  defp batch_row(id),
-    do:
-      hd(
-        Repo.query!(
-          "SELECT state, decision_kind, reason_code, error_code FROM lark_suite_triage_batches WHERE id = $1",
-          [id]
-        ).rows
-      )
-
-  test "an AI colleague's Telegram group has no enterprise audience proof and is silenced before evaluation",
-       %{connect: connect} do
-    owner = SystemsRuntime.Proc.self()
-
-    handoff = fn group_id, content, _metadata, _source_id, opts ->
-      SystemsRuntime.Proc.send(owner, {:handoff, group_id, content, opts})
-      {:ok, :queued}
-    end
-
-    decide(%{"kind" => "wake"})
-
-    :ok = GroupTriage.Telegram.observe_telegram(connect, message(100))
-    assert [{id, "applied"}] = run(voice_port: OperatorVoice, router_handoff: handoff)
-    assert ["applied", "silence", "audience_unknown", nil] = batch_row(id)
-
-    assert flush_evaluated() == []
-    refute_received {:handoff, _, _, _}
-    assert BotApi.requests() == []
-  end
-
-  defp flush_evaluated do
-    receive do
-      {:evaluated, _request} = message -> [message | flush_evaluated()]
-    after
-      0 -> []
-    end
-  end
-
   test "reads unified project knowledge in a Telegram group and persists grounded, redacted candidates while rejecting credentials and ungrounded sources",
        %{
          connect: connect

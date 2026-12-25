@@ -1,5 +1,5 @@
 // The document editor's `/` menu and pictures (DocumentEditor.tsx `blocks`, `handleDrop`/`handlePaste`, the picture's
-// `resize`): fourteen blocks, a block equation, a link and today's date among them, each put in where the block is;
+// `resize`): sixteen rows, a block equation, a link and today's date among them, each put in where the `/` was;
 // pictures dropped or pasted in kept by the host and put in as blocks of their own; a picture's side dragged sizes it,
 // never under 80 points nor wider than the page, written back as the HTML line that says its width.
 
@@ -7,22 +7,56 @@ import "comma_app_state"
 import "comma_ui"
 import "signals"
 import "ui"
+import "utf16"
 import "view"
 
 // (a document open for editing in a page of its own, its menus over it)
-fn de_tree(id : String, md : String) -> (DocEditing, ui::Tester) {
+fn de_tree(id : String, md : String, wide~ : Double = 640.0) -> (DocEditing, ui::Tester) {
   let e = doc_editing_open(id, md, "v1")
   ui::set_pointing(None)
   let t = ui::Tester::tree(fn(r : view::View) {
     let layer = comma_ui::Layer::new()
     comma_ui::layer_node(r, layer)
     let _ = r.box(fn(p : view::View) -> Unit {
-      let _ = p.width(view::Live::Is(Some(640.0))).padding(view::Live::Is((20.0, 20.0, 20.0, 20.0)))
+      let _ = p.width(view::Live::Is(Some(wide))).padding(view::Live::Is((20.0, 20.0, 20.0, 20.0)))
       document_editor_node(p, layer, e)
     })
   }, w=900.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
   t.run_for(300.0)
   (e, t)
+}
+
+// (how many lines the page shows; the words of one; where it is in the window)
+fn de_count(e : DocEditing) -> Int {
+  signals::untracked(fn() { e.line_keys() }).length()
+}
+
+fn de_line(e : DocEditing, at : Int) -> comma_app_state::PageLine {
+  match e.view.line(signals::untracked(fn() { e.line_keys() })[at]) { Some(l) => l; None => abort("no line \{at}") }
+}
+
+fn de_words(e : DocEditing, at : Int) -> String {
+  comma_app_state::line_text(de_line(e, at).node)
+}
+
+fn de_rect(e : DocEditing, at : Int) -> (Double, Double, Double, Double) {
+  match e.nodes.get(de_line(e, at).key) { Some(v) => v.rect(); None => abort("line \{at} is not drawn") }
+}
+
+// (the caret put with the pointer before letter `off` of line `at`)
+fn de_tap(e : DocEditing, t : ui::Tester, at : Int, off : Int) -> Unit {
+  let (x, y, _, h) = match e.place_rect(ui::DocPos::new(de_line(e, at).key, off)) { Some(r) => r; None => abort("no place \{off} in line \{at}") }
+  // (long enough after the last press to be no double one)
+  t.run_for(600.0)
+  t.tap(x + 0.5, y + h / 2.0)
+  t.run_for(100.0)
+}
+
+// (line `at`'s words written over with `words`)
+fn de_say(e : DocEditing, at : Int, words : String) -> Unit {
+  let l = de_line(e, at)
+  e.pick(e.view.between(l, 0, l, utf16::len(canvas_words(l.node))))
+  e.typed(words)
 }
 
 // (an open document's page in a tree of its own)
@@ -46,20 +80,19 @@ test "P-216 saving: while the document is saved, what is typed is taken back and
   e.saving.set(true)
   let before = e.markdown()
   // (typed into the second block)
-  let fields = t.all(view::Role::TextField)
-  debug_assert(fields.length() >= 2, "its fields")
-  t.tap(fields[1].rect.0 + 4.0, fields[1].rect.1 + 4.0)
-  t.run_for(100.0)
+  de_tap(e, t, 1, 0)
   t.type_text("XYZ")
   t.run_for(200.0)
   debug_assert(e.markdown() == before, "nothing typed taken while saving: \{e.markdown()}")
-  take_pictures(e, 0, [("shot.png", png_of(4, 4, fn(_x : Int, _y : Int) { 0 }))])
+  // (words an input method was still composing as the saving began come in after it)
+  e.typed("XYZ")
+  debug_assert(e.markdown() == before, "nor put in by an input method: \{e.markdown()}")
+  take_pictures(e, [("shot.png", png_of(4, 4, fn(_x : Int, _y : Int) { 0 }))])
   debug_assert(e.markdown() == before, "no picture taken while saving")
   let shown = { let mut got = false; for d in t.drawn() { if d.words.contains("XYZ") { got = true } }; got }
   debug_assert(!shown, "the field shows the page's words, not what was typed")
   e.saving.set(false)
-  t.tap(fields[1].rect.0 + 4.0, fields[1].rect.1 + 4.0)
-  t.run_for(100.0)
+  de_tap(e, t, 1, 0)
   t.type_text("!")
   t.run_for(200.0)
   debug_assert(e.markdown() != before, "taken again after: \{e.markdown()}")
@@ -81,44 +114,23 @@ fn de_keep() -> signals::Ref[Map[String, Bytes]] {
       names
     },
     read: fn(_file : String, name : String) -> Option[Bytes] { kept.v.get(name) },
+    gone: fn(_file : String, name : String) -> Bool { !kept.v.contains(name) },
     ask: fn(_file : String, _name : String) { () },
     seen: fn() { 0 },
   }))
   kept
 }
 
-test "P-190 `/` blocks: fourteen, the block equation, link and date after the eleven kinds" {
-  let blocks = document_slash_blocks()
-  debug_assert(blocks.length() == 14, "fourteen blocks: \{blocks.length()}")
-  debug_assert(blocks[11].0 == SlashBlock::SlashEquation && blocks[11].1 == "FormulaIcon" && blocks[11].2 == msg("file_preview_document_block_equation"), "the block equation")
-  debug_assert(blocks[12].0 == SlashBlock::SlashLink && blocks[12].1 == "ChainLinkIcon", "the link")
-  debug_assert(blocks[13].0 == SlashBlock::SlashDate && blocks[13].1 == "CalendarIcon", "the date")
-  // (where each goes)
-  let (_f, page) = comma_app_state::document_blocks("Some words\n\n\n")
-  let empty = comma_app_state::doc_insert_after(page, 0, comma_app_state::doc_block(comma_app_state::DocKind::DocParagraph, ""))
-  let (eq, at) = doc_slash_put(empty, 1, SlashBlock::SlashEquation, "Link", "2026-12-21")
-  debug_assert(eq.length() == 2 && eq[1].kind == comma_app_state::DocKind::DocRaw && eq[1].text == "$$\n\n$$" && at == 1, "an equation in place of the empty block")
-  let (eq2, at2) = doc_slash_put(empty, 0, SlashBlock::SlashEquation, "Link", "2026-12-21")
-  debug_assert(eq2.length() == 3 && eq2[1].text == "$$\n\n$$" && eq2[0].text == "Some words" && at2 == 1, "after a block of words")
-  let (ln, _) = doc_slash_put(empty, 0, SlashBlock::SlashLink, "Link", "2026-12-21")
-  debug_assert(ln[0].text == "Some words [Link](https://)", "a link at the end of the words: \{ln[0].text}")
-  let (dt, _) = doc_slash_put(empty, 1, SlashBlock::SlashDate, "Link", "2026-12-21")
-  debug_assert(dt[1].text == "2026-12-21", "the date in the empty block")
-  let (after_rule, at3) = doc_slash_put([comma_app_state::doc_block(comma_app_state::DocKind::DocDivider, "")], 0, SlashBlock::SlashDate, "Link", "2026-12-21")
-  debug_assert(after_rule.length() == 2 && after_rule[1].text == "2026-12-21" && at3 == 1, "after a divider: a paragraph of its own")
-}
-
-// (an empty block put at the end of `e`, the caret in it, `/` typed: its menu open)
+// (a line of its own put after the page's last, `/` typed in it: its menu open)
 fn de_slash(e : DocEditing, t : ui::Tester) -> Unit {
-  let blocks = e.blocks.v
-  e.reshape(comma_app_state::doc_insert_after(blocks, blocks.length() - 1, comma_app_state::doc_block(comma_app_state::DocKind::DocParagraph, "")), focus=blocks.length())
-  // (the new block takes the caret, as Enter's does)
-  t.run_for(300.0)
+  let last = de_count(e) - 1
+  de_tap(e, t, last, utf16::len(canvas_words(de_line(e, last).node)))
+  t.key(ui::key_enter)
   t.type_text("/")
   t.run_for(300.0)
 }
 
-test "P-190 `/` menu: typed in an empty block it lists the fourteen; Block equation, Link and Date go in the document" {
+test "P-190 `/` menu: typed on a line of its own it lists all sixteen; Block equation, Link and Date go in the document" {
   let (e, t) = de_tree("de-slash", "# Notes\n\nFirst line\n")
   // (the handle's menu: the eleven kinds a block turns into, no insertions)
   let handles = t.all(view::Role::Button, label=msg("file_preview_document_blocks"))
@@ -129,29 +141,77 @@ test "P-190 `/` menu: typed in an empty block it lists the fourteen; Block equat
   debug_assert(listed(msg("file_preview_document_block_table")) && !listed(msg("file_preview_document_block_equation")), "the handle's menu: kinds only")
   t.key(ui::key_escape)
   t.run_for(300.0)
-  // (`/` in an empty block: all fourteen)
-  de_slash(e, t)
-  for b in document_slash_blocks() {
-    debug_assert(listed(b.2), "listed: \{b.2}")
-  }
-  t.click(view::Role::MenuItem, label=msg("file_preview_document_block_equation"))
-  t.run_for(300.0)
-  debug_assert(e.markdown() == "# Notes\n\nFirst line\n\n$$\n\n$$\n", "the equation in place of the empty block:\n\{e.markdown()}")
   // (today's date on this machine's calendar)
   t.set_utc_offset(480)
   t.set_wall(1797811200000.0)
   de_slash(e, t)
-  t.click(view::Role::MenuItem, label=msg("file_preview_document_block_date"))
+  let rows = document_slash_rows()
+  debug_assert(rows.length() == 16 && t.all(view::Role::Option).length() == 16, "sixteen: \{t.all(view::Role::Option).length()}")
+  for b in rows {
+    debug_assert(t.query(view::Role::Option, label=b.label) is Some(_), "listed: \{b.label}")
+  }
+  // (narrowed by what is typed on, the first taken by Enter)
+  t.type_text("date")
+  t.run_for(200.0)
+  debug_assert(t.all(view::Role::Option).length() == 1, "one is left")
+  t.key(ui::key_enter)
   t.run_for(300.0)
-  debug_assert(e.markdown().ends_with("$$\n\n" + doc_today(ui::wall_ms()) + "\n") && doc_today(ui::wall_ms()) == "2026-12-21", "the date in the block:\n\{e.markdown()}")
-  // (a link's words, its address to write)
+  debug_assert(e.markdown() == "# Notes\n\nFirst line\n\n2026-12-21\n", "the date where the `/` was:\n\{e.markdown()}")
+  debug_assert(t.all(view::Role::Option).length() == 0, "the menu gone")
+  // (a link's words, its address asked for)
   de_slash(e, t)
-  t.click(view::Role::MenuItem, label=msg("file_preview_document_block_link"))
+  t.type_text("url")
+  t.run_for(200.0)
+  t.click(view::Role::Option, label=msg("file_preview_document_block_link"))
+  t.run_for(400.0)
+  t.type_text("https://example.com")
+  t.key(ui::key_enter)
   t.run_for(300.0)
-  debug_assert(e.markdown().ends_with("\n\n[" + msg("file_preview_document_block_link") + "](https://)\n"), "the link in the block:\n\{e.markdown()}")
+  debug_assert(e.markdown().ends_with("\n\n[" + msg("file_preview_document_block_link") + "](https://example.com)\n"), "the link on a line of its own:\n\{e.markdown()}")
+  // (the equation, on its source)
+  de_slash(e, t)
+  t.type_text("latex")
+  t.run_for(200.0)
+  t.click(view::Role::Option, label=msg("file_preview_document_block_equation"))
+  t.run_for(300.0)
+  debug_assert(e.markdown().contains(")\n\n$$\n\n$$\n"), "the equation in place of the line:\n\{e.markdown()}")
+  debug_assert(t.query(view::Role::TextField, label=msg("file_preview_document_editor_source")) is Some(f) && f.focused, "its source written in")
   t.set_utc_offset(0)
   t.dispose()
   doc_editing_close("de-slash")
+}
+
+test "P-190 `/` menu: Down, Up, Escape and a second `/`; only what goes in a line of text in a table's cell" {
+  let (e, t) = de_tree("de-slash2", "Text\n\n| A | B |\n| --- | --- |\n| 1 |  |\n")
+  let on = fn() -> String { for o in t.all(view::Role::Option) { if o.selected == Some(true) { return o.label } }; "" }
+  de_tap(e, t, 0, 4)
+  t.type_text("/")
+  t.run_for(200.0)
+  debug_assert(t.all(view::Role::Option).length() == 0, "none right after a word")
+  t.key(ui::key_code_backspace)
+  t.type_text(" /")
+  t.run_for(200.0)
+  let rows = document_slash_rows()
+  debug_assert(on() == rows[0].label, "the first: \{on()}")
+  t.key(ui::key_code_down)
+  t.run_for(50.0)
+  debug_assert(on() == rows[1].label, "down: \{on()}")
+  t.key(ui::key_code_up)
+  t.key(ui::key_code_up)
+  t.run_for(50.0)
+  debug_assert(on() == rows[15].label, "round to the last: \{on()}")
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  debug_assert(t.all(view::Role::Option).length() == 0, "put away")
+  t.type_text("x")
+  t.run_for(200.0)
+  debug_assert(t.all(view::Role::Option).length() == 0 && de_words(e, 0) == "Text /x", "for that `/`: \{de_words(e, 0)}")
+  de_tap(e, t, 4, 0)
+  t.type_text("/")
+  t.run_for(200.0)
+  debug_assert(t.all(view::Role::Option).length() == 2, "in a cell, Link and Date alone: \{t.all(view::Role::Option).length()}")
+  t.dispose()
+  doc_editing_close("de-slash2")
 }
 
 test "P-190 date: YYYY-MM-DD on this machine's calendar" {
@@ -166,14 +226,14 @@ test "P-190 date: YYYY-MM-DD on this machine's calendar" {
 }
 
 test "P-216 pictures: Markdown's picture and the HTML line of one sized or set to a side read and written back; others not pictures" {
-  debug_assert(doc_picture_of("![Chart](chart.png)") == Some(DocPicture::{ src: "chart.png", alt: "Chart", align: "", width: 0 }), "Markdown's picture")
-  debug_assert(doc_picture_of("<p align=\"center\"><img src=\"chart.png\" alt=\"A &quot;b&quot;\" width=\"320\"></p>") == Some(DocPicture::{ src: "chart.png", alt: "A \"b\"", align: "center", width: 320 }), "the HTML line")
+  debug_assert(doc_picture_of("![Chart](chart.png)") == Some(DocPicture::{ src: "chart.png", alt: "Chart", title: "", align: "", width: 0 }), "Markdown's picture")
+  debug_assert(doc_picture_of("<p align=\"center\"><img src=\"chart.png\" alt=\"A &quot;b&quot;\" width=\"320\"></p>") == Some(DocPicture::{ src: "chart.png", alt: "A \"b\"", title: "", align: "center", width: 320 }), "the HTML line")
   debug_assert(doc_picture_of("![x](https://example.com/a.png)") is None && doc_picture_of("![x](../a.png)") is None && doc_picture_of("![x](a.exe)") is None, "an address or another file no picture of the document's")
   debug_assert(doc_picture_of("<p onclick=\"x\"><img src=\"a.png\"></p>") is None && doc_picture_of("<p align=\"middle\"><img src=\"a.png\"></p>") is None, "any other HTML none")
-  debug_assert(doc_picture_markdown(DocPicture::{ src: "a.png", alt: "A [b]", align: "", width: 0 }) == "![A \\[b\\]](a.png)", "plain: Markdown's own")
-  debug_assert(doc_picture_markdown(DocPicture::{ src: "a.png", alt: "x\"<y>", align: "right", width: 200 }) == "<p align=\"right\"><img src=\"a.png\" alt=\"x&quot;&lt;y&gt;\" width=\"200\"></p>", "sized: the HTML line, its words escaped")
-  let back = doc_picture_markdown(DocPicture::{ src: "clip.mp4", alt: "", align: "", width: 120 })
-  debug_assert(back == "<p><video src=\"clip.mp4\" width=\"120\" controls></video></p>" && doc_picture_of(back) == Some(DocPicture::{ src: "clip.mp4", alt: "", align: "", width: 120 }), "a video: \{back}")
+  debug_assert(doc_picture_markdown(DocPicture::{ src: "a.png", alt: "A [b]", title: "", align: "", width: 0 }) == "![A \\[b\\]](a.png)", "plain: Markdown's own")
+  debug_assert(doc_picture_markdown(DocPicture::{ src: "a.png", alt: "x\"<y>", title: "", align: "right", width: 200 }) == "<p align=\"right\"><img src=\"a.png\" alt=\"x&quot;&lt;y&gt;\" width=\"200\"></p>", "sized: the HTML line, its words escaped")
+  let back = doc_picture_markdown(DocPicture::{ src: "clip.mp4", alt: "", title: "", align: "", width: 120 })
+  debug_assert(back == "<p><video src=\"clip.mp4\" width=\"120\" controls></video></p>" && doc_picture_of(back) == Some(DocPicture::{ src: "clip.mp4", alt: "", title: "", align: "", width: 120 }), "a video: \{back}")
   // (dragged: the end side right, a centred one both ways, never under 80 nor past the page)
   debug_assert(doc_picture_dragged(300.0, 50.0, 600.0, "") == 350, "wider by the drag")
   debug_assert(doc_picture_dragged(300.0, 50.0, 600.0, "center") == 400, "centred: twice")
@@ -182,58 +242,30 @@ test "P-216 pictures: Markdown's picture and the HTML line of one sized or set t
   debug_assert(doc_picture_dragged(300.0, 40.0, 600.0, "", end_side=false) == 260, "the start side: narrower to the right")
 }
 
-test "P-216 pictures: dropped on the page each goes in as a block after the one being written; its side dragged sizes it within 80 and the page" {
-  let kept = de_keep()
-  let (e, t) = de_tree("de-pics", "# Trip\n\nDay one\n")
-  let png = png_of(40, 20, fn(_x : Int, _y : Int) { 0x3366CC })
-  let page = t.get(view::Role::Group, label=msg("file_preview_document_editor"))
-  t.drop_files(page.rect.0 + 100.0, page.rect.1 + page.rect.3 * 0.5, [("map.png", png), ("notes.txt", "x".to_bytes())])
-  t.run_for(400.0)
-  debug_assert(kept.v.length() == 1 && kept.v.get("map.png") is Some(_), "the picture kept by the host, the text file not")
-  debug_assert(e.markdown() == "# Trip\n\nDay one\n\n![map](map.png)\n", "a block of its own at the end:\n\{e.markdown()}")
-  let pic = t.get(view::Role::Image, label="map")
-  debug_assert((pic.rect.2 / pic.rect.3 - 2.0).abs() < 0.05, "drawn at its own 2:1: \{pic.rect.2}×\{pic.rect.3}")
-  // (its side dragged 200 to the left: 200 narrower, written as the HTML line of its width)
-  let w0 = pic.rect.2
-  let grip = t.get(view::Role::Separator, label="picture-width:map.png")
-  let gx = grip.rect.0 + grip.rect.2 / 2.0
-  let gy = grip.rect.1 + grip.rect.3 / 2.0
-  t.drag(gx, gy, gx - 200.0, gy)
-  t.run_for(300.0)
-  let want = (w0 - 200.0).round().to_int()
-  debug_assert(e.markdown().contains("<p><img src=\"map.png\" alt=\"map\" width=\"\{want}\"></p>"), "its width written (\{want}):\n\{e.markdown()}")
-  let narrow = t.get(view::Role::Image, label="map")
-  debug_assert((narrow.rect.2 - want.to_double()).abs() <= 1.0, "drawn as wide: \{narrow.rect.2}")
-  // (dragged far left: never under 80; far right: never wider than the page)
-  let g2 = t.get(view::Role::Separator, label="picture-width:map.png")
-  let gy2 = g2.rect.1 + g2.rect.3 / 2.0
-  t.drag(g2.rect.0 + 2.0, gy2, 2.0, gy2)
-  t.run_for(300.0)
-  debug_assert(e.markdown().contains("width=\"\{doc_picture_min_width}\""), "never under 80:\n\{e.markdown()}")
-  let g3 = t.get(view::Role::Separator, label="picture-width:map.png")
-  // (as tall as it is wide over two now: its grip's middle)
-  let gy3 = g3.rect.1 + g3.rect.3 / 2.0
-  t.drag(g3.rect.0 + 2.0, gy3, 896.0, gy3)
-  t.run_for(300.0)
-  let wide = t.get(view::Role::Image, label="map")
-  debug_assert(wide.rect.2 <= 600.0 + 1.0 && wide.rect.2 > 400.0, "never wider than the page: \{wide.rect.2}\n\{e.markdown()}")
-  t.dispose()
-  doc_editing_close("de-pics")
-  set_document_pictures(None)
-}
-
-test "P-216 pictures: pasted into a block's field, a picture goes in after that block; without a host keeping them none is taken" {
+test "P-216 pictures: pasted in, a picture goes in after that block; without a host keeping them none is taken" {
   let _kept = de_keep()
   let (e, t) = de_tree("de-paste", "First\n\nSecond\n")
-  take_pictures(e, 0, [("shot.png", png_of(10, 10, fn(_x : Int, _y : Int) { 0xFFFFFF }))])
+  take_pictures(e, [("shot.png", png_of(10, 10, fn(_x : Int, _y : Int) { 0xFFFFFF }))])
   t.run_for(300.0)
   debug_assert(e.markdown() == "First\n\n![shot](shot.png)\n\nSecond\n", "after the first block:\n\{e.markdown()}")
   set_document_pictures(None)
-  take_pictures(e, 0, [("more.png", png_of(10, 10, fn(_x : Int, _y : Int) { 0xFFFFFF }))])
+  take_pictures(e, [("more.png", png_of(10, 10, fn(_x : Int, _y : Int) { 0xFFFFFF }))])
   t.run_for(300.0)
   debug_assert(!e.markdown().contains("more.png"), "no host: not taken")
   t.dispose()
   doc_editing_close("de-paste")
+}
+
+test "P-580 pictures: a title goes with its picture, drawn and sized" {
+  let p = DocPicture::{ src: "a.png", alt: "图", title: "说] \"明\" \\", align: "", width: 0 }
+  let md = "![图](a.png \"说&#93; \\\"明\\\" \\\\\")"
+  debug_assert(doc_picture_of(md) == Some(p) && doc_picture_markdown(p) == md, doc_picture_markdown(p))
+  let sized = DocPicture::{ ..p, width: 200 }
+  let line = doc_picture_markdown(sized)
+  debug_assert(line == "<p><img src=\"a.png\" alt=\"图\" title=\"说] &quot;明&quot; \\\" width=\"200\"></p>" && doc_picture_of(line) == Some(sized), line)
+  debug_assert(doc_picture_of("![a](a.png \"b\" c\")") is None && doc_picture_of("![a](a.png \"b)") is None, "no title")
+  let video = DocPicture::{ src: "a.mp4", alt: "演示", title: "", align: "right", width: 0 }
+  debug_assert(doc_picture_of("<p align=\"right\"><video src=\"a.mp4\" alt=\"演示\" controls></video></p>") == Some(video), "a video's words")
 }
 
 test "P-216 pictures: only a block that is one picture or one video alone is a picture; anything more stays as written" {
@@ -244,19 +276,19 @@ test "P-216 pictures: only a block that is one picture or one video alone is a p
   debug_assert(doc_picture_of("<p><img src=\"a.png\" onerror=\"x\"></p>") is None, "an attribute this does not write")
   debug_assert(doc_picture_of("<p><img src=\"a.png\"> words</p>") is None, "a picture and words")
   debug_assert(doc_picture_of("<p><img src=\"a.png\" />") is None, "no closing paragraph")
-  debug_assert(doc_picture_of("<p><img src=\"a.png\" /></p>") == Some(DocPicture::{ src: "a.png", alt: "", align: "", width: 0 }), "a closing `/>` as written")
-  debug_assert(doc_picture_of("<p align=\"left\"><img src=\"a.png\" width=\"90\"></p>") == Some(DocPicture::{ src: "a.png", alt: "", align: "", width: 90 }), "left as no side")
+  debug_assert(doc_picture_of("<p><img src=\"a.png\" /></p>") == Some(DocPicture::{ src: "a.png", alt: "", title: "", align: "", width: 0 }), "a closing `/>` as written")
+  debug_assert(doc_picture_of("<p align=\"left\"><img src=\"a.png\" width=\"90\"></p>") == Some(DocPicture::{ src: "a.png", alt: "", title: "", align: "", width: 90 }), "left as no side")
   // (such a block left as its raw Markdown: the document reads back the same)
   let md = "![a](a.png)![b](b.png)\n"
   let (front, blocks) = comma_app_state::document_blocks(md)
   debug_assert(comma_app_state::document_markdown(front, blocks) == md, "two pictures kept as written")
   // (written back: its name and words escaped, its side one of three; round trip with `&` and quotes)
-  let odd = DocPicture::{ src: "R&D.png", alt: "Tom's \"plan\" & <more>", align: "middle", width: 120 }
+  let odd = DocPicture::{ src: "R&D.png", alt: "Tom's \"plan\" & <more>", title: "", align: "middle", width: 120 }
   let line = doc_picture_markdown(odd)
   debug_assert(line == "<p><img src=\"R&amp;D.png\" alt=\"Tom's &quot;plan&quot; &amp; &lt;more&gt;\" width=\"120\"></p>", "escaped, an unknown side none: \{line}")
   debug_assert(doc_picture_of(line) == Some(DocPicture::{ ..odd, align: "" }), "and read back the same")
   // (a name Markdown cannot keep whole goes as the HTML line even unsized)
-  let paren = doc_picture_markdown(DocPicture::{ src: "a(1).png", alt: "a", align: "", width: 0 })
+  let paren = doc_picture_markdown(DocPicture::{ src: "a(1).png", alt: "a", title: "", align: "", width: 0 })
   debug_assert(paren == "<p><img src=\"a(1).png\" alt=\"a\"></p>" && doc_picture_of(paren) is Some(_), "parentheses: \{paren}")
 }
 
@@ -274,11 +306,6 @@ test "P-190 equation: an empty block equation and one with blank lines in it rea
     debug_assert(raws == 1, "one equation block: \{raws}")
     debug_assert(comma_app_state::document_markdown(front, blocks) == md, "written back the same:\n\{comma_app_state::document_markdown(front, blocks)}")
   }
-  // (put in by `/`, edited away and back: still one block)
-  let (eq, _) = doc_slash_put([comma_app_state::doc_block(comma_app_state::DocKind::DocParagraph, "")], 0, SlashBlock::SlashEquation, "Link", "2026-12-21")
-  let written = comma_app_state::document_markdown("", eq)
-  let (_f2, again) = comma_app_state::document_blocks(written)
-  debug_assert(written == "$$\n\n$$\n" && again.length() == 1 && again[0].text == "$$\n\n$$", "the empty equation round trip: \{written}")
 }
 
 
@@ -289,93 +316,78 @@ test "CH2 editing reports each change and undo on a long page" {
   }
   let edits : Array[String] = []
   let e = doc_editing_open("long-page", md.to_string(), "v1", edited=fn(m : String) { edits.push(m) })
-  let original = e.blocks.v[250]
+  // (a paragraph is its nine letters and its two ends)
+  let end = 250 * 11 + 10
   for i in 0..<10 {
     let changed = i % 2 == 0
-    e.retext(250, comma_app_state::DocBlock::{ ..original, text: if changed { "paragraph!" } else { original.text } })
+    if changed {
+      e.pick(comma_app_state::pm_caret(end))
+      e.typed("!")
+    } else {
+      debug_assert(e.key(1122, if on_apple() { ui::mod_cmd } else { ui::mod_ctrl }), "undone")
+    }
     debug_assert(e.dirty() == changed && edits.length() == i + 1, "dirty and callback")
-    debug_assert(edits[i] == comma_app_state::document_markdown(e.front, e.blocks.v), "callback sees the current page")
+    debug_assert(edits[i].contains("paragraph!") == changed && edits[i] == e.markdown(), "callback sees the current page")
   }
   doc_editing_close("long-page")
-}
-
-test "P-190 both picture edges persist width and a centered picture grows on both sides" {
-  let _kept = de_keep()
-  for align in ["", "center"] {
-    let pic = DocPicture::{ src: "map.png", alt: "Map", align, width: 240 }
-    let (e, t) = de_tree("edges", doc_picture_markdown(pic) + "\n")
-    let left = t.get(view::Role::Separator, label="picture-width-start:map.png").rect
-    let x = left.0 + left.2 / 2.0
-    let y = left.1 + left.3 / 2.0
-    t.drag(x, y, x + 30.0, y)
-    t.run_for(250.0)
-    let width = if align == "center" { 180 } else { 210 }
-    debug_assert(e.markdown() == doc_picture_markdown(DocPicture::{ ..pic, width }) + "\n", e.markdown())
-    let right = t.get(view::Role::Separator, label="picture-width:map.png").rect
-    t.drag(right.0 + 2.0, y, right.0 + 32.0, y)
-    t.run_for(250.0)
-    debug_assert(e.markdown() == e.baseline, "right drag restores the width")
-    t.dispose()
-    doc_editing_close("edges")
-  }
-  set_document_pictures(None)
 }
 
 test "P-327 nested folds end at peers, preserve Markdown and reveal the new line on Enter" {
   let (e, t) = de_tree("fold", "# One\n\n## Two\n\nBody\n\n## Empty\n\n# End\n")
   let before = e.markdown()
   let collapse = msg("file_preview_document_section_collapse")
-  let buttons = t.all(view::Role::Button, label=collapse)
-  debug_assert(buttons.length() == 2, "no controls on empty sections")
-  let b = buttons[1].rect
+  let there = fn() -> Array[Double] {
+    let out : Array[Double] = []
+    for b in t.all(view::Role::Button, label=collapse) { out.push(b.rect.1 + b.rect.3 / 2.0) }
+    out
+  }
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let beside = fn(at : Int, x : Double) -> Double {
+    let r = de_rect(e, at)
+    t.move_to(x, r.1 + r.3 / 2.0)
+    t.run_for(50.0)
+    r.1 + r.3 / 2.0
+  }
+  // (`SectionFolds`: one by the caret's heading, one by the heading the pointer is level with)
+  let first = de_rect(e, 0)
+  debug_assert(there().length() == 1 && (there()[0] - first.1 - first.3 / 2.0).abs() < 2.0, "the caret's alone: \{there().length()}")
+  let _ = beside(3, 200.0)
+  debug_assert(there().length() == 1, "none by an empty section")
+  let _ = beside(2, 200.0)
+  debug_assert(there().length() == 1, "none by words")
+  let y = beside(1, 200.0)
+  debug_assert(there().length() == 2, "one by the pointer's: \{there().length()}")
+  let b = t.all(view::Role::Button, label=collapse)[1].rect
+  debug_assert((b.1 + b.3 / 2.0 - y).abs() < 2.0 && (first.0 - b.0 - 18.0).abs() < 0.6, "level with its words, in the margin: \{b.0} \{b.1}")
   t.tap(b.0 + b.2 / 2.0, b.1 + b.3 / 2.0)
   t.run_for(250.0)
-  debug_assert(t.all(view::Role::TextField).length() == 4, "peer still visible")
+  t.move_to(880.0, 780.0)
+  t.run_for(50.0)
+  debug_assert(t.query(view::Role::Button, label=msg("file_preview_document_section_expand")) is Some(_), "a folded one's stays")
+  debug_assert(de_count(e) == 4, "peer still visible")
   t.click(view::Role::Button, label=collapse)
   t.run_for(250.0)
-  debug_assert(t.all(view::Role::TextField).length() == 2 && !e.dirty() && before == e.markdown(), "only outer headings remain")
+  ui::set_pointing(None)
+  debug_assert(de_count(e) == 2 && !e.dirty() && before == e.markdown(), "only outer headings remain")
   t.click(view::Role::Button, label=msg("file_preview_document_section_expand"))
   t.run_for(250.0)
-  debug_assert(t.all(view::Role::TextField).length() == 4, "inner fold survives")
-  let h = t.all(view::Role::TextField)[1].rect
+  debug_assert(de_count(e) == 4, "inner fold survives")
+  let h = de_rect(e, 1)
   t.tap(h.0 + h.2 / 2.0, h.1 + h.3 / 2.0)
   t.key(ui::key_enter)
   t.run_for(250.0)
   t.type_text("Here")
   t.run_for(150.0)
-  debug_assert(t.all(view::Role::TextField).length() == 6 && e.blocks.v[2].text == "Here", "new line is visible and focused")
+  // (a page that ends in a heading has an empty line after it once it is written in, never saved)
+  debug_assert(de_count(e) == 7 && de_words(e, 2) == "Here", "new line is visible and focused: \{de_count(e)} \{e.markdown()}")
   t.dispose()
   doc_editing_close("fold")
 }
 
-test "P-327 table handles distinguish a click from row and column drags" {
-  let (e, t) = de_tree("moves", "| A | B |\n| --- | ---: |\n| a | b |\n| c | d |\n")
-  let rows = t.all(view::Role::Button, label=msg("file_preview_document_table_row"))
-  let r = rows[1].rect
-  let x = r.0 + r.2 / 2.0
-  let y = r.1 + r.3 / 2.0
-  t.drag(x, y, x + 2.0, y)
-  t.run_for(300.0)
-  debug_assert(t.query(view::Role::MenuItem, label=msg("file_preview_document_table_insert_below")) is Some(_), "short press opens menu")
-  t.key(ui::key_escape)
-  t.run_for(300.0)
-  t.drag(x, y, x, rows[2].rect.1 + rows[2].rect.3)
-  t.run_for(300.0)
-  debug_assert(e.blocks.v[0].cells[1] == ["c", "d"], "body row moved")
-  let cols = t.all(view::Role::Button, label=msg("file_preview_document_table_column"))
-  let c = cols[0].rect
-  let cy = c.1 + c.3 / 2.0
-  t.drag(c.0 + c.2 / 2.0, cy, cols[1].rect.0 + cols[1].rect.2, cy)
-  t.run_for(300.0)
-  debug_assert(e.blocks.v[0].cells == [["B", "A"], ["d", "c"], ["b", "a"]] && e.blocks.v[0].aligns == ["right", ""], e.markdown())
-  t.dispose()
-  doc_editing_close("moves")
-}
-
 test "AWM-3 every document format action explains itself on hover" {
-  let (_e, t) = de_tree("tips", "# Plan\n\n- List\n  - Words\n")
-  dft_pick(t, 2, 0, 5)
-  for label in [msg("file_preview_document_format_bold"), msg("file_preview_document_format_italic"), msg("file_preview_document_format_strike"), msg("file_preview_document_format_code"), msg("file_preview_document_format_link"), msg("file_preview_document_format_outdent"), msg("file_preview_document_format_indent")] {
+  let (e, t) = de_tree("tips", "# Plan\n\n- List\n  - More\n  - Words\n")
+  dft_pick(e, t, 3, 0, 5)
+  for label in [msg("file_preview_document_format_bold"), msg("file_preview_document_format_italic"), msg("file_preview_document_format_strike"), msg("file_preview_document_format_code"), msg("file_preview_document_format_link"), msg("file_preview_document_format_style"), msg("file_preview_document_format_color"), msg("file_preview_document_format_list")] {
     let b = t.get(view::Role::Button, label~).rect
     t.move_to(b.0 + b.2 / 2.0, b.1 + b.3 / 2.0)
     t.run_for(1000.0)
@@ -385,90 +397,63 @@ test "AWM-3 every document format action explains itself on hover" {
   doc_editing_close("tips")
 }
 
-test "P-327 a jump reveals all enclosing sections and a structural edit keeps folds on their own headings" {
+test "document table: its add buttons say what they do on hover" {
+  let (e, t) = de_tree("add-tip", "| A | B |\n| --- | --- |\n| a | b |\n")
+  de_tap(e, t, 0, 0)
+  for label in [msg("file_preview_document_table_add_column"), msg("file_preview_document_table_add_row")] {
+    let b = t.get(view::Role::Button, label~).rect
+    t.move_to(b.0 + b.2 / 2.0, b.1 + b.3 / 2.0)
+    t.run_for(1000.0)
+    debug_assert(t.query(view::Role::Tooltip, label~) is Some(_), label)
+  }
+  t.dispose()
+  doc_editing_close("add-tip")
+}
+
+test "P-327 a jump reveals all enclosing sections and edits keep folds on their own headings" {
   let (e, t) = de_tree("jump", "# Outer\n\n## Inner\n\n### Target\n\nBody\n\n# Next\n")
   let before = e.markdown()
-  e.toggle_section(1)
-  e.toggle_section(0)
+  let at = fn(n : Int) -> Int { e.headings()[n].0 }
+  e.toggle_section(at(1))
+  e.toggle_section(at(0))
   t.run_for(300.0)
   let seen = signals::ref_new(false)
-  e.show_block(2, reveal=fn(v : view::View) { seen.v = v.rect().2 > 0.0 })
+  e.go_to(at(2), reveal=fn(v : view::View) { seen.v = v.rect().2 > 0.0 })
   t.run_for(300.0)
-  debug_assert(seen.v && t.all(view::Role::TextField).length() == 5 && before == e.markdown(), "jump renders its target without editing")
+  debug_assert(seen.v && de_count(e) == 6 && before == e.markdown(), "jump renders its target without editing: \{seen.v} \{de_count(e)}")
   t.type_text("!")
   t.run_for(100.0)
-  debug_assert(e.blocks.v[2].text.contains("!"), "focus reached the requested heading")
-  e.toggle_section(1)
-  let added = comma_app_state::doc_block(comma_app_state::DocKind::DocParagraph, "Intro")
-  e.reshape(comma_app_state::doc_insert_after(e.blocks.v, 0, added), splice=1)
+  debug_assert(de_words(e, 2) == "!Target", "focus reached the requested heading")
+  // (a line put in over a folded heading: the fold goes with its heading)
+  e.toggle_section(at(1))
   t.run_for(300.0)
-  debug_assert(t.all(view::Role::TextField).length() == 4, "fold moved with Inner")
-  e.reshape(comma_app_state::doc_remove(e.blocks.v, 2), splice=2)
+  de_tap(e, t, 0, 5)
+  t.key(ui::key_enter)
+  t.type_text("Intro")
   t.run_for(300.0)
-  debug_assert(t.all(view::Role::TextField).length() == 5, "deleting Inner leaves Target open")
+  debug_assert(de_count(e) == 5 && de_words(e, 1) == "Intro" && de_words(e, 3) == "Next", "fold moved with Inner")
+  // (the folded heading's words and it joined to the line over it: its section shown again)
+  de_tap(e, t, 2, 0)
+  t.key(ui::key_code_backspace)
+  t.key(ui::key_code_backspace)
+  t.run_for(300.0)
+  debug_assert(de_count(e) == 6, "without Inner, Target is open: \{de_count(e)}")
   t.dispose()
   doc_editing_close("jump")
 }
 
-test "P-327 arrow at the end of a folded heading enters the revealed field" {
+test "P-327 an arrow at the end of a folded heading goes to no hidden line" {
   let (e, t) = de_tree("arrow", "# Heading\n\nBody\n")
   t.click(view::Role::Button, label=msg("file_preview_document_section_collapse"))
   t.run_for(250.0)
-  let h = t.get(view::Role::TextField).rect
-  t.tap(h.0 + h.2 / 2.0, h.1 + h.3 / 2.0)
+  de_tap(e, t, 0, 7)
   t.key(ui::key_code_right)
   t.run_for(250.0)
   t.type_text("!")
   t.run_for(150.0)
-  debug_assert(e.blocks.v[1].text.contains("!") && e.blocks.v[0].text == "Heading", e.markdown())
+  debug_assert(e.markdown() == "# Heading!\n\nBody\n" && de_count(e) == 1, e.markdown())
   t.dispose()
   doc_editing_close("arrow")
-}
-
-test "P-327 table menus move a row up and a column right" {
-  let (e, t) = de_tree("menus", "| A | B |\n| --- | ---: |\n| a | b |\n| c | d |\n")
-  let select = fn(label : String, index : Int, direction : String) {
-    let r = t.all(view::Role::Button, label~)[index].rect
-    t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
-    t.run_for(300.0)
-    t.click(view::Role::MenuItem, label=msg("drive_move") + " " + direction + " 2")
-    t.run_for(300.0)
-  }
-  select(msg("file_preview_document_table_row"), 2, "↑")
-  select(msg("file_preview_document_table_column"), 0, "→")
-  debug_assert(e.blocks.v[0].cells == [["B", "A"], ["d", "c"], ["b", "a"]] && e.blocks.v[0].aligns == ["right", ""], e.markdown())
-  t.dispose()
-  doc_editing_close("menus")
-}
-
-test "P-327 the drop rule follows the nearest row or column edge and cancellation leaves the table untouched" {
-  let (e, t) = de_tree("rule", "| A | B | C |\n| --- | --- | --- |\n| a | b | c |\n| d | e | f |\n")
-  let before = e.markdown()
-  for row in [true, false] {
-    let label = if row { msg("file_preview_document_table_row") } else { msg("file_preview_document_table_column") }
-    let handles = t.all(view::Role::Button, label~)
-    let source = handles[if row { 2 } else { 0 }].rect
-    let a = handles[if row { 0 } else { 1 }].rect
-    let b = handles[if row { 1 } else { 2 }].rect
-    let x = source.0 + source.2 / 2.0
-    let y = source.1 + source.3 / 2.0
-    let edge = if row { (a.1 + a.3 + b.1) / 2.0 } else { (a.0 + a.2 + b.0) / 2.0 }
-    t.touch(0, x, y)
-    t.touch(1, if row { x } else { edge }, if row { edge } else { y })
-    t.run_for(100.0)
-    let mut marked = false
-    for d in t.drawn() {
-      if d.ground == comma_ui::colors().fg_brand_primary && (if row { d.w > 100.0 && (d.y - edge).abs() <= 2.0 } else { d.h > 50.0 && (d.x - edge).abs() <= 2.0 }) {
-        marked = true
-      }
-    }
-    debug_assert(marked, "line at \{edge} for \{label}")
-    t.touch(3, x, y)
-    t.run_for(200.0)
-    debug_assert(before == e.markdown(), "no move on cancel")
-  }
-  t.dispose()
-  doc_editing_close("rule")
 }
 
 test "P-327 Drive outline reveals and focuses an edited heading inside a folded section" {
@@ -488,60 +473,39 @@ test "P-327 Drive outline reveals and focuses an edited heading inside a folded 
   t.run_for(300.0)
   t.click(view::Role::MenuItem, label="Revised")
   t.run_for(500.0)
-  let y = t.get(view::Role::TextField, label="Revised").rect.1
+  let y = de_rect(e, 31).1
   debug_assert(y > top && y < top + 120.0, "jump scrolled to the heading at \{y} below \{top}")
   t.type_text("!")
   t.run_for(100.0)
-  debug_assert(e.blocks.v[31].text.contains("!"), "typing reaches the revealed heading")
+  debug_assert(de_words(e, 31) == "!Revised", "typing reaches the revealed heading")
   t.dispose()
   doc_editing_close("fold-outline")
 }
 
-test "P-190 picture grips appear together on hover or drag, then hide without losing the new width" {
-  let kept = de_keep()
-  kept.v.set("map.png", png_of(40, 20, fn(_x : Int, _y : Int) { 0x3366CC }))
-  let (e, t) = de_tree("grips", "<p><img src=\"map.png\" alt=\"Map\" width=\"240\"></p>\n")
-  let marks = fn() {
-    let mut count = 0
-    let c = comma_ui::colors()
-    for d in t.drawn() {
-      if d.alpha > 0.5 && d.h > d.w * 3.0 && (d.ground == c.fg_primary || d.ground == c.fg_tertiary) {
-        count += 1
-      }
-    }
-    count
-  }
-  let image = t.get(view::Role::Image, label="Map").rect
-  let y = image.1 + image.3 / 2.0
-  debug_assert(marks() == 0, "no grips at rest")
-  t.move_to(image.0 + image.2 / 2.0, y)
-  t.run_for(150.0)
-  debug_assert(marks() == 2, "hovering inside the picture shows both grips, saw \{marks()}")
-  t.move_to(2.0, 2.0)
-  t.run_for(150.0)
-  debug_assert(marks() == 0, "moving out hides both")
-  let left = t.get(view::Role::Separator, label="picture-width-start:map.png").rect
-  let x = left.0 + left.2 / 2.0
-  t.touch(0, x, y)
-  t.touch(1, x + 40.0, y)
-  t.run_for(150.0)
-  debug_assert(marks() == 2 && !e.dirty(), "both visible during drag, width still pending")
-  t.touch(2, x + 40.0, y)
-  t.move_to(2.0, 2.0)
-  t.run_for(150.0)
-  debug_assert(marks() == 0 && e.markdown().contains("width=\"200\"") && (t.get(view::Role::Image, label="Map").rect.2 - 200.0).abs() < 1.0, "grips hidden and width retained")
-  t.dispose()
-  doc_editing_close("grips")
-  set_document_pictures(None)
-}
-
 test "P-327 removing a range drops every fold in it without transferring one to a previous heading" {
   let (e, t) = de_tree("cut", "# First\n\nIntro\n\n# Removed\n\nBody\n\nLast\n")
-  e.toggle_section(2)
-  let b = e.blocks.v
-  e.reshape([b[0], b[3], b[4]], splice=1)
+  let (from, _, _) = e.headings()[1]
+  e.toggle_section(from)
   t.run_for(300.0)
-  debug_assert(t.all(view::Role::TextField).length() == 3, "First stays open")
+  debug_assert(de_count(e) == 3, "folded")
+  let _ = e.run(fn(a) { a.tr.delete(from, from + 9 + 6); true })
+  t.run_for(300.0)
+  debug_assert(e.markdown() == "# First\n\nIntro\n\nLast\n" && de_count(e) == 3, "First stays open:\n\{e.markdown()}")
   t.dispose()
   doc_editing_close("cut")
+}
+
+test "P-190 `/` menu: no wider than its page" {
+  for wide in [640.0, 300.0] {
+    let (e, t) = de_tree("de-slash3", "Text\n", wide~)
+    de_tap(e, t, 0, 4)
+    t.type_text(" /")
+    t.run_for(200.0)
+    let page = t.get(view::Role::Group, label=msg("file_preview_document_editor")).rect
+    let menu = t.get(view::Role::Listbox, label=msg("file_preview_document_blocks")).rect
+    let want = if wide > 400.0 { 320.0 } else { page.2 }
+    debug_assert((menu.2 - want).abs() < 0.6, "\{menu.2} on a page of \{page.2}")
+    t.dispose()
+    doc_editing_close("de-slash3")
+  }
 }

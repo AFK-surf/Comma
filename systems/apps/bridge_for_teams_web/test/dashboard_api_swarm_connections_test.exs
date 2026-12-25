@@ -656,10 +656,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmConnectionsTest do
       assert data["project"] == %{
                "id" => project.id,
                "name" => "Acme",
-               "role" => "admin",
-               "operator" => false,
-               "operator_paused" => false,
-               "operator_greeted" => false
+               "role" => "admin"
              }
 
       assert data["org_admin"] == true
@@ -712,7 +709,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmConnectionsTest do
       assert query_count(conn, connections_path(org, project)) == one
     end
 
-    test "an Operator Swarm says so and whether Day 1 started, and a Slack connect carries its app and bot names",
+    test "a Slack connect carries its app and bot names",
          %{
            conn: conn,
            org: org,
@@ -720,19 +717,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmConnectionsTest do
          } do
       put_env(:salix_client, ManyConnectsSalixClient)
 
-      project
-      |> Ecto.Changeset.change(
-        operator_role_template: "customer_support",
-        operator_paused_at: SystemsClock.utc_now(),
-        operator_greeted_at: SystemsClock.utc_now()
-      )
-      |> BridgeForTeams.Repo.update!()
-
       data = conn |> get(connections_path(org, project)) |> json_response(200) |> data()
-
-      assert data["project"]["operator"] == true
-      assert data["project"]["operator_paused"] == true
-      assert data["project"]["operator_greeted"] == true
 
       assert [
                %{

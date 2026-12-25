@@ -1,0 +1,67 @@
+// Settings › Devices, this computer as the app on it knows it (useDeviceSettingsCategory.tsx `localConnector`,
+// useCommaConnectorScope): there once the host says it runs on a computer, its connection and access as its own
+// connector says them, a change of access under way and its answer.
+
+import "comma_app_state"
+import "comma_protocol"
+import "signals"
+
+fn lcb_app(b : Bridge) -> Option[comma_app_state::LocalComputer] {
+  signals::untracked(fn() { b.model.devices.get().this_app })
+}
+
+fn lcb_is(b : Bridge, available : Bool, access : String, pending : Bool) -> Bool {
+  match lcb_app(b) {
+    Some(l) => l.available == available && l.access == access && l.pending == pending
+    None => false
+  }
+}
+
+test "this computer: in no list where the host runs on none; connecting till its connection is said up, with the access it gives, another workspace's told apart" {
+  let r = signed_in()
+  r.b.sync()
+  let ws = r.b.ports.core.current_workspace().unwrap_or("")
+  debug_assert(ws != "" && lcb_app(r.b) is None, "none in a browser")
+  r.b.runs_on_computer()
+  debug_assert(lcb_is(r.b, false, "read", false), "there at once, connecting")
+  r.b.set_local_connector("ws_other", Some((true, "")))
+  debug_assert(lcb_is(r.b, false, "read", false), "another workspace's says nothing of this one's")
+  r.b.set_local_connector(ws, Some((true, "")))
+  debug_assert(lcb_is(r.b, true, "full", false), "up, Full")
+  r.b.set_local_connector(ws, Some((true, comma_protocol::LOCAL_FILE_READ_SCOPE)))
+  debug_assert(lcb_is(r.b, true, "read", false), "Read")
+  r.b.set_local_connector(ws, None)
+  debug_assert(lcb_is(r.b, false, "read", false), "gone")
+  r.b.set_local_connector(ws, Some((true, "")))
+  r.b.forget_local_connectors()
+  debug_assert(lcb_is(r.b, false, "read", false), "another session: nothing known")
+}
+
+test "this computer: an access change is pending till its answer; done it holds, a failure is said till the connection is up again" {
+  let (app, b) = sdb_signed_in()
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+  app.settle()
+  let ws = b.ports.core.current_workspace().unwrap_or("")
+  debug_assert(ws != "" && signals::untracked(fn() { b.model.devices.get().workspace }) == ws, "the page's workspace")
+  let calls : Array[String] = []
+  b.on_local_connector_scope_async(fn(_ws : String, sc : String) { calls.push(sc) })
+  b.runs_on_computer()
+  b.set_local_connector(ws, Some((true, "")))
+  let ask = fn(sc : String) { b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetLocalConnectorScope(sc)))) }
+  ask(comma_protocol::LOCAL_FILE_READ_SCOPE)
+  b.set_local_connector(ws, Some((false, "")))
+  debug_assert(calls.length() == 1 && lcb_is(b, false, "full", true), "under way")
+  b.local_connector_scope_done(ws, comma_protocol::LOCAL_FILE_READ_SCOPE, Ok(()))
+  debug_assert(lcb_is(b, false, "read", false), "answered: Read")
+  // (the feed made again, for another workspace's: it holds)
+  b.set_local_connector("ws_other", Some((true, "")))
+  debug_assert(lcb_is(b, false, "read", false), "Read still")
+  let failed = fn() { signals::untracked(fn() { b.model.devices.get().access_failed }) }
+  ask("")
+  b.local_connector_scope_done(ws, "", Err("connector_scope_timeout"))
+  debug_assert(failed() && lcb_is(b, false, "read", false), "refused: said, as it was")
+  b.set_local_connector("ws_other", None)
+  debug_assert(failed(), "said still")
+  b.set_local_connector(ws, Some((true, comma_protocol::LOCAL_FILE_READ_SCOPE)))
+  debug_assert(!failed() && lcb_is(b, true, "read", false), "up again: no longer said")
+}

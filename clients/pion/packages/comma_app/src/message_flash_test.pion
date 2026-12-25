@@ -1,0 +1,326 @@
+// What a jump to a message lights (useTurnReveal.ts `data-reveal-highlight`, chat-messages.css
+// `comma-chat-reveal-highlight`): the message it lands on, in two pulses gone after 1100 ms, once for each jump.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+// (each flash seen now: where it is and how much of it)
+fn mf_seen(t : ui::Tester) -> Array[(Double, Double, Double, Double, Double)] {
+  let lit = comma_ui::colors().utility_brand_50
+  let out : Array[(Double, Double, Double, Double, Double)] = []
+  for d in t.drawn() {
+    if d.ground == lit && d.alpha > 0.0 {
+      out.push((d.x, d.y, d.w, d.h, d.alpha))
+    }
+  }
+  out
+}
+
+// (the box of the bubble holding `words`, its ground `ground`)
+fn mf_bubble(t : ui::Tester, words : String, ground : Int64) -> (Double, Double, Double, Double) {
+  let (wx, wy, _, _) = rect_of_words(t, words).unwrap_or((-1.0, -1.0, 0.0, 0.0))
+  for d in t.drawn() {
+    if d.ground == ground && wx >= d.x && wx < d.x + d.w && wy >= d.y && wy < d.y + d.h {
+      return (d.x, d.y, d.w, d.h)
+    }
+  }
+  (-1.0, -1.0, 0.0, 0.0)
+}
+
+// (the flash over `words`, how much of it; 0 none)
+fn mf_over(t : ui::Tester, words : String) -> Double {
+  match rect_of_words(t, words) {
+    Some((x, y, _, _)) => {
+      for f in mf_seen(t) {
+        if x >= f.0 && x < f.0 + f.2 && y >= f.1 && y < f.1 + f.3 {
+          return f.4
+        }
+      }
+      0.0
+    }
+    None => 0.0
+  }
+}
+
+fn mf_near(a : Double, b : Double) -> Bool {
+  a - b < 1.0 && b - a < 1.0
+}
+
+// (its pulses over `ms`, how long it was seen, and the most of each)
+fn mf_pulses(t : ui::Tester, words : String, ms : Double) -> (Array[Double], Double) {
+  let tops : Array[Double] = []
+  let mut last = mf_over(t, words)
+  let mut up = false
+  let mut seen = 0.0
+  let mut at = 0.0
+  while at < ms {
+    t.run_shown(10.0)
+    at += 10.0
+    let a = mf_over(t, words)
+    if a > 0.0 {
+      seen += 10.0
+    }
+    if a > last {
+      if !up {
+        tops.push(a)
+        up = true
+      } else {
+        tops[tops.length() - 1] = a
+      }
+    } else if a < last {
+      up = false
+    }
+    last = a
+  }
+  (tops, seen)
+}
+
+fn mf_step(m : comma_app_state::AppModel, id : String, thread~ : String = "t-q4") -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::RevealStep(thread, id)))
+}
+
+let mf_short : String = "Question 0: how is the release going today?"
+
+test "Message flash: a jump lights its message in two pulses gone after 1100 ms, and leaves nothing drawn or due" {
+  let m = cas_task_model("t-q4", cas_messages(4))
+  let (t, _) = cas_tester(m)
+  let rest = t.at_rest()
+  mf_step(m, "u-0")
+  let (tops, seen) = mf_pulses(t, mf_short, 1500.0)
+  debug_assert(tops.length() == 2 && tops[0] > 0.55 && tops[0] <= 0.6 && tops[1] > 0.4 && tops[1] <= 0.45, "two pulses, the second softer: \{tops.length()}")
+  debug_assert(seen > 1000.0 && seen <= 1110.0, "over its length: \{seen}")
+  debug_assert(mf_seen(t).length() == 0 && t.at_rest() == rest, "nothing of it after: \{t.rest_why()}")
+  // (asked again where it stands: lit again)
+  mf_step(m, "u-0")
+  t.run_shown(150.0)
+  debug_assert(mf_over(t, mf_short) > 0.4, "each press anew")
+  cas_done(t)
+}
+
+test "Message flash: round a reply with its writer's name, 4 over and under and 6 beside, beneath its bubbles; a person's bubble wholly and no further" {
+  let m = cas_task_model("t-q4", cas_messages(4))
+  let (t, _) = cas_tester(m)
+  let c = comma_ui::colors()
+  mf_step(m, "u-0")
+  t.run_shown(150.0)
+  let b = mf_bubble(t, mf_short, c.bg_brand_solid)
+  let f = mf_seen(t)
+  debug_assert(f.length() == 1 && mf_near(f[0].0, b.0) && mf_near(f[0].1, b.1) && mf_near(f[0].2, b.2) && mf_near(f[0].3, b.3), "the bubble's own box: \{f.length()}")
+  t.run_shown(1200.0)
+  mf_step(m, "a-1")
+  t.run_shown(150.0)
+  let one = mf_bubble(t, "Answer 1: the build passed.", c.markdown_bg_message)
+  let last = mf_bubble(t, "The checks ran on every platform", c.markdown_bg_message)
+  let name = msg("chat_actor_worker")
+  let f = mf_seen(t)
+  debug_assert(f.length() == 1 && one.2 > 0.0 && last.2 > 0.0, "one flash")
+  debug_assert(mf_near(f[0].0, one.0 - comma_tokens::space_sm) && mf_near(f[0].1 + f[0].3, last.1 + last.3 + comma_tokens::space_xs), "6 before it, 4 under its foot")
+  let wide = if one.2 > last.2 { one.2 } else { last.2 }
+  debug_assert(mf_near(f[0].2, wide + 2.0 * comma_tokens::space_sm), "6 past its widest: \{f[0].2} \{wide}")
+  match rect_of_words(t, name) {
+    Some(n) if n.1 < one.1 && one.1 - n.1 < 40.0 => debug_assert(mf_near(f[0].1, n.1 - comma_tokens::space_xs), "4 over its writer's name: \{f[0].1} \{n.1}")
+    _ => debug_assert(mf_near(f[0].1, one.1 - comma_tokens::space_xs), "4 over it: \{f[0].1} \{one.1}")
+  }
+  // (beneath: drawn before the bubble's ground and before the name)
+  let mut at = 0
+  let mut flash_at = -1
+  let mut ground_at = -1
+  let mut name_at = -1
+  for d in t.drawn() {
+    if d.ground == c.utility_brand_50 { flash_at = at }
+    if ground_at < 0 && d.ground == c.markdown_bg_message && mf_near(d.y, one.1) { ground_at = at }
+    if d.words == name && d.y < one.1 && one.1 - d.y < 40.0 { name_at = at }
+    at += 1
+  }
+  debug_assert(flash_at >= 0 && ground_at > flash_at && (name_at < 0 || name_at > flash_at), "under all it marks: \{flash_at} \{ground_at} \{name_at}")
+  cas_done(t)
+  // (one far off, its row made only as it is brought, lit from the start: round all of it the same)
+  let m = cas_task_model("t-q4", cas_messages(70))
+  let (t, _) = cas_tester(m)
+  let far = "Answer 5: the build passed."
+  debug_assert(rect_of_words(t, far) is None, "not made yet")
+  mf_step(m, "a-5")
+  t.run_shown(150.0)
+  let b = mf_bubble(t, far, c.markdown_bg_message)
+  let f = mf_seen(t)
+  debug_assert(f.length() == 1 && b.2 > 0.0 && mf_near(f[0].0, b.0 - comma_tokens::space_sm) && f[0].1 < b.1 && f[0].1 + f[0].3 > b.1 + b.3, "round one made as it is brought")
+  debug_assert(f[0].2 >= b.2 + 2.0 * comma_tokens::space_sm - 0.5, "as wide as it: \{f[0].2} \{b.2}")
+  cas_done(t)
+}
+
+test "Message flash: jumped to again half way it starts anew; another message jumped to lights its own and leaves the first to run out" {
+  let m = cas_task_model("t-q4", cas_messages(4))
+  let (t, _) = cas_tester(m)
+  let answer = "Answer 1: the build passed."
+  mf_step(m, "u-0")
+  t.run_shown(500.0)
+  mf_step(m, "u-0")
+  let (tops, _) = mf_pulses(t, mf_short, 1300.0)
+  debug_assert(tops.length() == 2 && tops[0] > 0.55, "from its start")
+  mf_step(m, "u-0")
+  t.run_shown(300.0)
+  mf_step(m, "a-1")
+  t.run_shown(150.0)
+  debug_assert(mf_over(t, answer) > 0.4 && mf_seen(t).length() == 2, "both: \{mf_seen(t).length()}")
+  t.run_shown(700.0)
+  debug_assert(mf_over(t, mf_short) == 0.0 && mf_over(t, answer) > 0.0, "the first run out, the other not yet")
+  t.run_shown(400.0)
+  debug_assert(mf_seen(t).length() == 0, "both over")
+  cas_done(t)
+}
+
+test "Message flash: a message scrolled away from and back to is not lit again, and no other row shows its flash" {
+  let m = cas_task_model("t-q4", cas_messages(70))
+  let (t, made) = cas_tester(m)
+  let sc = made[made.length() - 1]
+  let first = "Question 4: how is the release going today?"
+  let other = "Question 60: how is the release going today?"
+  mf_step(m, "u-4")
+  t.run_shown(150.0)
+  debug_assert(mf_over(t, first) > 0.4, "lit")
+  // (half way: another far from it, its row's place taken by others)
+  mf_step(m, "u-60")
+  t.run_shown(150.0)
+  debug_assert(rect_of_words(t, first) is None && mf_over(t, other) > 0.4 && mf_seen(t).length() == 1, "the other alone: \{mf_seen(t).length()}")
+  sc.put(0.0)
+  t.run_shown(50.0)
+  debug_assert(rect_of_words(t, first) is Some(_) && mf_seen(t).length() == 0, "back within its time: not lit")
+  t.run_shown(1500.0)
+  for i in 0..<12 {
+    sc.put(sc.most() * i.to_double() / 11.0)
+    t.run_shown(60.0)
+    debug_assert(mf_seen(t).length() == 0, "none as it goes by, at \{i}")
+  }
+  cas_done(t)
+}
+
+test "Message flash: a reply preview pressed brings its message to view without lighting it" {
+  let msgs = cas_messages(5)
+  let m = cas_task_model("t-q4", msgs)
+  // (a-3's own line stands between a-1 and the reply to it: the reply shows a preview of its thread's root)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([
+    comma_app_state::ReplyLink::{ message: "a-1", reply_to: "u-0", thread_root: "u-0" },
+    comma_app_state::ReplyLink::{ message: "a-3", reply_to: "u-2", thread_root: "u-2" },
+    comma_app_state::ReplyLink::{ message: "a-5", reply_to: "a-1", thread_root: "u-0" },
+  ]))))
+  msgs.push(comma_app_state::Message::{ id: "a-5", from: "Worker", at_ms: msgs[4].at_ms + 60000L, parts: [comma_app_state::Part::Markdown("Following up on the first question.")] })
+  m.act(comma_app_state::AppAction::ChatLoaded("t-q4", msgs))
+  let (t, _) = cas_tester(m)
+  t.click(view::Role::Button, label=msg("chat_reply_view", args=[("message", mf_short)]))
+  let mut lit = false
+  for _ in 0..<60 {
+    t.run_shown(20.0)
+    if mf_seen(t).length() > 0 { lit = true }
+  }
+  debug_assert(tar_in_view(t, mf_short), "in view")
+  debug_assert(!lit, "its chain is what is lit")
+  cas_done(t)
+}
+
+test "Message flash: a message read from the server is lit once it is brought into place, not where it already stands" {
+  let earlier = comma_app_state::Message::{ id: "old-1", from: "Worker", at_ms: comma_app_state::fixture_now_ms - 3600000L, parts: [comma_app_state::Part::Markdown("Earlier answer: the plan was drafted.")] }
+  for held in [70, 2] {
+    let m = cas_task_model("t-q4", cas_messages(held))
+    cas_live(m, [comma_app_state::ChatLive::{ thread: "t-q4", status: None, activity: None, older: true, older_cursor: "", reply: comma_app_state::ReplyWait::NotAwaited }])
+    let (t, _) = cas_tester(m)
+    mf_step(m, "old-1")
+    t.run_shown(300.0)
+    debug_assert(mf_seen(t).length() == 0, "nothing before it is held")
+    let all = [earlier]
+    all.extend(cas_messages(held))
+    m.act(comma_app_state::AppAction::ChatLoaded("t-q4", all))
+    let mut lit = false
+    for _ in 0..<20 {
+      t.run_shown(20.0)
+      if mf_over(t, "Earlier answer: the plan was drafted.") > 0.0 { lit = true }
+    }
+    debug_assert(tar_in_view(t, "Earlier answer: the plan was drafted."), "shown")
+    debug_assert(lit == (held == 70), "\{held} held: lit \{lit}")
+    // (held now: pressed again it is lit where it stands)
+    t.run_shown(1200.0)
+    mf_step(m, "old-1")
+    t.run_shown(150.0)
+    debug_assert(mf_over(t, "Earlier answer: the plan was drafted.") > 0.4, "\{held} held: lit in place")
+    cas_done(t)
+  }
+}
+
+test "Message flash: every kind of row lights the message it shows, and that one alone" {
+  let mut long = "Long ask:"
+  for _ in 0..<16 { long = long + " words that go on for a while," }
+  let base = comma_app_state::fixture_now_ms - 7200000L
+  let one = fn(i : Int, id : String, from : String, parts : Array[comma_app_state::Part]) { comma_app_state::Message::{ id, from, at_ms: base + i.to_int64() * 5000L, parts } }
+  let md = fn(w : String) { comma_app_state::Part::Markdown(w) }
+  let msgs = [
+    one(0, "u-plain", "", [comma_app_state::Part::Said("Plain ask")]),
+    one(1, "a-plain", "Worker", [md("Plain answer.")]),
+    one(2, "a-plain-2", "Worker", [md("Plain answer after it.")]),
+    one(3, "u-long", "", [comma_app_state::Part::Said(long)]),
+    one(4, "a-two", "Worker", [md("Answer in two parts."), md("The second part.")]),
+    one(5, "a-two-2", "Worker", [md("Two parts after it."), md("Its second part.")]),
+    one(6, "a-failed", "Worker", [comma_app_state::Part::TurnFailed(comma_app_state::TurnFailure::{ reason: "oom", error: "Killed by OOM (exit 137).", code: "" })]),
+    one(7, "u-last", "", [comma_app_state::Part::Said("The last ask")]),
+  ]
+  let m = cas_task_model("t-q4", msgs)
+  let (t, _) = cas_tester(m, h=1400.0)
+  for x in [("u-plain", "Plain ask"), ("a-plain", "Plain answer."), ("a-plain-2", "Plain answer after it."), ("u-long", "Long ask:"), ("a-two", "Answer in two parts."), ("a-two-2", "Two parts after it."), ("a-failed", "Killed by OOM"), ("u-last", "The last ask")] {
+    mf_step(m, x.0)
+    t.run_shown(150.0)
+    debug_assert(mf_over(t, x.1) > 0.4 && mf_seen(t).length() == 1, "\{x.0}: \{mf_over(t, x.1)}, \{mf_seen(t).length()} in all")
+    t.run_shown(1200.0)
+    debug_assert(mf_seen(t).length() == 0, "\{x.0}: gone")
+  }
+  cas_done(t)
+}
+
+test "Message flash: a Feed step opened in its column lights its message there (FeedColumnTaskChat `revealMessageId`)" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None))
+  let now = comma_app_state::fixture_now_ms
+  let entry = comma_app_state::FeedEntry::{
+    id: "e-1", conversation: "c-1", group: "g-1", title: "Release checklist", state: comma_app_state::TaskState::NeedsReview,
+    origin: "", is_loop: false, loop_kind: "", task_updated_ms: now, occurred_ms: now, review_version: 0L, trigger_text: "",
+    outcome_text: "Ready to review.", outcome_message_id: "", milestones: [comma_app_state::FeedMilestone::{ title: "Checked the notes", at_ms: now, message_id: "u-2" }], milestone_count: 1, media: [], files: [], pull: None,
+  }
+  let fed = fn(x : comma_app_state::MoreFeed) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(x))) }
+  fed(comma_app_state::MoreFeed::TaskFeed(comma_app_state::TaskFeedData::{ ..comma_app_state::task_feed_none, entries: [entry], loaded: true }))
+  m.act(comma_app_state::AppAction::ChatLoaded("c-1", cas_messages(30)))
+  let t = page(m)
+  t.run_for(400.0)
+  t.click(view::Role::Button, label="Checked the notes")
+  let mut lit = false
+  for _ in 0..<30 {
+    t.run_shown(20.0)
+    if mf_over(t, "Question 2: how is the release going today?") > 0.4 { lit = true }
+  }
+  debug_assert(lit, "its message lit in the column")
+  t.dispose()
+}
+
+test "Message flash: the Router's replies are lit as a Worker's are, with its name over them in a Task and without one in Home" {
+  let base = comma_app_state::fixture_now_ms - 7200000L
+  for thread in ["home", "t-q4"] {
+    let msgs : Array[comma_app_state::Message] = []
+    for i, w in ["Ask the first", "Router answer.", "And one more answer."] {
+      msgs.push(comma_app_state::Message::{ id: "h-\{i}", from: if i == 0 { "" } else { "Comma" }, at_ms: base + i.to_int64() * 5000L, parts: [if i == 0 { comma_app_state::Part::Said(w) } else { comma_app_state::Part::Markdown(w) }] })
+    }
+    let m = if thread == "home" { comma_app_state::AppModel::new(route=comma_app_state::Route::Home) } else { cas_task_model(thread, msgs) }
+    m.act(comma_app_state::AppAction::ChatLoaded(thread, msgs))
+    let (t, _) = cas_tester(m)
+    for x in [("h-1", "Router answer."), ("h-2", "And one more answer.")] {
+      mf_step(m, x.0, thread~)
+      t.run_shown(150.0)
+      let b = mf_bubble(t, x.1, comma_ui::colors().markdown_bg_message)
+      let f = mf_seen(t)
+      debug_assert(f.length() == 1 && b.2 > 0.0, "\{thread} \{x.0}: \{f.length()}")
+      debug_assert(mf_near(f[0].0, b.0 - comma_tokens::space_sm) && mf_near(f[0].1 + f[0].3, b.1 + b.3 + comma_tokens::space_xs), "\{thread} \{x.0}: round it")
+      let over = b.1 - comma_tokens::space_xs - f[0].1
+      debug_assert(if thread != "home" { over > 10.0 } else { mf_near(over, 0.0) }, "\{thread} \{x.0}: up over its name where it has one: \{over}")
+      t.run_shown(1200.0)
+      debug_assert(mf_seen(t).length() == 0, "\{thread} \{x.0}: gone")
+    }
+    cas_done(t)
+  }
+}

@@ -47,3 +47,36 @@ test "P1-046 drops on Drive: a writable space's folder takes them as uploads; a 
   debug_assert(drives_uploads(b) == ["notes.md"] && attached(b).length() == before, "a read-only space: let go, nothing uploaded or attached")
   t.dispose()
 }
+
+test "Drive drops: a folder let go over this device's Drive goes to its node with the files; one the node does not take is said" {
+  let b = signed_in()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let mine = comma_app_state::DriveSpace::{ id: "s-mine", name: "Mine", remote: false, synced: true, writable: true }
+  b.act(comma_app_state::AppAction::DriveLoaded([mine], []))
+  b.act(comma_app_state::AppAction::OpenDriveSpace("s-mine"))
+  let got : Array[String] = []
+  let takes : signals::Ref[Bool] = signals::ref_new(true)
+  b.on_local_drive_drop_paths(fn(space : String, _folder : Array[String], paths : Array[String]) {
+    for p in paths {
+      got.push(space + ":" + p)
+    }
+    takes.v
+  })
+  let hosts : Array[DropHost] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    hosts.push(install_drops(root, b))
+  })
+  t.frame(ms=16.0)
+  let dropped = [ui::DroppedPath::{ path: "/fixture/Photos", dir: true, size: 0.0 }, ui::DroppedPath::{ path: "/fixture/one.md", dir: false, size: 4.0 }]
+  hosts[0].take_paths_into_drive(dropped)
+  debug_assert(got == ["s-mine:/fixture/Photos", "s-mine:/fixture/one.md"], "both: " + got.join(","))
+  takes.v = false
+  b.model.ui.notice.set(None)
+  hosts[0].take_paths_into_drive(dropped)
+  match signals::untracked(fn() { b.model.ui.notice.get() }) {
+    Some(n) => debug_assert(n.said == "drive_upload_failed_publish", "said: " + n.said)
+    None => debug_assert(false, "said")
+  }
+  t.dispose()
+}

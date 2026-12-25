@@ -1,37 +1,68 @@
-// Which HTTP proxy a request goes through, as Chromium decides it for Electron's Main (`net.fetch`, the API proxy):
-// the environment first (`https_proxy`/`HTTPS_PROXY`, `http_proxy`/`HTTP_PROXY`, `all_proxy`/`ALL_PROXY`, and
+// Which proxy a request goes through, as Chromium decides it for Electron's Main (`net.fetch`, the API proxy): the
+// environment first (`https_proxy`/`HTTPS_PROXY`, `http_proxy`/`HTTP_PROXY`, `all_proxy`/`ALL_PROXY`, and
 // `no_proxy`/`NO_PROXY`; the lower-case name wins), else the system's settings (macOS `scutil --proxy`, Windows'
-// Internet Options, GNOME's gsettings or KDE's kioslaverc). A loopback host never goes through one. Only an HTTP
-// proxy is spoken (an HTTPS request tunnels through it with CONNECT, transport.pion); a SOCKS or HTTPS proxy, or an
-// automatic configuration script (PAC), leaves the request direct. The environment's HTTPS proxy (`https://`, TLS to
-// the proxy itself) is kept apart (`ProxySettings::secure`) for what tunnels through it with TLS inside TLS (a phone
-// passkey's caBLE tunnel, comma_desktop's passkey_host.pion).
+// Internet Options, GNOME's gsettings or KDE's kioslaverc). A loopback host never goes through one, nor does a host
+// the settings except. Spoken: an HTTP proxy (HTTPS tunnels through it with CONNECT) and a SOCKS5 one (socks.pion);
+// proxy_dial.pion connects through either. Where the system's settings name a proxy script (PAC) or ask for it to be
+// found (WPAD), macOS and Windows run it (`comma_pac_proxies`: CFNetwork, WinHTTP) and its answer, in its order, comes
+// before the fixed proxies, which count when it cannot be had; elsewhere a script leaves the request direct. The
+// environment's HTTPS proxy (`https://`, TLS to the proxy itself) is kept apart (`ProxySettings::secure`) for what
+// tunnels through it with TLS inside TLS (a phone passkey's caBLE tunnel, comma_desktop's passkey_host.pion);
+// requests go direct in its place.
 
 import "base64"
 import "comma_protocol"
 import "url"
 
 extern "C" fn comma_system_proxy(out_len : Ptr) -> Ptr
+extern "C" fn comma_pac_proxies(target : Ptr, script : Ptr, timeout_ms : Int, out_len : Ptr) -> Ptr
 
-// An HTTP proxy: where it listens, and the `proxy-authorization` it is sent (`Basic …`) when its URL names a user.
+// What a proxy speaks: HTTP, or SOCKS5 with its user and password (both "" for none).
+#derive(Eq)
+pub enum ProxyKind {
+  Http
+  Socks5(String, String)
+}
+
+// A proxy: where it listens, what it speaks, and the `proxy-authorization` an HTTP one is sent (`Basic …`) when its
+// URL names a user.
 #derive(Eq)
 pub struct ProxyServer {
   pub host : String
   pub port : Int
   pub authorization : Option[String]
+  pub kind : ProxyKind
 }
 
-// The proxies for HTTPS and HTTP requests, the HTTPS proxy for HTTPS requests that the environment names in place of
-// `https` (never `for_origin`'s), and the hosts that go direct (NO_PROXY's entries).
+// A way to a host, as a proxy script names it: direct, through a proxy, or through an HTTPS proxy (TLS to the proxy
+// itself, which requests do not speak: proxy_dial.pion passes it over).
+#derive(Eq)
+pub enum ProxyChoice {
+  Direct
+  Via(ProxyServer)
+  Secure(ProxyServer)
+}
+
+// The system's proxy script: found on the network (WPAD), at an address ("" none), or both, the network's first.
+#derive(Eq)
+pub struct AutoProxy {
+  pub detect : Bool
+  pub url : String
+}
+
+// The proxies for HTTPS and HTTP requests, the script that names them where the system has one, the HTTPS proxy for HTTPS requests that the environment names in place of
+// `https` (never `for_origin`'s), and the hosts that go direct (NO_PROXY's entries). Never changed once made: every
+// connection's thread reads the same one (`os_proxy_cache`).
 pub struct ProxySettings {
   pub https : Option[ProxyServer]
   pub http : Option[ProxyServer]
   pub secure : Option[ProxyServer]
-  pub bypass : Array[String]
+  pub bypass : ImmArray[String]
+  pub auto : Option[AutoProxy]
 }
 
 pub fn ProxySettings::direct() -> ProxySettings {
-  ProxySettings::{ https: None, http: None, secure: None, bypass: [] }
+  ProxySettings::{ https: None, http: None, secure: None, bypass: [], auto: None }
 }
 
 // The proxy a tunnel to `o` goes through, as Chromium resolves it for Electron: (true, p) an HTTPS proxy (TLS to it,
@@ -51,6 +82,112 @@ pub fn ProxySettings::for_origin(self : ProxySettings, o : Origin) -> Option[Pro
     None => None
     Some(s) => if bypasses(self.bypass, o.host, o.port) { None } else { Some(s) }
   }
+}
+
+// The ways to `o`, first to last: direct for a host the settings except (the script never asked), else what `ask`
+// answers for the script, else the fixed proxy.
+pub fn ProxySettings::route(self : ProxySettings, o : Origin, ask : (AutoProxy) -> Option[ImmArray[ProxyChoice]]) -> ImmArray[ProxyChoice] {
+  if bypasses(self.bypass, o.host, o.port) {
+    return [ProxyChoice::Direct]
+  }
+  match self.auto {
+    Some(a) =>
+    match ask(a) {
+      Some(choices) => return choices
+      None => ()
+    }
+    None => ()
+  }
+  match self.tunnel_for(o) {
+    Some((false, p)) => [ProxyChoice::Via(p)]
+    Some((true, p)) => [ProxyChoice::Secure(p)]
+    None => [ProxyChoice::Direct]
+  }
+}
+
+// These settings for `o` alone, their script answered: its first choice as the fixed proxy. For what takes one proxy
+// and no list (the station's connection, a passkey's tunnel), as Electron takes the first of Chromium's answer.
+pub fn ProxySettings::settled(self : ProxySettings, o : Origin, ask : (AutoProxy) -> Option[ImmArray[ProxyChoice]]) -> ProxySettings {
+  if self.auto is None {
+    return self
+  }
+  let route = self.route(o, ask)
+  let none = ProxySettings::{ https: None, http: None, secure: None, bypass: self.bypass, auto: None }
+  if route.length() == 0 {
+    return none
+  }
+  match route[0] {
+    ProxyChoice::Direct => none
+    ProxyChoice::Via(p) => ProxySettings::{ https: Some(p), http: Some(p), secure: None, bypass: self.bypass, auto: None }
+    ProxyChoice::Secure(p) => ProxySettings::{ https: None, http: None, secure: Some(p), bypass: self.bypass, auto: None }
+  }
+}
+
+// What the script answers for `target` within `budget_ms`: found on the network first, then at its address (half the
+// time each when it has both). `lookup` runs it (the script's address, "" to find it; the target; its time) and
+// `now_ms` is a clock that only goes forward. None: it could not be had, or it failed.
+pub fn AutoProxy::choices(
+  self : AutoProxy,
+  target : String,
+  budget_ms : Int,
+  now_ms : () -> Int64,
+  lookup : (String, String, Int) -> Option[String],
+) -> Option[ImmArray[ProxyChoice]] {
+  let start = now_ms()
+  if self.detect {
+    match lookup("", target, if self.url == "" { budget_ms } else { budget_ms / 2 }) {
+      Some(text) => return Some(parse_proxy_choices(text).to_imm())
+      None => ()
+    }
+  }
+  if self.url != "" {
+    let left = budget_ms - (now_ms() - start).to_int()
+    if left > 0 {
+      match lookup(self.url, target, left) {
+        Some(text) => return Some(parse_proxy_choices(text).to_imm())
+        None => ()
+      }
+    }
+  }
+  None
+}
+
+// A script's answer (`PROXY a:8080; SOCKS5 b:1080; DIRECT`), in its order. `SOCKS` is taken as SOCKS5; what is not
+// known (`SOCKS4`) is left out.
+pub fn parse_proxy_choices(text : String) -> Array[ProxyChoice] {
+  let out : Array[ProxyChoice] = []
+  for raw in text.split(";") {
+    let part = trimmed(raw)
+    let sp = part.index_of(" ")
+    let kind = comma_protocol::ascii_lower(if sp < 0 { part } else { part.slice(0, sp) })
+    if kind == "direct" {
+      out.push(ProxyChoice::Direct)
+      continue
+    }
+    if sp < 0 {
+      continue
+    }
+    let at = trimmed(part.slice(sp + 1, part.length()))
+    if kind == "https" {
+      match parse_secure_proxy_url("https://" + at) {
+        Some(p) => out.push(ProxyChoice::Secure(p))
+        None => ()
+      }
+      continue
+    }
+    let scheme = if kind == "proxy" || kind == "http" {
+      "http://"
+    } else if kind == "socks" || kind == "socks5" {
+      "socks5://"
+    } else {
+      continue
+    }
+    match parse_proxy_url(scheme + at) {
+      Some(p) => out.push(ProxyChoice::Via(p))
+      None => ()
+    }
+  }
+  out
 }
 
 fn trimmed(s : String) -> String {
@@ -74,32 +211,33 @@ fn strip_brackets(h : String) -> String {
 }
 
 // A proxy's URL as the environment and the system settings write it: `http://user:pass@host:port`, or `host:port`
-// (HTTP); the port 80 when none is named. None for any other scheme (socks5://, https://) or what does not parse.
+// (HTTP), the port 80 when none is named; `socks5://`, `socks5h://` or `socks://` (SOCKS5, which always gives the proxy
+// the host's name to resolve, as Chromium does), the port 1080. None for any other scheme (https://, socks4://) or
+// what does not parse.
 pub fn parse_proxy_url(text : String) -> Option[ProxyServer] {
-  proxy_url_as(text, "http")
+  let t = trimmed(text)
+  let lower = comma_protocol::ascii_lower(t)
+  for scheme in ["socks5://", "socks5h://", "socks://"] {
+    if lower.starts_with(scheme) {
+      return proxy_at("socks5://" + t.slice(scheme.length(), t.length()), 1080, true)
+    }
+  }
+  if t == "" || lower.contains("://") && !lower.starts_with("http://") {
+    return None
+  }
+  proxy_at(if lower.contains("://") { t } else { "http://" + t }, 80, false)
 }
 
 // An HTTPS proxy's URL (`https://host:port`, the port 443 when none is named); None for any other.
 pub fn parse_secure_proxy_url(text : String) -> Option[ProxyServer] {
-  proxy_url_as(text, "https")
+  let t = trimmed(text)
+  if !comma_protocol::ascii_lower(t).starts_with("https://") {
+    return None
+  }
+  proxy_at(t, 443, false)
 }
 
-fn proxy_url_as(text : String, scheme : String) -> Option[ProxyServer] {
-  let t = trimmed(text)
-  if t == "" {
-    return None
-  }
-  let lower = comma_protocol::ascii_lower(t)
-  let full = if lower.contains("://") {
-    if !lower.starts_with(scheme + "://") {
-      return None
-    }
-    t
-  } else if scheme == "http" {
-    "http://" + t
-  } else {
-    return None
-  }
+fn proxy_at(full : String, default_port : Int, socks : Bool) -> Option[ProxyServer] {
   match url::Url::parse(full) {
     Err(_) => None
     Ok(u) => {
@@ -107,17 +245,19 @@ fn proxy_url_as(text : String, scheme : String) -> Option[ProxyServer] {
       if host == "" {
         return None
       }
-      let port = u.port().unwrap_or(if scheme == "https" { 443 } else { 80 })
+      let port = u.port().unwrap_or(default_port)
       let user = url::percent_decode_str(u.username())
-      let authorization = if user == "" {
-        None
-      } else {
-        let pass = url::percent_decode_str(u.password().unwrap_or(""))
-        Some("Basic " + base64::encode((user + ":" + pass).to_bytes()))
+      let pass = if user == "" { "" } else { url::percent_decode_str(u.password().unwrap_or("")) }
+      if socks {
+        return Some(ProxyServer::{ host, port, authorization: None, kind: ProxyKind::Socks5(user, pass) })
       }
-      Some(ProxyServer::{ host, port, authorization })
+      Some(ProxyServer::{ host, port, authorization: if user == "" { None } else { Some(basic_auth(user, pass)) }, kind: ProxyKind::Http })
     }
   }
+}
+
+fn basic_auth(user : String, pass : String) -> String {
+  "Basic " + base64::encode((user + ":" + pass).to_bytes())
 }
 
 // A list of hosts as NO_PROXY, Windows' ProxyOverride and the desktops write it: split on commas, semicolons and
@@ -164,7 +304,8 @@ pub fn proxy_settings_from_env(get : (String) -> String) -> Option[ProxySettings
     https: parse_proxy_url(if https_v != "" { https_v } else { all_v }),
     http: parse_proxy_url(if http_v != "" { http_v } else { all_v }),
     secure: parse_secure_proxy_url(if https_v != "" { https_v } else { all_v }),
-    bypass: split_hosts(first(["no_proxy", "NO_PROXY"])),
+    bypass: split_hosts(first(["no_proxy", "NO_PROXY"])).to_imm(),
+    auto: None,
   })
 }
 
@@ -400,7 +541,7 @@ pub fn bypass_rule_takes(rule : String, host : String, port : Int) -> Bool {
 }
 
 // Whether a request to `host`:`port` goes direct: loopback always, else when an entry of `rules` takes it.
-pub fn bypasses(rules : Array[String], host : String, port : Int) -> Bool {
+pub fn bypasses(rules : ImmArray[String], host : String, port : Int) -> Bool {
   let mut h = strip_brackets(comma_protocol::ascii_lower(trimmed(host)))
   if h.ends_with(".") && h.length() > 1 {
     h = h.slice(0, h.length() - 1)
@@ -418,7 +559,18 @@ pub fn bypasses(rules : Array[String], host : String, port : Int) -> Bool {
 
 // ---- the system's settings ----
 
-// `scutil --proxy` (macOS): its HTTPS and HTTP proxies when enabled, its exceptions, and "Exclude simple hostnames".
+// A script's setting: None when it is neither to be found nor at an address.
+fn auto_proxy(detect : Bool, url : String) -> Option[AutoProxy] {
+  if detect || url != "" { Some(AutoProxy::{ detect, url }) } else { None }
+}
+
+// `first`, else `fallback`: the systems' SOCKS proxy carries what has no proxy of its own.
+fn or_else(first : Option[ProxyServer], fallback : Option[ProxyServer]) -> Option[ProxyServer] {
+  if first is None { fallback } else { first }
+}
+
+// `scutil --proxy` (macOS): its HTTPS and HTTP proxies when enabled, its SOCKS proxy for what has none, its exceptions,
+// "Exclude simple hostnames", and its script (`ProxyAutoConfig…`, `ProxyAutoDiscoveryEnable`).
 pub fn parse_scutil_proxy(text : String) -> ProxySettings {
   let vals : Map[String, String] = Map::new()
   let bypass : Array[String] = []
@@ -459,19 +611,24 @@ pub fn parse_scutil_proxy(text : String) -> ProxySettings {
     if host == "" {
       return None
     }
-    let port = vals.get(kind + "Port").unwrap_or("80").to_int().unwrap_or(80)
+    let default_port = if kind == "SOCKS" { 1080 } else { 80 }
+    let port = vals.get(kind + "Port").unwrap_or("").to_int().unwrap_or(default_port)
     let h = if host.contains(":") && !host.starts_with("[") { "[" + host + "]" } else { host }
-    parse_proxy_url(h + ":" + port.to_string())
+    parse_proxy_url((if kind == "SOCKS" { "socks5://" } else { "" }) + h + ":" + port.to_string())
   }
-  ProxySettings::{ https: pick("HTTPS"), http: pick("HTTP"), secure: None, bypass }
+  let socks = pick("SOCKS")
+  let script = if vals.get("ProxyAutoConfigEnable").unwrap_or("0") == "1" { vals.get("ProxyAutoConfigURLString").unwrap_or("") } else { "" }
+  let detect = vals.get("ProxyAutoDiscoveryEnable").unwrap_or("0") == "1"
+  ProxySettings::{ https: or_else(pick("HTTPS"), socks), http: or_else(pick("HTTP"), socks), secure: None, bypass: bypass.to_imm(), auto: auto_proxy(detect, script) }
 }
 
-// Windows' Internet Options proxy (`host:port` for every scheme, or `http=a:1;https=b:2`) and its bypass list
-// (`<local>;*.corp`).
-pub fn parse_windows_proxy(server : String, override : String) -> ProxySettings {
+// Windows' Internet Options proxy (`host:port` for every scheme, or `http=a:1;https=b:2;socks=c:3`, the SOCKS one for
+// what has none), its bypass list (`<local>;*.corp`) and its script.
+pub fn parse_windows_proxy(server : String, override : String, detect~ : Bool = false, script~ : String = "") -> ProxySettings {
   let s = trimmed(server)
   let mut https : Option[ProxyServer] = None
   let mut http : Option[ProxyServer] = None
+  let mut socks : Option[ProxyServer] = None
   if s.contains("=") {
     for part in split_hosts(s) {
       let eq = part.index_of("=")
@@ -484,13 +641,15 @@ pub fn parse_windows_proxy(server : String, override : String) -> ProxySettings 
         https = parse_proxy_url(v)
       } else if kind == "http" {
         http = parse_proxy_url(v)
+      } else if kind == "socks" {
+        socks = parse_proxy_url(if v.contains("://") { v } else { "socks5://" + v })
       }
     }
   } else {
     https = parse_proxy_url(s)
     http = parse_proxy_url(s)
   }
-  ProxySettings::{ https, http, secure: None, bypass: split_hosts(override) }
+  ProxySettings::{ https: or_else(https, socks), http: or_else(http, socks), secure: None, bypass: split_hosts(override).to_imm(), auto: auto_proxy(detect, trimmed(script)) }
 }
 
 fn gsettings_value(v : String) -> String {
@@ -499,7 +658,7 @@ fn gsettings_value(v : String) -> String {
 }
 
 // `gsettings list-recursively org.gnome.system.proxy` (GNOME and the desktops on its settings): its proxies when its
-// mode is manual.
+// mode is manual (the SOCKS one for what has none).
 pub fn parse_gsettings_proxy(text : String) -> ProxySettings {
   let vals : Map[String, String] = Map::new()
   for raw in text.split("\n") {
@@ -527,13 +686,13 @@ pub fn parse_gsettings_proxy(text : String) -> ProxySettings {
       return None
     }
     let h = if host.contains(":") && !host.starts_with("[") { "[" + host + "]" } else { host }
-    match parse_proxy_url(h + ":" + port.to_string()) {
+    match parse_proxy_url((if kind == "socks" { "socks5://" } else { "" }) + h + ":" + port.to_string()) {
       None => None
       Some(p) => {
         let user = gsettings_value(vals.get(schema + " authentication-user").unwrap_or(""))
         if auth && vals.get(schema + " use-authentication").unwrap_or("false") == "true" && user != "" {
           let pass = gsettings_value(vals.get(schema + " authentication-password").unwrap_or(""))
-          Some(ProxyServer::{ host: p.host, port: p.port, authorization: Some("Basic " + base64::encode((user + ":" + pass).to_bytes())) })
+          Some(ProxyServer::{ host: p.host, port: p.port, authorization: Some(basic_auth(user, pass)), kind: ProxyKind::Http })
         } else {
           Some(p)
         }
@@ -558,11 +717,12 @@ pub fn parse_gsettings_proxy(text : String) -> ProxySettings {
     }
     None => None
   }
-  ProxySettings::{ https, http, secure: None, bypass }
+  let socks = pick("socks", false)
+  ProxySettings::{ https: or_else(https, socks), http: or_else(http, socks), secure: None, bypass: bypass.to_imm(), auto: None }
 }
 
 // KDE's `kioslaverc`: its proxies when its type is manual (`ProxyType=1`). A proxy is written `http://host:port` or
-// `http://host port`.
+// `http://host port`; its SOCKS proxy (`socks://…`) carries what has none.
 pub fn parse_kioslaverc(text : String) -> ProxySettings {
   let vals : Map[String, String] = Map::new()
   let mut in_proxy = false
@@ -588,7 +748,8 @@ pub fn parse_kioslaverc(text : String) -> ProxySettings {
     let sp = v.index_of(" ")
     parse_proxy_url(if sp > 0 { v.slice(0, sp) + ":" + trimmed(v.slice(sp + 1, v.length())) } else { v })
   }
-  ProxySettings::{ https: pick("httpsProxy"), http: pick("httpProxy"), secure: None, bypass: split_hosts(vals.get("NoProxyFor").unwrap_or("")) }
+  let socks = pick("socksProxy")
+  ProxySettings::{ https: or_else(pick("httpsProxy"), socks), http: or_else(pick("httpProxy"), socks), secure: None, bypass: split_hosts(vals.get("NoProxyFor").unwrap_or("")).to_imm(), auto: None }
 }
 
 fn os_proxy_settings(w : World) -> ProxySettings {
@@ -598,6 +759,8 @@ fn os_proxy_settings(w : World) -> ProxySettings {
       Ok(Some(text)) => {
         let mut server = ""
         let mut over = ""
+        let mut script = ""
+        let mut detect = false
         for line in text.split("\n") {
           let tab = line.index_of("\t")
           if tab < 0 {
@@ -609,9 +772,13 @@ fn os_proxy_settings(w : World) -> ProxySettings {
             server = v
           } else if k == "bypass" {
             over = v
+          } else if k == "script" {
+            script = v
+          } else if k == "detect" {
+            detect = v == "1"
           }
         }
-        parse_windows_proxy(server, over)
+        parse_windows_proxy(server, over, detect~, script~)
       }
       _ => ProxySettings::direct()
     }
@@ -679,5 +846,190 @@ pub fn current_proxy_settings(w : World) -> ProxySettings {
       })
       s
     }
+  }
+}
+
+// How long a proxy script is given to answer when the caller has no less, and how long its answer stands (a failure
+// too: a script that fails for a host is asked again a minute later, not once a request).
+let PAC_TIMEOUT_MS : Int = 5000
+
+let PAC_TTL_MS : Int64 = 60000L
+
+// At most this many answers are kept (one for each origin the app speaks to: a handful).
+let PAC_CACHE_MAX : Int = 64
+
+struct PacAnswer {
+  at : Int64
+  choices : Option[ImmArray[ProxyChoice]]
+}
+
+let pac_answers : Mutex[Map[String, PacAnswer]] = Mutex::new(Map::new())
+
+// What the system made of a script for a host: its answer; the script itself is not to be had, whichever host asks;
+// or nothing, which tells only of this host (it failed, or took too long, or the system does not say why).
+enum PacRun {
+  Answer(String)
+  Missing
+  Failed
+}
+
+// When each script ("" for the one the network names) was last found missing. Windows looks for the network's by
+// default and most networks have none, so for a minute no other host waits for a search of its own.
+let pac_missing : Mutex[Map[String, Int64]] = Mutex::new(Map::new())
+
+// The proxies of a list that did not answer, and when (`host:port`): the others of the list are tried first for a
+// while, so a dead first proxy does not slow every connection.
+let proxies_down : Mutex[Map[String, Int64]] = Mutex::new(Map::new())
+
+fn proxy_note_down(p : ProxyServer) -> Unit {
+  let now = clock_monotonic_us() / 1000L
+  proxies_down.with_lock(fn(m : Map[String, Int64]) -> Unit {
+    if m.length() >= PAC_CACHE_MAX {
+      m.clear()
+    }
+    m.set(p.host + ":" + p.port.to_string(), now)
+  })
+}
+
+// `choices` with the proxies `down` says did not answer lately put last, each part in its order.
+pub fn proxies_down_last(choices : ImmArray[ProxyChoice], down : (ProxyServer) -> Bool) -> ImmArray[ProxyChoice] {
+  let up : Array[ProxyChoice] = []
+  let late : Array[ProxyChoice] = []
+  for c in choices {
+    match c {
+      ProxyChoice::Via(p) if down(p) => late.push(c)
+      _ => up.push(c)
+    }
+  }
+  for c in late {
+    up.push(c)
+  }
+  up.to_imm()
+}
+
+// What the system's script answers for `o`, kept a minute, within `budget_ms`.
+fn pac_choices(a : AutoProxy, o : Origin, budget_ms : Int) -> Option[ImmArray[ProxyChoice]] {
+  pac_choices_by(a, o, budget_ms, fn() -> Int64 { clock_monotonic_us() / 1000L }, pac_run)
+}
+
+// `pac_choices` by a clock and a way to run a script (the target, the script's address, its time).
+fn pac_choices_by(
+  a : AutoProxy,
+  o : Origin,
+  budget_ms : Int,
+  now_ms : () -> Int64,
+  run : (String, String, Int) -> PacRun,
+) -> Option[ImmArray[ProxyChoice]] {
+  // (the origin alone: neither path nor query is told to the script)
+  let target = o.scheme + "://" + o.host_header() + "/"
+  let key = (if a.detect { "1" } else { "0" }) + "|" + a.url + "|" + target
+  let mut hit : Option[PacAnswer] = None
+  let now = now_ms()
+  pac_answers.with_lock(fn(m : Map[String, PacAnswer]) -> Unit {
+    match m.get(key) {
+      Some(e) if now - e.at < PAC_TTL_MS => hit = Some(e)
+      _ => ()
+    }
+  })
+  match hit {
+    Some(e) => return e.choices
+    None => ()
+  }
+  let mut failed = false
+  let choices = a.choices(target, budget_ms, now_ms, fn(script : String, url : String, ms : Int) -> Option[String] {
+    let began = now_ms()
+    let mut gone = false
+    pac_missing.with_lock(fn(m : Map[String, Int64]) -> Unit { gone = m.get(script) is Some(at) && began - at < PAC_TTL_MS })
+    if gone {
+      return None
+    }
+    match run(url, script, ms) {
+      PacRun::Answer(text) => Some(text)
+      PacRun::Missing => {
+        let ended = now_ms()
+        pac_missing.with_lock(fn(m : Map[String, Int64]) -> Unit { m.set(script, ended) })
+        None
+      }
+      PacRun::Failed => {
+        failed = true
+        None
+      }
+    }
+  })
+  // (not kept for the host: a script cut short by a caller's smaller budget, nor a missing one, kept for every host)
+  if choices is Some(_) || (failed && budget_ms >= PAC_TIMEOUT_MS) {
+    let answer = PacAnswer::{ at: now_ms(), choices }
+    pac_answers.with_lock(fn(m : Map[String, PacAnswer]) -> Unit {
+      if m.length() >= PAC_CACHE_MAX {
+        m.clear()
+      }
+      m.set(key, answer)
+    })
+  }
+  choices
+}
+
+///|
+/// The system's own run of a proxy script (at `script`, "" for the one the network names) for `target`, within
+/// `timeout_ms`: its answer as a script writes it; None where it could not be had or the system runs none.
+pub fn system_pac(target : String, script : String, timeout_ms : Int) -> Option[String] {
+  match pac_run(target, script, timeout_ms) {
+    PacRun::Answer(text) => Some(text)
+    _ => None
+  }
+}
+
+fn pac_run(target : String, script : String, timeout_ms : Int) -> PacRun {
+  let lb = len_buf()
+  let p = comma_pac_proxies(target.as_cstr(), script.as_cstr(), timeout_ms, lb)
+  let _ = target.length() + script.length()
+  match take(p, lb) {
+    Ok(Some(text)) => PacRun::Answer(text)
+    Ok(None) => PacRun::Failed
+    // (-2: secret_win.c alone tells)
+    Err(_) => PacRun::Missing
+  }
+}
+
+fn pac_budget(timeout_ms : Int) -> Int {
+  if timeout_ms > 0 && timeout_ms < PAC_TIMEOUT_MS { timeout_ms } else { PAC_TIMEOUT_MS }
+}
+
+// The ways a connection to `o` is tried now, within `timeout_ms` (0: the script's own bound).
+fn proxy_route(w : World, o : Origin, timeout_ms : Int) -> ImmArray[ProxyChoice] {
+  // Loopback hosts never traverse a proxy; bypass OS proxy subprocess discovery completely.
+  if is_loopback_name(o.host) {
+    return [ProxyChoice::Direct]
+  }
+  let route = current_proxy_settings(w).route(o, fn(a : AutoProxy) { pac_choices(a, o, pac_budget(timeout_ms)) })
+  if route.length() < 2 {
+    return route
+  }
+  let now = clock_monotonic_us() / 1000L
+  let down : Array[String] = []
+  proxies_down.with_lock(fn(m : Map[String, Int64]) -> Unit {
+    for c in route {
+      match c {
+        ProxyChoice::Via(p) => {
+          let k = p.host + ":" + p.port.to_string()
+          match m.get(k) {
+            Some(at) if now - at < PAC_TTL_MS => down.push(k)
+            _ => ()
+          }
+        }
+        _ => ()
+      }
+    }
+  })
+  proxies_down_last(route, fn(p : ProxyServer) { down.contains(p.host + ":" + p.port.to_string()) })
+}
+
+///|
+/// `current_proxy_settings` for `url` alone, the system's proxy script answered (`ProxySettings::settled`).
+pub fn proxy_settings_at(w : World, url : String) -> ProxySettings {
+  match parse_origin(url) {
+    Ok(o) if is_loopback_name(o.host) => ProxySettings::direct()
+    Ok(o) => current_proxy_settings(w).settled(o, fn(a : AutoProxy) { pac_choices(a, o, PAC_TIMEOUT_MS) })
+    Err(_) => ProxySettings::direct()
   }
 }

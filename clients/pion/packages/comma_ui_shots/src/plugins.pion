@@ -1,0 +1,287 @@
+// Plugins and Channels: the catalog, an install, Skills, the Mac apps, Blender and Colab; Apps' gallery and one running.
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+import "view"
+
+fn plugins_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    ("11-plugins", 1440.0, 900.0, 21),
+    ("11-plugins-detail", 1440.0, 900.0, 22),
+    ("12-apps", 1440.0, 900.0, 23),
+    ("12-apps-run", 1440.0, 900.0, 24),
+  ]
+}
+
+fn plugins_skills_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // (Plugins › Skills: the families over their rows; a skill's page, its files' tree and its menu)
+    ("11-plugins-skills", 1440.0, 900.0, 85),
+    ("11-plugins-skill-detail", 1440.0, 900.0, 86),
+    ("11-plugins-skill-menu", 1440.0, 900.0, 86),
+  ]
+}
+
+fn channels_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // (Settings › Channels: every state there is, every channel connected, the codes a phone takes, each scrolled down
+    // in its second and third picture; and Linear's Manage menu)
+    ("23-channels-states-1", 1440.0, 900.0, 41),
+    ("23-channels-states-2", 1440.0, 900.0, 41),
+    ("23-channels-connected-1", 1440.0, 900.0, 42),
+    ("23-channels-connected-2", 1440.0, 900.0, 42),
+    ("23-channels-codes-1", 1440.0, 900.0, 43),
+    ("23-channels-codes-2", 1440.0, 900.0, 43),
+    ("23-channels-codes-3", 1440.0, 900.0, 43),
+    ("23-channels-manage", 1440.0, 900.0, 44),
+    // (what an install asks of the person over the catalog: a key, a connect line, a scan's code, a Google code; and an
+    // MCP server's add refused, its address kept)
+    ("24-plugins-install-api-key", 1440.0, 900.0, 45),
+    ("24-plugins-install-connect-line", 1440.0, 900.0, 46),
+    ("24-plugins-install-scan", 1440.0, 900.0, 47),
+    ("24-plugins-install-oauth-code", 1440.0, 900.0, 48),
+    ("24-plugins-mcp-add-error", 1440.0, 900.0, 49),
+    // (the same dialog with no address typed: Connect disabled, its return keycap muted, legible on bg-disabled)
+    ("24-plugins-mcp-add-empty", 1440.0, 900.0, 49),
+  ]
+}
+
+fn plugins_mac_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // The Mac apps plugin on a Mac (MacApps.tsx): its page installed (switches, what keeps an app from working, recent
+    // calls), and the catalog's Mac category before it is installed
+    ("37-plugins-mac-apps-detail", 1440.0, 1100.0, 185),
+    ("37-plugins-mac-apps-catalog", 1440.0, 900.0, 186),
+    // Blender on this computer (Blender.tsx `BlenderDetail`): installed and on, its windows and the one to reload
+    ("37-plugins-blender-detail", 1440.0, 1000.0, 9958),
+  ]
+}
+
+fn plugins_compute_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // Plugins: the catalog's Compute category with Google Colab; Colab's page with an account's units and VMs (320-321)
+    ("46-plugins-catalog-compute", 1440.0, 1100.0, 320),
+    ("46-plugins-colab-detail", 1440.0, 900.0, 321),
+  ]
+}
+
+// (a picture of these drawn on a page of its own: whether `which` was one)
+fn plugins_own_page(root : view::View, which : Int, w : Double, h : Double) -> Bool {
+  if which >= 320 && which <= 321 {
+    plugins_parity_shot_page(root, which, w, h)
+    return true
+  }
+  false
+}
+
+// (what the app holds in picture `which`, over the fixture: app_page.pion)
+fn plugins_state(m : comma_app_state::AppModel, which : Int) -> Unit {
+  match which {
+    41 | 42 | 43 | 44 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Channels))
+      if which == 44 {
+        let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), team: true })))
+        let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{ ..comma_app_state::team_none, role: "owner" }))))
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Channels(comma_app_state::ChannelsFeed::{ ..comma_app_state::channels_none, channels: shot_channels(which) }))))
+    }
+    22 => { let _ = m.dispatch(comma_app_state::AppAction::OpenPlugin(Some("slack"))) }
+    45 | 46 | 47 | 48 => {
+      let ask = fn(kind : String, name : String, label : String, value : String, url : String) {
+        comma_app_state::PluginInstallFeed::{ workspace: "", request: 0, plugin_id: "p-shot", name, installed: false, kind, label, help_url: "https://accounts.google.example/o/oauth2/auth", value, attempt: "a1", pending: false, refused: "", said: "", url, step: "", reconnect: false }
+      }
+      let feed = match which {
+        45 => ask("credentials", "X", "API key", "", "")
+        46 => ask("show", "Monoid", "Connect command", "stillfail connect wsk_example_7f3a2c", "")
+        47 => ask("scan", "Feishu", "", "", "https://open.feishu.example/page/launcher?code=example-7f3a2c")
+        _ => ask("oauth_code", "Google Colab", "Authorization code", "", "")
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(feed)))))
+    }
+    49 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::McpLoad("ready"))))
+      // (the server's refusal of the add, as the bridge gives it)
+      m.on_effect(fn(e : comma_app_state::Effect) {
+        match e {
+          comma_app_state::Effect::More(comma_app_state::MoreCmd::AddMcp(_, _, ticket)) => { let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::McpAdded(ticket, "mcp_server_unreachable")))) }
+          _ => ()
+        }
+      })
+    }
+    23 => { let _ = m.dispatch(comma_app_state::AppAction::SetAppsView(comma_app_state::AppsView::Gallery)) }
+    24 => { let _ = m.dispatch(comma_app_state::AppAction::RunApp(Some("a-standup"))) }
+    85 | 86 => shot_skills(m)
+    // (Blender on this computer, installed and on: two windows connected, one opened before the bridge)
+    9958 => {
+      let b = comma_app_state::Plugin::{ ..comma_app_state::fixture_plugins()[3], id: "blender", name: "Blender", summary: "Model, render and look at scenes in Blender on your computer", description: "Let Agents work in Blender on this computer: read the scene, run Python, capture the viewport and render in the background.", icon: "blender", tools: ["Blender"], mcp_ids: ["blender"] }
+      let _ = m.dispatch(comma_app_state::AppAction::PluginsFed([b], comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsReady, acting: [] }))
+      let _ = m.dispatch(comma_app_state::AppAction::Blender(comma_app_state::BlenderAct::BlenderSupported))
+      let win = comma_app_state::BlenderWindow::{ id: "a", version: "4.2.3 LTS", file: "/Users/lin/robot.blend", dirty: Some(true) }
+      let _ = m.dispatch(comma_app_state::AppAction::Blender(comma_app_state::BlenderAct::BlenderSaid(comma_app_state::BlenderSnapshot::{ revision: 1, enabled: true, installs: [comma_app_state::BlenderInstall::{ path: "/Applications/Blender.app/Contents/MacOS/Blender", version: "4.2" }], versions: ["4.2"], instances: [win, comma_app_state::BlenderWindow::{ ..win, id: "b", file: "", dirty: None }], waiting: 1 })))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenPlugin(Some("blender")))
+    }
+    185 | 186 => {
+      let mac = comma_app_state::Plugin::{ ..comma_app_state::fixture_plugins()[0], id: "mac-apps", name: "mac-apps", status: if which == 185 { comma_app_state::PluginStatus::Connected } else { comma_app_state::PluginStatus::Available } }
+      let _ = m.dispatch(comma_app_state::AppAction::PluginsFed(comma_app_state::fixture_plugins(), comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsReady, acting: [] }))
+      let mac_do = fn(a : comma_app_state::MacAppsAct) { let _ = m.dispatch(comma_app_state::AppAction::MacApps(a)) }
+      mac_do(comma_app_state::MacAppsAct::MacRow(Some((mac, "idle"))))
+      // (a shot has no Mac to draw the apps' icons: the design system's stand for them, as on a Mac that drew none)
+      mac_do(comma_app_state::MacAppsAct::MacIcons([]))
+      let apps : Array[comma_app_state::MacAppState] = []
+      for id in comma_app_state::mac_app_ids {
+        let reqs : Array[comma_app_state::MacAppRequirement] = match id {
+          "contacts" => [comma_app_state::MacAppRequirement::{ requirement: "contacts", state: "denied", on_enable: true, tools: [] }]
+          "system" => [comma_app_state::MacAppRequirement::{ requirement: "screen_recording", state: "not_granted", on_enable: false, tools: ["system_screenshot"] }]
+          _ => []
+        }
+        apps.push(comma_app_state::MacAppState::{ id, enabled: id == "calendar" || id == "notes" || id == "system", tools: [comma_app_state::MacAppTool::{ name: id + "_list", title: if id == "calendar" { "List events" } else { "Search notes" }, read_only: true, destructive: false }], requirements: reqs })
+      }
+      let at = comma_app_state::fixture_now_ms
+      let activity = [
+        comma_app_state::MacAppActivity::{ at: "", at_ms: at - 120000L, app: "calendar", tool: "calendar_list", outcome: "ok" },
+        comma_app_state::MacAppActivity::{ at: "", at_ms: at - 600000L, app: "notes", tool: "notes_list", outcome: "permission_required" },
+      ]
+      mac_do(comma_app_state::MacAppsAct::MacSnapshot(comma_app_state::MacAppsSnapshot::{ revision: 1, status: "ready", message: "", apps, activity }))
+      if which == 185 {
+        let _ = m.dispatch(comma_app_state::AppAction::OpenPlugin(Some("mac-apps")))
+      }
+    }
+    _ => ()
+  }
+}
+
+// (what is done to picture `name` before it is taken, as a person would; "" nothing)
+fn plugins_script(name : String) -> String {
+  if name == "23-channels-manage" {
+    "tap " + comma_app::msg("settings_telegram_manage") + "\nwait 600"
+  } else if name.starts_with("23-channels-") && name.ends_with("-2") {
+    "wheel 560\nwait 600"
+  } else if name.ends_with("codes-3") {
+    "wheel 1500\nwait 600"
+  } else if name == "24-plugins-mcp-add-error" {
+    "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600\ntap " + comma_app::msg("plugins_mcp_url") + "\npaste https://mcp.example.com/broken\nwait 200\ntap " + comma_app::msg("plugins_mcp_connect") + "\nwait 600"
+  } else if name == "24-plugins-mcp-add-empty" {
+    "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600"
+  } else if name == "11-plugins-skills" {
+    "tap " + comma_app::msg("plugins_skills") + "\nwait 600"
+  } else if name == "11-plugins-skill-detail" {
+    "tap " + comma_app::msg("plugins_skills") + "\nwait 400\ntap Release notes\nwait 400\ntap a.md\nwait 600"
+  } else if name == "11-plugins-skill-menu" {
+    "tap " + comma_app::msg("plugins_skills") + "\nwait 400\ntap Release notes\nwait 400\ntap " + comma_app::msg("plugins_skills_actions") + "\nwait 600"
+  } else {
+    ""
+  }
+}
+
+// (the channels of a Channels picture; made-up accounts)
+fn shot_channels(which : Int) -> Array[comma_app_state::ChannelRow] {
+  let row = fn(id : String, state : comma_app_state::ChannelState) { comma_app_state::ChannelRow::{ ..comma_app_state::channel_row_new(id), state } }
+  let on = comma_app_state::ChannelState::ChannelLinked
+  let wait = comma_app_state::ChannelState::ChannelPending
+  let attention = comma_app_state::ChannelState::ChannelAttention
+  let soon = comma_app_state::fixture_now_ms + 600000L
+  let telegram = comma_app_state::ChannelRow::{ ..row("telegram", on), linked: true, who: "@lin_example", detail: "comma_bot", url: "https://t.me/comma_bot" }
+  let linear = comma_app_state::ChannelRow::{ ..row("linear", on), linked: true, who: "Lin", org: "Example Co", installer: true, detail: "in_review" }
+  let signal = comma_app_state::ChannelRow::{ ..row("signal", on), linked: true, detail: "+15550111", chats: [
+    comma_app_state::SignalChat::{ id: "b1", name: "Lin", group: false, bound_ms: comma_app_state::fixture_now_ms, number: "+15550111" },
+    comma_app_state::SignalChat::{ id: "b2", name: "Release crew", group: true, bound_ms: comma_app_state::fixture_now_ms, number: "+15550111" },
+  ] }
+  let imessage = comma_app_state::ChannelRow::{ ..row("imessage", on), linked: true, who: "+15550100" }
+  let line = comma_app_state::ChannelRow::{ ..row("line", on), linked: true, who: "Lin" }
+  match which {
+    // (WeChat not read yet)
+    41 => [
+      telegram,
+      comma_app_state::ChannelRow::{ ..row("signal", attention), issue: "unread", usable: false },
+      comma_app_state::ChannelRow::{ ..imessage, state: attention, issue: "repair" },
+      row("line", comma_app_state::ChannelState::ChannelOff),
+      comma_app_state::ChannelRow::{ ..row("linear", wait), attempt: true },
+    ]
+    42 => [telegram, comma_app_state::ChannelRow::{ ..row("wechat", on), linked: true, who: "wxid_example" }, signal, imessage, line, linear]
+    43 => [
+      telegram,
+      comma_app_state::ChannelRow::{ ..row("wechat", wait), attempt: true, detail: "need_verifycode", url: "https://wechat.example.com/q/5f2c1a" },
+      comma_app_state::ChannelRow::{ ..signal, state: wait, attempt: true, own_number: true, code: "comma connect 7K2M9Q", sender: "+15550111", claims: [("c1", soon)] },
+      comma_app_state::ChannelRow::{ ..row("imessage", wait), attempt: true, code: "CM-4821", detail: "+15550199", sender: "+15550100", expires_ms: soon },
+      comma_app_state::ChannelRow::{ ..row("line", wait), attempt: true, code: "LN-77", detail: "@comma", url: "https://line.example.com/msg?text=link%20LN-77", expires_ms: soon },
+      row("linear", comma_app_state::ChannelState::ChannelOff),
+    ]
+    _ => [linear]
+  }
+}
+
+// (Plugins › Skills' pictures: three custom skills and five of the system's (made up), the first one's page read with
+// its SKILL.md and a reference file)
+fn shot_skills(m : comma_app_state::AppModel) -> Unit {
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::app_menu]))))
+  let row = fn(id : String, name : String, description : String, source : String) { comma_app_state::SkillCatalogRow::{ id, name, description, source } }
+  let rows = [
+    row("release-notes", "Release notes", "Drafts release notes from the merged pull requests of a milestone.", "custom"),
+    row("weekly-report", "Weekly report", "Turns the week's finished Tasks into a short report for the team.", "custom"),
+    row("expense-check", "Expense check", "Checks receipts against the travel policy and lists what is missing.", "custom"),
+    row("pdf", "PDF", "Reads, fills and merges PDF files.", "system"),
+    row("docx", "Word documents", "Creates and edits .docx files with tracked changes.", "system"),
+    row("xlsx", "Spreadsheets", "Builds spreadsheets with formulas and charts.", "system"),
+    row("pptx", "Presentations", "Makes slide decks from an outline.", "system"),
+    row("web-research", "Web research", "Searches the web and cites what it read.", "system"),
+  ]
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SkillCatalog(rows, comma_app_state::SkillsStatus::SkillsReady))))
+  let content = "---\nname: release-notes\ndescription: Drafts release notes from the merged pull requests of a milestone.\n---\n\n# Release notes\n\nCollect the merged pull requests of the milestone, group them by area and write one line for each.\n\n## Steps\n\n1. List the pull requests merged since the last tag.\n2. Group them as Features, Fixes and Chores.\n3. Link each line to its pull request.\n"
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SkillPage(Some(comma_app_state::SkillPageFeed::{
+    skill: "release-notes",
+    status: comma_app_state::SkillsStatus::SkillsReady,
+    content,
+    files: ["SKILL.md", "references/a.md", "scripts/collect.py"],
+    path: "references/a.md",
+    file: comma_app_state::SkillFileState::SkillFileShown("# Areas\n\n- **App**: the desktop and web clients\n- **Server**: the API and its workers\n- **Docs**: the user manual\n"),
+  })))))
+}
+
+// (Plugins as PluginsRoute.tsx shows them: 320 the catalog, Compute's Google Colab among its categories; 321 Colab's
+// page, installed, its account ready with its compute units and the VMs it runs. Made-up data.)
+fn plugins_parity_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let colab = comma_app_state::Plugin::{
+    id: "google-colab",
+    name: "Google Colab",
+    summary: "Run GPU workloads on Google Colab",
+    description: "GPU compute on Google Colab: connect your Google Colab account so agents can run PyTorch, CUDA, rendering, and ML workloads on Colab GPUs.",
+    icon: "brand:google-colab",
+    kind: comma_app_state::PluginKind::Account,
+    category: "Compute",
+    status: if which == 321 { comma_app_state::PluginStatus::Connected } else { comma_app_state::PluginStatus::Available }, installed: which == 321,
+    tools: [],
+    mcp_ids: [],
+    skills: ["colab-gpu"],
+    stations: false,
+    tool_groups: false,
+    locked: false,
+    credential: "",
+  }
+  let plugins = comma_app_state::fixture_plugins()
+  plugins.push(colab)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins), plugins~, w~, h~)
+  let _ = m.dispatch(comma_app_state::AppAction::PluginsFed(plugins, comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsReady, acting: [] }))
+  if which == 321 {
+    let _ = m.dispatch(comma_app_state::AppAction::OpenPlugin(Some("google-colab")))
+    let account = fn(email : String, binding : String, ccu : Option[Double], vms : Int, state : String) {
+      comma_app_state::PluginSourceRow::{ connection_id: "google-colab-oauth", binding_id: binding, toolkit: "google-colab", kind: "oauth_code_paste", state, selected_account_id: email, account_labels: [], accounts: [], candidates: [], mcp_ids: [], missing_scopes: [], ccu_balance: ccu, active_vm_count: vms, account: None }
+    }
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginDetail(comma_app_state::PluginDetailFeed::{
+      plugin_id: "google-colab",
+      stations: [],
+      stations_loaded: true,
+      stations_error: "",
+      stations_busy: false,
+      tool_groups: [],
+      tool_groups_error: "",
+      tool_groups_busy: false,
+      sources: [account("lin@example.com", "bind-1", Some(87.25), 2, "ready"), account("lin.gpu@example.com", "bind-2", Some(12.5), 0, "needs_reauthorization")],
+      sources_error: "",
+      sources_busy: "",
+      confirmation: None,
+      sources_pending: None,
+    }))))
+  }
+  comma_app::app_root(root, m)
+}

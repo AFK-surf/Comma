@@ -83,7 +83,7 @@ pub fn selection_bar_node(
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .gap(view::Live::Is(comma_tokens::space_md))
-      .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_sm, comma_tokens::space_lg, comma_tokens::space_sm)))
+      .padding(view::Live::Is((comma_tokens::space_xl + comma_tokens::border_width_0_5, comma_tokens::space_sm + comma_tokens::border_width_0_5, comma_tokens::space_lg + comma_tokens::border_width_0_5, comma_tokens::space_sm + comma_tokens::border_width_0_5)))
       // (taking presses only while shown: leaving, what is under it is pressed again)
       .points(view::Live::By(shown))
       .on_press(fn() { () })
@@ -108,24 +108,29 @@ pub fn selection_bar_node(
 ///|
 /// A pill of the selection bar (selectionBarButtonClasses: `rounded-full border border-button-secondary-border
 /// bg-button-secondary-bg py-xs text-sm font-medium text-button-secondary-fg shadow-xs gap-xs`, `hover:bg-secondary`,
-/// `active:scale-[0.97]`; the bar's callers give it `px-md`): `label`, its `icon` before it. The node.
-pub fn selection_bar_button_node(parent : view::View, label : () -> String, press : () -> Unit, icon? : comma_icons::Icon) -> view::View {
+/// `active:scale-[0.97]`; the bar's callers give it `px-md`, its words `px-xxs`): `label`, its `icon` before it. `danger`:
+/// one that destroys (DriveSelectionBar's Delete: `pl-md pr-lg text-error-primary`). The node.
+pub fn selection_bar_button_node(parent : view::View, label : () -> String, press : () -> Unit, icon? : comma_icons::Icon, danger~ : Bool = false) -> view::View {
   headless::button(parent, label, fn(_v : view::View) { press() }, fn(b : view::View, _h : headless::Button) -> Unit {
     let hand = eased_by(b, fn() { lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let ink = fn() { if danger { colors().text_error_primary } else { colors().button_secondary_fg } }
     let _ = b
     .row(view::Live::Is(true))
     .shrink(view::Live::Is(0.0))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .gap(view::Live::Is(comma_tokens::space_xs))
-    .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
+    .padding(inside_border(b, comma_tokens::space_md, comma_tokens::space_xs, if danger { comma_tokens::space_lg } else { comma_tokens::space_md }, comma_tokens::space_xs))
     face(b, fn() { comma_tokens::radius_full }, fn() { let c = colors(); mix(c.bg_secondary, hand.shown(b), c.button_secondary_bg) }, edge=fn() { (comma_tokens::border_width_default, colors().button_secondary_border) }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
     press_scale(b, 0.97)
     match icon {
-      Some(i) => { let _ = icon_node(b, i, tw(4.0), fn() { colors().button_secondary_fg }) }
+      Some(i) => { let _ = icon_node(b, i, tw(4.0), ink) }
       None => ()
     }
     let _ = b.box(fn(w : view::View) -> Unit {
-      let _ = w.words(view::Live::By(label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { colors().button_secondary_fg }))
+      let _ = w.padding(view::Live::Is((comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs, 0.0)))
+      let _ = w.box(fn(l : view::View) -> Unit {
+        let _ = l.words(view::Live::By(label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)).ink(view::Live::By(ink))
+      })
     })
     ring_node(b, ink=focus_ink_gray())
   })

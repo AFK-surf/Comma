@@ -1,0 +1,248 @@
+// The windows' zoom and full screen (src/window_view.pion) against what Electron 45 does with application-menu.ts's
+// zoomIn, zoomOut, resetZoom and togglefullscreen: the keys, the steps and their ends, one zoom for the device in every
+// window of the app's pages, kept for the next run, and the main window's size kept as the window's, not its content's.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_protocol"
+import "comma_host"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+fn wv_near(a : Double, b : Double) -> Bool {
+  (a - b).abs() < 1.0e-9
+}
+
+// (the main window as main.pion makes it, a field in it with the keyboard)
+fn wv_window(b : comma_bridge::Bridge, field : ui::Field, platform : Int) -> ui::Tester {
+  let mac = platform == 0
+  let t = ui::Tester::tree(fn(root : view::View) {
+    install_window_view(root, b, mac~)
+    let _ = ui::field(root, field, placeholder="Words", label="Words")
+    install_desktop_keys(root, b, if mac { ui::mod_cmd } else { ui::mod_ctrl })
+  }, w=1280.0, h=820.0, theme=comma_ui::ui_theme, platform~)
+  t.set_windows_in_process(true)
+  t.run_shown(50.0)
+  field.focus()
+  t.run_shown(50.0)
+  t
+}
+
+fn wv_key(c : Char) -> Int {
+  ui::key_of_char(c)
+}
+
+test "window view: the keys Electron's roles take on each system, and no other" {
+  let cmd = ui::mod_cmd
+  let ctrl = ui::mod_ctrl
+  let shift = ui::mod_shift_key
+  // (the Mac: by the character typed, the number pad's too)
+  let mac = fn(c : Char, mods : Int) { window_view_act_of_key(wv_key(c), mods, true) }
+  debug_assert(mac('+', cmd + shift) == Some(WindowViewAct::ZoomIn) && mac('+', cmd) == Some(WindowViewAct::ZoomIn), "⌘+ and the number pad's")
+  debug_assert(mac('=', cmd) is None, "⌘= is no zoom")
+  debug_assert(mac('-', cmd) == Some(WindowViewAct::ZoomOut) && mac('_', cmd + shift) is None, "⌘−, never ⌘⇧−")
+  debug_assert(mac('0', cmd) == Some(WindowViewAct::ZoomReset) && mac('0', ctrl) is None && mac('0', cmd + ui::mod_alt) is None, "⌘0 alone")
+  debug_assert(mac('f', cmd + ctrl) == Some(WindowViewAct::FullScreen) && mac('f', cmd) is None, "⌃⌘F")
+  debug_assert(window_view_act_of_key(ui::key_code_f11, 0, true) is None, "F11 is the Mac's own")
+  // (Windows and Linux: the key's own character with Shift)
+  let win = fn(c : Char, mods : Int) { window_view_act_of_key(wv_key(c), mods, false) }
+  debug_assert(win('=', ctrl + shift) == Some(WindowViewAct::ZoomIn) && win('=', ctrl) is None, "Ctrl++, never Ctrl+=")
+  debug_assert(win('-', ctrl) == Some(WindowViewAct::ZoomOut) && win('-', ctrl + shift) is None, "Ctrl+−, never Ctrl+Shift+−")
+  debug_assert(win('0', ctrl) == Some(WindowViewAct::ZoomReset) && win('0', 0) is None && win('0', cmd) is None, "Ctrl+0 alone")
+  debug_assert(window_view_act_of_key(ui::key_code_f11, 0, false) == Some(WindowViewAct::FullScreen) && window_view_act_of_key(ui::key_code_f11, ctrl, false) is None, "F11 alone")
+  debug_assert(win('f', cmd + ctrl) is None, "⌃⌘F is the Mac's")
+}
+
+test "window view: half a level each step, stopped at the ends and going on from there" {
+  debug_assert(window_zoom_after(0.0, WindowViewAct::ZoomIn) == 0.5 && window_zoom_after(0.5, WindowViewAct::ZoomOut) == 0.0 && window_zoom_after(-2.5, WindowViewAct::ZoomReset) == 0.0, "the steps")
+  let mut level = 0.0
+  for _ in 0..<40 { level = window_zoom_after(level, WindowViewAct::ZoomIn) }
+  debug_assert((1.2).pow(level) > 2.999999 && (1.2).pow(level) < 3.000001, "three times at most: \{level}")
+  debug_assert(wv_near(window_zoom_after(level, WindowViewAct::ZoomOut), level - 0.5), "a step back from the end")
+  for _ in 0..<40 { level = window_zoom_after(level, WindowViewAct::ZoomOut) }
+  debug_assert((1.2).pow(level) > 0.499999 && (1.2).pow(level) < 0.500001, "half at least: \{level}")
+}
+
+test "window view: with a field focused the keys zoom the window and type nothing; held, each repeat is a step; 0 puts it back" {
+  let b = signed_in_bridge()
+  let field = ui::Field::new()
+  let t = wv_window(b, field, 0)
+  let cmd = ui::mod_cmd
+  t.type_text("ab")
+  t.key(wv_key('+'), mods=cmd + ui::mod_shift_key)
+  t.run_shown(50.0)
+  debug_assert(wv_near(ui::window_zoom(), (1.2).pow(0.5)), "one step in: \{ui::window_zoom()}")
+  let (w, _) = signals::untracked(ui::window_size_now)
+  debug_assert((w - 1280.0 / (1.2).pow(0.5)).abs() < 0.001, "the content laid out in less room: \{w}")
+  for _ in 0..<3 { t.key(wv_key('+'), mods=cmd + ui::mod_shift_key) }
+  t.run_shown(50.0)
+  debug_assert(wv_near(ui::window_zoom(), 1.44), "three repeats: \{ui::window_zoom()}")
+  t.key(wv_key('-'), mods=cmd)
+  t.run_shown(50.0)
+  debug_assert(wv_near(ui::window_zoom(), (1.2).pow(1.5)), "a step out")
+  t.key(wv_key('0'), mods=cmd)
+  t.run_shown(50.0)
+  debug_assert(ui::window_zoom() == 1.0, "its own size again")
+  debug_assert(field.text() == "ab", "nothing typed: \{field.text()}")
+  t.dispose()
+}
+
+test "window view: the zoom is kept with the device's preferences, not the account's, and the next window starts at it" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s) { () })
+  let b = demo_bridge(app)
+  let field = ui::Field::new()
+  let t = wv_window(b, field, 0)
+  t.key(wv_key('+'), mods=ui::mod_cmd + ui::mod_shift_key)
+  t.key(wv_key('+'), mods=ui::mod_cmd + ui::mod_shift_key)
+  t.run_shown(50.0)
+  debug_assert(app.host.core.device_pref(window_zoom_pref) == Some("1.0") || app.host.core.device_pref(window_zoom_pref) == Some("1"), "kept: \{app.host.core.device_pref(window_zoom_pref).unwrap_or("none")}")
+  b.act(comma_app_state::AppAction::SignOut)
+  t.run_shown(50.0)
+  debug_assert(wv_near(ui::window_zoom(), 1.2) && wv_near(signals::untracked(fn() { window_zoom_factor(b.model) }), 1.2), "signed out, the zoom stays")
+  t.dispose()
+  let t2 = wv_window(b, ui::Field::new(), 0)
+  debug_assert(wv_near(ui::window_zoom(), 1.2), "the next run's window at it: \{ui::window_zoom()}")
+  t2.dispose()
+}
+
+test "window view: zoomed in and started again, the main window is the size it was" {
+  let b = signed_in_bridge()
+  let t = wv_window(b, ui::Field::new(), 0)
+  let sizes = MainWindowSizeTracker::new(None, 1280, 820)
+  let seen = fn(now_ms : Int64) {
+    let (w, h) = signals::untracked(window_size_unzoomed)
+    let _ = sizes.observe(w, h, false, false, false, now_ms)
+  }
+  seen(0L)
+  for i in 0..<4 {
+    t.key(wv_key('+'), mods=ui::mod_cmd + ui::mod_shift_key)
+    seen((i * 1000 + 100).to_int64())
+    t.run_shown(50.0)
+    seen((i * 1000 + 500).to_int64())
+    debug_assert(sizes.poll((i * 1000 + 900).to_int64()) is None, "a zoom is no resize")
+  }
+  // (then resized by the person: its own size is what is kept)
+  t.resize(1400.0, 900.0)
+  t.run_shown(50.0)
+  seen(10000L)
+  let kept = sizes.flush()
+  debug_assert(kept == Some("{\"width\":1400,\"height\":900}"), "the window's size: \{kept.unwrap_or("none")}")
+  t.dispose()
+}
+
+test "window view: every window of the app's pages follows one zoom, by any one's keys; a panel of its own size does not" {
+  let b = signed_in_bridge()
+  let t = wv_window(b, ui::Field::new(), 0)
+  for kind in ["document", "quick-chat"] {
+    comma_host::window_kind(kind, fn(r : view::View, _wid : Int, _what : String) { let _ = r.fill() })
+  }
+  let doc = ui::window_open_here("document:1")
+  let panel = ui::window_open_here("quick-chat:1")
+  t.run_shown(50.0)
+  debug_assert(doc > 0 && panel > 0, "both open")
+  let zoom_of = fn(wid : Int) -> Double {
+    let z = signals::ref_new(0.0)
+    t.in_window(wid, fn() { z.v = ui::window_zoom() })
+    z.v
+  }
+  t.key(wv_key('+'), mods=ui::mod_cmd + ui::mod_shift_key)
+  t.run_shown(50.0)
+  let one = (1.2).pow(0.5)
+  debug_assert(wv_near(zoom_of(0), one) && wv_near(zoom_of(doc), one), "the main window's keys: \{zoom_of(0)} \{zoom_of(doc)}")
+  debug_assert(zoom_of(panel) == 1.0, "Quick Chat's panel at its own size")
+  t.in_window(doc, fn() { t.key(wv_key('+'), mods=ui::mod_cmd + ui::mod_shift_key) })
+  t.run_shown(50.0)
+  debug_assert(wv_near(zoom_of(0), 1.2) && wv_near(zoom_of(doc), 1.2) && zoom_of(panel) == 1.0, "the document's keys: \{zoom_of(0)} \{zoom_of(doc)}")
+  // (one opened later: at the zoom from the start)
+  let later = ui::window_open_here("document:2")
+  t.run_shown(50.0)
+  debug_assert(wv_near(zoom_of(later), 1.2), "a window opened later: \{zoom_of(later)}")
+  t.dispose()
+}
+
+test "window view: a remote screen with the keyboard, and a shortcut being recorded, keep the keys" {
+  let b = signed_in_bridge()
+  let got : Array[String] = []
+  let nodes : Array[view::View] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    install_window_view(root, b, mac=true)
+    nodes.push(ui::key_catcher_node(root, "Screen", fn(k : ui::KeyIn) {
+      match k {
+        ui::KeyIn::Key(true, _, code, _) => got.push(code)
+        _ => ()
+      }
+    }, fn(kc : view::View) { let _ = kc.fill() }))
+    install_desktop_keys(root, b, ui::mod_cmd)
+  }, w=1280.0, h=820.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(50.0)
+  ui::key_catcher_focus_set(nodes[0], true)
+  t.run_shown(50.0)
+  t.key(wv_key('-'), mods=ui::mod_cmd)
+  t.run_shown(50.0)
+  debug_assert(ui::window_zoom() == 1.0 && got.length() == 1, "the screen's: \{ui::window_zoom()} \{got.join(",")}")
+  ui::key_catcher_focus_set(nodes[0], false)
+  t.run_shown(50.0)
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+  signals::untracked(fn() { b.model.settings_dialog.set(comma_app_state::SettingsDialog::Recording("app:go-inbox")) })
+  t.key(wv_key('-'), mods=ui::mod_cmd)
+  t.run_shown(50.0)
+  debug_assert(ui::window_zoom() == 1.0, "the recorder's: \{ui::window_zoom()}")
+  signals::untracked(fn() { b.model.settings_dialog.set(comma_app_state::SettingsDialog::NoDialog) })
+  t.key(wv_key('-'), mods=ui::mod_cmd)
+  t.run_shown(50.0)
+  debug_assert(ui::window_zoom() < 1.0, "neither: the window's")
+  t.dispose()
+}
+
+test "window view: F11 and ⌃⌘F fill the screen and back; Linux has full screen and leaves the zoom's keys" {
+  for platform in [0, 3, 5] {
+    let b = signed_in_bridge()
+    let t = wv_window(b, ui::Field::new(), platform)
+    let press = fn() {
+      if platform == 0 { t.key(wv_key('f'), mods=ui::mod_cmd + ui::mod_ctrl) } else { t.key(ui::key_code_f11) }
+      t.run_shown(50.0)
+    }
+    press()
+    debug_assert(hostapi::full_screen(), "filled on \{platform}")
+    press()
+    debug_assert(!hostapi::full_screen(), "back on \{platform}")
+    t.key(wv_key('-'), mods=if platform == 0 { ui::mod_cmd } else { ui::mod_ctrl })
+    t.run_shown(50.0)
+    if platform == 5 {
+      debug_assert(ui::window_zoom() == 1.0 && signals::untracked(fn() { window_zoom_level(b.model) }) == 0.0, "no zoom on Linux, none kept")
+    } else {
+      debug_assert(ui::window_zoom() < 1.0, "zoomed out on \{platform}")
+    }
+    t.dispose()
+  }
+}
+
+test "window view: the menu bar's zoom items zoom without bringing the main window to the front" {
+  let b = signed_in_bridge()
+  let (updates, _u) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let shells : Array[Shell] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    install_window_view(root, b, mac=true)
+    shells.push(install_shell(b, comma_protocol::CommaChannel::Staging, "", updates, comma_host::install_mini_app_host(b, windows=false)))
+  }, platform=0)
+  t.run_shown(50.0)
+  // (what brings the main window to the front)
+  let native = hostapi::host()
+  let prior_front = native.window_front_id
+  let mut fronted = 0
+  native.window_front_id = fn(_id : Int) {
+    fronted = fronted + 1
+    true
+  }
+  shells[0].menu(WindowViewAct::ZoomIn.menu_action())
+  native.window_front_id = prior_front
+  t.run_shown(50.0)
+  debug_assert(wv_near(ui::window_zoom(), (1.2).pow(0.5)) && fronted == 0, "zoomed in place: \{ui::window_zoom()}, brought to the front \{fronted} times")
+  shells[0].menu(WindowViewAct::ZoomReset.menu_action())
+  t.run_shown(50.0)
+  debug_assert(ui::window_zoom() == 1.0, "Actual Size")
+  t.dispose()
+}

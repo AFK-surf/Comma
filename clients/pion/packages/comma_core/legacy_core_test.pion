@@ -1,0 +1,235 @@
+// What the Electron app's core kept for an account, taken as that account opens (src/legacy_core.pion): the words not
+// sent, the messages not sent (which wait for the person, however often the app starts), what Mini Apps and generated
+// UI saved; nothing of this app's written over, no other account's looked at, once, and again where it was not kept.
+
+import "json"
+
+fn lc_db(h : FakeHost, user : String) -> String {
+  legacy_core_db(h.core.config().api_base_url, user)
+}
+
+fn lc_entry(db : String, docs : String, metas : String, stations : String) -> String {
+  "{\"accounts\":[{\"db\":\"" + db + "\",\"docs\":{" + docs + "},\"metas\":{" + metas + "},\"stations\":{" + stations + "}}]}"
+}
+
+// (a device where `own` is kept, handed `entry`, the account u_1 signed in)
+fn lc_host(own : Array[(String, String)], docs : String, metas~ : String = "", stations~ : String = "", user~ : String = "u_1") -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  for kv in own {
+    h.store.set("acct:u_1:" + kv.0, kv.1)
+  }
+  h.store.set(LEGACY_CORE_ENTRY, lc_entry(lc_db(h, user), docs, metas, stations))
+  h.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  h
+}
+
+fn lc_kept(h : FakeHost, what : String) -> String {
+  h.store.get("acct:u_1:" + what).unwrap_or("")
+}
+
+// (the same device started again; `entry`: the host hands the rows once more)
+fn lc_again(h : FakeHost, entry : Bool) -> FakeHost {
+  let n = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    if entry || k != LEGACY_CORE_ENTRY {
+      n.store.set(k, h.store.get(k).unwrap_or(""))
+    }
+  }
+  n.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  n.start()
+  n
+}
+
+// (each unsent message shown: its id, words and state)
+fn lc_sends(h : FakeHost, conv : String) -> Array[String] {
+  let out : Array[String] = []
+  match h.core.chat_view(conv) {
+    Some(v) => {
+      for r in v.rows {
+        match r {
+          ChatRow::Outgoing(s) => out.push(s.client_request_id + "|" + s.text + "|" + (match s.status { SendStatus::Failed(why) => why; SendStatus::Sending => "sending"; _ => "accepted" }))
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+fn lc_posts(h : FakeHost) -> Array[String] {
+  let out : Array[String] = []
+  for r in h.sent {
+    if r.req.method == "POST" && r.req.path.contains("/messages") {
+      out.push(r.req.body.unwrap_or(""))
+    }
+  }
+  out
+}
+
+let LC_PENDING : String = "[{\"clientRequestId\":\"r_1\",\"text\":\"Never left\",\"createdAt\":1699000000000,\"status\":\"sending\"},{\"clientRequestId\":\"r_2\",\"text\":\"Failed there\",\"createdAt\":1699000001000,\"status\":\"failed\"}]"
+
+test "earlier app's core: the database's name is Electron's" {
+  debug_assert(legacy_core_db("https://API.Example.com:443/v1", "u_1") == "account-api.example.com-u_1", "host in lower case, its own port not said")
+  debug_assert(legacy_core_db("http://127.0.0.1:8080", "a/b c") == "account-127.0.0.1_8080-a_b_c", "what a file name does not take")
+}
+
+test "earlier app's core: drafts come where this app has none, an older chat's too, Home's under its workspace" {
+  let h = lc_host(
+    [("draft:t_own", "mine"), ("home_chat:ws_2", "r_2")],
+    "\"chatDraft:g_1/t_run\":\"unsent words\",\"chatDraft:g_1/t_own\":\"theirs\",\"chat:g_1/t_old\":{\"draft\":\"older words\"},\"chat:g_1/t_run\":{\"draft\":\"stale\"},\"chatDraft:g_1/r_1\":\"for Home\",\"chatDraft:g_2/r_2\":\"for the other Home\",\"stations.draft.mac-1.7\":{\"text\":\"to the station\",\"files\":[]}",
+    metas="\"workspaceChat:ws_1\":{\"workspaceId\":\"ws_1\",\"conversationId\":\"r_1\"}",
+  )
+  h.start()
+  debug_assert(lc_kept(h, "draft:t_run") == "unsent words" && lc_kept(h, "draft:t_old") == "older words", "taken")
+  debug_assert(lc_kept(h, "draft:t_own") == "mine", "this app's own words stay")
+  debug_assert(lc_kept(h, "draft:home:ws_1") == "for Home" && lc_kept(h, "draft:home:ws_2") == "for the other Home" && lc_kept(h, "draft:r_1") == "", "Home's")
+  debug_assert(lc_kept(h, "draft:station:mac-1:7") == "to the station", "a station chat's")
+  debug_assert(draft_of(h, "t_run") == "unsent words", "shown at once")
+  debug_assert(h.core.take_legacy_core_settled() == [lc_db(h, "u_1")] && h.core.take_legacy_core_settled().length() == 0, "told once")
+}
+
+// (a person who came over from Electron a while ago and has written here since)
+test "earlier app's core: words written here since stay; only what this app lacks is added" {
+  let h = lc_host([("draft:conv_1", "new")], "\"chatDraft:g_1/conv_1\":\"old\",\"chatDraft:g_1/conv_2\":\"only_old\"")
+  h.start()
+  debug_assert(lc_kept(h, "draft:conv_1") == "new" && lc_kept(h, "draft:conv_2") == "only_old", "conv_1 as it was, conv_2 added")
+  debug_assert(draft_of(h, "conv_1") == "new" && draft_of(h, "conv_2") == "only_old", "and so shown")
+}
+
+test "earlier app's core: unsent messages wait for the person at every start, and go under their own id" {
+  let h = lc_host([], "\"chatPending:g_1/t_run\":" + LC_PENDING)
+  h.start()
+  answer_account(h)
+  h.cmd(CoreCmd::OpenChat("g_1", "t_run"))
+  let want = ["r_1|Never left|" + EARLIER_APP, "r_2|Failed there|" + EARLIER_APP]
+  debug_assert(lc_sends(h, "t_run") == want && lc_posts(h).length() == 0, "both wait, nothing sent")
+  h.advance(60000L)
+  debug_assert(lc_posts(h).length() == 0, "nor later")
+  // (something else kept in the same chat writes the rows again)
+  h.cmd(CoreCmd::RetrySend("t_run", "r_2"))
+  debug_assert(lc_posts(h).length() == 1 && lc_posts(h)[0].contains("\"r_2\"") && lc_posts(h)[0].contains("Failed there"), "sent again by the person, as itself")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/t_run/messages", 400, "{\"error\":{\"code\":\"bad\",\"message\":\"no\"}}"), "refused")
+  let n = lc_again(h, false)
+  answer_account(n)
+  n.cmd(CoreCmd::OpenChat("g_1", "t_run"))
+  debug_assert(lc_sends(n, "t_run")[0] == want[0] && lc_posts(n).length() == 0, "still waiting after another start")
+}
+
+test "earlier app's core: added after this app's own unsent, the same id once, a card's answer not" {
+  let own = "[[\"r_1\",\"Mine\",5]]"
+  let h = lc_host(
+    [("sends:t_run", own), ("sends:t_bad", "{oops")],
+    "\"chatPending:g_1/t_run\":[{\"clientRequestId\":\"r_1\",\"text\":\"Theirs\",\"createdAt\":1},{\"clientRequestId\":\"r_3\",\"text\":\"New\",\"createdAt\":2},{\"clientRequestId\":\"r_4\",\"text\":\"An answer\",\"createdAt\":3,\"questionAnswer\":{\"id\":\"q\"}}],\"chatPending:g_1/t_bad\":" + LC_PENDING,
+  )
+  h.start()
+  let kept = lc_kept(h, "sends:t_run")
+  debug_assert(kept.starts_with("[[\"r_1\",\"Mine\",5],[\"r_3\",\"New\"") && !kept.contains("Theirs") && !kept.contains("r_4"), kept)
+  debug_assert(lc_kept(h, "sends:t_bad") == "{oops", "rows that do not read are left")
+}
+
+test "earlier app's core: a station chat's unsent come failed, one the station took does not" {
+  let h = lc_host(
+    [],
+    "\"stations.outbox.mac-1.7\":[{\"id\":\"1\",\"key\":\"k_1\",\"text\":\"to mac\",\"state\":\"sending\",\"after\":4,\"seq\":0},{\"id\":\"2\",\"key\":\"k_2\",\"text\":\"taken\",\"state\":\"sending\",\"after\":4,\"seq\":9}]",
+    stations="\"mac-1\":\"ws_1\"",
+  )
+  h.start()
+  answer_account(h)
+  h.cmd(CoreCmd::OpenChat("g_1", "station:mac-1:7"))
+  debug_assert(lc_sends(h, "station:mac-1:7") == ["k_1|to mac|" + EARLIER_APP], "one, failed")
+  debug_assert(lc_kept(h, "station-outbox:station:mac-1:7").contains("\"workspace\":\"ws_1\""), "its workspace")
+  for a in h.mesh_asks {
+    debug_assert(a.1.method != "POST", "nothing sent")
+  }
+}
+
+test "earlier app's core: what Mini Apps and generated UI saved, where this app has none, as the oldest" {
+  let store = "{\"entries\":{\"k\":{\"value\":1,\"version\":1}},\"bytes\":1}"
+  let own = "{\"entries\":{},\"bytes\":0}"
+  let h = lc_host(
+    [("miniAppDevice:own", own), ("miniAppDevice", "[\"miniAppDevice:own\"]")],
+    "\"miniAppDevice\":[\"miniAppDevice:own\",\"miniAppDevice:a\",\"miniAppDevice:big\"],\"miniAppDevice:own\":" + store + ",\"miniAppDevice:a\":" + store + ",\"miniAppDevice:big\":{\"entries\":{},\"bytes\":999999999},\"dynamicUiState\":[\"w_1\",\"w_2\"],\"dynamicUiState:w_1\":{\"state\":\"{\\\"n\\\":1}\"},\"dynamicUiState:w_2\":{\"state\":\"{not json\"}",
+  )
+  h.start()
+  debug_assert(lc_kept(h, "miniAppDevice:own") == own && lc_kept(h, "miniAppDevice:a") == store && lc_kept(h, "miniAppDevice:big") == "", "own stays, a comes, one over the limit does not")
+  debug_assert(lc_kept(h, "miniAppDevice") == "[\"miniAppDevice:a\",\"miniAppDevice:own\"]", lc_kept(h, "miniAppDevice"))
+  debug_assert(h.core.dynamic_ui_state("w_1").0 == Some("{\"n\":1}") && h.core.dynamic_ui_state("w_2").0 is None, "a widget's state")
+  // (this app full: none of its own let go for one)
+  let names : Array[String] = []
+  for i in 0..<UI_STATE_MAX_KEPT {
+    names.push("\"o_" + i.to_string() + "\"")
+  }
+  let sb = StringBuilder::new()
+  for i, n in names {
+    if i > 0 { sb.write_string(",") }
+    sb.write_string(n)
+  }
+  let full = "[" + sb.to_string() + "]"
+  let f = lc_host([("dynamicUiState", full)], "\"dynamicUiState\":[\"w_1\"],\"dynamicUiState:w_1\":{\"state\":\"1\"}")
+  f.start()
+  debug_assert(lc_kept(f, "dynamicUiState") == full && lc_kept(f, "dynamicUiState:w_1") == "", "no room: not taken")
+}
+
+test "earlier app's core: the workspace shown, location sharing and the screen's quality, only where not chosen here" {
+  let metas = "\"activeWorkspace\":\"ws_2\",\"location:share:ws_1\":false,\"location:share:ws_2\":true,\"screens:quality\":\"hd\""
+  let h = lc_host([("location_share:ws_2", "0")], "", metas~)
+  h.start()
+  debug_assert(lc_kept(h, "current_ws") == "ws_2" && lc_kept(h, "location_share:ws_1") == "0" && lc_kept(h, "screens:quality") == "\"hd\"", "taken")
+  debug_assert(lc_kept(h, "location_share:ws_2") == "0", "the choice made here stays")
+}
+
+test "earlier app's core: Inbox marks and the workspace shown come where this app has none, and never over its own" {
+  let metas = "\"marks:taskReviewSeen\":{\"t_1\":5},\"marks:inboxUnread\":{\"m_1\":7},\"marks:inboxDeleted\":{\"m_2\":9},\"activeWorkspace\":\"ws_2\""
+  let h = lc_host([], "", metas~)
+  h.start()
+  debug_assert(lc_kept(h, "marks:taskReviewSeen").contains("t_1") && lc_kept(h, "marks:inboxUnread").contains("m_1") && lc_kept(h, "marks:inboxDeleted").contains("m_2"), "the marks taken")
+  let own = [("marks:taskReviewSeen", "{\"t_9\":1}"), ("marks:inboxUnread", "{\"m_9\":1}"), ("marks:inboxDeleted", "{\"m_8\":1}"), ("current_ws", "ws_1")]
+  let g = lc_host(own, "", metas~)
+  g.start()
+  debug_assert(g.core.take_legacy_core_settled().length() == 1, "the rest settled")
+  for kv in own {
+    debug_assert(lc_kept(g, kv.0) == kv.1, "written over: " + kv.0 + " " + lc_kept(g, kv.0))
+  }
+}
+
+test "earlier app's core: another account's rows wait untouched, and are not said taken" {
+  let h = lc_host([], "\"chatDraft:g_1/t_run\":\"someone else's\"", user="u_2")
+  h.start()
+  for k in h.store.keys() {
+    debug_assert(k == LEGACY_CORE_ENTRY || !h.store.get(k).unwrap_or("").contains("someone else's"), "written: " + k)
+  }
+  debug_assert(h.core.take_legacy_core_settled().length() == 0, "still to take")
+}
+
+test "earlier app's core: once: words cleared since do not come back; a batch not kept is done again" {
+  let h = lc_host([], "\"chatDraft:g_1/t_run\":\"unsent words\"")
+  h.start()
+  h.cmd(CoreCmd::SetComposer("t_run", ""))
+  debug_assert(lc_kept(h, "draft:t_run") == "", "cleared")
+  let n = lc_again(h, true)
+  debug_assert(lc_kept(n, "draft:t_run") == "" && draft_of(n, "t_run") == "", "not again")
+  debug_assert(n.core.take_legacy_core_settled() == [lc_db(n, "u_1")], "the host is told again to read it no more")
+  let b = lc_host([], "\"chatDraft:g_1/t_run\":\"unsent words\"")
+  b.store_fails = true
+  b.start()
+  debug_assert(b.core.take_legacy_core_settled().length() == 0 && lc_kept(b, "draft:t_run") == "", "not kept, not said")
+  let c = lc_again(b, true)
+  debug_assert(lc_kept(c, "draft:t_run") == "unsent words" && c.core.take_legacy_core_settled().length() == 1, "done at the next start")
+}
+
+test "earlier app's core: nothing where what this app keeps is not known" {
+  let h = lc_host([], "\"chatDraft:g_1/t_run\":\"unsent words\"")
+  h.store.set(STORE_UNREAD_ENTRY, "")
+  h.start()
+  debug_assert(lc_kept(h, "draft:t_run") == "" && h.core.take_legacy_core_settled().length() == 0, "left for a start that can tell")
+}
+
+test "earlier app's core: rows handed over and let go are not there to take, nor said to be taken" {
+  let h = FakeHost::new(test_host_info())
+  h.store.set(LEGACY_CORE_ENTRY, lc_entry(lc_db(h, "u_1"), "\"chatDraft:g_1/t_run\":\"unsent words\"", "", ""))
+  h.start()
+  debug_assert(h.core.legacy_core.rows.length() == 1, "waiting for its account")
+  h.core.let_legacy_core_go()
+  debug_assert(h.core.legacy_core.rows.length() == 0 && h.core.take_legacy_core_settled().length() == 0, "let go")
+}

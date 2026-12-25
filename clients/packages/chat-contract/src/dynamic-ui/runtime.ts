@@ -1346,7 +1346,17 @@ export function runtimeBootstrap(
               }
               const mark = isLine ? last : single ? peak : -1;
               if (mark >= 0 && mark < first.length) {
-                const lab = el("span", "dv-mark");
+                // Under a point its line falls into, clear of the line, where
+                // there is room and no other line (DeclarativeUiView.tsx).
+                const under =
+                  isLine &&
+                  last > 0 &&
+                  first[last - 1]! > first[last]! &&
+                  yAt(first[last]!) <= 75 &&
+                  series
+                    .slice(1)
+                    .every((sr) => (sr.values[last] ?? first[last]!) >= first[last]!);
+                const lab = el("span", under ? "dv-mark dv-mark-under" : "dv-mark");
                 lab.textContent = fmtNum(first[mark]!);
                 place(lab, xAt(mark));
                 lab.style.top = `${yAt(first[mark]!)}%`;
@@ -1899,6 +1909,7 @@ export function runtimeBootstrap(
       } else {
         // Template content is inert. Never attach these parsed nodes to the document.
         const template = document.createElement("template");
+        // nosem: javascript.browser.security.insecure-document-method, javascript.browser.security.insecure-innerhtml -- parsed in an inert template; only allowlisted tags and attributes are rebuilt from it, in a sandboxed opaque-origin frame
         template.innerHTML = payload.html;
         const externalScripts: string[] = [];
         let nodes = 0;
@@ -2044,6 +2055,7 @@ export function runtimeBootstrap(
               element.setAttribute("aria-hidden", "true");
             else element.setAttribute("role", "img");
             const icon = document.createElement("template");
+            // nosem: javascript.browser.security.insecure-document-method, javascript.browser.security.insecure-innerhtml -- markup of the app's own icon set, chosen by an allowlisted name
             icon.innerHTML = icons[name];
             element.append(icon.content.cloneNode(true));
           }
@@ -2159,6 +2171,7 @@ export function runtimeBootstrap(
               icon.setAttribute("data-comma-icon", "info");
               icon.setAttribute("aria-hidden", "true");
               const markup = document.createElement("template");
+              // nosem: javascript.browser.security.insecure-document-method, javascript.browser.security.insecure-innerhtml -- markup of the app's own icon set, a fixed name
               markup.innerHTML = icons.info;
               icon.append(markup.content.cloneNode(true));
               note.append(icon);
@@ -2606,7 +2619,7 @@ ul{margin:0;padding-inline-start:var(--spacing-xl)}ul:has(>.list-item){padding:0
 table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th{font-size:var(--text-xs);line-height:var(--text-xs--line-height);font-weight:var(--font-weight-regular);color:var(--color-text-tertiary)}td,th{text-align:start;padding:var(--spacing-md) var(--spacing-sm);border-bottom:var(--border-width-default) solid var(--color-border-secondary)}tr>:first-child{padding-inline-start:0}tr>:last-child{padding-inline-end:0}tbody tr:last-child>*{border-bottom:0;padding-bottom:0}thead th{padding-top:0}
 .comma-data-table td{vertical-align:top}.comma-data-table th{overflow-wrap:normal}
 .comma-chart{container-type:inline-size;display:block;min-height:var(--spacing-9xl)}
-.dv-surface{gap:var(--spacing-xl)}.dv-surface{padding:var(--spacing-2xl);border-radius:var(--radius-4xl);box-shadow:0 0 0 .5px color-mix(in srgb,var(--color-text-primary) 5%,transparent),var(--shadow-lg)}[data-comma-scheme=dark] .dv-surface{box-shadow:0 0 0 .5px color-mix(in srgb,var(--color-text-primary) 8%,transparent),var(--shadow-lg),inset 0 .5px 0 color-mix(in srgb,var(--color-text-primary) 6%,transparent)}.dv-surface>.dv-body{gap:var(--spacing-xl)}.dv-pill{border-radius:999px;box-shadow:none;border-color:color-mix(in srgb,var(--color-text-primary) 12%,transparent);background:transparent;color:var(--color-text-primary)}.dv-pill.primary{border-color:transparent;background:var(--color-text-primary);color:var(--color-bg-popup-secondary)}.dv-pill.ghost{border-color:transparent}
+.dv-surface{gap:var(--spacing-xl)}.dv-surface{padding:var(--spacing-2xl);border-radius:var(--radius-4xl);box-shadow:0 0 0 .5px var(--color-border-primary),var(--shadow-xs)}[data-comma-scheme=dark] .dv-surface{box-shadow:0 0 0 .5px var(--color-border-primary),var(--shadow-xs),inset 0 .5px 0 color-mix(in srgb,var(--color-text-primary) 6%,transparent)}.dv-surface>.dv-body{gap:var(--spacing-xl)}.dv-pill{border-radius:999px;box-shadow:none;border-color:color-mix(in srgb,var(--color-text-primary) 12%,transparent);background:transparent;color:var(--color-text-primary)}.dv-pill.primary{border-color:transparent;background:var(--color-text-primary);color:var(--color-bg-popup-secondary)}.dv-pill.ghost{border-color:transparent}
 .warning{color:var(--color-fg-warning-primary)}.badge.warning{background:var(--color-utility-warning-50);box-shadow:inset 0 0 0 var(--border-width-default) var(--color-utility-warning-200);color:var(--color-utility-warning-700)}
 .dv-head{align-items:flex-start;flex-wrap:nowrap}.dv-head-side{flex-wrap:nowrap;flex-shrink:0;gap:var(--spacing-sm)}.dv-foot{font-size:var(--text-xs);line-height:var(--text-xs--line-height);color:var(--color-text-quaternary)}
 .dv-text{margin:0;white-space:pre-wrap}.dv-text-title{font-size:var(--text-md);line-height:var(--text-md--line-height);font-weight:var(--font-weight-semibold);color:var(--color-text-primary)}.dv-bold{font-weight:var(--font-weight-semibold);color:var(--color-text-primary)}.dv-mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:var(--text-xs)}
@@ -2617,7 +2630,7 @@ table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th{f
 .dv-area{position:relative;flex:1;min-width:0}.dv-canvas{position:relative;height:calc(var(--spacing-10xl) + var(--spacing-xl))}.dv-inset{margin-inline-end:var(--spacing-md)}.dv-grid-line{position:absolute;inset-inline:0;border-top:.75px dashed color-mix(in srgb,var(--color-text-primary) 10%,transparent)}.dv-base{position:absolute;inset-inline:0;bottom:0;border-top:1px solid color-mix(in srgb,var(--color-text-primary) 10%,transparent)}
 .dv-line{position:absolute;inset:0;width:100%;height:100%;overflow:visible}.dv-dot{position:absolute;width:1.125rem;height:1.125rem;transform:translate(-50%,-50%);border-radius:999px;background:color-mix(in srgb,var(--wc-accent) 18%,transparent)}.dv-dot::after{content:"";position:absolute;inset:.3125rem;border-radius:999px;background:var(--wc-accent);box-shadow:0 0 0 2px var(--color-bg-popup-secondary)}
 .dv-bars{position:absolute;inset-block:0;display:flex;align-items:flex-end;justify-content:center;gap:var(--spacing-xxs)}.dv-bar{display:block;border-radius:999px;background:var(--color-text-primary)}.dv-bar-quiet{background:transparent;box-shadow:inset 0 0 0 1.25px color-mix(in srgb,var(--color-text-primary) 22%,transparent)}
-.dv-mark{position:absolute;translate:0 -100%;padding-bottom:var(--spacing-sm);font-size:var(--text-xs);line-height:var(--text-xs--line-height);font-weight:var(--font-weight-semibold);color:var(--color-text-primary);white-space:nowrap}.dv-x{position:relative;height:var(--text-micro--line-height);margin-top:var(--spacing-sm);color:var(--color-text-tertiary)}.dv-x>span{position:absolute;top:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dv-x-grid{display:grid;align-items:start;gap:0 var(--spacing-xxs);margin-top:var(--spacing-sm);text-align:center;color:var(--color-text-tertiary)}.dv-x-grid>span{min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;text-overflow:ellipsis}.dv-x-grid>span.dv-x-single{display:block;white-space:nowrap}.dv-hot{color:var(--color-text-primary);font-weight:var(--font-weight-medium)}.dv-key::before{background:var(--wc-key)}
+.dv-mark{position:absolute;translate:0 -100%;padding-bottom:var(--spacing-sm);font-size:var(--text-xs);line-height:var(--text-xs--line-height);font-weight:var(--font-weight-semibold);color:var(--color-text-primary);white-space:nowrap}.dv-mark-under{translate:none;padding-block:var(--spacing-sm) 0}.dv-x{position:relative;height:var(--text-micro--line-height);margin-top:var(--spacing-sm);color:var(--color-text-tertiary)}.dv-x>span{position:absolute;top:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dv-x-grid{display:grid;align-items:start;gap:0 var(--spacing-xxs);margin-top:var(--spacing-sm);text-align:center;color:var(--color-text-tertiary)}.dv-x-grid>span{min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;text-overflow:ellipsis}.dv-x-grid>span.dv-x-single{display:block;white-space:nowrap}.dv-hot{color:var(--color-text-primary);font-weight:var(--font-weight-medium)}.dv-key::before{background:var(--wc-key)}
 .dv-toggle{gap:var(--spacing-md)}.dv-switch{appearance:none;-webkit-appearance:none;position:relative;flex-shrink:0;width:calc(var(--spacing-4xl) + var(--spacing-xs));height:var(--spacing-2xl);margin:0;border-radius:999px;background:var(--color-bg-quaternary);cursor:pointer;transition:background var(--motion-duration-state-change) var(--motion-easing-smooth-out)}.dv-switch::after{content:"";position:absolute;top:var(--spacing-xxs);left:var(--spacing-xxs);width:var(--spacing-xl);height:var(--spacing-xl);border-radius:999px;background:var(--color-bg-popup-secondary);box-shadow:var(--shadow-xs);transition:transform var(--motion-duration-state-change) var(--motion-easing-smooth-out)}.dv-switch:checked{background:var(--color-text-primary)}.dv-switch:checked::after{transform:translateX(var(--spacing-xl))}
 .dv-link{min-height:var(--spacing-5xl)}.dv-head-text{display:flex;flex-direction:column;gap:var(--spacing-xxs);min-width:0}.dv-title{font-size:var(--text-title-3);line-height:var(--text-title-3--line-height);letter-spacing:-0.01em;font-weight:var(--font-weight-semibold);color:var(--color-text-primary)}
 .dv-region{min-width:0}.dv-body{gap:var(--spacing-lg)}.dv-tight{gap:var(--spacing-sm)}

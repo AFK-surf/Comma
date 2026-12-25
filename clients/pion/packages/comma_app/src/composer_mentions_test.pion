@@ -61,7 +61,7 @@ test "`@` menu: Add, Models, People, Tasks, Routines, Plugins, Drive in Composer
   debug_assert(titles == want, "the groups in order (old behavior: Add, Models, People, Tasks, Drive, no Routines or Plugins): \{titles.join(" | ")}")
   let tasks = secs[3].1
   debug_assert(entry_labels(tasks) == ["Ship v2", "Task 2", "Task 3", "Task 4", "Task 5", msg("chat_menu_tasks_view_more")], "five Tasks then View more (old behavior: three): \{entry_labels(tasks).join(" | ")}")
-  debug_assert(tasks[5].steps, "View more steps in")
+  debug_assert(tasks[5].into == "@tasks", "View more steps in")
   (tasks[5].press)()
   debug_assert(stepped == ["@tasks"], "into the whole list")
   let all = composer_sections(m, "home", ("@", ""), "@tasks", fn(_l : String, _w : String, _d : String) { () }, fn(_w : String) { () }, fn(_l : String) { () })
@@ -163,7 +163,10 @@ test "`@` menu keys: → or Enter on View more steps into all the Tasks, ← and
   t.key(ui::key_code_right)
   t.run_for(200.0)
   debug_assert(shows(t, "Task 7") && !shows(t, msg("chat_menu_tasks_view_more")), "→ on View more: every Task the words find: \{joined(drawn_words(t))}")
-  t.key(ui::key_code_left)
+  // (← through the words the search was given, then from their start back)
+  for _ in 0..<5 {
+    t.key(ui::key_code_left)
+  }
   t.run_for(200.0)
   debug_assert(!shows(t, "Task 7") && shows(t, msg("chat_menu_tasks_view_more")), "← back: \{joined(drawn_words(t))}")
   t.key(ui::key_enter)

@@ -1,0 +1,97 @@
+import "comma_tokens"
+import "comma_ui"
+import "markdown"
+import "ui"
+import "view"
+
+// (`phone`: the roles and the quote's room the phone gives, its headings under the first as large as its words)
+fn rt_tree(src : String, w~ : Double = 600.0, phone~ : Bool = false) -> ui::Tester {
+  let doc = markdown::parse_document(src, markdown::Options::gfm())
+  let words = comma_tokens::type_scale_text_lg
+  let t = ui::Tester::tree(fn(root : view::View) {
+    if phone {
+      md_blocks(root, doc.blocks, role=words, heading_role=comma_tokens::type_scale_text_xl, subheading_role=words, quote_pad=(comma_tokens::space_xl, 0.0), phone=true)
+    } else {
+      md_blocks(root, doc.blocks)
+    }
+  }, w~, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(200.0)
+  t
+}
+
+// (where the line of `words` starts, its middle and its end)
+fn rt_line(t : ui::Tester, words : String) -> ui::TextRun {
+  let said : Array[String] = []
+  for r in t.text_runs() {
+    if r.text == words {
+      return r
+    }
+    said.push(r.text)
+  }
+  debug_assert(false, "missing line \{words}: \{said.join(" | ")}")
+  t.text_runs()[0]
+}
+
+test "A heading stands closer to what it opens than to what it follows" {
+  let t = rt_tree("Before\n\n#### Title\n\nAfter")
+  let over = rt_line(t, "Title").top - rt_line(t, "Before").top
+  let under = rt_line(t, "After").top - rt_line(t, "Title").top
+  debug_assert(over - under > 10.0, "\{over} over it, \{under} under it")
+  t.dispose()
+}
+
+test "A heading in a list's item stands closer to what it opens too" {
+  let t = rt_tree("- Before\n\n  #### Title\n\n  After")
+  let over = rt_line(t, "Title").top - rt_line(t, "Before").top
+  let under = rt_line(t, "After").top - rt_line(t, "Title").top
+  debug_assert(over - under > 10.0, "\{over} over it, \{under} under it")
+  t.dispose()
+}
+
+test "A heading in a quote or a list's item is as large as one outside it" {
+  let wide = fn(src : String) -> Double {
+    let t = rt_tree(src, phone=true)
+    let line = rt_line(t, "Title")
+    t.dispose()
+    line.x1 - line.x0
+  }
+  let out = wide("#### Title")
+  for src in ["> #### Title", "- #### Title", "- #### Title\n- other", "> > #### Title"] {
+    let within = wide(src)
+    debug_assert((out - within).abs() < 0.6, "\{src}: \{within} wide, \{out} outside")
+  }
+}
+
+test "A streamed table is made again when its columns change sides" {
+  let of = fn(src : String) { markdown::parse_document(src, markdown::Options::gfm()).blocks[0] }
+  debug_assert(!same_block(of("| A |\n| -- |"), of("| A |\n| --: |")), "the rule row grew a side")
+  debug_assert(same_block(of("| A |\n| --: |"), of("| A |\n| ---: |")), "a longer rule row changes nothing")
+}
+
+test "Inline code in a table cell shows whole where the table has room" {
+  let t = rt_tree("| Platform | Size |\n| :-- | --: |\n| iOS `arm64` | 118 MB |")
+  let _ = rt_line(t, "iOS arm64")
+  t.dispose()
+}
+
+test "A table's columns keep to the side their Markdown names" {
+  let t = rt_tree("| Left | Middle | Right |\n| :-- | :-: | --: |\n| 1 | 2 | 3 |\n| wide words | wide words | wide words |")
+  let at = fn(words : String) { let r = rt_line(t, words); (r.x0, (r.x0 + r.x1) / 2.0, r.x1) }
+  debug_assert((at("Left").0 - at("1").0).abs() < 0.6, "the first column starts together")
+  debug_assert((at("Middle").1 - at("2").1).abs() < 0.6, "the second is centered")
+  debug_assert((at("Right").2 - at("3").2).abs() < 0.6, "the third ends together")
+  t.dispose()
+}
+
+test "A one-line quote has its bar beside the whole line" {
+  let t = rt_tree("> Quoted")
+  let line = rt_line(t, "Quoted")
+  let mut tall = 0.0
+  for d in t.drawn() {
+    if d.ground == comma_ui::colors().markdown_border_table && d.h > tall {
+      tall = d.h
+    }
+  }
+  debug_assert(tall >= line.bottom - line.top, "bar \{tall} beside a line \{line.bottom - line.top} tall")
+  t.dispose()
+}

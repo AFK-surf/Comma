@@ -68,7 +68,7 @@ test "Add device: Guided setup with Comma leads, opposite Close, on one line, wi
     let closes = t.all(view::Role::Button, label=msg("common_close"))
     let c = closes[closes.length() - 1].rect
     let d = t.get(view::Role::Dialog, label=msg("settings_devices_add")).rect
-    debug_assert(c.1 < g.1, "Close in header above Guided setup (\{w})")
+    debug_assert((c.1 + c.3 / 2.0 - (g.1 + g.3 / 2.0)).abs() < 1.0, "on one line (\{w})")
     debug_assert(g.0 - d.0 < 24.1 && d.0 + d.2 - (c.0 + c.2) < 24.1, "Guided at the leading edge, Close at the trailing (\{w})")
     debug_assert(g.0 >= d.0 && c.0 + c.2 <= d.0 + d.2 && c.0 + c.2 <= w, "nothing cut (\{w})")
     t.dispose()
@@ -78,7 +78,7 @@ test "Add device: Guided setup with Comma leads, opposite Close, on one line, wi
   let zg = z.get(view::Role::Button, label=msg("settings_devices_router_help")).rect
   let zcloses = z.all(view::Role::Button, label=msg("common_close"))
   let zc = zcloses[zcloses.length() - 1].rect
-  debug_assert(zc.1 < zg.1 && zg.0 < zc.0, "Chinese, narrow: Close top-right, Guided leading")
+  debug_assert((zc.1 + zc.3 / 2.0 - (zg.1 + zg.3 / 2.0)).abs() < 1.0 && zg.0 + zg.2 <= zc.0, "Chinese, narrow: on one line, neither over the other")
   z.dispose()
   set_locale(comma_i18n::Locale::En)
   let (_, n, _) = ar_opened(ws="")

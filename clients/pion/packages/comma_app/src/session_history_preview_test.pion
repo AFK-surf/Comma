@@ -188,8 +188,8 @@ test "session_history preview: sidebar participant hover loads preview, leaves p
   let fx = effects_of(m)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("sessionHistoryEnabled", "true"))))
   more_fed(m, comma_app_state::MoreFeed::TaskParticipants([
-    comma_app_state::TaskParticipantRow::{ conversation: "t-q4", participant_id: "w-1", name: "Kai", actor_role: "worker", state: "active" },
-    comma_app_state::TaskParticipantRow::{ conversation: "t-q4", participant_id: "w-2", name: "Lin", actor_role: "worker", state: "idle" },
+    comma_app_state::TaskParticipantRow::{ conversation: "t-q4", participant_id: "w-1", name: "Kai", actor_role: "worker", state: "active", vendor: "" },
+    comma_app_state::TaskParticipantRow::{ conversation: "t-q4", participant_id: "w-2", name: "Lin", actor_role: "worker", state: "idle", vendor: "" },
   ]))
   let panel_feed = sh_preview_sample_feed("t-q4", "w-2", now)
   more_fed(m, comma_app_state::MoreFeed::SessionHistoryRich(Some(panel_feed)))

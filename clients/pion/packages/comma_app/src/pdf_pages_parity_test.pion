@@ -113,6 +113,7 @@ test "P2-157 pdf: the zoom menu's 150% draws a page 1.5 times as wide as 100%, t
   // (through the menu: its button, then 150%)
   t.click(view::Role::Button, label=msg("file_preview_pdf_zoom", args=[("percent", "100")]))
   t.run_for(400.0)
+  debug_assert(marks_lead(t, "100%", "150%"), "100% checked before its words")
   t.tap_text("150%")
   t.run_for(400.0)
   debug_assert(r.zoom.get() == PdfZoom::ZoomStep(1.5), "the zoom chosen")

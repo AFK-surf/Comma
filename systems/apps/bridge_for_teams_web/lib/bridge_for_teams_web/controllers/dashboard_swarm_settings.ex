@@ -23,7 +23,6 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSettings do
     Departments,
     Memberships,
     Models,
-    Operators,
     ProjectIMConnects,
     Projects,
     Schedules,
@@ -568,16 +567,11 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSettings do
     end
   end
 
-  # An AI colleague's own schedules do not count: archiving deletes them.
   defp schedules_quiet(project) do
-    own = Operators.own_schedule_ids(project)
-
     case Schedules.list_project_schedules(project) do
-      {:ok, schedules} ->
-        if Enum.all?(schedules, &(&1["id"] in own)), do: :ok, else: schedules_blocked()
-
-      {:error, _reason} ->
-        unverified()
+      {:ok, []} -> :ok
+      {:ok, _schedules} -> schedules_blocked()
+      {:error, _reason} -> unverified()
     end
   end
 

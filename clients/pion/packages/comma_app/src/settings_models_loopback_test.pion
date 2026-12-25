@@ -1,5 +1,5 @@
 // Model & API's desktop sign-ins a browser finishes by coming back to this computer (useSubscriptionSignIn.ts's native
-// one, useTokenDanceConnect.ts): the plan's wait with its page to open again and its errors, Cancel as the explicit
+// one, useTokenDanceConnect.ts): the plan's wait with its page to open again and its errors, Back as the explicit
 // reset, and TokenDance's tile and page (waiting, failed with Try again, saved back to Model & API).
 
 import "comma_app_state"
@@ -23,7 +23,7 @@ fn lbx_feed(m : comma_app_state::AppModel, f : (comma_app_state::SettingsFeed) -
   let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(f(base))))
 }
 
-test "loopback sign-in: the plan waits for the browser with its page to open again, says a port in use, and Cancel ends it" {
+test "loopback sign-in: the plan waits for the browser with its page to open again, says a port in use, and Back ends it" {
   let m = comma_app_state::AppModel::new(w=1440.0, h=900.0, tasks=[])
   let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
   let t = page(m)
@@ -51,13 +51,15 @@ test "loopback sign-in: the plan waits for the browser with its page to open aga
   t.run_for(150.0)
   debug_assert(shows(t, msg("settings_providers_port_in_use")) && m.models_page.get() == here, "a port in use is said, the page kept")
   fx.clear()
-  // (Back to which way in: the browser's wait ended, the form cleared)
-  t.click(view::Role::Button, label=msg("settings_providers_connect_title", args=[("name", "OpenAI")]))
+  // (Back to Choose a provider: the browser's wait ended, the form cleared)
+  t.click(view::Role::Button, label=msg("settings_providers_pick"))
   t.run_for(150.0)
   let cmds = lbx_settings(fx)
-  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsConnect("openai", ""), "Back: which way in")
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsPick, "Back: Choose a provider")
   debug_assert(cmds.contains(comma_app_state::SettingsCmd::LoopbackCancel("subscription")) && cmds.contains(comma_app_state::SettingsCmd::SignInClear), "Back ends the sign-in; the form is cleared")
   // (begun again, then Settings put away: cleared, not cancelled)
+  choose_preset(m, openai)
+  t.run_for(250.0)
   t.click(view::Role::Button, label=msg("settings_providers_method_subscription_named", args=[("plan", "ChatGPT")]))
   t.run_for(150.0)
   fx.clear()

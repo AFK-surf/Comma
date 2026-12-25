@@ -25,7 +25,7 @@ fn disk(files : Map[String, String], cmd : DeskCmd, emit : (DeskEv) -> Unit) -> 
     }
     DeskCmd::Reset(_) => {
       files.clear()
-      emit(DeskEv::ResetDone(1, [].to_imm()))
+      emit(DeskEv::ResetDone(1, ImmArray::new()))
     }
     _ => ()
   }

@@ -171,10 +171,15 @@ pub let host_data_notice : signals::Ref[Bool] = signals::ref_new(false)
 /// The start's line for the log, said once the host is up ("" none).
 pub let host_data_said : signals::Ref[String] = signals::ref_new("")
 
-fn host_c_string(f : (Ptr) -> Ptr) -> String {
+// (where a C call puts its answer's length: `host_c_string`'s own 8 bytes, good during the call)
+struct CLength {
+  priv at : Ptr
+}
+
+fn host_c_string(f : (CLength) -> Ptr) -> String {
   let out_len = ptr_alloc(8L)
   ptr_write_i64(out_len, 0L, 0L)
-  let p = f(out_len)
+  let p = f(CLength::{ at: out_len })
   let n = ptr_read_i64(out_len, 0L)
   ptr_free(out_len)
   if ptr_is_null(p) {
@@ -211,7 +216,7 @@ pub fn host_data_begin(w : World, info : BuildInfo) -> Unit {
   let wanted = if raw == "" {
     ""
   } else {
-    let r = host_c_string(fn(out_len : Ptr) { comma_expand_env(raw.as_cstr(), out_len) })
+    let r = host_c_string(fn(out_len : CLength) { comma_expand_env(raw.as_cstr(), out_len.at) })
     let _ = raw.length()
     r
   }
@@ -229,7 +234,7 @@ pub fn host_data_begin(w : World, info : BuildInfo) -> Unit {
     }
     None => ()
   }
-  let local = host_c_string(fn(out_len : Ptr) { comma_known_local_app_data(out_len) })
+  let local = host_c_string(fn(out_len : CLength) { comma_known_local_app_data(out_len.at) })
   let id = packed_invar_setting(packed_settings(), "APP_ID")
   if local != "" && id != "" {
     installs.push(local + "\\" + id)

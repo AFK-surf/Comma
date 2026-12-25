@@ -1,0 +1,469 @@
+// Router Chat's replies read only as the person attends to it (useMarkHomeRouterRead.ts): one that comes while it stands
+// open unattended stays unread on the server; a press, a key or the wheel in it, coming back to it or to the window reads
+// it, once; nothing done elsewhere does.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+struct AttendRun {
+  app : DemoApp
+  b : Bridge
+  t : ui::Tester
+  // (what was read up to, in turn)
+  reads : Array[String]
+  // (how many of the next reads the server refuses)
+  refuse : signals::Ref[Int]
+  mut came : Int
+}
+
+// (the demo app signed in at `route`, its window up, what its start read forgotten; Router Chat's history two messages)
+fn attend_run(route : comma_app_state::Route, over~ : (view::View) -> Unit = fn(_root : view::View) { () }) -> AttendRun {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () }, router_history=[("user", "Hi"), ("agent", "Hello there")])
+  let reads : Array[String] = []
+  let refuse = signals::ref_new(0)
+  let ports = app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, false)
+  let b = Bridge::new(BridgePorts::{ ..ports, dispatch: fn(c : comma_core::CoreCmd) {
+    match c {
+      comma_core::CoreCmd::MarkHomeRead(id) => {
+        reads.push(id)
+        if refuse.v > 0 {
+          refuse.v = refuse.v - 1
+          app.host.cmd(c)
+          debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/router-notifications/read", 503, "{\"error\":{\"code\":\"unavailable\"}}"), "refused")
+          app.settle()
+          return
+        }
+      }
+      _ => ()
+    }
+    app.dispatch(c)
+  } })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::Navigate(route))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    render_app(root, b)
+    install_keys(root, b)
+    over(root)
+  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(600.0)
+  AttendRun::{ app, b, t, reads, refuse, came: 0 }
+}
+
+// (a new reply from the Router; its id)
+fn AttendRun::reply(self : AttendRun) -> String {
+  self.came = self.came + 1
+  let id = "m-new-" + self.came.to_string()
+  debug_assert(self.app.host.stream_push("/v1/comma/groups/g_demo/conversations/r-demo/events", "data: {\"type\":\"message\",\"message\":{\"message_id\":\"" + id + "\",\"seq\":" + (100 + self.came).to_string() + ",\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"News " + self.came.to_string() + "\"}]}}\n\n"), "pushed")
+  self.app.settle()
+  self.b.sync()
+  self.t.run_shown(300.0)
+  debug_assert(self.t.find_last("News " + self.came.to_string()) is Some(_) || self.b.model.settings.untracked() != None, "the reply is on screen")
+  self.reads.clear()
+  self.t.run_shown(300.0)
+  debug_assert(self.reads.length() == 0, "left alone it stays unread")
+  id
+}
+
+fn AttendRun::settle(self : AttendRun) -> Unit {
+  self.app.settle()
+  self.b.sync()
+  self.t.run_shown(100.0)
+}
+
+// (where the reply said last is)
+fn AttendRun::at_reply(self : AttendRun) -> (Double, Double) {
+  self.t.find_last("News " + self.came.to_string()).unwrap_or((0.0, 0.0))
+}
+
+// (Router Chat's composer: the rightmost one, a floating Router standing beside its Task's)
+fn AttendRun::composer(self : AttendRun) -> (Double, Double, Double, Double) {
+  let mut at = (0.0, 0.0, 0.0, 0.0)
+  for n in self.t.all(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder")) {
+    if n.rect.0 >= at.0 { at = n.rect }
+  }
+  at
+}
+
+fn AttendRun::floating(self : AttendRun) -> Unit {
+  self.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  self.t.run_shown(600.0)
+}
+
+let attend_task : comma_app_state::Route = comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))
+
+test "Router read: a reply that comes unattended stays unread until a press, the wheel or a key in it, on Home and floating" {
+  for floating in [false, true] {
+    let r = attend_run(if floating { attend_task } else { comma_app_state::Route::Home })
+    if floating { r.floating() }
+    let id = r.reply()
+    let (x, y) = r.at_reply()
+    r.t.tap(x, y)
+    r.settle()
+    debug_assert(r.reads == [id], "a press on a message")
+    r.t.tap(x, y)
+    r.t.wheel(x, y, 40.0)
+    r.settle()
+    debug_assert(r.reads == [id], "once")
+    let id = r.reply()
+    let (x, y) = r.at_reply()
+    r.t.wheel(x, y, 40.0)
+    r.settle()
+    debug_assert(r.reads == [id], "the wheel over it")
+    let id = r.reply()
+    let (x, y, w, h) = r.composer()
+    r.t.tap(x + w / 2.0, y + h / 2.0)
+    r.settle()
+    debug_assert(r.reads == [id], "a press in its composer")
+    let id = r.reply()
+    r.t.key(ui::key_code_left)
+    r.settle()
+    debug_assert(r.reads == [id], "a key in its composer")
+    r.t.dispose()
+    r.b.assert_current()
+  }
+}
+
+test "Router read: a floating Router is not read by what is done in the Task under it, nor by the window coming back to that Task" {
+  let r = attend_run(attend_task)
+  r.floating()
+  let id = r.reply()
+  let page = match r.t.query(view::Role::Group, label=comma_app::msg("router_floating_title")) { Some(n) => n.rect; None => (0.0, 0.0, 0.0, 0.0) }
+  let mut under : Option[(Double, Double)] = None
+  for n in r.t.all(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder")) {
+    let (x, y, w, h) = n.rect
+    if x < page.0 { under = Some((x + (if x + w > page.0 { page.0 - x } else { w }) / 2.0, y + h / 2.0)) }
+  }
+  debug_assert(under is Some(_), "the Task's composer beside it")
+  let (x, y) = under.unwrap_or((0.0, 0.0))
+  r.t.tap(x, y)
+  r.t.type_text("a")
+  r.t.wheel(x, y - 200.0, 40.0)
+  r.settle()
+  r.t.set_window_state(0, true, false)
+  r.settle()
+  r.t.set_window_state(0, true, true)
+  r.settle()
+  debug_assert(r.reads.length() == 0, "the Task's")
+  let (x, y) = r.at_reply()
+  r.t.tap(x, y)
+  r.settle()
+  debug_assert(r.reads == [id], "the Router's")
+  r.t.dispose()
+  r.b.assert_current()
+}
+
+test "Router read: what is done over Home, in the palette, reads nothing of the chat under it; nor does a press beside it" {
+  let r = attend_run(comma_app_state::Route::Home)
+  let id = r.reply()
+  let (x, y) = r.at_reply()
+  let (_, ry, _, rh) = r.t.get(view::Role::Button, label="Inbox").rect
+  r.b.act(comma_app_state::AppAction::OpenPalette)
+  r.t.run_shown(600.0)
+  let (px, py, pw, ph) = r.t.get(view::Role::TextField, label=comma_app::msg("search_palette_label")).rect
+  r.t.tap(px + pw / 2.0, py + ph / 2.0)
+  r.t.type_text("a")
+  r.t.wheel(px + pw / 2.0, py + ph * 3.0, 40.0)
+  // (its blank room, between what can be pressed in it; what closes it, all of the window, is not of it)
+  let up = fn() { r.t.query(view::Role::TextField, label=comma_app::msg("search_palette_label")) is Some(_) }
+  let mut blank = 0
+  let gap = comma_ui::tw(2.0)
+  for at in [(px + pw / 2.0, py + ph + gap / 2.0), (px + gap, py + ph + gap * 2.0), (px + gap, py + ph + gap * 3.0), (px + gap, py + ph + gap * 4.0)] {
+    let (bx, by) = at
+    let mut free = up()
+    for n in r.t.semantics() {
+      let (nx, ny, nw, nh) = n.rect
+      if (n.role == view::Role::Button || n.role == view::Role::Option || n.role == view::Role::TextField) && nh < pw && bx >= nx && bx < nx + nw && by >= ny && by < ny + nh { free = false }
+    }
+    if free {
+      r.t.tap(bx, by)
+      r.t.run_shown(300.0)
+      if up() { blank = blank + 1 }
+    }
+  }
+  debug_assert(blank > 0, "pressed in the palette: \{px} \{py} \{pw} \{ph} \{up()}")
+  r.settle()
+  debug_assert(r.reads.length() == 0, "the palette's")
+  if up() { r.t.key(ui::key_escape) }
+  r.t.run_shown(600.0)
+  r.t.move_to(2.0, ry + rh * 8.0)
+  r.t.tap(2.0, ry + rh * 8.0)
+  r.settle()
+  debug_assert(r.reads.length() == 0, "beside the chat")
+  r.t.tap(x, y)
+  r.settle()
+  debug_assert(r.reads == [id], "the chat's")
+  r.t.dispose()
+  r.b.assert_current()
+}
+
+test "Router read: the window coming back to it reads, one behind does not; leaving Home and coming back reads" {
+  let r = attend_run(comma_app_state::Route::Home)
+  r.t.set_window_state(0, true, false)
+  r.settle()
+  let id = r.reply()
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterInteract))
+  r.settle()
+  debug_assert(r.reads.length() == 0, "a window behind")
+  r.t.set_window_state(0, true, true)
+  r.settle()
+  debug_assert(r.reads == [id], "the window back")
+  let id = r.reply()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  r.settle()
+  debug_assert(r.reads.length() == 0, "leaving")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  r.settle()
+  debug_assert(r.reads == [id], "Home again")
+  r.t.dispose()
+  r.b.assert_current()
+}
+
+test "Router read: one the server refuses is sent again at the next press, not by itself" {
+  let r = attend_run(comma_app_state::Route::Home)
+  let id = r.reply()
+  let (x, y) = r.at_reply()
+  r.refuse.v = 1
+  r.t.tap(x, y)
+  r.settle()
+  r.t.run_shown(300.0)
+  debug_assert(r.reads == [id], "refused, once")
+  // (the count read again meanwhile says nothing of the refusal)
+  r.app.host.cmd(comma_core::CoreCmd::RefreshRouterUnread)
+  r.settle()
+  r.t.tap(x, y)
+  r.settle()
+  debug_assert(r.reads == [id, id], "again")
+  r.t.dispose()
+  r.b.assert_current()
+}
+
+test "Router read: the reply read with the threads folded is read again, once, shown with their replies" {
+  let r = attend_run(comma_app_state::Route::Home)
+  let pref = fn(key : String) {
+    r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(key, "true"))))
+    r.settle()
+    r.t.run_shown(300.0)
+  }
+  let press = fn() {
+    let (x, y, w, h) = r.composer()
+    r.t.tap(x + w / 2.0, y + h / 2.0)
+    r.settle()
+  }
+  pref(comma_app_state::router_threads_pref)
+  r.reads.clear()
+  press()
+  debug_assert(r.reads.length() == 1, "folded: \{r.reads.length()}")
+  pref(comma_app_state::thread_replies_in_main_pref)
+  debug_assert(r.reads.length() == 1, "not by itself: \{r.reads.length()}")
+  press()
+  debug_assert(r.reads.length() == 2 && r.reads[0] == r.reads[1], "the same reply, in the other scope: \{r.reads.length()}")
+  press()
+  debug_assert(r.reads.length() == 2, "once")
+  r.t.dispose()
+  r.b.assert_current()
+}
+
+// (useMarkHomeRouterRead.ts: any `keydown` in the chat; the keyboard is in its composer before each reply comes)
+test "Router read: a letter, a word being composed, Backspace, ⌘V and Shift alone, typed in its composer, each read the reply that came, on Home and floating" {
+  for floating in [false, true] {
+    let r = attend_run(if floating { attend_task } else { comma_app_state::Route::Home })
+    if floating { r.floating() }
+    let (x, y, w, h) = r.composer()
+    r.t.tap(x + w / 2.0, y + h / 2.0)
+    r.settle()
+    let read = fn(what : String, act : () -> Unit) {
+      let id = r.reply()
+      act()
+      r.settle()
+      debug_assert(r.reads == [id], what + ": " + r.reads.length().to_string() + " reads")
+    }
+    read("Backspace with nothing to delete", fn() { r.t.key(ui::key_code_backspace) })
+    read("a letter", fn() { r.t.type_text("a") })
+    debug_assert(r.b.model.draft_for("home") == "a", "typed")
+    read("another", fn() { r.t.type_text("b") })
+    read("a word being composed", fn() { r.t.compose("ni") })
+    read("more of it", fn() { r.t.compose("nihao") })
+    read("the word put in", fn() { r.t.type_text("你好") })
+    read("Shift down", fn() { r.t.key(0, mods=ui::mod_shift_key) })
+    let _ = r.reply()
+    r.t.key(0, mods=0)
+    r.settle()
+    debug_assert(r.reads.length() == 0, "Shift let go")
+    r.t.key(0, mods=ui::mod_cmd)
+    r.settle()
+    debug_assert(r.reads.length() == 1, "⌘ down, before its V")
+    r.t.paste("pasted")
+    r.t.key(0, mods=0)
+    // (pasted from the menu bar, no key goes down; words the app puts in are nobody's typing)
+    let _ = r.reply()
+    r.t.paste(" more")
+    r.settle()
+    debug_assert(r.reads.length() == 0, "the menu's Paste")
+    r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TryPluginInChat("Try it")))
+    r.settle()
+    debug_assert(r.reads.length() == 0, "words the app puts in")
+    r.t.dispose()
+    r.b.assert_current()
+  }
+}
+
+test "Router read: keys typed with the keyboard elsewhere read nothing of the chat beside them" {
+  let r = attend_run(attend_task)
+  r.floating()
+  let _ = r.reply()
+  let page = match r.t.query(view::Role::Group, label=comma_app::msg("router_floating_title")) { Some(n) => n.rect; None => (0.0, 0.0, 0.0, 0.0) }
+  for n in r.t.all(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder")) {
+    let (x, y, _, h) = n.rect
+    if x < page.0 { r.t.tap(x + 60.0, y + h / 2.0) }
+  }
+  r.t.type_text("a")
+  r.t.compose("ni")
+  r.t.type_text("b")
+  r.t.key(ui::key_code_backspace)
+  r.t.key(0, mods=ui::mod_shift_key)
+  r.t.key(0, mods=0)
+  r.settle()
+  debug_assert(r.reads.length() == 0, "the Task's composer")
+  r.t.dispose()
+  r.b.assert_current()
+}
+
+test "Router read: a press on a toast that lies over the chat reads nothing; beside it, does" {
+  let r = attend_run(comma_app_state::Route::Home)
+  let id = r.reply()
+  let (cx, _, cw, _) = r.composer()
+  let words = "Saved for later, a somewhat longer line of words so that it is wide"
+  r.b.model.say(words)
+  r.t.run_shown(600.0)
+  // (its words' middle; they start over the chat's right end)
+  let (at, y) = r.t.find_last(words).unwrap_or((0.0, 0.0))
+  let x = cx + cw - comma_ui::tw(5.0)
+  debug_assert(x < at && at - x < comma_ui::tw(45.0), "over the chat: \{at} \{y} of \{cx} \{cw}")
+  r.t.tap(x, y)
+  r.settle()
+  debug_assert(r.reads.length() == 0, "the toast's")
+  let (x, y) = r.at_reply()
+  r.t.tap(x, y)
+  r.settle()
+  debug_assert(r.reads == [id], "the chat's")
+  r.t.dispose()
+  r.b.assert_current()
+}
+
+test "Router badge: each reply counts while its window is behind, none once the person is back; the next while they are away counts again" {
+  let r = attend_run(comma_app_state::Route::Home)
+  let badge = fn() { r.b.model.router_unread.untracked() }
+  let _ = r.reply()
+  debug_assert(badge() == 0L, "in view")
+  r.t.set_window_state(0, true, false)
+  r.settle()
+  debug_assert(badge() == 0L, "what was in view stays seen")
+  let _ = r.reply()
+  let _ = r.reply()
+  debug_assert(badge() == 2L, "two while it was behind: \{badge()}")
+  r.t.set_window_state(0, true, true)
+  r.settle()
+  debug_assert(badge() == 0L, "back")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  r.settle()
+  debug_assert(badge() == 0L, "away")
+  r.t.dispose()
+  r.b.assert_current()
+}
+
+test "Router read: a press on blank room beside the chat, that nothing takes, reads nothing, on Home and floating" {
+  for floating in [false, true] {
+    let on : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let r = attend_run(if floating { attend_task } else { comma_app_state::Route::Home }, over=fn(root : view::View) { on.v = Some(root) })
+    if floating { r.floating() }
+    let id = r.reply()
+    // (left of the chat: its composer's own left end, with room for the page's edge)
+    let left = r.composer().0 - comma_ui::tw(10.0)
+    let mut at : Option[(Double, Double)] = None
+    let mut y = comma_ui::tw(20.0)
+    while at is None && y < 880.0 {
+      let mut x = comma_ui::tw(2.0)
+      while at is None && x < left {
+        if on.v is Some(root) && root.tree.target_at(x, y) is view::Target::Nothing { at = Some((x, y)) }
+        x = x + comma_ui::tw(2.0)
+      }
+      y = y + comma_ui::tw(2.0)
+    }
+    debug_assert(at is Some(_), "blank room beside it")
+    let (x, y) = at.unwrap_or((0.0, 0.0))
+    r.t.tap(x, y)
+    r.settle()
+    debug_assert(r.reads.length() == 0, "beside it: \{x} \{y}")
+    let (x, y) = r.at_reply()
+    r.t.tap(x, y)
+    r.settle()
+    debug_assert(r.reads == [id], "the chat's")
+    r.t.dispose()
+    r.b.assert_current()
+  }
+}
+
+test "Router read: a press on a card that floats over the chat and takes no press itself reads nothing" {
+  let side = comma_ui::tw(20.0)
+  let at : signals::Signal[Option[(Double, Double)]] = signals::signal(None)
+  let r = attend_run(comma_app_state::Route::Home, over=fn(root : view::View) {
+    root.switch_by(fn() { at.get() }, fn(slot : view::View, place : Option[(Double, Double)]) -> Unit {
+      match place {
+        Some((x, y)) => {
+          let _ = slot.over(view::Live::Is(true), edges=(Some(x), Some(y), None, None)).stacked(view::Live::Is(1)).width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+        }
+        None => ()
+      }
+    })
+  })
+  let id = r.reply()
+  let (x, y) = r.at_reply()
+  at.set(Some((x - side / 2.0, y - side / 2.0)))
+  r.t.run_shown(100.0)
+  r.t.tap(x, y)
+  r.settle()
+  debug_assert(r.reads.length() == 0, "the card's")
+  at.set(None)
+  r.t.run_shown(100.0)
+  r.t.tap(x, y)
+  r.settle()
+  debug_assert(r.reads == [id], "the chat's")
+  r.t.dispose()
+  r.b.assert_current()
+}
+
+test "Router read: typing in Router Chat's composer, the keyboard already there, reads the reply" {
+  let r = attend_run(comma_app_state::Route::Home)
+  let (x, y, w, h) = r.composer()
+  r.t.tap(x + w / 2.0, y + h / 2.0)
+  r.settle()
+  let id = r.reply()
+  r.t.type_text("a")
+  r.settle()
+  debug_assert(r.reads == [id], "typed a letter: " + r.reads.length().to_string() + " reads")
+  r.t.dispose()
+  r.b.assert_current()
+}
+
+test "Router read: typing in the floating Router's composer reads the reply too" {
+  let r = attend_run(attend_task)
+  r.floating()
+  let (x, y, w, h) = r.composer()
+  r.t.tap(x + w / 2.0, y + h / 2.0)
+  r.settle()
+  let id = r.reply()
+  r.t.type_text("a")
+  r.settle()
+  debug_assert(r.reads == [id], "typed a letter: " + r.reads.length().to_string() + " reads")
+  r.t.dispose()
+  r.b.assert_current()
+}

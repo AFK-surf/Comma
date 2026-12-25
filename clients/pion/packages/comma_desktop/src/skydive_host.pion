@@ -43,7 +43,7 @@ pub fn skydive_launch_config(os : DesktopOs, home : String, local_app_data : Str
 
 fn skydive_secret_port(secrets : dyn comma_net::SecretStore) -> skydive_client::SkydiveSecretPort {
   skydive_client::SkydiveSecretPort::{
-    get: fn(k : String) -> Result[Option[String], String] { secrets.get(k) },
+    get: fn(k : String) -> Result[Option[String], String] { comma_net::read_secret(secrets, k) },
     set: fn(k : String, v : String) -> Result[Unit, String] { secrets.set(k, v) },
     delete: fn(k : String) -> Result[Unit, String] { secrets.delete(k) },
   }

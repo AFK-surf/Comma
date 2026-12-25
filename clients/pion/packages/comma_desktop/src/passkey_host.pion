@@ -111,10 +111,10 @@ struct TunnelLink {
 
 ///|
 /// A system proxy in Chromium's form (`session.resolveProxy`), for `TunnelRoute`: "DIRECT" for none, "HTTPS host:port"
-/// for an HTTPS proxy (`secure`), an IPv6 host in brackets.
+/// for an HTTPS proxy (`secure`), "SOCKS5 host:port" for a SOCKS5 one, an IPv6 host in brackets.
 pub fn passkey_proxy_word(proxy : Option[comma_net::ProxyServer], secure~ : Bool = false) -> String {
   match proxy {
-    Some(p) => (if secure { "HTTPS " } else { "PROXY " }) + (if p.host.contains(":") && !p.host.starts_with("[") { "[" + p.host + "]" } else { p.host }) + ":" + p.port.to_string()
+    Some(p) => (if secure { "HTTPS " } else if p.kind is comma_net::ProxyKind::Http { "PROXY " } else { "SOCKS5 " }) + (if p.host.contains(":") && !p.host.starts_with("[") { "[" + p.host + "]" } else { p.host }) + ":" + p.port.to_string()
     None => "DIRECT"
   }
 }
@@ -389,9 +389,9 @@ pub fn passkey_tunnels_run(w : World, ctx : ui::WorkerCtx[PasskeyTunnelCmd, Pass
     l.intr.fire()
   }
   scope(w, fn(s : Scope) -> Unit {
-    ctx.run_loop(fn(cmd : PasskeyTunnelCmd, emit : (PasskeyTunnelEv) -> Unit) {
+    ctx.run_loop_in(s, fn(s : Scope, cmd : PasskeyTunnelCmd, reply : ui::WorkerReply[PasskeyTunnelEv]) -> Unit {
       match cmd {
-        PasskeyTunnelCmd::LookUp(tab, gen, url) => emit(PasskeyTunnelEv::LookedUp(tab, gen, passkey_proxy_answer(comma_net::current_proxy_settings(w), url)))
+        PasskeyTunnelCmd::LookUp(tab, gen, url) => reply.emit(PasskeyTunnelEv::LookedUp(tab, gen, passkey_proxy_answer(comma_net::proxy_settings_at(w, url), url)))
         PasskeyTunnelCmd::Open(tab, gen, url, origin, proxy) => {
           // (one tunnel a tab: an earlier generation's is let go)
           match find(tab, 0) {

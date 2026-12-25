@@ -53,6 +53,7 @@ test "#20: the workspace's Router is called by its stored name once read, Comma 
   let _ = b.ports.signals.apply(host.core)
   b.sync()
   debug_assert(rn_name(b) == "AFK AI, Inc. Router", "the Router's stored name: \{rn_name(b)}")
+  b.assert_current()
 }
 
 test "#20: a Router with no name of its own (provisioned `Default workspace Router`) is Comma" {
@@ -61,4 +62,5 @@ test "#20: a Router with no name of its own (provisioned `Default workspace Rout
   let _ = b.ports.signals.apply(host.core)
   b.sync()
   debug_assert(rn_name(b) == "Comma", "the role is no name: \{rn_name(b)}")
+  b.assert_current()
 }

@@ -22,6 +22,15 @@ fn bt_dir(w : World, tag : String) -> String {
   d
 }
 
+// (whether `ready` came to hold within 5000 looks, 2 ms let pass after each)
+fn bt_wait(w : World, ready : () -> Bool) -> Bool {
+  for _i in 0..<5000 {
+    if ready() { return true }
+    sleep_ms(w, 2)
+  }
+  ready()
+}
+
 test "blender: the script goes into each Blender's startup folder, and only Comma's comes out" (w : World) {
   let home = bt_dir(w, "home")
   let p = BlenderPlace::{ os: DesktopOs::MacOS, home, appdata: "", program_files: [], xdg: "" }
@@ -442,8 +451,7 @@ test "blender: a probe under way stops at once when stopping begins; workers sto
   scope(w, fn(sc : Scope) -> Unit {
     spawn(sc, fn() -> Unit { let _ = got.send(blender_run(w, [slow], 600000L, stop)) })
     // (once it runs)
-    let mut looked = 0
-    while !fs_exists(w, dir + "/started") && looked < 50000000 { looked = looked + 1 }
+    let _ = bt_wait(w, fn() { fs_exists(w, dir + "/started") })
     stop.store(1)
   })
   debug_assert(got.recv() == Some(""), "stopped under way, nothing said")
@@ -530,21 +538,17 @@ test "blender: once stopping begins no Blender is started, and an output's end i
   scope(w, fn(sc : Scope) -> Unit {
     spawn(sc, fn() -> Unit { blender_probe(w, asks, said, stop) })
     let _ = asks.send(BlProbe::PVersions(1, slow + "\n" + second))
-    let mut looked = 0
-    while !fs_exists(w, dir + "/started") && looked < 50000000 { looked = looked + 1 }
+    let _ = bt_wait(w, fn() { fs_exists(w, dir + "/started") })
     debug_assert(fs_exists(w, dir + "/started"), "the first path runs")
     stop.store(1)
     asks.close()
   })
-  // (its answer, looked for a bounded number of times)
+  // (its answer)
   let mut answer : Option[(Int, String)] = None
-  let mut tries = 0
-  while answer is None && tries < 50000000 {
-    match said.try_recv() {
-      Ok(Some(x)) => answer = Some(x)
-      _ => tries = tries + 1
-    }
-  }
+  let _ = bt_wait(w, fn() {
+    if said.try_recv() is Ok(Some(x)) { answer = Some(x) }
+    answer is Some(_)
+  })
   debug_assert(answer == Some((1, "\n")) && !fs_exists(w, dir + "/second-ran"), "stopped under way; the next path never started")
   // (its output closed first, its end later: taken only once it ended well)
   let off = AtomicInt::new(0)

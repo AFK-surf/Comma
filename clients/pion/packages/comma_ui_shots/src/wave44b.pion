@@ -1,0 +1,117 @@
+// Wave 4.4B: the cloud meeting bot, the recorder's failures, a guest's Settings, Debug's computer mesh, a team's billing.
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+import "view"
+
+fn wave44b_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    ("94-wave44b-meeting-cloud-bot", 1440.0, 900.0, 940),
+    ("94-wave44b-meeting-cloud-bot-2", 1440.0, 900.0, 940),
+    ("94-wave44b-recorder-sync-error", 1440.0, 900.0, 941),
+    ("94-wave44b-recorder-summary-failed", 1440.0, 900.0, 942),
+    ("94-wave44b-guest-settings", 1440.0, 900.0, 943),
+    ("94-wave44b-guest-general", 1440.0, 900.0, 947),
+    ("94-wave44b-debug-computer-mesh", 1440.0, 900.0, 944),
+    ("94-wave44b-team-billing", 1440.0, 900.0, 945),
+    ("94-wave44b-meeting-bot-name", 1440.0, 900.0, 946),
+  ]
+}
+
+// (a picture of these drawn on a page of its own: whether `which` was one)
+fn wave44b_own_page(root : view::View, which : Int, w : Double, h : Double) -> Bool {
+  if which >= 940 && which <= 947 {
+    wave44b_shot_page(root, which, w, h)
+    return true
+  }
+  false
+}
+
+// (what is done to picture `name` before it is taken, as a person would; "" nothing)
+fn wave44b_script(name : String) -> String {
+  if name == "94-wave44b-meeting-cloud-bot-2" {
+    "wheel 700\nwait 600"
+  } else if name == "94-wave44b-debug-computer-mesh" {
+    "wheel 2000\nwait 600"
+  } else {
+    ""
+  }
+}
+
+// (Wave 4.4B's pictures, every value made up: Settings › Meeting's cloud meeting bot in a meeting (940) and its name's
+// dialog (946); the recorder's failed sync of another workspace's recording (941) and a recording whose summary failed
+// (942); a guest's Profile (943) and General (947); Debug's computer mesh waiting for a restart (944); a Team
+// Workspace member's Usage & billing past their cap (945))
+fn wave44b_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w~, h~, platform=comma_app_state::Platform::MacOS, tasks=[])
+  let _ = m.dispatch(comma_app_state::AppAction::AccountSwitched("u-lin"))
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms))
+  let feed = fn(f : comma_app_state::SettingsFeed) { let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(f))) }
+  match which {
+    940 | 946 => {
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+      let _ = m.dispatch(comma_app_state::AppAction::PersonalMeetingBotsLoaded([comma_app_state::PersonalMeetingBot::{ meeting_id: "m-shot", status: "in_meeting", meet_url: "https://meet.google.com/abc-defg-hij", meet_code: "abc-defg-hij", conversation_id: "t-shot", title: "Design review", started_ms: 0L, reason_code: "", error_reason: "" }]))
+      feed(comma_app_state::SettingsFeed::{
+        ..comma_app_state::settings_feed_empty,
+        meeting_bot: Some(comma_app_state::MeetingBotView::{ bot_name: None, effective_name: "Comma", language: "auto", autojoin: "external_only", prefer_local: true, retain_audio: true }),
+      })
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Meeting))
+      if which == 946 {
+        let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::MeetingBotName)))
+      }
+    }
+    941 => {
+      m.ui.workspace_id.set("ws-personal")
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingPendingSyncs([
+        comma_app_state::MeetingPendingSync::{ id: "occ-shot", title: "Weekly sync", file_name: "weekly-sync.wav", local_path: "/Users/lin/Comma/Recordings/weekly-sync.wav", cloud_path: "", workspace_id: "ws-team", workspace_name: "Acme Design", workspace_kind: "team", status: "error", archive: "", error: "Network unreachable", uploaded_parts: 0, total_parts: 1, task_id: "" },
+      ]))))
+    }
+    942 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L))))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(16000L))))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingLocalPath("/Users/lin/Comma/Recordings/design-review.wav"))))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("The summary service did not answer."))))
+    }
+    943 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestState(true, true, false))))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Profile))
+    }
+    947 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestState(true, true, false))))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+    }
+    944 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::app_menu]))))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("computerMesh", "salix"))))
+      feed(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, mesh_at_launch: "on" })
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Debug))
+    }
+    _ => {
+      feed(comma_app_state::SettingsFeed::{
+        ..comma_app_state::settings_feed_empty,
+        billing: Some(comma_app_state::BillingView::{
+          ..comma_app_state::billing_view_none,
+          team: Some(comma_app_state::TeamBillingView::{
+            org_name: "Acme Design",
+            has_pool: true,
+            period_start_ms: comma_app_state::iso_ms("2026-12-01T00:00:00Z"),
+            period_end_ms: comma_app_state::iso_ms("2027-01-01T00:00:00Z"),
+            member_cap: 20000000L,
+            member_used: 23500000L,
+            member_remaining: 0L,
+            pool_total: 250000000L,
+            pool_used: 96400000L,
+            pool_remaining: 153600000L,
+            pool_prepaid: 50000000L,
+            purchased_seats: 12L,
+            pool_shared: false,
+          }),
+        }),
+      })
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
+    }
+  }
+  comma_app::app_root(root, m)
+}

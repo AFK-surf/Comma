@@ -30,26 +30,30 @@ let aim_steepest : Double = 3.0
 ///|
 /// The pointer's way from an open submenu's row to its panel (submenuSafeArea.ts createSubmenuSafeAreaTracker): an apex
 /// following it `aim_apex_lag` behind, and whether it goes on inside the triangle from there to the panel's near edge.
-struct SubmenuAim {
+pub struct SubmenuAim {
   mut apex : Option[(Double, Double)]
   mut last : Option[(Double, Double)]
   mut furthest : Option[Double]
   mut drift : Double
 }
 
-fn SubmenuAim::new() -> SubmenuAim {
+///|
+pub fn SubmenuAim::new() -> SubmenuAim {
   SubmenuAim::{ apex: None, last: None, furthest: None, drift: 0.0 }
 }
 
-fn SubmenuAim::reset(self : SubmenuAim) -> Unit {
+///|
+/// The pointer on no way to a panel any more.
+pub fn SubmenuAim::reset(self : SubmenuAim) -> Unit {
   self.apex = None
   self.last = None
   self.furthest = None
   self.drift = 0.0
 }
 
-// (which way `panel` is from its row: 1 to the right, -1 to the left, 0 over it: nothing to aim at)
-fn aim_side(panel : (Double, Double, Double, Double), row : (Double, Double, Double, Double)) -> Double {
+///|
+/// Which way `panel` is from its row: 1 to the right, -1 to the left, 0 over it: nothing to aim at.
+pub fn aim_side(panel : (Double, Double, Double, Double), row : (Double, Double, Double, Double)) -> Double {
   if panel.2 <= 0.0 || panel.3 <= 0.0 {
     return 0.0
   }
@@ -71,8 +75,9 @@ fn SubmenuAim::follow(self : SubmenuAim, x : Double, y : Double, dir : Double) -
   }
 }
 
-// (the pointer at (`x`, `y`) on the open submenu's own row, its panel `dir` of it)
-fn SubmenuAim::on_row(self : SubmenuAim, x : Double, y : Double, dir : Double) -> Unit {
+///|
+/// The pointer at (`x`, `y`) on the open submenu's own row, its panel `dir` of it.
+pub fn SubmenuAim::on_row(self : SubmenuAim, x : Double, y : Double, dir : Double) -> Unit {
   self.furthest = None
   match self.last {
     Some((lx, ly)) if self.apex is Some(_) && dir != 0.0 => {
@@ -99,8 +104,9 @@ fn SubmenuAim::on_row(self : SubmenuAim, x : Double, y : Double, dir : Double) -
   self.last = Some((x, y))
 }
 
-// (whether the pointer, off that row at (`x`, `y`), is on its way to `panel`)
-fn SubmenuAim::holds(self : SubmenuAim, x : Double, y : Double, panel : (Double, Double, Double, Double), row : (Double, Double, Double, Double)) -> Bool {
+///|
+/// Whether the pointer, off that row at (`x`, `y`), is on its way to `panel`.
+pub fn SubmenuAim::holds(self : SubmenuAim, x : Double, y : Double, panel : (Double, Double, Double, Double), row : (Double, Double, Double, Double)) -> Bool {
   let dir = aim_side(panel, row)
   guard self.apex is Some((ax, ay)) && dir != 0.0 else { return false }
   let at = dir * x
@@ -497,7 +503,7 @@ pub fn SubmenuEntry::panel(self : SubmenuEntry, layer : Layer, trigger : view::V
       }
     }
     g.panels.v = kept
-    let _ = p.laid_nowhere(view::Live::By(fn() { g.shown.get() != id }))
+    let _ = takes_typed_keys(p).laid_nowhere(view::Live::By(fn() { g.shown.get() != id }))
     make(p, g.come)
     // (what goes beside another is placed by that alone, its own offset left out (Invar's Tree::besides_placed): the
     // offset has it placed again each frame of the glide, `beside_slide` says where)

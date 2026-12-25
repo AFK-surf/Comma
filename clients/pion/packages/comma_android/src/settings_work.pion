@@ -1,0 +1,358 @@
+///| Settings' work: the routines, the labels, the meeting bot, the models Comma answers with, and the tasks archived or
+///| shared.
+
+import "comma_app"
+import "comma_app_state"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn briefing_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let feed = fn() { m.settings_feed.get() }
+  col.switch_by(fn() { let f = feed(); (f.briefing is Some(_), f.briefing_failed != "") }, fn(s : view::View, k : (Bool, Bool)) -> Unit {
+    if !k.0 {
+      reading(s, if k.1 { comma_app::msg("settings_recommendations_load_failed") } else { "" }, fn() { set_do(m, comma_app_state::SettingsCmd::OpenArea("briefing")) })
+      return
+    }
+    let now = fn(read : (comma_app_state::BriefingView) -> Bool) -> Bool { match feed().briefing { Some(b) => read(b); None => false } }
+    let set = fn(what : String, on : Bool) { set_do(m, comma_app_state::SettingsCmd::SetBriefing(what, if on { "true" } else { "false" })) }
+    let _ = mobile_ui::GroupHeader(s, title=said("settings_routine_personalization"))
+    let _ = mobile_ui::ToggleRow(s, title=said("settings_routine_member_mode"), on=fn() { now(fn(b) { b.member }) }, on_change=fn(on) { set("member", on) })
+    s.show(fn() { feed().proactive != "owner_only" }, fn(g : view::View) -> Unit {
+      let _ = mobile_ui::ToggleRow(g, title=said("settings_routine_proactive"), subtitle=fn() {
+        if feed().proactive == "failed" || m.settings_failed("proactive") {
+          comma_app::msg("phone_couldnt_load_or_save")
+        } else if !now(fn(b) { b.member }) {
+          comma_app::msg("phone_needs_the_setting_above")
+        } else {
+          comma_app::msg("phone_when_something_needs_you")
+        }
+      }, on=fn() { feed().proactive == "on" }, on_change=fn(on) { set_do(m, comma_app_state::SettingsCmd::SetProactive(on)) }, disabled=fn() { !["on", "off"].contains(feed().proactive) || m.settings_busy("proactive") || !now(fn(b) { b.member }) })
+    }, at_once=true)
+    let _ = mobile_ui::GroupHeader(s, title=said("settings_recommendations_schedule"))
+    let _ = mobile_ui::ToggleRow(s, title=said("phone_daily_briefing"), on=fn() { now(fn(b) { b.schedule_on }) }, on_change=fn(on) { set("schedule", on) })
+    choice_row(s, phone, said("settings_recommendations_time"), fn() {
+      let out : Array[(String, String)] = []
+      for h in 5..<23 {
+        out.push((hour_words(h, 0), hour_words(h, 0)))
+      }
+      out
+    }, fn() { match feed().briefing { Some(b) => hour_words(b.hour, b.minute); None => "" } }, fn(id) { set_do(m, comma_app_state::SettingsCmd::SetBriefing("time", id)) })
+    trouble(s, fn() { if m.settings_failed_prefix("briefing:") { comma_app::msg("settings_recommendations_save_failed") } else { "" } })
+    let _ = mobile_ui::GroupHeader(s, title=said("settings_recommendations_sources"))
+    let _ = mobile_ui::PushRow(s, title=said("settings_routine_manage_accounts"), icon="puzzle", on_push=fn() { phone.push("plugins:") })
+    let _ = mobile_ui::ToggleRow(s, title=said("settings_recommendations_auto_sources"), on=fn() { now(fn(b) { b.auto_sources }) }, on_change=fn(on) { set("auto_sources", on) })
+    s.each(fn() { match feed().briefing { Some(b) => b.sources; None => [] } }, fn(x : comma_app_state::BriefingSourceRow) -> String { x.id }, fn(row : view::View, x : signals::Signal[comma_app_state::BriefingSourceRow]) -> Unit {
+      let id = signals::untracked(fn() { x.get().id })
+      let _ = mobile_ui::ToggleRow(row, title=fn() { x.get().name }, on=fn() { x.get().on }, on_change=fn(on) { set("source:" + id, on) })
+    }, at_once=true)
+    s.show(fn() { match feed().briefing { Some(b) => b.sources.length() == 0; None => false } }, fn(e : view::View) -> Unit {
+      nothing_yet(e, fn() { comma_app::msg(if feed().briefing_failed != "" { "settings_recommendations_load_failed" } else if !feed().briefing_sources_checked { "settings_recommendations_discovering_sources" } else { "settings_recommendations_no_sources" }) })
+    }, at_once=true)
+  })
+}
+
+fn hour_words(h : Int, minute : Int) -> String {
+  let two = fn(n : Int) { if n < 10 { "0\{n}" } else { "\{n}" } }
+  two(h) + ":" + two(minute)
+}
+
+// --- Labels ----------------------------------------------------------------------------------------------------------
+
+fn labels_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let feed = fn() { m.settings_feed.get() }
+  choice_row(col, phone, said("settings_label_changes"), fn() { [("ask", comma_app::msg("settings_label_changes_ask")), ("auto", comma_app::msg("settings_label_changes_auto"))] }, fn() { if feed().label_auto { "auto" } else { "ask" } }, fn(id) { set_do(m, comma_app_state::SettingsCmd::SetLabelPolicy(id == "auto")) }, disabled=fn() { m.settings_busy("label:policy") })
+  about(col, said("settings_label_changes_description"))
+  trouble(col, fn() { if m.settings_failed("label:policy") { comma_app::msg("settings_label_changes_failed") } else { "" } })
+  col.show(fn() { feed().label_proposals.length() > 0 }, fn(g : view::View) -> Unit {
+    let _ = mobile_ui::GroupHeader(g, title=said("phone_suggested_changes"))
+    g.each(fn() { feed().label_proposals }, fn(p : comma_app_state::LabelProposalRow) -> String { p.id }, fn(row : view::View, p : signals::Signal[comma_app_state::LabelProposalRow]) -> Unit {
+      let id = signals::untracked(fn() { p.get().id })
+      let settle = fn(yes : Bool) { set_do(m, comma_app_state::SettingsCmd::ResolveLabelProposal(id, yes)) }
+      let _ = mobile_ui::MenuRow(row, title=fn() { p.get().names.join(", ") }, value=fn() { p.get().summary }, icon="tag", on_open=fn(from) {
+        phone.menu.show(from, fn() {
+          [
+            mobile_ui::MenuItem::new(comma_app::msg("settings_labels_proposal_approve"), on_press=fn() { settle(true) }, icon="check"),
+            mobile_ui::MenuItem::new(comma_app::msg("settings_labels_proposal_reject"), on_press=fn() { settle(false) }, icon="close", destructive=true),
+          ]
+        })
+      })
+    }, at_once=true)
+  }, at_once=true)
+  let _ = mobile_ui::GroupHeader(col, title=said("settings_labels_title"), on_add=fn() { phone.push("label:") })
+  col.switch_by(fn() { let f = feed(); (f.labels is Some(_), f.labels_failed) }, fn(s : view::View, k : (Bool, Bool)) -> Unit {
+    if !k.0 {
+      reading(s, if k.1 { comma_app::msg("phone_couldnt_load_the_labels") } else { "" }, fn() { set_do(m, comma_app_state::SettingsCmd::OpenArea("labels")) })
+      return
+    }
+    s.each(fn() { feed().labels.unwrap_or([]) }, fn(l : comma_app_state::LabelRow) -> String { l.id }, fn(row : view::View, l : signals::Signal[comma_app_state::LabelRow]) -> Unit {
+      let id = signals::untracked(fn() { l.get().id })
+      let _ = mobile_ui::ListRow(row, title=fn() { l.get().name }, subtitle=fn() { l.get().description }, icon="tag", on_press=fn() { phone.push("label:" + id) })
+    }, at_once=true)
+    s.show(fn() { feed().labels.unwrap_or([]).length() == 0 }, fn(e : view::View) -> Unit { nothing_yet(e, said("settings_labels_none")) }, at_once=true)
+  })
+}
+
+///| A label written: a new one (`id` is `""`), or the one there changed or taken away.
+fn label_page(v : view::View, phone : Phone, id : String) -> Unit {
+  let m = phone.model
+  let held = signals::untracked(fn() {
+    let mut found : Option[comma_app_state::LabelRow] = None
+    for l in m.settings_feed.get().labels.unwrap_or([]) {
+      if l.id == id {
+        found = Some(l)
+      }
+    }
+    found
+  })
+  let (was_name, was_about, color) = match held {
+    Some(l) => (l.name, l.description, l.color)
+    None => {
+      let colors = signals::untracked(fn() { m.settings_feed.get().label_colors })
+      ("", "", if colors.length() > 0 { colors[0] } else { "" })
+    }
+  }
+  let name = ui::Field::new(text=was_name)
+  let words = ui::Field::new(text=was_about)
+  let key = if id == "" { "label:new" } else { "label:" + id }
+  form_page(v, phone, if id == "" { said("settings_labels_new") } else { said("task_panel_label") }, fn() { "" }, fn(p : view::View) {
+    named_field(p, field=name, label=said("settings_labels_column_name"), placeholder=said("settings_labels_name_placeholder"))
+    gap(p, mobile_tokens::Spacing::Xl)
+    named_field(p, field=words, label=said("settings_labels_column_description"), placeholder=said("settings_labels_description_placeholder"))
+    send_button(p, phone, said("settings_profile_save"), key, fn() { if m.settings_failed(key) { comma_app::msg("phone_couldnt_save_the_label") } else { "" } }, fn() { trimmed(name) != "" && (trimmed(name) != was_name || trimmed(words) != was_about) }, fn() {
+      set_do(m, if id == "" { comma_app_state::SettingsCmd::CreateLabel(trimmed(name), color, trimmed(words)) } else { comma_app_state::SettingsCmd::UpdateLabel(id, trimmed(name), color, trimmed(words)) })
+    })
+    if id != "" {
+      gap(p, mobile_tokens::Spacing::Md)
+      let _ = mobile_ui::Button(p, label=said("settings_labels_delete"), kind=mobile_ui::ButtonKind::Destructive, fill=true, disabled=fn() { m.settings_busy(key) }, on_press=fn() {
+        phone.dialog.show(title=fn() { comma_app::msg("phone_label_delete_title", args=[("name", was_name)]) }, message=said("phone_label_delete_body"), actions=fn() {
+          [mobile_ui::DialogAction::new(comma_app::msg("settings_labels_delete"), on_press=fn() {
+            set_do(m, comma_app_state::SettingsCmd::DeleteLabel(id))
+            let _ = phone.back()
+          }, destructive=true)]
+        })
+      })
+    }
+  })
+  if id == "" {
+    focus_on(v, name)
+  }
+}
+
+// --- The meeting bot -------------------------------------------------------------------------------------------------
+
+fn meeting_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let feed = fn() { m.settings_feed.get() }
+  let bot = fn() { feed().meeting_bot }
+  let waits = fn() { bot() is None || m.settings_busy("meeting:bot") }
+  let save = fn(field : String, value : String) { set_do(m, comma_app_state::SettingsCmd::SaveMeetingBot(field, value)) }
+  let on = fn(read : (comma_app_state::MeetingBotView) -> Bool) -> Bool { match bot() { Some(b) => read(b); None => true } }
+  col.switch_by(fn() { comma_app::meeting_bot_active(m) }, fn(s : view::View, active : Option[comma_app_state::PersonalMeetingBot]) -> Unit {
+    match active {
+      None => ()
+      Some(b) => {
+        let _ = mobile_ui::GroupHeader(s, title=said("settings_meeting_cloud_bot_active"))
+        let _ = mobile_ui::MenuRow(s, title=fn() { if b.title != "" { b.title } else if b.meet_code != "" { b.meet_code } else { b.meet_url } }, value=fn() { comma_app::bot_status_label(b.status) }, icon="video", disabled=fn() { b.status == "leaving" }, on_open=fn(from) {
+          phone.menu.show(from, fn() {
+            let out : Array[mobile_ui::MenuItem] = []
+            if b.conversation_id != "" {
+              out.push(mobile_ui::MenuItem::new(comma_app::msg("personal_meeting_bot_view_task"), on_press=fn() { phone.open_task(b.conversation_id) }, icon="chat"))
+            }
+            out.push(mobile_ui::MenuItem::new(comma_app::msg("personal_meeting_bot_leave_action"), on_press=fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::LeavePersonalMeeting(b.meeting_id))) }, icon="log-out", destructive=true))
+            out
+          })
+        })
+      }
+    }
+  })
+  let _ = mobile_ui::GroupHeader(col, title=said("settings_meeting_cloud_bot_section"))
+  trouble(col, fn() { if feed().meeting_bot_failed { comma_app::msg("settings_meeting_cloud_bot_load_failed") } else if m.settings_failed("meeting:bot") { comma_app::msg("settings_meeting_cloud_bot_save_failed") } else { "" } })
+  let _ = mobile_ui::PushRow(col, title=said("settings_meeting_cloud_bot_invite"), icon="plus", on_push=fn() { phone.push("meet:") })
+  let _ = mobile_ui::PushRow(col, title=said("settings_meeting_cloud_bot_name"), icon="user", value=fn() { match bot() { Some(b) => b.effective_name; None => "" } }, disabled=waits, on_push=fn() { phone.push("botname:") })
+  choice_row(col, phone, said("settings_meeting_cloud_bot_language"), comma_app::meeting_bot_languages, fn() { match bot() { Some(b) => b.language; None => "auto" } }, fn(id) { save("caption_language", id) }, icon="globe", disabled=waits)
+  choice_row(col, phone, said("settings_meeting_cloud_bot_autojoin"), comma_app::meeting_bot_autojoin_items, fn() { match bot() { Some(b) => b.autojoin; None => "off" } }, fn(id) { save("calendar_autojoin_mode", id) }, icon="calendar", disabled=waits)
+  let _ = mobile_ui::ToggleRow(col, title=said("settings_meeting_cloud_bot_retain_audio"), on=fn() { on(fn(b) { b.retain_audio }) }, on_change=fn(x) { save("retain_audio", if x { "true" } else { "false" }) }, disabled=waits)
+  let _ = mobile_ui::ToggleRow(col, title=said("settings_meeting_cloud_bot_prefer_local"), on=fn() { on(fn(b) { b.prefer_local }) }, on_change=fn(x) { save("prefer_local_when_desktop_active", if x { "true" } else { "false" }) }, disabled=waits)
+  about(col, said("settings_meeting_cloud_bot_prefer_local_description"))
+}
+
+fn bot_name_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let held = signals::untracked(fn() { m.settings_feed.get().meeting_bot })
+  let (was, shown) = match held { Some(b) => (b.bot_name.unwrap_or(""), b.effective_name); None => ("", "") }
+  let field = ui::Field::new(text=was)
+  form_page(v, phone, said("settings_meeting_cloud_bot_name"), said("settings_meeting_cloud_bot_name_dialog_description"), fn(p : view::View) {
+    named_field(p, field~, placeholder=fn() { shown }, label=said("settings_meeting_cloud_bot_name"))
+    send_button(p, phone, said("settings_profile_save"), "meeting:bot", fn() { if m.settings_failed("meeting:bot") { comma_app::msg("settings_meeting_cloud_bot_save_failed") } else { "" } }, fn() { trimmed(field) != was && comma_app::name_length(trimmed(field)) <= 60 }, fn() { set_do(m, comma_app_state::SettingsCmd::SaveMeetingBot("bot_name", trimmed(field))) })
+  })
+  focus_on(v, field)
+}
+
+///| The bot sent to the Google Meet a link or a code names.
+fn meet_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let url = ui::Field::new()
+  let title = ui::Field::new()
+  let link = fn() { comma_app::normalize_google_meet(url.text()) }
+  let bot = fn() { match m.settings_feed.get().meeting_bot { Some(b) => b.effective_name; None => "Comma" } }
+  form_page(v, phone, said("settings_meeting_cloud_bot_invite"), fn() { comma_app::msg("personal_meeting_bot_join_description", args=[("botName", bot())]) }, fn(p : view::View) {
+    named_field(p, field=url, label=said("personal_meeting_bot_url_label"), placeholder=said("personal_meeting_bot_url_placeholder"), error=fn() { if trimmed(url).length() >= 12 && link() == "" { Some(comma_app::msg("personal_meeting_bot_url_invalid")) } else { None } })
+    gap(p, mobile_tokens::Spacing::Xl)
+    named_field(p, field=title, label=said("personal_meeting_bot_meeting_title_label"), placeholder=said("personal_meeting_bot_meeting_title_placeholder"))
+    gap(p, mobile_tokens::Spacing::Xl)
+    let _ = mobile_ui::Button(p, label=said("personal_meeting_bot_join_action"), fill=true, disabled=fn() { link() == "" }, on_press=fn() {
+      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::JoinPersonalMeeting(link(), trimmed(title))))
+      let _ = phone.back()
+    })
+  })
+  focus_on(v, url)
+}
+
+// --- The models ------------------------------------------------------------------------------------------------------
+
+///| The model Comma answers with, the one its tasks run on, and the accounts they run through.
+fn models_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let read = fn() { set_do(m, comma_app_state::SettingsCmd::OpenArea("models")) }
+  col.switch_by(fn() { let f = m.settings_feed.get(); (f.models is Some(_), f.models_failed != "") }, fn(s : view::View, k : (Bool, Bool)) -> Unit {
+    if !k.0 {
+      reading(s, if k.1 { comma_app::msg("settings_providers_error") } else { "" }, read)
+      return
+    }
+    let feed = fn() { m.settings_feed.get().models }
+    let _ = mobile_ui::GroupHeader(s, title=said("settings_providers_agents"))
+    for which in ["router", "task"] {
+      let key = "model:" + which
+      let now = fn() { match feed() { Some(v) => if which == "router" { v.router } else { v.task }; None => ("", "", "", false) } }
+      choice_row(s, phone, if which == "router" { fn() { "Comma" } } else { said("settings_providers_worker") }, fn() {
+        let out = [("", comma_app::msg("settings_providers_builtin"))]
+        match feed() {
+          Some(v) => { for pm in v.models { if pm.serving.length() > 0 || pm.id == now().0 { out.push((pm.id, pm.name)) } } }
+          None => ()
+        }
+        out
+      }, fn() { now().0 }, fn(id) {
+        // (another model: its effort and account its own defaults; whether paid credits may be used stays)
+        set_do(m, comma_app_state::SettingsCmd::SetModel(which, id, "", "", signals::untracked(now).3))
+      }, disabled=fn() { m.settings_busy(key) })
+    }
+    trouble(s, fn() { if m.settings_failed("model:router") || m.settings_failed("model:task") { comma_app::msg("phone_couldnt_change_the_model") } else { "" } })
+    let _ = mobile_ui::GroupHeader(s, title=said("settings_providers_profiles"))
+    let rows = fn() { match feed() { Some(v) => v.profiles; None => [] } }
+    s.each(rows, fn(p : comma_app_state::ProfileRow) -> String { p.id }, fn(row : view::View, p : signals::Signal[comma_app_state::ProfileRow]) -> Unit {
+      let id = signals::untracked(fn() { p.get().id })
+      let _ = mobile_ui::ToggleRow(row, title=fn() { p.get().name }, subtitle=fn() { profile_words(p.get()) }, on=fn() { !p.get().disabled }, on_change=fn(on) { set_do(m, comma_app_state::SettingsCmd::ChangeProfile(id, "disabled", if on { "false" } else { "true" })) })
+    }, at_once=true)
+    s.show(fn() { rows().length() == 0 }, fn(e : view::View) -> Unit { nothing_yet(e, said("phone_no_accounts_connected")) }, at_once=true)
+    about(s, said("phone_model_accounts_elsewhere"))
+  })
+}
+
+fn profile_words(p : comma_app_state::ProfileRow) -> String {
+  if p.disabled {
+    return comma_app::msg("settings_providers_off")
+  }
+  for w in p.windows {
+    if w.percent >= 100 {
+      return comma_app::msg("settings_providers_problem_quota")
+    }
+  }
+  match p.status {
+    "checking" => comma_app::msg("settings_providers_checking")
+    "" | "ok" | "ready" | "active" | "connected" => comma_app::msg("settings_providers_connected")
+    _ => comma_app::msg("settings_providers_failed")
+  }
+}
+
+// --- Tasks archived and shared -----------------------------------------------------------------------------------------
+
+///| The tasks put away, each brought back where it was.
+fn archived_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let feed = fn() { m.settings_feed.get() }
+  let pending = fn() { any_busy(m, "unarchive:") }
+  col.switch_by(fn() { let f = feed(); (f.archived is Some(_), f.archived_failed) }, fn(s : view::View, k : (Bool, String)) -> Unit {
+    if !k.0 {
+      reading(s, k.1, fn() { set_do(m, comma_app_state::SettingsCmd::OpenArea("archived")) })
+      return
+    }
+    let rows = fn() { feed().archived.unwrap_or([]) }
+    s.each(rows, fn(t : comma_app_state::ArchivedRow) -> String { t.id }, fn(row : view::View, t : signals::Signal[comma_app_state::ArchivedRow]) -> Unit {
+      let id = signals::untracked(fn() { t.get().id })
+      let _ = mobile_ui::SettingRow(row, title=fn() { t.get().title }, subtitle=fn() { let d = comma_app_state::locale_date_time(t.get().archived_ms, is_zh()); comma_app::msg("phone_archived_at", args=[("date", d)]) }, control=fn(e) {
+        let _ = mobile_ui::Button(e, label=said("tasks_unarchive"), said_by=fn() { comma_app::msg("tasks_unarchive") + ": " + t.get().title }, kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, loading=fn() { m.settings_busy("unarchive:" + id) }, disabled=pending, on_press=fn() { set_do(m, comma_app_state::SettingsCmd::Unarchive(id)) })
+      })
+    }, at_once=true)
+    s.show(fn() { rows().length() == 0 && !feed().archived_more }, fn(e : view::View) -> Unit { empty_page(e, "archive", said("tasks_archived_empty")) }, at_once=true)
+    more_button(s, fn() { feed().archived_more }, fn() { set_do(m, comma_app_state::SettingsCmd::MoreArchived) })
+  })
+}
+
+fn any_busy(m : comma_app_state::AppModel, prefix : String) -> Bool {
+  for b in m.settings_feed.get().busy {
+    if b.starts_with(prefix) {
+      return true
+    }
+  }
+  false
+}
+
+///| The next page of a list, asked for while there is one.
+fn more_button(s : view::View, more : () -> Bool, ask : () -> Unit) -> Unit {
+  s.show(more, fn(g : view::View) -> Unit {
+    let _ = mobile_ui::PageInset(g, above=mobile_tokens::Spacing::Lg.pt(), children=fn(p : view::View) -> Unit {
+      let _ = mobile_ui::Button(p, label=said("common_load_more"), kind=mobile_ui::ButtonKind::Secondary, fill=true, on_press=ask)
+    })
+  }, at_once=true)
+}
+
+///| What is open to anyone with its link: tasks, then documents; each closed again here.
+fn shared_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let feed = fn() { m.settings_feed.get() }
+  let pending = fn() { any_busy(m, "share:") }
+  trouble(col, fn() { if m.settings_failed_prefix("share:") || m.more.shared_docs.get().stop_failed { comma_app::msg("task_share_failed") } else { "" } })
+  let _ = mobile_ui::GroupHeader(col, title=said("nav_tasks"))
+  let shared_on = fn(ms : Int64) { comma_app::msg("task_share_shared_on", args=[("date", comma_app_state::locale_date_time(ms, is_zh()))]) }
+  col.switch_by(fn() { let f = feed(); (f.shared is Some(_), f.shared_failed) }, fn(s : view::View, k : (Bool, String)) -> Unit {
+    if !k.0 {
+      reading(s, k.1, fn() { set_do(m, comma_app_state::SettingsCmd::OpenArea("shared")) })
+      return
+    }
+    let rows = fn() { feed().shared.unwrap_or([]) }
+    s.each(rows, fn(t : comma_app_state::SharedRow) -> String { t.id }, fn(row : view::View, t : signals::Signal[comma_app_state::SharedRow]) -> Unit {
+      let id = signals::untracked(fn() { t.get().id })
+      stop_row(row, fn() { t.get().title }, fn() { shared_on(t.get().shared_ms) }, fn() { m.settings_busy("share:" + id) }, pending, fn() { set_do(m, comma_app_state::SettingsCmd::StopSharing(id)) })
+    }, at_once=true)
+    s.show(fn() { rows().length() == 0 && !feed().shared_more }, fn(e : view::View) -> Unit { nothing_yet(e, said("task_share_list_empty")) }, at_once=true)
+    more_button(s, fn() { feed().shared_more }, fn() { set_do(m, comma_app_state::SettingsCmd::MoreShared) })
+  })
+  let docs = fn() { m.more.shared_docs.get() }
+  let ask = fn(c : comma_app_state::MoreCmd) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c))) }
+  let _ = mobile_ui::GroupHeader(col, title=said("document_share_section"))
+  col.switch_by(fn() { let d = docs(); (d.rows is Some(_), d.failed) }, fn(s : view::View, k : (Bool, Bool)) -> Unit {
+    if !k.0 || k.1 {
+      reading(s, if k.1 { comma_app::msg("task_share_load_failed") } else { "" }, fn() { ask(comma_app_state::MoreCmd::ListSharedDocs(false)) })
+      return
+    }
+    let rows = fn() { docs().rows.unwrap_or([]) }
+    let key_of = fn(r : comma_app_state::SharedDocRow) { comma_app_state::shared_doc_key(r.conversation, r.file_name) }
+    s.each(rows, key_of, fn(row : view::View, r : signals::Signal[comma_app_state::SharedDocRow]) -> Unit {
+      let d = signals::untracked(fn() { r.get() })
+      stop_row(row, fn() { d.file_name }, fn() { shared_on(r.get().shared_ms) }, fn() { docs().stopping == key_of(d) }, fn() { docs().stopping != "" }, fn() { ask(comma_app_state::MoreCmd::StopSharedDoc(d.conversation, d.file_name)) })
+    }, at_once=true)
+    s.show(fn() { rows().length() == 0 && !docs().more }, fn(e : view::View) -> Unit { nothing_yet(e, said("document_share_list_empty")) }, at_once=true)
+    more_button(s, fn() { docs().more }, fn() { ask(comma_app_state::MoreCmd::ListSharedDocs(true)) })
+  })
+}
+
+fn stop_row(row : view::View, title : () -> String, when : () -> String, busy : () -> Bool, wait : () -> Bool, stop : () -> Unit) -> Unit {
+  let _ = mobile_ui::SettingRow(row, title~, subtitle=when, control=fn(e) {
+    let _ = mobile_ui::Button(e, label=said("task_share_stop"), said_by=fn() { comma_app::msg("task_share_stop") + ": " + title() }, kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, loading=busy, disabled=wait, on_press=stop)
+  })
+}

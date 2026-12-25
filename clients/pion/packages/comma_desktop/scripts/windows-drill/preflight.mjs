@@ -48,6 +48,7 @@ export const ALL_DRILL = [
 ];
 export const NAMED_DRILL = ["leakcheck", "unreadable", "link", "drivelist"];
 export const RELEASE_VERIFY_MODES = ["release_verify"];
+export const MESH_E2E_MODES = ["mesh_e2e"];
 export const TWO_HOP_MODES = [
   "twohop",
   "twohopplain",
@@ -61,9 +62,13 @@ export const TWO_HOP_MODES = [
   "twohopqc",
   "twohoplent",
   "twohoprest",
+  "restart-now",
   "realhop",
 ];
-const FIX_REQUIRED_MODES = new Set(["twohopqc", "twohophand", "twohoph1", "twohoph2"]);
+// restart-standalone.ps1: two builds with an identity of their own (the comma-pion-<channel>-win-x64 artifacts), no
+// Electron app and no hop 1. transition_run is the build whose button is pressed, fix_run the newer one it takes.
+export const STANDALONE_MODES = ["restart-now-standalone"];
+const FIX_REQUIRED_MODES = new Set(["twohopqc", "twohophand", "twohoph1", "twohoph2", "restart-now"]);
 const LOOPBACK_HOP1_MODES = new Set([
   "twohop",
   "twohopplain",
@@ -74,6 +79,7 @@ const LOOPBACK_HOP1_MODES = new Set([
   "twohopqc",
   "twohoplent",
   "twohoprest",
+  "restart-now",
 ]);
 
 function parseBool(v) {
@@ -107,15 +113,22 @@ export function planAndValidateInputs(raw) {
   const allSet = new Set([...ALL_DRILL, ...NAMED_DRILL]);
   const twoSet = new Set(TWO_HOP_MODES);
   const rvSet = new Set(RELEASE_VERIFY_MODES);
+  const meshSet = new Set(MESH_E2E_MODES);
   const scenarios = [];
   const twohop = [];
   const releaseVerify = [];
+  const standalone = [];
+  const meshE2e = [];
 
   for (const name of list) {
     if (twoSet.has(name)) {
       if (!twohop.includes(name)) twohop.push(name);
+    } else if (STANDALONE_MODES.includes(name)) {
+      if (!standalone.includes(name)) standalone.push(name);
     } else if (rvSet.has(name)) {
       if (!releaseVerify.includes(name)) releaseVerify.push(name);
+    } else if (meshSet.has(name)) {
+      if (!meshE2e.includes(name)) meshE2e.push(name);
     } else if (allSet.has(name)) {
       if (!scenarios.includes(name)) scenarios.push(name);
     } else {
@@ -162,11 +175,26 @@ export function planAndValidateInputs(raw) {
     }
   }
 
+  if (standalone.length > 0) {
+    // (the same two inputs name another artifact for a two-hop scenario: one run holds one of them, never both)
+    if (twohop.length > 0) {
+      throw new Error(`${standalone.join(", ")} takes own-identity builds and cannot run beside ${twohop.join(", ")}, which takes inheriting ones`);
+    }
+    if (!isDigits(transitionRun) || !isDigits(fixRun)) {
+      throw new Error(`${standalone.join(", ")} requires numeric transition_run and fix_run (got '${transitionRun}', '${fixRun}')`);
+    }
+    if (Number(transitionRun) === Number(fixRun)) {
+      throw new Error(`${standalone.join(", ")} needs two runs: transition_run and fix_run are both ${transitionRun}`);
+    }
+  }
+
   if (twohop.length === 0) {
     return {
       scenarios,
       twohop,
+      standalone,
       release_verify: releaseVerify,
+      mesh_e2e: meshE2e,
       normalized: {
         channel,
         transition_run: transitionRun,
@@ -245,7 +273,9 @@ export function planAndValidateInputs(raw) {
   return {
     scenarios,
     twohop,
+    standalone,
     release_verify: releaseVerify,
+    mesh_e2e: meshE2e,
     normalized: {
       channel,
       transition_run: transitionRun,
@@ -341,7 +371,9 @@ export async function resolveAutoRealhop({ fetchJson, sleep, log = () => {}, run
 const emptyPlan = (twohop, cap) => ({
   scenarios: [],
   twohop,
+  standalone: [],
   release_verify: [],
+  mesh_e2e: [],
   normalized: {
     channel: "staging",
     transition_run: "",
@@ -456,6 +488,36 @@ $path = $env:TWOHOP_PATH
 . (Join-Path (Split-Path -Parent $path) "settings-check.ps1")
 if ((Settings-FirstRail (ConvertFrom-Json '{"sidebarNavOrder":[]}')) -cne "<empty>") { throw "empty rail must have a diagnostic" }
 if ((Settings-FirstRail (ConvertFrom-Json '{"sidebarNavOrder":["tasks","home"]}')) -cne "tasks") { throw "wrong first rail item" }
+# The settings import's record, by the build installed: a clock of 25 s a read, each store read the next of $records.
+function Test-DoneRecord([string]$exeWords, [string[]]$records) {
+  $InstallRoot = Join-Path ([System.IO.Path]::GetTempPath()) "settings-check-$([guid]::NewGuid())"
+  $ExeName = "comma.exe"; $PionData = Join-Path $InstallRoot "data"; $Summary = @{}
+  $script:PrefsSeen = @{}; $script:DoneSaid = $null; $script:Reads = 0; $script:Clock = [datetime]"2026-01-01"
+  function Settings-Untouched($step) { }
+  function Say($text) { }
+  function Start-Sleep { }
+  function Get-Date { $script:Clock = $script:Clock.AddSeconds(25); $script:Clock }
+  function Settings-Store() {
+    $done = $records[[Math]::Min($script:Reads, $records.Count - 1)]; $script:Reads++
+    [ordered]@{ prefs = [ordered]@{}; locale = ""; done = $done }
+  }
+  function Verdict($step, $what, $ok, $detail) { if ($what -like "the import is recorded done*") { $script:DoneSaid = [bool]$ok } }
+  $null = New-Item -ItemType Directory -Force -Path (Join-Path $InstallRoot "current")
+  try {
+    # (as Check-Settings joins it)
+    [System.IO.File]::WriteAllText((Join-Path $InstallRoot "current\\$ExeName"), $exeWords)
+    Check-Settings "T7"
+  } finally { Remove-Item -LiteralPath $InstallRoot -Recurse -Force }
+  if ($null -eq $script:DoneSaid) { throw "the import's record was not judged" }
+  $script:DoneSaid
+}
+$older = "settings import: "; $newer = "settings import: config import: "
+if (-not (Test-DoneRecord $newer @("2"))) { throw "a newer build's record 2 must pass" }
+if (Test-DoneRecord $newer @("true")) { throw "a newer build that leaves an older build's record must fail" }
+if (-not (Test-DoneRecord $newer @("true", "2"))) { throw "an older build's record must be waited over for the newer build's" }
+if (-not (Test-DoneRecord $older @("true"))) { throw "an older build's record true must pass" }
+if (Test-DoneRecord $older @("2")) { throw "an older build never writes 2" }
+if (Test-DoneRecord $newer @("")) { throw "no record must fail" }
 # Stop in input validation, before any Windows side effects.
 $inputs = @{ Work = "unused"; OldSetup = "unused"; OldVersion = "unused"; FeedBase = "unused"; RestMinutes = -1 }
 try { & $path @inputs -Real; throw "accepted invalid rest duration" } catch {
@@ -475,7 +537,19 @@ if ($errors -and $errors.Count -gt 0) {
   $msg = ($errors | ForEach-Object { "line $($_.Extent.StartLineNumber): $($_.Message)" }) -join "; "
   throw "PowerShell syntax error(s): $msg"
 }
-foreach ($dep in @("hop2-faults.ps1", "quickchat-probe.ps1", "settings-check.ps1", "firewall.ps1", "release-verify.ps1")) {
+# (restart-now: refused without a fix package, and beside another way to hop 2)
+$loop = $inputs.Clone(); $loop["RestMinutes"] = 0; $loop["ElectronExe"] = "electron"; $loop["SeedBundle"] = "seed"
+foreach ($c in @(
+  @{ more = @{}; says = "scenario requires -Fix*" },
+  @{ more = @{ Fix = "fix"; HandApply = $true }; says = "-RestartNow applies hop 2*" },
+  @{ more = @{ Fix = "fix"; Hop2Fault = "H1" }; says = "-RestartNow applies hop 2*" },
+  @{ more = @{ Fix = "fix"; Lent = $true }; says = "-RestartNow applies hop 2*" }
+)) {
+  $more = $c.more
+  $said = ""; try { & $path @loop @more -Hop1Override -RestartNow } catch { $said = $_.Exception.Message }
+  if ($said -notlike $c.says) { throw "restart-now input refusal: expected '$($c.says)', got '$said'" }
+}
+foreach ($dep in @("hop2-faults.ps1", "restart-now.ps1", "restart-standalone.ps1", "quickchat-probe.ps1", "settings-check.ps1", "firewall.ps1", "release-verify.ps1")) {
   $depPath = Join-Path (Split-Path -Parent $path) $dep
   if (-not (Test-Path -LiteralPath $depPath -PathType Leaf)) {
     throw "missing required PowerShell script $dep at $depPath"
@@ -511,6 +585,110 @@ foreach ($dep in @("hop2-faults.ps1", "quickchat-probe.ps1", "settings-check.ps1
     if (-not (Test-SecondRestartGate $true $true $true $true $true $true)) { throw "expected healthy launch1 and launch2 checks to pass second-restart gate" }
   }
 }
+# restart-now: a healthy restart passes every check; each thing gone wrong fails its own check and no other
+. (Join-Path (Split-Path -Parent $path) "restart-now.ps1")
+function Restart-Failed([hashtable]$Change) {
+  $t = [datetime]"2026-12-25T10:00:00"
+  $seen = @{ old_pid = 10; pressed_at = $t.AddSeconds(-1.5); handed_at = $t; how = "button"; exit_at = $t.AddSeconds(4); exit_code = 0; left = @(); update_code = 0; new_pid = 20; new_parent = "15 (Update.exe)"; steady_s = 60.2; answered = 110; silent_s = 1.2; crashes = @() }
+  foreach ($k in $Change.Keys) { $seen[$k] = $Change[$k] }
+  $rows = @(Test-RestartNow ([pscustomobject]$seen) 22 60 10)
+  if ($rows.Count -ne 8) { throw "restart-now: $($rows.Count) checks" }
+  @(for ($i = 0; $i -lt $rows.Count; $i++) { if (-not $rows[$i].ok) { $i } }) -join ","
+}
+$t = [datetime]"2026-12-25T10:00:00"
+foreach ($c in @(
+  @{ name = "healthy"; change = @{}; fails = "" },
+  @{ name = "the start's own hand-over, not the button's"; change = @{ how = "start" }; fails = "0" },
+  @{ name = "no hand-over"; change = @{ handed_at = $null; how = "" }; fails = "0,1" },
+  @{ name = "never ended"; change = @{ exit_at = $null; exit_code = $null }; fails = "1" },
+  @{ name = "ended by its own forced end"; change = @{ exit_at = $t.AddSeconds(25) }; fails = "1" },
+  @{ name = "ended by Update.exe"; change = @{ exit_at = $t.AddSeconds(61); exit_code = 1 }; fails = "1" },
+  @{ name = "its end's time not there yet"; change = @{ exit_at = [datetime]"1601-01-01" }; fails = "1" },
+  @{ name = "ended before the press"; change = @{ exit_at = $t.AddSeconds(-2) }; fails = "1" },
+  @{ name = "crashed as it quit"; change = @{ exit_code = -1073741819 }; fails = "1" },
+  @{ name = "one process left"; change = @{ left = @("11 comma-station.exe") }; fails = "2" },
+  @{ name = "Update.exe never seen"; change = @{ update_code = $null }; fails = "3" },
+  @{ name = "Update.exe failed"; change = @{ update_code = 1 }; fails = "3" },
+  @{ name = "nothing started"; change = @{ new_pid = 0; steady_s = 0.0; answered = 0 }; fails = "4,5,6" },
+  @{ name = "ended soon after its start"; change = @{ steady_s = 12.0 }; fails = "5" },
+  @{ name = "no window"; change = @{ answered = 0 }; fails = "6" },
+  @{ name = "hung"; change = @{ silent_s = 10.5 }; fails = "6" },
+  @{ name = "one crash"; change = @{ crashes = @("crash-1-20.txt") }; fails = "7" }
+)) {
+  $got = Restart-Failed $c.change
+  if ($got -cne $c.fails) { throw "restart-now, $($c.name): expected failed checks '$($c.fails)', got '$got'" }
+}
+# restart-now-standalone: the same rows with the installer in Update.exe's place, then who opened the new build and what
+# the folder holds; the releases read as they are, a changed or older one refused
+$alone = Join-Path (Split-Path -Parent $path) "restart-standalone.ps1"
+$aloneAst = [System.Management.Automation.Language.Parser]::ParseFile($alone, [ref]$null, [ref]$null)
+# A window whose app tells no widgets still has its frame's, named, which are Windows' own: not taken for the app's.
+$el = { param($Framework, $Name) [pscustomobject]@{ Current = [pscustomobject]@{ FrameworkId = $Framework; Name = $Name } } }
+$frame = @((& $el "Win32" "Comma Staging"), (& $el "Win32" "System Menu Bar"), (& $el "Win32" "Minimize"), (& $el "Win32" "Close"), (& $el "" ""))
+if ((Restart-Own $frame) -ne 0) { throw "Restart-Own: a window's frame taken for the app's widgets" }
+if ((Restart-Own @()) -ne 0) { throw "Restart-Own: nothing told" }
+if ((Restart-Own (@($frame) + @(& $el "mbui" "Email"))) -ne 1) { throw "Restart-Own: the app's own widget not counted" }
+foreach ($c in @(@('"C:/u/x.exe" --updated /S --force-run --wait-pid 123 "/D=C:/p"', $true), @('"C:/u/x.exe" --updated /S --force-run --wait-pid 123', $true), @('"C:/u/x.exe" --updated /S --force-run --wait-pid 1234 "/D=C:/p"', $false), @('"C:/u/x.exe" --updated /S', $false))) {
+  if ((Restart-WaitsFor $c[0] 123) -ne $c[1]) { throw "Restart-WaitsFor: $($c[0])" }
+}
+# A process with an exit code that Windows has not ended yet has no end's time: not taken for ended.
+$ending = [pscustomobject]@{ HasExited = $true; ExitCode = 0; gone = $false }
+$ending | Add-Member ScriptMethod WaitForExit { param($Ms) $this.gone }
+if (Restart-Ended $ending) { throw "Restart-Ended: a process still ending taken for ended" }
+$ending.gone = $true
+if (-not (Restart-Ended $ending)) { throw "Restart-Ended: an ended process not seen" }
+foreach ($fn in @("Read-Release", "Assert-Newer", "Read-Package", "Read-HandOver", "Test-RestartStandalone")) {
+  $node = $aloneAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fn }, $true)
+  if (-not $node) { throw "missing function $fn in restart-standalone.ps1" }
+  Invoke-Expression $node.Extent.Text
+}
+foreach ($c in @(
+  @{ name = "healthy"; change = @{}; fails = "" },
+  @{ name = "ended before the hand-over: installed as it quit, never opened"; change = @{ handed_at = $null; how = "no installer told to wait for the app"; installer_pid = 0; update_code = $null; new_pid = 0; new_parent = ""; steady_s = 0.0; answered = 0 }; fails = "0,1,3,4,5,6,8" },
+  @{ name = "handed over, not to open the app again"; change = @{ how = "not to open the app again"; new_pid = 0; new_parent = ""; steady_s = 0.0; answered = 0 }; fails = "0,4,5,6,8" },
+  @{ name = "ended by the installer"; change = @{ exit_at = $t.AddSeconds(30.4); exit_code = 1 }; fails = "1" },
+  @{ name = "the folder still held: the old build opened again"; change = @{ update_code = 2; installed_code = "41"; installed_sha256 = "aa" }; fails = "3,9" },
+  @{ name = "opened by another process"; change = @{ new_parent = "99" }; fails = "8" },
+  @{ name = "another build in the folder"; change = @{ installed_code = "41" }; fails = "9" },
+  @{ name = "another program in the folder"; change = @{ installed_sha256 = "aa" }; fails = "9" },
+  @{ name = "one process left"; change = @{ left = @("11 synch.exe") }; fails = "2" },
+  @{ name = "hung"; change = @{ silent_s = 10.5 }; fails = "6" },
+  @{ name = "one crash"; change = @{ crashes = @("crash-1-20.txt") }; fails = "7" }
+)) {
+  $seen = @{ old_pid = 10; pressed_at = $t.AddSeconds(-1.5); handed_at = $t; how = "force-run"; exit_at = $t.AddSeconds(2); exit_code = 0; left = @(); update_code = 0; installer_pid = 15; new_pid = 20; new_parent = "15"; steady_s = 60.2; answered = 110; silent_s = 1.2; installed_code = "42"; installed_sha256 = "BB"; crashes = @() }
+  foreach ($k in $c.change.Keys) { $seen[$k] = $c.change[$k] }
+  $rows = @(Test-RestartStandalone ([pscustomobject]$seen) ([pscustomobject]@{ code = 42; app_sha256 = "bb" }) 30 60 10)
+  if ($rows.Count -ne 10) { throw "restart-now-standalone: $($rows.Count) checks" }
+  $got = @(for ($i = 0; $i -lt $rows.Count; $i++) { if (-not $rows[$i].ok) { $i } }) -join ","
+  if ($got -cne $c.fails) { throw "restart-now-standalone, $($c.name): expected failed checks '$($c.fails)', got '$got'" }
+}
+$handed = Read-HandOver @("2026-12-25T10:00:00Z C:/u/Comma-Staging-42-x64-win.exe not applied: the app or the system is on its way out", "2026-12-25T10:00:03Z C:/u/Comma-Staging-42-x64-win.exe run: this one quits")
+if ($null -eq $handed -or $handed.ToUniversalTime() -ne [datetime]"2026-12-25T10:00:03") { throw "Read-HandOver: got '$handed'" }
+if ($null -ne (Read-HandOver @("2026-12-25T10:00:03Z C:/u/Comma-Staging-42-x64-win.exe staging immutable slot as this one quits"))) { throw "Read-HandOver: an install that opens nothing is no hand-over" }
+$rel = Join-Path ([System.IO.Path]::GetTempPath()) "comma-preflight-$([guid]::NewGuid().ToString('N'))"
+$null = New-Item -ItemType Directory -Path $rel
+try {
+  $said = ""; try { $null = Read-Release $rel "source" } catch { $said = $_.Exception.Message }
+  if ($said -notlike "source: no release.json*") { throw "a folder without a release: got '$said'" }
+  $setup = Join-Path $rel "Comma-Staging-42-x64-win.exe"
+  [System.IO.File]::WriteAllText($setup, "setup")
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $z = [System.IO.Compression.ZipFile]::Open(($setup -replace '\\.exe$', '.zip'), "Create")
+  foreach ($n in @("Comma.exe", "resources/native/win32/x64/synch.exe", "resources/build.json")) { $w = [System.IO.StreamWriter]::new($z.CreateEntry("Comma-windows-x86_64/$n").Open()); $w.Write("x"); $w.Dispose() }
+  $z.Dispose()
+  $sum = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash.ToLowerInvariant()
+  [System.IO.File]::WriteAllText((Join-Path $rel "release.json"), (@{ version = "0.1.42"; versionCode = 42; file = "Comma-Staging-42-x64-win.exe"; sha256 = $sum; size = 5 } | ConvertTo-Json))
+  $r = Read-Release $rel "source"
+  if ($r.code -ne 42 -or $r.setup -cne $setup) { throw "Read-Release: $($r | ConvertTo-Json -Compress)" }
+  $pkg = Read-Package $r.zip
+  if ((@($pkg.programs) -join ",") -cne "Comma.exe,resources/native/win32/x64/synch.exe" -or $pkg.app_sha256 -ine "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881") { throw "Read-Package: $($pkg | ConvertTo-Json -Compress)" }
+  Assert-Newer ([pscustomobject]@{ code = 41 }) $r
+  $said = ""; try { Assert-Newer $r $r } catch { $said = $_.Exception.Message }
+  if ($said -notlike "*is not newer*") { throw "the same build twice: got '$said'" }
+  [System.IO.File]::WriteAllText($setup, "other")
+  $said = ""; try { $null = Read-Release $rel "target" } catch { $said = $_.Exception.Message }
+  if ($said -notlike "target: *its release.json says*") { throw "a changed installer: got '$said'" }
+} finally { Remove-Item -Recurse -Force -LiteralPath $rel }
 $funcs = @("Test-IsMainAppProcess", "Test-RestWindowComplete", "Format-Invariant", "Pion-Number", "Ver-Compare", "Test-RealHop2", "Real-ReadCap", "Channel-Paths")
 foreach ($fn in $funcs) {
   $node = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fn }, $true)
@@ -585,6 +763,28 @@ Write-Output "pwsh-preflight-ok"
     throw new Error(`pwsh preflight failed (exit ${res.status}): ${(res.stderr || res.stdout || "").trim()}`);
   }
   return { ran: true, version: probe.stdout.trim() };
+}
+
+// What the plan job hands the others (GITHUB_OUTPUT), one name=value a line: a job whose name is not here never runs.
+export function planOutputLines(planned) {
+  return [
+    `channel=${planned.normalized.channel}`,
+    `scenarios=${JSON.stringify(planned.scenarios)}`,
+    `twohop=${JSON.stringify(planned.twohop)}`,
+    `standalone=${JSON.stringify(planned.standalone)}`,
+    `transition_run=${planned.normalized.transition_run}`,
+    `fix_run=${planned.normalized.fix_run}`,
+    `third_run=${planned.normalized.third_run}`,
+    `hop1_override=${planned.normalized.hop1_override}`,
+    `realhop_cap_minutes=${planned.normalized.realhop_cap_minutes}`,
+    `realhop_expect=${planned.normalized.realhop_expect}`,
+    `release_verify=${JSON.stringify(planned.release_verify)}`,
+    `mesh_e2e=${JSON.stringify(planned.mesh_e2e)}`,
+    `prod_pkg_run=${planned.normalized.prod_pkg_run}`,
+    `prod_pkg_sha256=${planned.normalized.prod_pkg_sha256}`,
+    `staging_pkg_run=${planned.normalized.staging_pkg_run}`,
+    `staging_pkg_sha256=${planned.normalized.staging_pkg_sha256}`,
+  ];
 }
 
 // workflow_run planning over a scripted API and feeds (no network): plan realhop only when the run published; resolve
@@ -864,6 +1064,45 @@ async function runSelfTest() {
     () => planAndValidateInputs({ scenarios: "twohophand", transition_run: "48864534597", hop1_override: "true" }),
     "requires a numeric fix_run",
   );
+
+  // restart-now: alone or beside twohop, a runner each; needs the fix package and the loopback hop 1
+  for (const asked of ["restart-now", "twohop,restart-now"]) {
+    const p = planAndValidateInputs({ scenarios: asked, transition_run: "48864534597", fix_run: "48864534598", hop1_override: "true" });
+    if (p.twohop.join() !== asked || p.scenarios.length !== 0) throw new Error(`self-test FAIL [${asked}]: ${JSON.stringify(p)}`);
+  }
+  mustThrow(
+    "restart-now missing fix_run",
+    () => planAndValidateInputs({ scenarios: "restart-now", transition_run: "48864534597", hop1_override: "true" }),
+    "requires a numeric fix_run",
+  );
+  mustThrow(
+    "restart-now without hop1_override",
+    () => planAndValidateInputs({ scenarios: "restart-now", transition_run: "48864534597", fix_run: "48864534598" }),
+    "require hop1_override=true",
+  );
+  if (planAndValidateInputs({ scenarios: "all" }).twohop.length !== 0) throw new Error("self-test FAIL [all runs no two-hop scenario]");
+
+  // restart-now-standalone: a job of its own, by name only; two different runs of own-identity builds, no hop 1
+  const alone = { scenarios: "restart-now-standalone", transition_run: " 48864534597 ", fix_run: "48864534598" };
+  for (const channel of CHANNELS) {
+    const p = planAndValidateInputs({ ...alone, channel });
+    if (p.standalone.join() !== "restart-now-standalone" || p.twohop.length || p.scenarios.length || p.normalized.transition_run !== "48864534597") {
+      throw new Error(`self-test FAIL [restart-now-standalone]: ${JSON.stringify(p)}`);
+    }
+    const out = planOutputLines(p);
+    for (const l of ['standalone=["restart-now-standalone"]', "transition_run=48864534597", "fix_run=48864534598", `channel=${channel}`]) {
+      if (!out.includes(l)) throw new Error(`self-test FAIL [restart-now-standalone, handed to its job]: no ${l} in ${out.join(" | ")}`);
+    }
+  }
+  if (planAndValidateInputs({ scenarios: "all" }).standalone.length !== 0) throw new Error("self-test FAIL [all runs no standalone scenario]");
+  mustThrow("restart-now-standalone missing fix_run", () => planAndValidateInputs({ ...alone, fix_run: "" }), "requires numeric transition_run and fix_run");
+  mustThrow("restart-now-standalone missing transition_run", () => planAndValidateInputs({ ...alone, transition_run: "x1" }), "requires numeric transition_run and fix_run");
+  mustThrow("restart-now-standalone one run twice", () => planAndValidateInputs({ ...alone, fix_run: "48864534597" }), "needs two runs");
+  mustThrow(
+    "restart-now-standalone beside a two-hop scenario",
+    () => planAndValidateInputs({ ...alone, scenarios: "restart-now,restart-now-standalone", hop1_override: "true" }),
+    "cannot run beside restart-now",
+  );
   mustThrow(
     "unknown scenario",
     () => planAndValidateInputs({ scenarios: "doesnotexist" }),
@@ -887,6 +1126,21 @@ async function runSelfTest() {
     pAll.normalized.staging_pkg_sha256 !== ""
   ) {
     throw new Error(`self-test FAIL [all excludes release_verify and clears outputs]: ${JSON.stringify(pAll)}`);
+  }
+  // mesh_e2e: opt-in only, never in all; needs no other input, starts nothing else, and stands beside a two-hop one
+  const pMesh = planAndValidateInputs({ scenarios: " mesh_e2e, mesh_e2e " });
+  const pMeshHop = planAndValidateInputs({ scenarios: "mesh_e2e,twohopbreak", transition_run: "48864534597" });
+  if (
+    pAll.mesh_e2e.length !== 0 ||
+    JSON.stringify(pMesh.mesh_e2e) !== '["mesh_e2e"]' ||
+    pMesh.scenarios.length !== 0 ||
+    pMesh.twohop.length !== 0 ||
+    pMesh.release_verify.length !== 0 ||
+    pMeshHop.mesh_e2e.length !== 1 ||
+    pMeshHop.twohop.length !== 1 ||
+    !planOutputLines(pMesh).includes('mesh_e2e=["mesh_e2e"]')
+  ) {
+    throw new Error(`self-test FAIL [mesh_e2e runs only when named]: ${JSON.stringify({ pMesh, pMeshHop })}`);
   }
   const prodShaUpper = "5E4B765F8CC7F958A276F2B67D3CB17644AB60DF4CA87FE1316E85A2E3D110D4";
   const stagShaUpper = "A1B2C3D4E5F60718293A4B5C6D7E8F90123456789ABCDEF0123456789ABCDEF0";
@@ -1114,22 +1368,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         sleep,
         log: (l) => console.log(l),
       });
-      const outLines = [
-        `channel=${planned.normalized.channel}`,
-        `scenarios=${JSON.stringify(planned.scenarios)}`,
-        `twohop=${JSON.stringify(planned.twohop)}`,
-        `transition_run=${planned.normalized.transition_run}`,
-        `fix_run=${planned.normalized.fix_run}`,
-        `third_run=${planned.normalized.third_run}`,
-        `hop1_override=${planned.normalized.hop1_override}`,
-        `realhop_cap_minutes=${planned.normalized.realhop_cap_minutes}`,
-        `realhop_expect=${planned.normalized.realhop_expect}`,
-        `release_verify=${JSON.stringify(planned.release_verify)}`,
-        `prod_pkg_run=${planned.normalized.prod_pkg_run}`,
-        `prod_pkg_sha256=${planned.normalized.prod_pkg_sha256}`,
-        `staging_pkg_run=${planned.normalized.staging_pkg_run}`,
-        `staging_pkg_sha256=${planned.normalized.staging_pkg_sha256}`,
-      ];
+      const outLines = planOutputLines(planned);
       console.log(`preflight ok: ${JSON.stringify({ parseCheck, pwshCheck })}`);
       for (const l of outLines) console.log(l);
       if (githubOutput) {

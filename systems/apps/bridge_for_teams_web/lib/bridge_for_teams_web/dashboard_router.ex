@@ -318,13 +318,6 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     delete("/orgs/:org/departments/:department_id", DashboardAPIController, :delete_department)
     get("/orgs/:org/projects/:id/overview", DashboardAPIController, :project_overview)
 
-    # Existing AI colleagues (`BridgeForTeams.Operators`): pause only.
-    post(
-      "/orgs/:org/projects/:id/operator/pause",
-      DashboardAPIController,
-      :pause_project_operator
-    )
-
     # One Agent Swarm's React pages: Agents (with the agent detail rail),
     # Devices (with Compute environments), Plugins (with one plugin's
     # connections), Skills, Tasks (with its Scheduled view), Connections

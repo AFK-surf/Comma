@@ -1,0 +1,330 @@
+///| Settings: its list, and the pages that are not a category of the model's (the profile, the workspaces, the devices
+///| signed in). Every row opens what it names, as the iOS app's Settings does; the categories' own pages are in
+///| the settings_* files.
+
+import "comma_app"
+import "comma_app_state"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "view"
+
+///| A command of Settings, for the core.
+fn set_do(m : comma_app_state::AppModel, c : comma_app_state::SettingsCmd) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(c)))
+}
+
+///| This device's preference `key` turned on or off.
+fn set_pref(m : comma_app_state::AppModel, key : String, on : Bool) -> Unit {
+  set_do(m, comma_app_state::SettingsCmd::SetPref(key, if on { "true" } else { "false" }))
+}
+
+///| A row that switches this device's preference `key`; `about` a few words where the title does not say it all.
+fn pref_row(col : view::View, m : comma_app_state::AppModel, title : () -> String, about? : () -> String, key~ : String, default~ : Bool, disabled~ : () -> Bool = fn() { false }) -> Unit {
+  let _ = mobile_ui::ToggleRow(col, title~, subtitle?=about, on=fn() { m.pref_on(key, default) && !disabled() }, on_change=fn(on) { set_pref(m, key, on) }, disabled~)
+}
+
+///| A row that switches something, and under it the words that say what.
+fn told_toggle(col : view::View, title : () -> String, words : () -> String, on : () -> Bool, change : (Bool) -> Unit, disabled~ : () -> Bool = fn() { false }) -> Unit {
+  let _ = mobile_ui::ToggleRow(col, title~, on~, on_change=change, disabled~)
+  about(col, words)
+}
+
+///| A row whose value is one of `choices` (id, name), chosen from its menu.
+fn choice_row(
+  col : view::View,
+  phone : Phone,
+  title : () -> String,
+  choices : () -> Array[(String, String)],
+  chosen : () -> String,
+  pick : (String) -> Unit,
+  icon? : String,
+  disabled~ : () -> Bool = fn() { false },
+) -> Unit {
+  let name = fn() {
+    let now = chosen()
+    for c in choices() {
+      if c.0 == now {
+        return c.1
+      }
+    }
+    ""
+  }
+  let _ = mobile_ui::MenuRow(col, title~, value=name, icon?=icon, disabled~, on_open=fn(from) {
+    phone.menu.show(from, fn() {
+      let now = chosen()
+      let out : Array[mobile_ui::MenuItem] = []
+      for c in choices() {
+        let (id, words) = c
+        out.push(mobile_ui::MenuItem::new(words, on_press=fn() { pick(id) }, checked=id == now))
+      }
+      out
+    })
+  })
+}
+
+///| Words in place of rows still read, or why they could not be, with another try.
+fn reading(col : view::View, failed : String, retry : () -> Unit) -> Unit {
+  if failed == "" {
+    nothing_yet(col, said("common_loading"))
+    return
+  }
+  let _ = mobile_ui::PageInset(col, children=fn(p : view::View) -> Unit {
+    let _ = mobile_ui::InlineNotice(p, text=fn() { failed }, tone=mobile_ui::NoticeTone::Danger)
+    gap(p, mobile_tokens::Spacing::Lg)
+    let _ = mobile_ui::Button(p, label=said("common_retry"), kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::M, on_press=retry)
+  })
+}
+
+///| Words where a group has no rows.
+fn nothing_yet(col : view::View, words : () -> String) -> Unit {
+  let _ = mobile_ui::PageInset(col, children=fn(p : view::View) -> Unit { let _ = mobile_ui::InlineEmpty(p, text=words) })
+}
+
+///| What went wrong, over the page's rows; nothing while nothing did.
+fn trouble(col : view::View, words : () -> String) -> Unit {
+  col.show(fn() { words() != "" }, fn(e : view::View) -> Unit {
+    let _ = mobile_ui::PageInset(e, above=mobile_tokens::Spacing::Md.pt(), below=mobile_tokens::Spacing::Md.pt(), children=fn(p : view::View) -> Unit {
+      let _ = mobile_ui::InlineNotice(p, text=words, tone=mobile_ui::NoticeTone::Danger)
+    })
+  })
+}
+
+///| Words under a group, about it.
+fn about(col : view::View, words : () -> String) -> Unit {
+  let _ = mobile_ui::SectionFooter(col, text=words)
+}
+
+///| A page with one thing to fill in and send: `lead` over the `fields`, the button at their end.
+fn form_page(v : view::View, phone : Phone, title : () -> String, lead : () -> String, body : (view::View) -> Unit) -> Unit {
+  pushed_page(v, phone, title, fn(col : view::View) {
+    let _ = mobile_ui::PageInset(col, above=mobile_tokens::Spacing::Md.pt(), children=fn(p : view::View) -> Unit {
+      p.show(fn() { lead() != "" }, fn(w : view::View) -> Unit {
+        let _ = mobile_ui::Body(w, text=lead, ink=mobile_ui::Ink::Secondary)
+        gap(w, mobile_tokens::Spacing::X3l)
+      })
+      body(p)
+    })
+  })
+}
+
+fn settings_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  pushed_page(v, phone, said("nav_settings"), fn(col : view::View) {
+    account_row(col, phone)
+    let _ = mobile_ui::PushRow(col, title=said("mini_app_visibility_workspace"), icon="layout-grid", value=fn() { workspace_name(m) }, on_push=fn() { phone.push("workspaces:") })
+    col.switch_by(fn() { (m.settings_feed.get().team, m.pref_on("condensedWorkspaceSettingsVisible", false)) }, fn(list : view::View, k : (Bool, Bool)) -> Unit { settings_list(list, phone, k.0, k.1) })
+  })
+}
+
+///| What the category `t` is called here: the phone's permissions apart from an organization's, listed over them.
+fn category_name(t : comma_app_state::SettingsTab) -> String {
+  if t == comma_app_state::SettingsTab::Permissions { comma_app::msg("phone_permissions") } else { comma_app::settings_tab_label(t) }
+}
+
+fn settings_list(list : view::View, phone : Phone, team : Bool, condensed : Bool) -> Unit {
+  let m = phone.model
+  let open = fn(t : comma_app_state::SettingsTab) {
+    phone.open_category(if signals::untracked(fn() { m.settings_feed.get().team }) { comma_app_state::team_unavailable_redirect(t).unwrap_or(t) } else { t })
+  }
+  let named = fn(t : comma_app_state::SettingsTab, icon : String) {
+    let _ = mobile_ui::PushRow(list, title=fn() { category_name(t) }, icon~, on_push=fn() { open(t) })
+  }
+  let row = fn(title : () -> String, icon : String, t : comma_app_state::SettingsTab) {
+    let _ = mobile_ui::PushRow(list, title~, icon~, on_push=fn() { open(t) })
+  }
+  if team {
+    let _ = mobile_ui::GroupHeader(list, title=said("team_settings_organization"))
+    named(comma_app_state::SettingsTab::TeamGeneral, "settings")
+    named(comma_app_state::SettingsTab::TeamMembers, "users")
+    named(comma_app_state::SettingsTab::TeamPermissions, "shield-check")
+    named(comma_app_state::SettingsTab::TeamSecurity, "key")
+    named(comma_app_state::SettingsTab::TeamPlugins, "puzzle")
+    named(comma_app_state::SettingsTab::TeamMcp, "link")
+    named(comma_app_state::SettingsTab::TeamUsage, "gauge")
+  }
+  let _ = mobile_ui::GroupHeader(list, title=said("settings_group_preferences"))
+  row(said("phone_router_settings"), "sparkles", comma_app_state::SettingsTab::General)
+  named(comma_app_state::SettingsTab::Privacy, "lock")
+  named(comma_app_state::SettingsTab::Notifications, "bell")
+  named(comma_app_state::SettingsTab::Appearance, "sun")
+  language_row(list, phone, icon="globe")
+  if !team {
+    row(said("team_settings_usage"), "gauge", comma_app_state::SettingsTab::UsageBilling)
+  }
+  let _ = mobile_ui::GroupHeader(list, title=said("settings_group_work"))
+  if !team {
+    row(said("phone_routines"), "repeat", comma_app_state::SettingsTab::Briefing)
+  }
+  row(said("settings_channels"), "chat", comma_app_state::SettingsTab::Channels)
+  if !team {
+    named(comma_app_state::SettingsTab::Meeting, "calendar-days")
+  }
+  row(said("settings_labels_title"), "tag", comma_app_state::SettingsTab::Labels)
+  if condensed {
+    named(comma_app_state::SettingsTab::CondensedWorkspace, "file-text")
+  }
+  if !team {
+    row(said("settings_providers_models"), "brain", comma_app_state::SettingsTab::Models)
+  }
+  let _ = mobile_ui::GroupHeader(list, title=said("settings_group_system"))
+  if !team {
+    row(said("phone_voice_settings"), "mic", comma_app_state::SettingsTab::Voice)
+  }
+  named(comma_app_state::SettingsTab::Permissions, "shield")
+  let _ = mobile_ui::ValueRow(list, title=said("settings_about_version"), icon="check-circle", value=fn() { m.version })
+  let _ = mobile_ui::GroupHeader(list, title=said("nav_tasks"))
+  row(said("settings_archived_tasks"), "archive", comma_app_state::SettingsTab::ArchivedTasks)
+  if !team {
+    row(said("settings_shared_tasks"), "link", comma_app_state::SettingsTab::SharedTasks)
+  }
+  row(said("phone_task_requests"), "send", comma_app_state::SettingsTab::TaskRequests)
+  let _ = mobile_ui::GroupHeader(list, title=said("settings_group_advanced"))
+  row(said("phone_router_api_keys"), "key", comma_app_state::SettingsTab::InboundApi)
+  named(comma_app_state::SettingsTab::Devices, "devices")
+  named(comma_app_state::SettingsTab::Tailscale, "globe")
+  let _ = mobile_ui::PushRow(list, title=said("phone_signed_in_devices"), icon="user", on_push=fn() { phone.push("sessions:") })
+  named(comma_app_state::SettingsTab::Debug, "settings")
+  let _ = mobile_ui::GroupRule(list, above=mobile_tokens::Spacing::Xl.pt())
+  gap(list, mobile_tokens::Spacing::Md)
+  let _ = mobile_ui::DestructiveRow(list, title=said("nav_sign_out"), icon="log-out", on_press=fn() { ask_sign_out(phone) })
+  let _ = mobile_ui::DestructiveRow(list, title=said("settings_delete_account"), on_press=fn() { phone.push("delete:") })
+}
+
+///| Signs out once it is confirmed.
+fn ask_sign_out(phone : Phone) -> Unit {
+  phone.dialog.show(title=said("phone_sign_out_of_comma"), message=said("settings_sign_out_description"), actions=fn() {
+    [mobile_ui::DialogAction::new(comma_app::msg("nav_sign_out"), on_press=fn() { phone.model.act(comma_app_state::AppAction::SignOut) }, destructive=true)]
+  })
+}
+
+///| The app's language, chosen from its menu.
+fn language_row(col : view::View, phone : Phone, icon? : String) -> Unit {
+  choice_row(col, phone, said("settings_language"), fn() { [("en", "English"), ("zh-CN", "简体中文")] }, fn() { comma_app::locale_id(comma_app::locale()) }, fn(id) { comma_app::choose_language(phone.model, id) }, icon?=icon)
+}
+
+///| The person's own picture, or their initials.
+fn own_avatar(parent : view::View, m : comma_app_state::AppModel, size~ : mobile_ui::AvatarSize = mobile_ui::AvatarSize::M) -> Unit {
+  let name = fn() { comma_app::profile_shown_name(m) }
+  let _ = mobile_ui::Avatar(parent, size~, content=fn() {
+    match comma_app::own_avatar_src(m) {
+      Some(src) => mobile_ui::AvatarContent::Image(src)
+      None => mobile_ui::AvatarContent::Initials(mobile_ui::avatar_initials(name()))
+    }
+  }, tint_by=fn() { mobile_ui::avatar_tint_of(name()) })
+}
+
+///| The name of the workspace shown.
+fn workspace_name(m : comma_app_state::AppModel) -> String {
+  let now = m.ui.workspace_id.get()
+  for w in m.ui.workspaces.get() {
+    if w.id == now {
+      return w.name
+    }
+  }
+  m.account.get().workspace
+}
+
+///| The workspaces the person is in, the one shown checked; pressed, the app moves to it.
+fn workspaces_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  pushed_page(v, phone, said("mini_app_visibility_workspace"), fn(col : view::View) {
+    let current = fn(id : String, name : String) {
+      let now = m.ui.workspace_id.get()
+      if now != "" { id == now } else { name == m.account.get().workspace }
+    }
+    col.each(fn() { m.ui.workspaces.get() }, fn(w : comma_app_state::WorkspaceRef) -> String { w.id }, fn(row : view::View, w : signals::Signal[comma_app_state::WorkspaceRef]) -> Unit {
+      let id = signals::untracked(fn() { w.get().id })
+      let _ = mobile_ui::RadioRow(row, title=fn() { w.get().name }, selected=fn() { current(id, w.get().name) }, on_select=fn() {
+        if !signals::untracked(fn() { current(id, w.get().name) }) {
+          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace(id)))
+        }
+        let _ = phone.back()
+      })
+    }, at_once=true)
+    col.show(fn() { m.ui.workspaces.get().length() == 0 }, fn(e : view::View) -> Unit {
+      let _ = mobile_ui::RadioRow(e, title=fn() { m.account.get().workspace }, selected=fn() { true }, on_select=fn() { let _ = phone.back() })
+    }, at_once=true)
+  })
+}
+
+///| Where the account is signed in: this phone first said, another taken out by itself or all of them at once.
+fn sessions_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let read = fn() { set_do(m, comma_app_state::SettingsCmd::OpenArea("privacy")) }
+  read()
+  pushed_page(v, phone, said("phone_signed_in_devices"), fn(col : view::View) {
+    col.switch_by(fn() { let f = m.settings_feed.get(); (f.sessions, f.sessions_failed) }, fn(list : view::View, k : (Option[Array[comma_app_state::DeviceSession]], Bool)) -> Unit {
+      match k.0 {
+        None => reading(list, if k.1 { comma_app::msg("phone_could_not_load_devices") } else { "" }, read)
+        Some(all) => {
+          if all.length() == 0 {
+            empty_page(list, "devices", said("phone_no_active_devices"))
+            return
+          }
+          let mut others = false
+          for s in all {
+            let id = s.id
+            others = others || !s.current
+            let _ = mobile_ui::SettingRow(list, title=fn() { s.label }, subtitle=fn() { if s.current { comma_app::msg("settings_this_device") } else { s.platform } }, icon="devices", control=fn(e) {
+              if !s.current {
+                let _ = mobile_ui::Button(e, label=said("nav_sign_out"), said_by=fn() { comma_app::msg("phone_sign_out_of", args=[("name", s.label)]) }, kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, disabled=fn() { m.settings_busy("session:" + id) }, on_press=fn() { set_do(m, comma_app_state::SettingsCmd::RevokeSession(id)) })
+              }
+            })
+          }
+          if others {
+            gap(list, mobile_tokens::Spacing::Md)
+            let _ = mobile_ui::DestructiveRow(list, title=said("phone_sign_out_other_devices"), icon="log-out", on_press=fn() { set_do(m, comma_app_state::SettingsCmd::RevokeOtherSessions) })
+          }
+        }
+      }
+    })
+  })
+}
+
+///| The page of Settings' category `id`: as the model has it, so a workspace that has none of its own shows the one it is
+///| sent to.
+fn category_page(v : view::View, phone : Phone, id : String) -> Unit {
+  let m = phone.model
+  let wanted = comma_app_state::settings_tab_of(id)
+  let _ = mobile_ui::screen(v)
+  v.switch_by(fn() { m.settings.get().unwrap_or(wanted) }, fn(p : view::View, t : comma_app_state::SettingsTab) -> Unit {
+    let _ = p.fill()
+    pushed_page(p, phone, fn() { category_name(t) }, fn(col : view::View) { category_body(col, phone, t) })
+  })
+}
+
+fn category_body(col : view::View, phone : Phone, t : comma_app_state::SettingsTab) -> Unit {
+  match t {
+    comma_app_state::SettingsTab::General => general_category(col, phone)
+    comma_app_state::SettingsTab::Notifications => notifications_category(col)
+    comma_app_state::SettingsTab::Appearance => appearance_category(col, phone)
+    comma_app_state::SettingsTab::Privacy => privacy_category(col, phone)
+    comma_app_state::SettingsTab::Permissions => permissions_category(col)
+    comma_app_state::SettingsTab::Profile => profile_rows(col, phone)
+    comma_app_state::SettingsTab::UsageBilling => usage_category(col, phone)
+    comma_app_state::SettingsTab::Briefing => briefing_category(col, phone)
+    comma_app_state::SettingsTab::Channels => channels_category(col, phone)
+    comma_app_state::SettingsTab::Labels => labels_category(col, phone)
+    comma_app_state::SettingsTab::Meeting => meeting_category(col, phone)
+    comma_app_state::SettingsTab::Models => models_category(col, phone)
+    comma_app_state::SettingsTab::ArchivedTasks => archived_category(col, phone)
+    comma_app_state::SettingsTab::SharedTasks => shared_category(col, phone)
+    comma_app_state::SettingsTab::Devices => devices_category(col, phone)
+    comma_app_state::SettingsTab::TeamMembers => team_members_category(col, phone)
+    comma_app_state::SettingsTab::TeamGeneral => team_general_category(col, phone)
+    comma_app_state::SettingsTab::TeamUsage => team_usage_category(col, phone)
+    comma_app_state::SettingsTab::TeamPermissions => team_permissions_category(col, phone)
+    comma_app_state::SettingsTab::TeamSecurity => team_security_category(col, phone)
+    comma_app_state::SettingsTab::TeamPlugins => team_plugins_category(col, phone)
+    comma_app_state::SettingsTab::TeamMcp => team_mcp_category(col, phone)
+    comma_app_state::SettingsTab::Voice => voice_category(col, phone)
+    comma_app_state::SettingsTab::TaskRequests => requests_category(col, phone)
+    comma_app_state::SettingsTab::InboundApi => api_keys_category(col, phone)
+    comma_app_state::SettingsTab::Tailscale => tailscale_category(col, phone)
+    comma_app_state::SettingsTab::CondensedWorkspace => condensed_category(col, phone)
+    comma_app_state::SettingsTab::Debug => debug_category(col, phone)
+    // (the desktop's own: its shortcuts, its browser)
+    _ => empty_page(col, "devices", said("phone_not_on_android"), message=said("phone_not_on_android_body"))
+  }
+}

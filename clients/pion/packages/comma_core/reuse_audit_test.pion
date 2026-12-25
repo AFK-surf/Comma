@@ -1,0 +1,117 @@
+// What the core keeps while a version stands still is what it would make now: `reuse_checked` makes each of them again
+// and names the first field that differs. The cases that drive a chat call it after their steps, and a chat is walked
+// here through everything that changes its rows. (comma_bridge's `assert_current` does the same for what the signals and
+// the bridge keep.)
+
+import "comma_protocol"
+
+// The first field two of a chat's rows differ in ("" none).
+fn row_differs(a : ChatRow, b : ChatRow) -> String {
+  match (a, b) {
+    (ChatRow::Message(x), ChatRow::Message(y)) => if x.message_id != y.message_id { "message_id" } else if !x.raw.eq(y.raw) { "raw" } else { "" }
+    (ChatRow::Outgoing(x), ChatRow::Outgoing(y)) => {
+      let same = match (x.status, y.status) {
+        (SendStatus::Sending, SendStatus::Sending) => true
+        (SendStatus::Failed(p), SendStatus::Failed(q)) => p == q
+        (SendStatus::Accepted(p), SendStatus::Accepted(q)) => p == q
+        _ => false
+      }
+      if !same { "send status" } else if x.client_request_id != y.client_request_id || x.text != y.text { "send" } else { "" }
+    }
+    (ChatRow::Draft(x), ChatRow::Draft(y)) => if x.text != y.text || x.revision != y.revision || x.draft_id != y.draft_id { "draft" } else { "" }
+    _ => "kind"
+  }
+}
+
+fn rows_differ(a : Array[ChatRow], b : Array[ChatRow]) -> String {
+  if a.length() != b.length() {
+    return "length \{a.length()}, now \{b.length()}"
+  }
+  for i, x in a {
+    let d = row_differs(x, b[i])
+    if d != "" {
+      return "row \{i} \{d}"
+    }
+  }
+  ""
+}
+
+// (what was kept is put back, and nothing is counted: a case that counts reads sees none of this)
+fn reuse_stale(core : Core) -> String {
+  for conv in core.chats.keys() {
+    let c = match core.chats.get(conv) { Some(c) => c; None => continue }
+    let kept = match c.stream_history { Some(h) => h; None => continue }
+    let counted = core.projected_rows
+    let fold = should_fold_thread_replies(c)
+    let shown = core.history_rows(c, fold)
+    // (kept for other versions: made again, nothing reused)
+    let reused = match c.stream_history { Some(h) => physical_equal(h.rows, kept.rows); None => false }
+    c.stream_history = None
+    let now = core.history_rows(c, fold)
+    c.stream_history = Some(kept)
+    core.projected_rows = counted
+    let d = if reused { rows_differ(shown, now) } else { "" }
+    if d != "" {
+      return "chat \{conv} history rows: \{d}"
+    }
+  }
+  match core.chatx.drive_mention_cache {
+    Some((ver, group, hosted, tasks, kept)) if ver == core.version_drive() && group == core.live.drive.group => {
+      core.chatx.drive_mention_cache = None
+      let now = core.drive_mention_index(hosted, tasks)
+      core.chatx.drive_mention_cache = Some((ver, group, hosted, tasks, kept))
+      if now.length() != kept.length() {
+        return "Drive mention index: length \{kept.length()}, now \{now.length()}"
+      }
+      for i, x in kept {
+        let y = now[i]
+        if x.0 != y.0 || x.1.id != y.1.id || x.1.modified_at != y.1.modified_at || x.1.size != y.1.size || x.1.writable != y.1.writable || x.1.etag != y.1.etag {
+          return "Drive mention index: row \{i}"
+        }
+      }
+    }
+    _ => ()
+  }
+  ""
+}
+
+fn reuse_checked(core : Core) -> Unit {
+  let stale = reuse_stale(core)
+  debug_assert(stale == "", "kept past a change: \{stale}")
+}
+
+test "what the core keeps of a chat is what it would make now, through every change of its rows" {
+  let h = signed_in_host()
+  let snap = fn(rows : String, read_in : String) {
+    "event: snapshot\ndata: {\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rows + "],\"threads_indexed\":true,\"applied_scope\":\"" + read_in + "\"}\n\n"
+  }
+  let root = rt_msg_json("m_root", 1, "user", "Hello")
+  let reply = rt_msg_json("m_reply", 2, "agent", "Thread reply", root="m_root")
+  let path = rt_conv_prefix(GROUP, CONV) + "/events"
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  let _ = h.answer_detail(GROUP, CONV, "{\"data\":[]}", kind="user_chat")
+  let _ = h.stream_accept(path, 200, "")
+  // (each step looked at as it was before it, so the rows of before are the ones kept)
+  let shown = fn() { match h.core.chat_view(CONV) { Some(v) => v.rows.length(); None => -1 } }
+  let step = fn(what : String, rows : Int) {
+    let stale = reuse_stale(h.core)
+    debug_assert(stale == "" && shown() == rows, "\{what}: \{shown()} rows, \{stale}")
+  }
+  let push = fn(data : String) { debug_assert(h.stream_push(path, data), "pushed") }
+  push(snap(root + "," + reply, "all"))
+  step("read", 2)
+  push("event: message\ndata: {\"type\":\"message\",\"message\":" + rt_msg_json("m_root", 1, "user", "Edited") + "}\n\n")
+  step("a message edited", 2)
+  debug_assert(h.core.chat_view(CONV) is Some(v) && v.rows[0] is ChatRow::Message(m) && m.text() == "Edited", "the edit shows")
+  h.cmd(CoreCmd::SetComposer(CONV, "On my way"))
+  step("typed", 2)
+  h.cmd(CoreCmd::Send(CONV))
+  step("sending", 3)
+  debug_assert(h.respond("POST", rt_conv_prefix(GROUP, CONV) + "/messages", 403, "{\"error\":\"forbidden\"}"), "refused")
+  step("refused", 3)
+  debug_assert(h.core.chat_view(CONV) is Some(v) && v.rows[2] is ChatRow::Outgoing(s) && s.status is SendStatus::Failed(_), "the refusal shows")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::SetChatScope(CONV, Some(comma_protocol::ThreadScope::Main))))
+  let _ = h.stream_accept(path, 200, "")
+  push(snap(root, "main"))
+  step("folded", 2)
+}

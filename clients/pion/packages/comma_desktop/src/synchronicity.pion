@@ -500,6 +500,51 @@ fn path_basename(path : String) -> String {
 }
 
 ///|
+/// What a folder is called on disk: its path's last part, separators at its end let go (node-files.ts
+/// `driveFolderName`).
+pub fn drive_folder_name(path : String) -> String {
+  let mut n = path.length()
+  while n > 0 && (path.code_unit_at(n - 1) == 0x2F || path.code_unit_at(n - 1) == 0x5C) {
+    n = n - 1
+  }
+  path_basename(path.slice(0, n))
+}
+
+///|
+/// The id a folder's space gets (node-files.ts `driveSpaceIdFor`): its name in lower case, every run of anything but
+/// a-z and 0-9 one "-", none at its ends, 48 long at most, "space" where nothing is left; "-2", "-3"… after one taken.
+pub fn drive_space_id_for(folder_name : String, taken : Array[String]) -> String {
+  let mut base = ""
+  let mut gap = false
+  let name = comma_protocol::unicode_lower(folder_name)
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) {
+      if gap && base != "" {
+        base = base + "-"
+      }
+      gap = false
+      base = base + name.slice(i, i + 1)
+    } else {
+      gap = true
+    }
+  }
+  if base.length() > 48 {
+    base = base.slice(0, 48)
+  }
+  if base == "" {
+    base = "space"
+  }
+  let mut id = base
+  let mut suffix = 2
+  while taken.contains(id) {
+    id = base + "-\{suffix}"
+    suffix = suffix + 1
+  }
+  id
+}
+
+///|
 /// Validates and stages `source_path` under an opaque ref; evicts oldest past `SYNCH_MAX_STAGED`.
 pub fn StagedImports::stage(self : StagedImports, w : World, source_path : String, os : DesktopOs) -> Option[StagedImport] {
   if !is_abs_path(source_path, os) || !fs_exists(w, source_path) || fs_is_dir(w, source_path) {
@@ -852,91 +897,6 @@ pub fn split_name_ext(name : String) -> (String, String) {
   } else {
     (name.slice(0, dot), name.slice(dot, n))
   }
-}
-
-///|
-/// Resolves a destination path under `root` for writes/imports/drops:
-/// 1. Validates every path segment (`safe_drive_rel_path`).
-/// 2. Walks every parent directory component, rejecting any symlink (`fs_readlink`).
-/// 3. Verifies OS-level physical containment (`cd -P && pwd -P` on POSIX) so `parent` stays inside `root`.
-/// 4. Rejects if the exact target path is a symlink (even dangling).
-/// 5. When `avoid_overwrite` is true and the target already exists, picks `stem (N)ext` without silently overwriting.
-/// Returns `Ok((abs_dest, final_rel, final_name))`.
-pub fn resolve_safe_local_dest(
-  w : World,
-  root : String,
-  folder : Array[String],
-  name : String,
-  os : DesktopOs,
-  avoid_overwrite~ : Bool = true,
-) -> Result[(String, String, String), String] {
-  if root == "" || !fs_exists(w, root) || !fs_is_dir(w, root) {
-    return Err("Local Drive root is unavailable")
-  }
-  let clean_name = name.trim(" ").to_string()
-  if safe_drive_rel_path(folder, clean_name) is None {
-    return Err("Unsafe file path")
-  }
-  let sep = if os == DesktopOs::Windows { "\\" } else { "/" }
-  let base = if root.ends_with("/") || root.ends_with("\\") { root.slice(0, root.length() - 1) } else { root }
-  let mut cur = base
-  for seg in folder {
-    let next = cur + sep + seg
-    if is_symlink_path(w, next) {
-      return Err("Refusing to follow symlink inside Drive root: " + seg)
-    }
-    if !fs_exists(w, next) {
-      if !fs_mkdir_p(w, next) {
-        return Err("Could not create folder: " + seg)
-      }
-    }
-    if is_symlink_path(w, next) || !fs_is_dir(w, next) {
-      return Err("Refusing to traverse non-directory or symlink: " + seg)
-    }
-    cur = next
-  }
-  if os != DesktopOs::Windows {
-    match (canonical_dir_posix(w, base), canonical_dir_posix(w, cur)) {
-      (Some(canon_root), Some(canon_parent)) => {
-        let prefix = if canon_root.ends_with("/") { canon_root } else { canon_root + "/" }
-        if canon_parent != canon_root && !canon_parent.starts_with(prefix) {
-          return Err("Target directory escapes Drive root boundary")
-        }
-      }
-      _ => return Err("Could not verify canonical Drive root boundary")
-    }
-  }
-  let initial_abs = cur + sep + clean_name
-  if is_symlink_path(w, initial_abs) {
-    return Err("Refusing to write through symlink: " + clean_name)
-  }
-  let mut final_name = clean_name
-  let mut final_abs = initial_abs
-  if avoid_overwrite && fs_exists(w, final_abs) {
-    let (stem, ext) = split_name_ext(clean_name)
-    let mut found = false
-    for idx in 1..<1001 {
-      let cand_name = stem + " (" + idx.to_string() + ")" + ext
-      let cand_abs = cur + sep + cand_name
-      if !fs_exists(w, cand_abs) && !is_symlink_path(w, cand_abs) {
-        final_name = cand_name
-        final_abs = cand_abs
-        found = true
-        break
-      }
-    }
-    if !found {
-      return Err("Too many duplicate files for " + clean_name)
-    }
-  }
-  if is_symlink_path(w, final_abs) {
-    return Err("Refusing to write through symlink: " + final_name)
-  }
-  let final_rel = match safe_drive_rel_path(folder, final_name) {
-    Some(r) => r
-    None => return Err("Unsafe resolved path")
-  }
-  Ok((final_abs, final_rel, final_name))
 }
 
 ///|

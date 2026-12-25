@@ -4835,27 +4835,6 @@ defmodule SalixWeb.RouterTest do
       assert InternalSessionStore.read(ctx.router_id, session_id) == {:error, :not_found}
     end
 
-    # A paused AI colleague hears no person. Slack shows the person why,
-    # and the command starts no Router turn.
-    test "a paused AI colleague answers a command with a note only its sender sees", ctx do
-      previous = SystemsRuntime.get_env(:salix_im, :cmft_voice_mod)
-      SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, __MODULE__.PausedSwarm)
-      on_exit(fn -> restore_env(:salix_im, :cmft_voice_mod, previous) end)
-
-      {:ok, _group} =
-        SalixStore.CasRecord.update(Keys.ctl_group(ctx.group_id), &Map.put(&1, "operator", true))
-
-      response = post_slack_command(ctx.command_path, ctx.command)
-      assert response.status == 200
-      assert %{"response_type" => "ephemeral", "text" => text} = response.body
-      assert text =~ "paused"
-
-      {:ok, session_id} =
-        ProviderConnects.agent_group_router_session_id(ctx.router_id, ctx.group_id)
-
-      assert InternalSessionStore.read(ctx.router_id, session_id) == {:error, :not_found}
-    end
-
     # Slow Slack audience lookup on an operator Group must fail closed with an
     # empty HTTP 200 (never an ephemeral "still processing" reply) and never
     # enter SlackCommandThread.ensure.
@@ -5193,12 +5172,6 @@ defmodule SalixWeb.RouterTest do
       gone_resp = post_lark_webhook(app_id, lark_event.("evt_lark_gone", "oc_lark_ext"))
       assert gone_resp.status == 200
     end
-  end
-
-  defmodule PausedSwarm do
-    @moduledoc "An AI colleague whose lead paused it (`SalixIM.Ports.CmftVoice`)."
-    def triage_voice(_group_id), do: {:ok, :paused}
-    def swarm_paused?(_group_id), do: {:ok, true}
   end
 
   defp slash_slack_response(%{method: "chat.postMessage", params: params}),

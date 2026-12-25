@@ -69,7 +69,7 @@ test "card: a reader keeps only local actions, and is told the workspace is read
 fn port(s : Option[ComputeNodeState], h : Option[HostMaintenanceState], asked : Array[ComputeAction], desktop~ : Bool = true, available~ : Bool = true, can_manage~ : Bool = true) -> ComputePort {
   ComputePort::{
     node: signals::signal(s), maintenance: signals::signal(h),
-    disk: signals::signal(Some(ComputeDisk::{ used_bytes: "13207024640", capacity_bytes: "68719476736", collected_at: 1797256920000L, fresh: true })),
+    disk: signals::signal(Some(ComputeDisk::{ used_bytes: "13207024640", capacity_bytes: "68719476736", collected_at: 1797256920000L, fresh: true, parts: None })),
     node_pending: signals::signal(false), maintenance_pending: signals::signal(false),
     maintenance_unread: signals::signal(false), error: signals::signal(""), hidden: signals::signal(false), loading: signals::signal(false), desktop, available, force_available: true,
     workspace: "Lin's team", workspace_id: "ws-1", can_manage, read_only: !can_manage, run: fn(a) { asked.push(a) }, refresh: fn() { () },
@@ -550,4 +550,105 @@ test "Devices: returning from General drops stale Recovery and preserves Forward
   set_compute_recovery_port(None)
   set_compute_port(None)
   debug_assert(forward && sandbox && seen == ["ws_b"], "Forward still reaches General without rediscovery")
+}
+
+// (a disk of 100 bytes, 60 used: images 30, cache 20, private `private`, other `other`, measured `age` before the read)
+fn disk_of(private~ : String = "4", other~ : String = "6", age~ : Int64 = 15000L, fresh~ : Bool = true, used~ : String = "60", capacity~ : String = "100") -> ComputeDisk {
+  let at = 1797256920000L
+  ComputeDisk::{ used_bytes: used, capacity_bytes: capacity, collected_at: at, fresh, parts: Some(ComputeDiskParts::{ image_runtime: "30", build_cache: "20", private_data: private, other, sampled_at: at - age }) }
+}
+
+fn disk_said(d : ComputeDisk) -> String {
+  match compute_disk_rows(d) {
+    Some((rows, whole)) => { let out : Array[String] = []; for r in rows { out.push(r.0 + " " + r.2) }; out.join(",") + (if whole { "" } else { " unavailable" }) }
+    None => "no bar"
+  }
+}
+
+test "disk: the breakdown stands only whole, fresh, 15 s old at most and adding up; other only where there is some" {
+  set_locale(comma_i18n::Locale::En)
+  let one = "other 60,remaining 40 unavailable"
+  debug_assert(disk_said(disk_of()) == "images 30,cache 20,private 4,other 6,remaining 40", "whole: " + disk_said(disk_of()))
+  debug_assert(disk_said(disk_of(private="10", other="0")) == "images 30,cache 20,private 10,remaining 40", "no other")
+  debug_assert(disk_said(disk_of(age=15001L)) == one && disk_said(disk_of(age=-1L)) == one, "too old, or after the read")
+  debug_assert(disk_said(disk_of(other="7")) == one && disk_said(disk_of(other="5")) == one && disk_said(disk_of(other="06")) == one, "does not add up, or not a count")
+  debug_assert(disk_said(disk_of(fresh=false)) == one, "a read before this one")
+  debug_assert(disk_said(disk_of(used="101")) == "no bar" && disk_said(disk_of(capacity="0", used="0")) == "no bar" && disk_said(disk_of(used="-1")) == "no bar", "no bar")
+  // (counts past Int64's range neither overflow nor add up by wrapping round)
+  let most = "18446744073709551615"
+  debug_assert(disk_said({ ..disk_of(used="0", capacity=most), parts: Some(ComputeDiskParts::{ image_runtime: most, build_cache: "1", private_data: "0", other: "0", sampled_at: 1797256920000L }) }) == "other 0,remaining " + most + " unavailable", "no wrapping")
+}
+
+// (the parts of the bar as drawn: those `ground` fills, their widths)
+fn bar_part(t : ui::Tester, bar : (Double, Double, Double, Double), ground : Int64) -> Double {
+  let mut w = 0.0
+  for r in t.drawn_rects() {
+    if r.4 == ground && r.1 >= bar.1 - 0.5 && r.1 + r.3 <= bar.1 + bar.3 + 0.5 && (r.3 - bar.3).abs() < 0.5 && r.2 < bar.2 - 0.5 { w = r.2 }
+  }
+  w
+}
+
+test "sandbox settings: storage is a bar of what it holds with its legend; old, only what is used; none, a line" {
+  set_locale(comma_i18n::Locale::En)
+  let p = port(Some(node("ready")), Some(host()), [])
+  p.disk.set(Some(disk_of()))
+  let t = panel(p)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("compute_sandbox_settings_title"))
+  t.run_for(400.0)
+  let summary = msg("compute_disk_summary", args=[("used", "60 B"), ("capacity", "100 B")])
+  let bar = t.get(view::Role::Group, label=summary).rect
+  let c = comma_ui::colors()
+  let near = fn(a : Double, share : Double) { (a - bar.2 * share).abs() < 1.0 }
+  debug_assert(bar.2 > 400.0 && bar.3 == comma_tokens::space_2xl, "across the card")
+  debug_assert(near(bar_part(t, bar, c.fg_brand_primary), 0.3) && near(bar_part(t, bar, c.fg_warning_primary), 0.2) && near(bar_part(t, bar, c.fg_success_primary), 0.04) && near(bar_part(t, bar, c.bg_tertiary), 0.06), "each as wide as its share")
+  let striped = fn() -> Bool { let mut on = false; for s in t.shape_boxes() { if s.2 >= bar.1 - 1.0 && s.2 <= bar.1 + bar.3 { on = true } }; on }
+  debug_assert(striped(), "other is striped")
+  for l in [("compute_disk_image_runtime", "30 B"), ("compute_disk_build_cache", "20 B"), ("compute_disk_private_data", "4 B"), ("compute_disk_other", "6 B"), ("compute_disk_remaining", "40 B")] {
+    debug_assert(shows(t, msg(l.0) + ": " + l.1), "legend: " + l.0)
+  }
+  debug_assert(!shows(t, msg("compute_disk_detail_unavailable")), "nothing missing")
+  p.disk.set(Some(disk_of(fresh=false)))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("compute_disk_used") + ": 60 B") && shows(t, msg("compute_disk_remaining") + ": 40 B") && shows(t, msg("compute_disk_detail_unavailable")) && !shows(t, msg("compute_disk_image_runtime") + ": 30 B"), "only what is used")
+  debug_assert(shows(t, msg("compute_disk_old_at", args=[("time", compute_time(1797256920000L))])), "when it was read")
+  p.disk.set(Some(disk_of(used="101")))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("compute_disk_detail_unavailable")) && !shows(t, msg("compute_disk_remaining") + ": 40 B"), "no bar")
+  p.maintenance.set(Some(host(installation="not_installed")))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("compute_disk_needs_install")) && !shows(t, msg("compute_disk_detail_unavailable")), "nothing installed")
+  t.dispose()
+  set_compute_port(None)
+  set_compute_sandbox_open(false)
+}
+
+test "recovery: a card for each candidate; what is under way or failed in the page's own words; the next page stays offered" {
+  set_locale(comma_i18n::Locale::En)
+  let did : Array[String] = []
+  let page : signals::Signal[Option[ComputeRecoveryPage]] = signals::signal(None)
+  let pending = signals::signal(false)
+  let error = signals::signal("")
+  set_compute_recovery_port(Some(ComputeRecoveryPort::{
+    page, pick: signals::signal(""), pending, error, discover: fn(ws, c) { did.push(ws + c) }, recover: fn(_k, _c) { () }, forget: fn() { () },
+  }))
+  let t = panel(port(Some(node("action_required", action="recover", bound="")), Some(host()), []))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("compute_recovery_title"))
+  let row = fn(key : String, label : String) { ComputeRecoveryCandidate::{ key, label, workspace_id: "ws-1" } }
+  page.set(Some(ComputeRecoveryPage::{ workspace_id: "ws-1", confirmation_id: "s1", account: "lin@example.com", candidates: [row("k1", "11111111"), row("k2", "22222222")].to_imm(), next_cursor: "c2", first: true }))
+  error.set("No answer")
+  t.run_for(300.0)
+  let cards = fn() -> Int { let mut n = 0; for r in t.drawn_rects() { if r.4 == comma_ui::colors().main_panel_item_bg && r.2 > 400.0 && r.3 > comma_tokens::space_7xl { n += 1 } }; n }
+  debug_assert(cards() == 2, "a card each: " + cards().to_string())
+  debug_assert(t.query(view::Role::Alert, label="No answer") is Some(_), "the failure is told")
+  pending.set(true)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Status, label=msg("compute_loading")) is Some(_), "looking")
+  debug_assert(!t.get(view::Role::Button, label=msg("compute_recovery_next")).disabled, "the next page stays offered")
+  t.click(view::Role::Button, label=msg("compute_recovery_next"))
+  debug_assert(did == ["ws-1", "ws-1c2"], "asked: " + did.join(","))
+  t.dispose()
+  set_compute_port(None)
+  set_compute_recovery_port(None)
 }

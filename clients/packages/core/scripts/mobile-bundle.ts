@@ -12,7 +12,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { transformSync } from "@babel/core";
-import { build } from "esbuild";
+import { build, type Plugin } from "esbuild";
 import {
   ensureCompiled,
   hostCache,
@@ -21,6 +21,25 @@ import {
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repository = resolve(here, "../../../..");
+
+// Zod v4 re-exports all 64 locale tables as `export * as locales from "../locales/index.js"`, which esbuild cannot
+// tree-shake off the `import { z } from "zod"` namespace (~264 KB). The phone core never uses `z.locales` (default
+// English messages are imported directly from `../locales/en.js`), so omit the unused locales barrel here.
+const omitUnusedZodLocales: Plugin = {
+  name: "omit-unused-zod-locales",
+  setup(pluginBuild) {
+    pluginBuild.onResolve({ filter: /^\.\.\/locales\/index\.js$/ }, (args) => {
+      if (/[\\/]zod[\\/]v4[\\/]/.test(args.importer)) {
+        return { path: "zod-empty-locales", namespace: "omit-unused-zod-locales" };
+      }
+      return undefined;
+    });
+    pluginBuild.onLoad({ filter: /.*/, namespace: "omit-unused-zod-locales" }, () => ({
+      contents: "export {};",
+      loader: "js",
+    }));
+  },
+};
 
 /** The React Native release whose Hermes the apps carry. */
 export function hermesVersion(): string {
@@ -81,6 +100,7 @@ export async function bundle(out: string, hbc?: string): Promise<void> {
     minify: true,
     legalComments: "none",
     outfile: out,
+    plugins: [omitUnusedZodLocales],
     logLevel: "warning",
     // A name no module exports is undefined in the bundle and throws only where a phone calls it.
     logOverride: { "import-is-undefined": "error" },

@@ -61,7 +61,7 @@ test "bridge close collaboration: 409 shows failure toast and keeps sidebar tab;
   let list_before = asked(r, "GET", "/v1/comma/groups/g_demo/conversations?")
   debug_assert(r.app.host.respond("POST", cct_path, 409, "{\"error\":{\"code\":\"conflict\",\"message\":\"The task changed\"}}"), "answered 409")
   debug_assert(asked(r, "GET", "/v1/comma/groups/g_demo/conversations?") == list_before + 1, "409 refreshes task list")
-  debug_assert(r.app.host.respond("GET", "/v1/comma/groups/g_demo/conversations", 200, "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"t-smoke\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Smoke task\",\"updated_at\":199}]}"), "answered refreshed task list")
+  debug_assert(r.app.host.respond("GET", "/v1/comma/groups/g_demo/conversations?", 200, "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"t-smoke\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Smoke task\",\"updated_at\":1720000199}]}"), "answered refreshed task list")
   r.app.settle()
   match m.ui.notice.get() {
     Some(n) => debug_assert(n.tone == comma_app_state::NoticeTone::NoticeFailed && n.title == comma_app::msg("task_requests_failed"), "failure toast shown on 409: \{n.title}")
@@ -69,7 +69,7 @@ test "bridge close collaboration: 409 shows failure toast and keeps sidebar tab;
   }
   debug_assert(cct_has_tab(m, "task:t-smoke"), "tab stays open after 409 failure")
 
-  // 200 OK: retry carries refreshed expected_updated_at (199), shows closed toast, and closes sidebar tab.
+  // 200 OK: retry carries refreshed expected_updated_at (1720000199), shows closed toast, and closes sidebar tab.
   r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CloseCollaboration("t-smoke", true))))
   r.b.sync()
   debug_assert(asked(r, "POST", cct_path) == 2, "POST .../status retried")
@@ -79,14 +79,15 @@ test "bridge close collaboration: 409 shows failure toast and keeps sidebar tab;
       retry_body = match s.req.body { Some(b) => b; None => "" }
     }
   }
-  debug_assert(retry_body.contains("\"expected_updated_at\":199"), "retry carries refreshed version: \{retry_body}")
-  debug_assert(r.app.host.respond("POST", cct_path, 200, "{\"group_id\":\"g_demo\",\"id\":\"t-smoke\",\"kind\":\"agent_task\",\"status\":\"cancelled\",\"title\":\"Smoke task\",\"updated_at\":200}"), "answered 200")
+  debug_assert(retry_body.contains("\"expected_updated_at\":1720000199"), "retry carries refreshed version: \{retry_body}")
+  debug_assert(r.app.host.respond("POST", cct_path, 200, "{\"group_id\":\"g_demo\",\"id\":\"t-smoke\",\"kind\":\"agent_task\",\"status\":\"cancelled\",\"title\":\"Smoke task\",\"updated_at\":1720000200}"), "answered 200")
   r.app.settle()
   match m.ui.notice.get() {
     Some(n) => debug_assert(n.tone == comma_app_state::NoticeTone::NoticeDone && n.title == comma_app::msg("people_collab_closed_toast"), "closed toast shown on 200: \{n.title}")
     None => debug_assert(false, "200 success must show closed toast")
   }
   debug_assert(!cct_has_tab(m, "task:t-smoke"), "sidebar tab closed after 200")
+  r.b.assert_current()
 }
 
 test "bridge close collaboration: unknown task precondition refusal shows failure toast" {
@@ -99,4 +100,5 @@ test "bridge close collaboration: unknown task precondition refusal shows failur
     Some(n) => debug_assert(n.tone == comma_app_state::NoticeTone::NoticeFailed && n.title == comma_app::msg("task_requests_failed"), "precondition refusal shown as failure: \{n.title}")
     None => debug_assert(false, "precondition refusal must not be swallowed")
   }
+  r.b.assert_current()
 }

@@ -14,11 +14,18 @@ pub fn AppModel::set_models_page(self : AppModel, next : ModelsPage) -> Array[Ef
   match next {
     ModelsPage::ModelsConnect(_, _) => self.clear_failed("model:profile")
     ModelsPage::ModelsReplaceKey(id) => self.clear_failed("account:" + id)
+    // (its form opens, or takes another Agent, saying nothing went wrong: `openLocalModelForm`)
+    ModelsPage::ModelsLocalConnect(_, _) => {
+      let lm = signals::untracked(fn() { self.local_models.get() })
+      if lm.action_error != "" {
+        self.local_models.set(LocalModelsFeed::{ ..lm, action_error: "" })
+      }
+    }
     _ => ()
   }
   self.models_page.set(next)
   match prev {
-    ModelsPage::ModelsConnect(_, _) => [Effect::Settings(SettingsCmd::LoopbackCancel("subscription"))]
+    ModelsPage::ModelsConnect(_, _) | ModelsPage::ModelsReauth(_) => [Effect::Settings(SettingsCmd::LoopbackCancel("subscription"))]
     ModelsPage::ModelsTokenDance => [Effect::Settings(SettingsCmd::LoopbackCancel("tokenDance"))]
     _ => []
   }
@@ -26,7 +33,7 @@ pub fn AppModel::set_models_page(self : AppModel, next : ModelsPage) -> Array[Ef
 
 ///|
 /// What leaving Model & API's page `was` for the one shown now lets go of, however it was left (a step, a save, another
-/// category, Settings put away): a sign-in begun on a connect form, a profile's page or TokenDance's page is cleared,
+/// category, Settings put away): a sign-in begun on a connect form, a plan's renewal or TokenDance's page is cleared,
 /// as useModelsCategory.tsx's `close` resets it.
 pub fn AppModel::models_page_follow(self : AppModel, was : ModelsPage) -> Array[Effect] {
   let now = signals::untracked(fn() { self.models_page.get() })
@@ -34,7 +41,7 @@ pub fn AppModel::models_page_follow(self : AppModel, was : ModelsPage) -> Array[
     return []
   }
   match was {
-    ModelsPage::ModelsConnect(_, _) | ModelsPage::ModelsProfile(_) | ModelsPage::ModelsTokenDance => [Effect::Settings(SettingsCmd::SignInClear)]
+    ModelsPage::ModelsConnect(_, _) | ModelsPage::ModelsReauth(_) | ModelsPage::ModelsProfile(_) | ModelsPage::ModelsTokenDance => [Effect::Settings(SettingsCmd::SignInClear)]
     _ => []
   }
 }
@@ -59,19 +66,20 @@ fn account_settled(was : SettingsFeed, f : SettingsFeed, id : String) -> Option[
 }
 
 ///|
-/// Model & API's pages and dialogs as the host's read settles what they asked (`settleForm`): a key replaced, its
-/// profile's page again; a profile renamed, its dialog closed (a refusal keeps it open, said in it); a profile removed
+/// Model & API's pages and dialogs as the host's read settles what they asked (`settleForm`): a key replaced, the rows
+/// again; a profile renamed, its dialog closed (a refusal keeps it open, said in it); a profile removed
 /// (its removal settled, or it is gone from a read list), the rows again; TokenDance's profile saved, the rows again.
 fn AppModel::models_profile_settled(self : AppModel, was : SettingsFeed, f : SettingsFeed) -> Unit {
   let page = signals::untracked(fn() { self.models_page.get() })
   match page {
     ModelsPage::ModelsReplaceKey(id) =>
       match account_settled(was, f, id) {
-        Some("") => self.models_page.set(ModelsPage::ModelsProfile(id))
+        Some("") => self.models_page.set(ModelsPage::ModelsRoot)
         _ => ()
       }
     ModelsPage::ModelsTokenDance =>
       if was.token_dance == "pending" && f.token_dance == "" {
+        self.models_said_clear("action")
         self.notice_added_profile(was, f)
         self.models_page.set(ModelsPage::ModelsRoot)
       }
@@ -97,7 +105,7 @@ fn AppModel::models_profile_settled(self : AppModel, was : SettingsFeed, f : Set
   }
   // (a profile's page or its key's replacement whose profile a read list no longer has: the rows again)
   match signals::untracked(fn() { self.models_page.get() }) {
-    ModelsPage::ModelsProfile(id) | ModelsPage::ModelsReplaceKey(id) =>
+    ModelsPage::ModelsProfile(id) | ModelsPage::ModelsReplaceKey(id) | ModelsPage::ModelsReauth(id) =>
       match f.models {
         Some(v) => {
           let mut found = false
@@ -128,11 +136,23 @@ fn AppModel::models_local_settled(self : AppModel, was : LocalModelsFeed, fed : 
     }
     None
   }
+  // (a server's form says its own refusal; one checked again or removed says it on the page: `setActionError`)
+  if settled {
+    if fed.action_error == "" {
+      self.models_said_clear("action")
+    } else if !(signals::untracked(fn() { self.models_page.get() }) is ModelsPage::ModelsLocalConnect(_, _)) {
+      let now = signals::untracked(fn() { self.models_refusals.get() })
+      self.models_refusals.set(ModelsRefusals::{ ..now, action: local_model_save_failed })
+    }
+  }
   match signals::untracked(fn() { self.models_page.get() }) {
     ModelsPage::ModelsLocalConnect(rt, editing) if settled && fed.action_error == "" => {
       let healthy = match runtime_of(rt) {
         Some(r) => match r.local { Some(ep) => (ep.status == "ok" || ep.status == "connected") && ep.models.length() > 0; None => false }
         None => false
+      }
+      if !editing && healthy && !self.models_any(was) {
+        self.say_first_profile()
       }
       self.models_page.set(if editing || !healthy { ModelsPage::ModelsLocalDetail(rt) } else { ModelsPage::ModelsRoot })
     }
@@ -157,8 +177,115 @@ pub fn AppModel::profile_notice_seen(self : AppModel) -> Bool {
   self.pref("routerProfileNoticeSeen", "false") == "true"
 }
 
+// (the first profile added is said once: Agents pick profiles themselves (`confirmFirstProfile`))
+fn AppModel::say_first_profile(self : AppModel) -> Unit {
+  self.say("", said="settings_providers_first_added", tone=NoticeTone::NoticeDone)
+}
+
+// (`anyProfile`: a profile, or a server on this computer an Agent uses)
+fn AppModel::models_any(self : AppModel, local : LocalModelsFeed) -> Bool {
+  for r in local.runtimes.to_array() {
+    if r.source == "endpoint" {
+      return true
+    }
+  }
+  match signals::untracked(fn() { self.settings_feed.get() }).models {
+    Some(v) => v.profiles.length() > 0
+    None => false
+  }
+}
+
+// (what went wrong with `which` ("router", "task", "action") forgotten: another choice of it made, or it went through)
+fn AppModel::models_said_clear(self : AppModel, which : String) -> Unit {
+  let now = signals::untracked(fn() { self.models_refusals.get() })
+  let next = match which {
+    "router" => ModelsRefusals::{ ..now, router: "" }
+    "task" => ModelsRefusals::{ ..now, task: "" }
+    _ => ModelsRefusals::{ ..now, action: "" }
+  }
+  if next != now {
+    self.models_refusals.set(next)
+  }
+}
+
+// (the change `key` settled between two reads: its refusal ("" went through); None still out, or never asked)
+fn change_settled(was : SettingsFeed, f : SettingsFeed, key : String) -> Option[String] {
+  let ended = was.busy.contains(key) && !f.busy.contains(key)
+  match f.failed {
+    Some((k, code)) if k == key && (ended || was.failed != f.failed) => Some(code)
+    _ => if ended { Some("") } else { None }
+  }
+}
+
+///|
+/// What the read `f` says of the changes made on Model & API, kept by what was changed until that is changed again or
+/// goes through (`selectAgentModel`, `selectTaskModel`, `write`). A key being replaced and a profile being renamed say
+/// their own refusal where they are made.
+fn AppModel::models_refusals_settled(self : AppModel, was : SettingsFeed, f : SettingsFeed) -> Unit {
+  let before = signals::untracked(fn() { self.models_refusals.get() })
+  let mut next = before
+  match change_settled(was, f, "model:router") {
+    Some(code) => next = ModelsRefusals::{ ..next, router: code }
+    None => ()
+  }
+  match change_settled(was, f, "model:task") {
+    Some(code) => next = ModelsRefusals::{ ..next, task: code }
+    None => ()
+  }
+  let page = signals::untracked(fn() { self.models_page.get() })
+  let dialog = signals::untracked(fn() { self.settings_dialog.get() })
+  let accounts : Array[String] = []
+  for k in was.busy {
+    if k.starts_with("account:") {
+      accounts.push(k)
+    }
+  }
+  match f.failed {
+    Some((k, _)) if k.starts_with("account:") && !accounts.contains(k) => accounts.push(k)
+    _ => ()
+  }
+  for key in accounts {
+    let id = key.slice(8, key.length()).to_string()
+    if dialog == SettingsDialog::RenameProfile(id) {
+      continue
+    }
+    match change_settled(was, f, key) {
+      Some(code) if code == "" || page != ModelsPage::ModelsReplaceKey(id) => next = ModelsRefusals::{ ..next, action: code }
+      _ => ()
+    }
+  }
+  // (a quota read asked for on the page: `refreshProfile`; the tray's own are not the page's)
+  let waiting : Array[(String, Int)] = []
+  for check in self.models_checks.v {
+    let mut done = false
+    for r in f.quota_results {
+      if r.id == check.0 && r.seq > check.1 {
+        done = true
+        next = ModelsRefusals::{ ..next, action: if r.ok { "" } else if r.err == "" { "error" } else { r.err } }
+      }
+    }
+    if !done {
+      waiting.push(check)
+    }
+  }
+  self.models_checks.v = waiting
+  // (the next page of profiles: `loadMoreProfiles`)
+  match (was.failed, f.failed) {
+    (_, Some(("profiles_more", code))) if was.failed != f.failed => next = ModelsRefusals::{ ..next, action: code }
+    (Some(("profiles_more", _)), None) if f.busy.length() == 0 => next = ModelsRefusals::{ ..next, action: "" }
+    _ => ()
+  }
+  if next != before {
+    self.models_refusals.set(next)
+  }
+}
+
 // Only the successful Connect transition may offer consent for a new, already enabled account.
 fn AppModel::notice_added_profile(self : AppModel, was : SettingsFeed, now : SettingsFeed) -> Unit {
+  match (was.models, now.models) {
+    (Some(before), Some(after)) if before.profiles.length() == 0 && after.profiles.length() > 0 => self.say_first_profile()
+    _ => ()
+  }
   if signals::untracked(fn() { self.profile_notice_seen() }) { return }
   match (was.models, now.models) {
     (Some(before), Some(after)) => {

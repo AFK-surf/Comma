@@ -7,6 +7,7 @@
  * - Persistent NotchHost (bridge NDJSON) child process management
  *
  * Uses dlopen + typed objc_msgSend casts so pion.toml needs zero extra framework link flags and arm64 ABI is exact. */
+#include <notify.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
@@ -925,3 +926,8 @@ int comma_os_tz_offset_sec(const char *tz, int64_t instant_ms, int *out_sec) {
   CFRelease(cf_tz);
   return 1;
 }
+
+// A child forked while another thread first uses the system's notification library (getpwuid, AppKit's start) is killed
+// before it runs its program: libSystem finds that library half set up in the child. Pion's std/proc forks, so it is set
+// up here, before main and any other thread. To go once std/proc no longer forks unprepared on macOS.
+__attribute__((constructor)) static void comma_ready_to_fork(void) { (void)notify_is_valid_token(0); }

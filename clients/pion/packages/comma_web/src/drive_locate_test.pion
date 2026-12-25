@@ -1,6 +1,6 @@
 // A Drive locate request in the browser's address (`#/drive?space=comma-drive&path=a/b.md`, useDriveFileReveal):
-// Drive opens on that space, in the file's folder, the file's row chosen and previewed; a path no file is at is said
-// with a toast, and Drive stays as it was.
+// Drive opens on that space, in the file's folder, the file's row brought to the middle and given the focus, no preview
+// opened; a path no file is at is said with a toast.
 
 import "comma_app_state"
 import "comma_bridge"
@@ -12,7 +12,7 @@ fn dl_tick(r : WebRouter, b : comma_bridge::Bridge, hash : String) -> Unit {
   }
 }
 
-test "P2-315 web: #/drive?space=comma-drive&path=reports/revenue.xlsx opens the reports folder with the file chosen" {
+test "P2-315 web: #/drive?space=comma-drive&path=reports/revenue.xlsx opens the reports folder with the file brought in view" {
   let b = start_app("home", Some(false), false)
   let r = WebRouter::new(b, "/", "#/")
   dl_tick(r, b, "#/")
@@ -23,7 +23,11 @@ test "P2-315 web: #/drive?space=comma-drive&path=reports/revenue.xlsx opens the 
   let at = b.model.drive.get()
   debug_assert(at.space == "comma-drive", "the space: " + at.space)
   debug_assert(at.path == ["reports"], "the folder: " + at.path.length().to_string())
-  debug_assert(at.preview == Some("synch:comma-drive:reports/revenue.xlsx"), "the file chosen")
+  debug_assert(at.preview is None, "no preview opened")
+  match b.model.ui.drive_reveal.get() {
+    Some((id, _)) => debug_assert(id == "synch:comma-drive:reports/revenue.xlsx", "the file asked for: " + id)
+    None => debug_assert(false, "the list told which file")
+  }
   debug_assert(r.pending_locate is None, "answered once")
   // (the model's Drive lists it under that id: the row the list draws chosen)
   let mut listed = false

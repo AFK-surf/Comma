@@ -1171,6 +1171,7 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
 
   const connectUrl = (server: string): string => {
     let base = server.replace(/\/+$/, "");
+    // nosem: javascript.lang.security.detect-insecure-websocket -- the scheme follows the server URL the device's owner configured (https gives wss://)
     if (base.startsWith("http://")) base = `ws://${base.slice("http://".length)}`;
     if (base.startsWith("https://")) base = `wss://${base.slice("https://".length)}`;
     const url = new URL(`${base}/v1/connect`);

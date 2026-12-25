@@ -81,6 +81,7 @@ test "#7027: a model no longer listed stays on a profile's page while turned off
   r.settle()
   debug_assert(r.body("PATCH", MS_WS + "/subscription-accounts/pf_gpt") == "{\"version\":\"v1\",\"disabled_models\":[]}", "turned on: " + r.body("PATCH", MS_WS + "/subscription-accounts/pf_gpt"))
   r.t.dispose()
+  r.b.assert_current()
 }
 
 test "resets and credits: each kind said, the reset dialog picks the soonest usable kind; use_credits saves a boolean" {
@@ -113,6 +114,7 @@ test "resets and credits: each kind said, the reset dialog picks the soonest usa
   r.settle()
   debug_assert(r.b.model.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog && r.b.model.models_page.get() == comma_app_state::ModelsPage::ModelsProfile("pf_gpt") && r.b.model.settings_feed.get().reset.is_none(), "back on its page, the outcome put away")
   r.t.dispose()
+  r.b.assert_current()
 }
 
 test "Add profile page: shelves by group; a Custom endpoint lists its models first, then the profile serves them" {
@@ -137,6 +139,7 @@ test "Add profile page: shelves by group; a Custom endpoint lists its models fir
   let c = r.body("POST", MS_WS + "/subscription-accounts")
   debug_assert(c.contains("\"source\":\"custom\"") && c.contains("\"models\":[\"llama-4\"]") && c.contains("\"name\":\"llm.example.com\""), "the profile: " + c)
   r.t.dispose()
+  r.b.assert_current()
 }
 
 test "renameAgent: the Router's overflow Rename saves its name and the row shows it" {
@@ -161,4 +164,5 @@ test "renameAgent: the Router's overflow Rename saves its name and the row shows
   r.answer("PATCH", MS_WS + "/agents/ag_r", 200, "{}")
   debug_assert(r.b.model.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog && r.says("Comma Atlas"), "closed, the row renamed")
   r.t.dispose()
+  r.b.assert_current()
 }

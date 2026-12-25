@@ -79,7 +79,8 @@ test "review snapshots: unconfirmed send still retains registered window" {
   let crash_cfg = inst_dir + "/ws-prev.json"
   let _ = fs_write_atomic(crash_cfg, "{\"comma\":{\"workspace_id\":\"ws_prev\"},\"connector\":{\"connector_token\":\"ctok_prev\"}}", mode_0600=true)
   let events : Array[StationEv] = []
-  let emit = fn(ev : StationEv) { events.push(ev) }
+  // (how this computer's own connection stands is told beside: local_connector_state_test.pion)
+  let emit = fn(ev : StationEv) { match ev { StationEv::LocalConnectorState(_, _, _) => (); _ => events.push(ev) } }
   station_step_at(500L, "", st, StationCmd::Start, emit)
   debug_assert(
     events.length() == 1 && match events[0] { StationEv::NeedRevokeToken("ws_prev", "ctok_prev", _) => true; _ => false },

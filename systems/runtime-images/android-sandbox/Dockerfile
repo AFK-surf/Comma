@@ -3,6 +3,7 @@ ARG CODING_SANDBOX_IMAGE=comma-coding-sandbox:amd64
 FROM ${CODING_SANDBOX_IMAGE}
 ARG PACKAGE_SNAPSHOT
 ARG ANDROID_CMDLINE_VERSION=15859902
+# nosem: dockerfile.security.last-user-is-root -- systemd must start as root; the sandbox VM is the isolation boundary
 USER root
 WORKDIR /
 ENV HOME=/root

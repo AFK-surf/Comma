@@ -23,6 +23,7 @@ FROM ${STATION_RUNTIME_IMAGE}
 ARG PACKAGE_SNAPSHOT
 
 # The station runtime image runs its station as `node`; this image boots systemd.
+# nosem: dockerfile.security.last-user-is-root -- systemd must start as root; the sandbox VM is the isolation boundary and its station runs as `comma`
 USER root
 WORKDIR /
 ENV HOME=/root

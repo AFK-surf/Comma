@@ -17,7 +17,7 @@ defmodule CommaWeb.ProactiveCheck.Closure do
     ProactiveUnreadFallback
   }
 
-  alias CommaWeb.ProactiveCheck.{Cooldowns, QuietHours}
+  alias CommaWeb.ProactiveCheck.{Cooldowns, Delivery, QuietHours}
   alias SalixIM.{ConversationServer, Conversations, MailInteraction}
 
   @prep_min_lead_ms 5 * 60 * 1000
@@ -99,57 +99,64 @@ defmodule CommaWeb.ProactiveCheck.Closure do
         veto = assessment["veto"]
         if is_binary(veto), do: Logger.info("proactive_attention_veto reason=#{veto}")
 
-        if tag == :settle_local and decision == "resolved" and
-             assessment["pregate_local_resolved"] == true do
-          settle_if_pending(
-            [matter],
-            "quiet",
-            "normal",
-            Map.delete(assessment, "reason"),
-            decision: "resolved",
-            reason: assessment["reason"],
-            due_at: nil
-          )
-        else
-          outcome =
-            if decision == "resolved",
-              do: "resolved",
-              else: QuietHours.outcome(assessment["role"])
-
-          if decision == "resolved" do
-            settle(
+        cond do
+          tag == :settle_local and decision == "resolved" and
+              assessment["pregate_local_resolved"] == true ->
+            settle_if_pending(
               [matter],
-              outcome,
-              QuietHours.urgency(decision),
+              "quiet",
+              "normal",
               Map.delete(assessment, "reason"),
-              decision: decision,
+              decision: "resolved",
               reason: assessment["reason"],
-              due_at:
-                QuietHours.due_wake_for(matter, assessment, now, Map.get(profile, :timezone))
+              due_at: nil
             )
 
-            if not QuietHours.synthetic?(matter) do
-              reconcile_resolved_interaction(
-                ctx,
-                home,
-                profile,
-                conversation,
-                matter,
-                assessment,
-                now
+            []
+
+          decision == "resolved" and match?([_, _ | _], matter["members"]) ->
+            Enum.reduce(matter["members"], [], fn member, acc ->
+              {item, judgment} =
+                if member["id"] == matter["id"],
+                  do: {Map.delete(matter, "members"), assessment},
+                  else: {member, Map.delete(assessment, "continues")}
+
+              result = {:ok, {tag, decision, judgment}}
+
+              case settle_screened(ctx, home, profile, conversation, item, result, now) do
+                [] -> acc
+                error -> error
+              end
+            end)
+
+          decision == "resolved" ->
+            with :ok <- maybe_close(ctx, home, profile, conversation, matter, assessment) do
+              settle(
+                [matter],
+                decision,
+                QuietHours.urgency(decision),
+                Map.delete(assessment, "reason"),
+                decision: decision,
+                reason: assessment["reason"],
+                due_at:
+                  QuietHours.due_wake_for(matter, assessment, now, Map.get(profile, :timezone))
               )
 
-              resolve_opts =
-                if is_binary(matter["sourceId"]) and matter["sourceId"] != "",
-                  do: [
+              if not QuietHours.synthetic?(matter) do
+                _ =
+                  Comma.OpenThreads.resolve_by_url(profile.id, matter["url"],
                     now: DateTime.from_unix!(now * 1_000, :microsecond),
                     source_id: matter["sourceId"]
-                  ],
-                  else: [now: DateTime.from_unix!(now * 1_000, :microsecond)]
+                  )
+              end
 
-              _ = Comma.OpenThreads.resolve_by_url(profile.id, matter["url"], resolve_opts)
+              []
             end
-          else
+
+          true ->
+            outcome =
+              if decision == "signal", do: "quiet", else: QuietHours.outcome(assessment["role"])
+
             if assessment["scope_rule_mixed"] == true do
               settle_mixed_scope_matter(conversation, profile, matter, decision, assessment, now)
             else
@@ -175,7 +182,10 @@ defmodule CommaWeb.ProactiveCheck.Closure do
                   [matter],
                   outcome,
                   QuietHours.urgency(decision),
-                  Map.delete(assessment, "reason"),
+                  if(decision == "signal",
+                    do: assessment,
+                    else: Map.delete(assessment, "reason")
+                  ),
                   settle_opts
                 )
 
@@ -183,10 +193,9 @@ defmodule CommaWeb.ProactiveCheck.Closure do
                 maybe_record_assigned_obligation(profile, matter, assessment, now)
               end
             end
-          end
-        end
 
-        []
+            []
+        end
 
       {:ok, :unclear} ->
         # The evidence could not tell, so nothing settles. The matter is
@@ -309,32 +318,74 @@ defmodule CommaWeb.ProactiveCheck.Closure do
     end)
   end
 
+  defp maybe_close(ctx, home, profile, conversation, matter, assessment) do
+    if QuietHours.synthetic?(matter),
+      do: :ok,
+      else: reconcile_resolved_interaction(ctx, home, profile, conversation, matter, assessment)
+  end
+
   defp reconcile_resolved_interaction(
          %{group_id: group_id, agent_id: agent_id},
          home,
          %RecommendationProfile{user_id: owner} = profile,
          conversation,
          matter,
-         assessment,
-         _now_ms
+         assessment
        )
        when is_binary(group_id) and is_binary(agent_id) and is_binary(home) and is_binary(owner) and
               is_map(conversation) do
-    fresh_conversation =
-      case Conversations.get_group_conversation_record(group_id, home) do
-        {:ok, %{} = conv} -> conv
-        _ -> conversation
+    snapshot = MailInteraction.entries(conversation)
+
+    {primary, obs, previous} =
+      if is_binary(matter["sourceId"]),
+        do: Delivery.resolve_existing_entry(snapshot, matter, owner),
+        else: {nil, nil, nil}
+
+    targets =
+      get_in(matter, ["record", Access.key(:attention), "close_targets"]) ||
+        for key <- Enum.uniq([primary, get_in(assessment, ["continues", "key"])]),
+            is_binary(key) and is_map(snapshot[key]) do
+          entry = snapshot[key]
+
+          %{
+            "key" => key,
+            "generation" => entry["generation"],
+            "command" => MailInteraction.command_witness(entry),
+            "cancel" =>
+              key == primary and Delivery.pending_present?(previous, primary, obs, owner)
+          }
+        end
+
+    result =
+      with [_ | _] <- targets do
+        case Conversations.get_group_conversation_record(group_id, home) do
+          {:ok, fresh} ->
+            close_entries({group_id, home, agent_id}, profile, matter, assessment, fresh, targets)
+
+          error ->
+            {error, targets}
+        end
       end
 
-    entries = MailInteraction.entries(fresh_conversation)
+    case result do
+      [] ->
+        :ok
 
-    candidate_keys =
-      [
-        if(is_binary(matter["sourceId"]), do: item_key(matter)),
-        get_in(assessment, ["continues", "key"])
-      ]
-      |> Enum.filter(&is_binary/1)
-      |> Enum.uniq()
+      {error, remaining} ->
+        settle_if_pending([matter], "retry", nil, nil,
+          decision: "resolved",
+          reason: assessment["reason"],
+          close_targets: remaining
+        )
+
+        error
+    end
+  end
+
+  defp reconcile_resolved_interaction(_, _, _, _, _, _), do: :ok
+
+  defp close_entries({group_id, home, agent_id}, profile, matter, assessment, fresh, targets) do
+    owner = profile.user_id
 
     resolution =
       %{
@@ -347,21 +398,56 @@ defmodule CommaWeb.ProactiveCheck.Closure do
             300
           )
       }
-      |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
-      |> Map.new()
+      |> Map.reject(fn {_k, v} -> v in [nil, ""] end)
+
+    entries = MailInteraction.entries(fresh)
 
     quiet_until_ms =
       QuietHours.quiet_hours_until_ms(
-        Map.get(profile, :timezone),
+        profile.timezone,
         %{},
         "ordinary",
         SystemsClock.system_time(:millisecond),
-        conversation: fresh_conversation,
+        conversation: fresh,
         owner_id: owner
       )
 
-    Enum.each(candidate_keys, fn key ->
-      case entries[key] do
+    send_command = fn cmd ->
+      case ConversationServer.mail_interaction(group_id, home, owner, agent_id, cmd) do
+        {:error, reason} -> {:error, reason, MailInteraction.command_witness(cmd)}
+        ok -> ok
+      end
+    end
+
+    Enum.reduce_while(targets, targets, fn target, [_ | rest] = remaining ->
+      key = target["key"]
+      entry = entries[key]
+      witness = MailInteraction.command_witness(entry)
+
+      changed? =
+        target["command"] != witness or target["generation"] != entry["generation"] or
+          entry["owner_id"] != owner
+
+      cancel? = target["cancel"] and not is_nil(entry["pending"])
+
+      pending_close? =
+        is_map(witness) and witness == target["close"] and entry["owner_id"] == owner and
+          is_integer(target["generation"]) and entry["generation"] == target["generation"] + 1
+
+      case entry do
+        %{"pending" => %{"command" => cmd}} when pending_close? and is_map(cmd) ->
+          send_command.(cmd)
+
+        _ when changed? ->
+          :ok
+
+        _ when cancel? ->
+          address = {group_id, home, owner, agent_id}
+          ConversationServer.reconcile_pending_present(address, entry, resolution)
+
+        %{"pending" => pending} when not is_nil(pending) ->
+          {:error, :mail_operation_pending}
+
         %{
           "owner_id" => ^owner,
           "state" => "active",
@@ -378,17 +464,20 @@ defmodule CommaWeb.ProactiveCheck.Closure do
               |> Base.encode16(case: :lower)
               |> binary_part(0, 24)
 
+            handle = fn prefix, detail ->
+              send_command.(%{
+                "action" => "handled",
+                "key" => key,
+                "generation" => generation,
+                "request_id" => prefix <> obs,
+                "resolution" => detail
+              })
+            end
+
             case advised_owner_text(group_id, home, agent_id, key, entry) do
               {:ok, prior_advice} ->
                 if owner_replied_in_evidence?(matter) do
-                  _ =
-                    ConversationServer.mail_interaction(group_id, home, owner, agent_id, %{
-                      "action" => "handled",
-                      "key" => key,
-                      "generation" => generation,
-                      "request_id" => "resolved_owner_replied:" <> obs,
-                      "resolution" => Map.put(resolution, "owner_replied", true)
-                    })
+                  handle.("resolved_owner_replied:", Map.put(resolution, "owner_replied", true))
                 else
                   closure_text = closure_summary(matter, assessment, entry)
 
@@ -397,13 +486,9 @@ defmodule CommaWeb.ProactiveCheck.Closure do
                     # atomically right now (cancelling unread IM fallback and
                     # preventing stale follow-ups) and enqueue the pre-rendered
                     # closure note with post-enqueue quiet-window reconciliation.
-                    case ConversationServer.mail_interaction(group_id, home, owner, agent_id, %{
-                           "action" => "handled",
-                           "key" => key,
-                           "generation" => generation,
-                           "request_id" => "close_advice_quiet:" <> obs,
-                           "resolution" => Map.put(resolution, "advice_closed", true)
-                         }) do
+                    detail = Map.put(resolution, "advice_closed", true)
+
+                    case handle.("close_advice_quiet:", detail) do
                       {:ok, _} ->
                         payload =
                           %{
@@ -420,8 +505,7 @@ defmodule CommaWeb.ProactiveCheck.Closure do
                             "prior_advice" => clip_resolution_text(prior_advice, 400),
                             "resolution" => resolution
                           }
-                          |> Enum.reject(fn {k, v} -> k == "prior_advice" and v in [nil, ""] end)
-                          |> Map.new()
+                          |> Map.reject(fn {k, v} -> k == "prior_advice" and v in [nil, ""] end)
 
                         case CommaWeb.ProactiveDeferredDelivery.enqueue_close_advice(
                                payload,
@@ -438,8 +522,8 @@ defmodule CommaWeb.ProactiveCheck.Closure do
                             )
                         end
 
-                      _ ->
-                        :ok
+                      error ->
+                        error
                     end
                   else
                     close_cmd =
@@ -452,69 +536,43 @@ defmodule CommaWeb.ProactiveCheck.Closure do
                         "prior_advice" => clip_resolution_text(prior_advice, 400),
                         "resolution" => resolution
                       }
-                      |> Enum.reject(fn {k, v} -> k == "prior_advice" and v in [nil, ""] end)
-                      |> Map.new()
+                      |> Map.reject(fn {k, v} -> k == "prior_advice" and v in [nil, ""] end)
 
-                    case ConversationServer.mail_interaction(
-                           group_id,
-                           home,
-                           owner,
-                           agent_id,
-                           close_cmd
-                         ) do
+                    case send_command.(close_cmd) do
                       {:ok, _} ->
                         Logger.info(
                           "proactive_check closed_advice key=#{key} generation=#{generation}"
                         )
 
-                      {:error, :proactive_disabled} ->
-                        _ =
-                          ConversationServer.mail_interaction(group_id, home, owner, agent_id, %{
-                            "action" => "handled",
-                            "key" => key,
-                            "generation" => generation,
-                            "request_id" => "resolved:" <> obs,
-                            "resolution" => resolution
-                          })
+                      {:error, :proactive_disabled, _} ->
+                        handle.("resolved:", resolution)
 
-                      _ ->
-                        :ok
+                      error ->
+                        error
                     end
                   end
                 end
 
               :not_advised ->
-                _ =
-                  ConversationServer.mail_interaction(group_id, home, owner, agent_id, %{
-                    "action" => "handled",
-                    "key" => key,
-                    "generation" => generation,
-                    "request_id" => "resolved:" <> obs,
-                    "resolution" => resolution
-                  })
+                handle.("resolved:", resolution)
             end
           end
 
         _ ->
           :ok
       end
+      |> case do
+        {:error, reason, close} ->
+          {:halt, {{:error, reason}, [Map.put(target, "close", close) | rest]}}
+
+        {:error, _} = error ->
+          {:halt, {error, remaining}}
+
+        _ ->
+          {:cont, rest}
+      end
     end)
-
-    :ok
-  rescue
-    _ -> :ok
   end
-
-  defp reconcile_resolved_interaction(
-         _ctx,
-         _home,
-         _profile,
-         _conversation,
-         _matter,
-         _assessment,
-         _now_ms
-       ),
-       do: :ok
 
   @doc false
   def reconcile_withdrawn_prior(

@@ -757,12 +757,26 @@ fn block_kind(b : markdown::Block) -> Int {
 }
 
 // (the gap before block `b` after `prev` (styles.css `.node-slot + .node-slot`): lg; code xl; heading 2xl, after a
-// heading lg; a rule 4xl either side)
-fn gap_before(prev : Int, b : Int) -> Double {
-  if b == 3 || prev == 3 { comma_tokens::space_4xl } else if prev == 1 { comma_tokens::space_lg } else if b == 1 { comma_tokens::space_2xl } else if b == 2 { comma_tokens::space_xl } else { comma_tokens::space_lg }
+// heading sm; a rule 4xl either side)
+// (`plain`: between two blocks of words, `lg`, and `md` in a list's item)
+fn gap_before(prev : Int, b : Int, plain~ : Double = comma_tokens::space_lg) -> Double {
+  if b == 3 || prev == 3 { comma_tokens::space_4xl } else if prev == 1 { comma_tokens::space_sm } else if b == 1 { comma_tokens::space_2xl } else if b == 2 { comma_tokens::space_xl } else { plain }
 }
 
-fn markdown_table_node(parent : view::View, head : Array[markdown::TableCell], rows : Array[Array[markdown::TableCell]]) -> Unit {
+///|
+/// Lines `cell`, in column `at` of a Markdown table, up on its column's side (`| --: |`), its start where none is said.
+pub fn line_up_column(cell : view::View, aligns : Array[markdown::Alignment], at : Int) -> Unit {
+  if at >= aligns.length() {
+    return
+  }
+  match aligns[at] {
+    markdown::Alignment::Right => { let _ = cell.lines_up(view::Live::Is(Some(view::Along::End))) }
+    markdown::Alignment::Center => { let _ = cell.lines_up(view::Live::Is(Some(view::Along::Middle))) }
+    _ => ()
+  }
+}
+
+fn markdown_table_node(parent : view::View, aligns : Array[markdown::Alignment], head : Array[markdown::TableCell], rows : Array[Array[markdown::TableCell]]) -> Unit {
   let cols = head.length()
   if cols == 0 {
     return
@@ -789,9 +803,11 @@ fn markdown_table_node(parent : view::View, head : Array[markdown::TableCell], r
       while hi < cols {
         let pad_l = if hi == 0 { comma_tokens::space_xl } else { comma_tokens::space_lg }
         let pad_r = if hi == cols - 1 { comma_tokens::space_xl } else { comma_tokens::space_lg }
+        let at = hi
         let cell = head[hi]
         let _ = tr.box(fn(td : view::View) -> Unit {
           let _ = td.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((pad_l, comma_tokens::space_md, pad_r, comma_tokens::space_md)))
+          line_up_column(td, aligns, at)
           runs_node(td, cell.inlines, comma_tokens::type_small, comma_tokens::weight_semibold)
         })
         hi += 1
@@ -807,9 +823,11 @@ fn markdown_table_node(parent : view::View, head : Array[markdown::TableCell], r
         while ci < cols {
           let pad_l = if ci == 0 { comma_tokens::space_xl } else { comma_tokens::space_lg }
           let pad_r = if ci == cols - 1 { comma_tokens::space_xl } else { comma_tokens::space_lg }
+          let at = ci
           let inlines = if ci < row.length() { row[ci].inlines } else { [] }
           let _ = tr.box(fn(td : view::View) -> Unit {
             let _ = td.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((pad_l, comma_tokens::space_lg, pad_r, comma_tokens::space_lg)))
+            line_up_column(td, aligns, at)
             runs_node(td, inlines, comma_tokens::type_small, comma_tokens::weight_regular)
           })
           ci += 1
@@ -846,15 +864,15 @@ pub fn is_mermaid_info(info : String) -> Bool {
   end == info.length() || info.code_unit_at(end) == 0x20 || info.code_unit_at(end) == 0x09
 }
 
-fn blocks_node(parent : view::View, blocks : Array[markdown::Block], list_gap : Double, loc~ : comma_i18n::Locale = comma_i18n::Locale::En) -> Unit {
+fn blocks_node(parent : view::View, blocks : Array[markdown::Block], list_gap : Double, loc~ : comma_i18n::Locale = comma_i18n::Locale::En, role~ : comma_tokens::TypeRole = line_role()) -> Unit {
   let mut prev = -1
   for b in blocks {
     let k = block_kind(b)
-    let top = if prev < 0 { 0.0 } else if list_gap > 0.0 { list_gap } else { gap_before(prev, k) }
+    let top = if prev < 0 { 0.0 } else if list_gap > 0.0 { gap_before(prev, k, plain=list_gap) } else { gap_before(prev, k) }
     let _ = parent.box(fn(slot : view::View) -> Unit {
       let _ = slot.margin(view::Live::Is((0.0, top, 0.0, 0.0)))
       match b {
-        markdown::Block::Paragraph(inl) => runs_node(slot, inl, line_role(), comma_tokens::weight_regular)
+        markdown::Block::Paragraph(inl) => runs_node(slot, inl, role, comma_tokens::weight_regular)
         markdown::Block::Heading(level, inl) => {
           // (h1 text-xl, h2 text-lg, h3 text-md, else text-sm; font-semibold)
           let role = if level == 1 { comma_tokens::type_scale_text_xl } else if level == 2 { comma_tokens::type_scale_text_lg } else if level == 3 { comma_tokens::type_scale_text_md } else { comma_tokens::type_scale_text_sm }
@@ -879,7 +897,7 @@ fn blocks_node(parent : view::View, blocks : Array[markdown::Block], list_gap : 
             })
           })
         }
-        markdown::Block::Table(_, head, rows) => markdown_table_node(slot, head, rows)
+        markdown::Block::Table(aligns, head, rows) => markdown_table_node(slot, aligns, head, rows)
         markdown::Block::List(start, _tight, items) => {
           // (`padding-inline-start: 2xl`, items `padding-inline-start: xxs`, `margin-top: md` between)
           let mut n = match start { Some(s) => s.to_int(); None => 0 }
@@ -896,11 +914,11 @@ fn blocks_node(parent : view::View, blocks : Array[markdown::Block], list_gap : 
               let _ = li.row(view::Live::Is(true)).margin(view::Live::Is((0.0, if first { 0.0 } else { comma_tokens::space_md }, 0.0, 0.0)))
               let _ = li.box(fn(m : view::View) -> Unit {
                 let _ = m.width(view::Live::Is(Some(comma_tokens::space_2xl))).shrink(view::Live::Is(0.0))
-                .words(view::Live::Is(marker), look=words_in(line_role())).ink(view::Live::By(fn() { colors().markdown_text_primary }))
+                .words(view::Live::Is(marker), look=words_in(role, tabular=ordered)).ink(view::Live::By(fn() { colors().markdown_text_primary }))
               })
               let _ = li.box(fn(body : view::View) -> Unit {
                 let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_xxs, 0.0, 0.0, 0.0)))
-                blocks_node(body, it.blocks, comma_tokens::space_md, loc~)
+                blocks_node(body, it.blocks, comma_tokens::space_md, loc~, role~)
               })
             })
             first = false
@@ -908,11 +926,12 @@ fn blocks_node(parent : view::View, blocks : Array[markdown::Block], list_gap : 
         }
         markdown::Block::BlockQuote(inner) => {
           let _ = slot.box(fn(q : view::View) -> Unit {
-            let _ = q.padding(view::Live::Is((comma_tokens::space_lg, 0.0, 0.0, 0.0)))
+            // (`py-md pl-3xl`: the bar stands as tall as the words beside it)
+            let _ = q.padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_md, 0.0, comma_tokens::space_md)))
             let _ = q.box(fn(bar : view::View) -> Unit {
               let _ = bar.over(view::Live::Is(true), edges=(Some(0.0), Some(comma_tokens::space_md), None, Some(comma_tokens::space_md))).width(view::Live::Is(Some(comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_xxs)).points(view::Live::Is(false)).ground(view::Live::By(fn() { colors().markdown_border_table }))
             })
-            blocks_node(q, inner, 0.0, loc~)
+            blocks_node(q, inner, 0.0, loc~, role~)
           })
         }
         markdown::Block::ThematicBreak => {
@@ -942,12 +961,13 @@ pub fn markdown_options() -> markdown::Options {
 ///|
 /// Comma's Markdown block in `parent`: `source` (CommonMark + GFM, the pion-packages markdown parser) laid out as
 /// MarkdownStream draws a finished document: paragraphs, headings, lists, quotes, rules and code blocks with Comma's
-/// spacing between them; a `mermaid` fence as its diagram (`mermaid_node`, its words in `loc`). The node.
-pub fn markdown_block_node(parent : view::View, source : String, loc~ : comma_i18n::Locale = comma_i18n::Locale::En) -> view::View {
+/// spacing between them; a `mermaid` fence as its diagram (`mermaid_node`, its words in `loc`); its body
+/// words in `role`. The node.
+pub fn markdown_block_node(parent : view::View, source : String, loc~ : comma_i18n::Locale = comma_i18n::Locale::En, role~ : comma_tokens::TypeRole = line_role()) -> view::View {
   let doc = markdown::parse_document(source, markdown_options())
   parent.box(fn(m : view::View) -> Unit {
     let _ = m.min_width(view::Live::Is(Some(0.0)))
-    blocks_node(m, doc.blocks, 0.0, loc~)
+    blocks_node(m, doc.blocks, 0.0, loc~, role~)
   })
 }
 

@@ -271,18 +271,28 @@ defmodule SalixIM.ConversationActor do
   defp observe_commit_result({:stop, reason, state}), do: {:stop, reason, state}
 
   defp observe_store_result({:error, :commit_indeterminate}, state),
-    do: %{state | commit_indeterminate?: true}
+    do: mark_commit_indeterminate(state)
 
   defp observe_store_result(
          {:error, {:participant_state_unavailable, :commit_indeterminate}},
          state
        ),
-       do: %{state | commit_indeterminate?: true}
+       do: mark_commit_indeterminate(state)
 
   defp observe_store_result({:error_after_commit, :commit_indeterminate, _}, state),
-    do: %{state | commit_indeterminate?: true}
+    do: mark_commit_indeterminate(state)
 
   defp observe_store_result(_, state), do: state
+
+  # Only the Conversation store reports its own unknown commit to this owner. An
+  # unknown Participant commit arrives as a reply alone, so the fence itself must
+  # schedule the recovery that lifts it.
+  defp mark_commit_indeterminate(state),
+    do:
+      schedule_conversation_recovery_retry(
+        %{state | commit_indeterminate?: true},
+        :commit_indeterminate
+      )
 
   defp read_request?({:with_read_scope, _, request}), do: read_request?(request)
   defp read_request?({:conversation_api, request}), do: read_request?(request)
@@ -1822,8 +1832,17 @@ defmodule SalixIM.ConversationActor do
     {:reply, reply, state}
   end
 
-  defp handle_command({:mail_interaction, owner_id, agent_id, command}, _from, state) do
-    {reply, state} = apply_mail_interaction(state, owner_id, agent_id, command)
+  defp handle_command({:mail_interaction, owner, agent, command}, _from, state) do
+    {command, opts} =
+      case command do
+        %{internal_pending_present: {entry, _} = request} ->
+          {entry["pending"]["command"], [recovery: request]}
+
+        _ ->
+          {command, []}
+      end
+
+    {reply, state} = apply_mail_interaction(state, owner, agent, command, opts)
     {:reply, reply, state}
   end
 
@@ -4164,6 +4183,140 @@ defmodule SalixIM.ConversationActor do
 
   defp due_metadata(meta, _), do: meta
 
+  # The caller can time out while the append is still in this mailbox. Read
+  # both delivery identities here, and fence the write against the reservation.
+  defp resume_present(state, owner, agent, command, {:ok, conv}, recovery) do
+    alias SalixIM.{ConversationPGStore, MailInteraction}
+    key = command["key"]
+    id = command["request_id"]
+    entry = MailInteraction.raw_entry(conv, key)
+    generation = entry["generation"]
+    {expected, mode} = recovery || {entry, :retry}
+
+    replay? =
+      match?("check:" <> _, id) and command["action"] == "present" and
+        command["automatic"] == true and entry["pending"]["command"] == command
+
+    obs = entry["message_id"]
+
+    same_observation? =
+      is_binary(obs) and
+        (command["message_id"] == obs or
+           (is_map(command["direct_home"]) and is_nil(command["message_id"]) and
+              id == "check:" <> Base.encode16(:crypto.hash(:sha256, key <> obs), case: :lower)))
+
+    cond do
+      not replay? and is_nil(recovery) ->
+        :ok
+
+      not replay? or entry != expected or entry["owner_id"] != owner or
+        entry["state"] != "active" or entry["automatic"] != true or
+        entry["request_id"] != id or not same_observation? or
+        not is_integer(command["generation"] || 0) or
+          generation != (command["generation"] || 0) + 1 ->
+        {:error, :mail_source_changed}
+
+      true ->
+        scope = ConversationPGStore.new(state.group_id, state.conversation_id)
+
+        with {:ok, messages} <-
+               ConversationPGStore.messages_by_request_identities(scope, [
+                 "idempotency:router-input:mail-interaction:" <> key <> ":" <> id,
+                 "client_request:proactive-direct:" <> id,
+                 "client_request:proactive-code:" <> id
+               ]) do
+          receipt = present_receipt(messages, key, owner, agent, generation)
+
+          cond do
+            receipt == :unknown ->
+              {:error, :delivery_state_unknown}
+
+            mode == :probe ->
+              {:ok, receipt != %{}}
+
+            mode == :retry and
+                (receipt == %{} or
+                   (is_map(command["direct_home"]) and is_binary(receipt["home_message_id"]))) ->
+              if MailInteraction.enabled?(conv, owner),
+                do: :ok,
+                else: {:error, :proactive_disabled}
+
+            true ->
+              finish_pending_present(state, entry, receipt, mode)
+          end
+        end
+    end
+  end
+
+  defp resume_present(_, _, _, _, error, _), do: error
+
+  defp present_receipt(messages, key, owner, agent, generation) do
+    Enum.reduce_while(messages, %{}, fn msg, acc ->
+      meta = msg["metadata"]
+
+      cond do
+        meta["mail_source"] != key or meta["proactive_owner"] != owner ->
+          {:halt, :unknown}
+
+        msg["actor_type"] == "system" and meta["event_type"] == "mail.present" and
+            meta["generation"] == generation ->
+          {:cont, Map.put(acc, "presented_seq", msg["seq"])}
+
+        meta["proactive_direct"] == true and msg["actor_type"] == "agent" and
+          msg["agent_id"] == agent and meta["generation"] in [nil, generation] ->
+          {:cont,
+           acc
+           |> Map.put_new("presented_seq", msg["seq"])
+           |> Map.put("home_message_id", msg["message_id"])}
+
+        true ->
+          {:halt, :unknown}
+      end
+    end)
+  end
+
+  defp finish_pending_present(state, entry, receipt, mode) do
+    at = now()
+
+    effects =
+      if is_map(mode) do
+        Map.merge(Map.delete(receipt, "home_message_id"), %{
+          "state" => "handled",
+          "generation" => entry["generation"] + 1,
+          "changed_at" => at,
+          "resolution" => Map.put(mode, "closed_at", at)
+        })
+      else
+        receipt
+      end
+
+    with :ok <- mail_schedule_effect(state, entry, entry["pending"]["command"]),
+         do: commit_reserved_mail(state, entry, effects, [])
+  end
+
+  defp commit_reserved_mail(state, entry, effects, opts) do
+    alias SalixIM.MailInteraction
+    command = entry["pending"]["command"]
+    key = command["key"]
+
+    clear =
+      if command["action"] in ~w(present handled close_advice),
+        do: ~w(pending home_message_id),
+        else: ["pending"]
+
+    next = entry |> Map.drop(clear) |> Map.merge(effects)
+
+    with {:ok, updated} <-
+           ConversationStore.update(state.store_pid, fn conv ->
+             if MailInteraction.raw_entry(conv, key) == entry,
+               do: MailInteraction.commit(conv, key, next, next_updated_at(conv), now(), opts),
+               else: {:error, :mail_source_changed}
+           end) do
+      publish_conversation_status(state, updated)
+      {:ok, MailInteraction.public(MailInteraction.raw_entry(updated, key))}
+    end
+  end
+
   defp reserve_mail(current, owner, command, opts) do
     at = now()
     deadline = command["present_before_ms"]
@@ -4183,7 +4336,7 @@ defmodule SalixIM.ConversationActor do
     end
   end
 
-  defp apply_mail_interaction(state, owner_id, agent_id, command, opts \\ []) do
+  defp apply_mail_interaction(state, owner_id, agent_id, command, opts) do
     alias SalixIM.MailInteraction
 
     with {:ok, group} <- SalixIM.GroupDirectory.get_group(state.group_id),
@@ -4194,6 +4347,7 @@ defmodule SalixIM.ConversationActor do
          :ok <- check_direct_home_preconditions(state, group, command),
          snapshot = ConversationStore.load_raw(state.store_pid),
          :ok <- check_prior_due(state, owner_id, command, snapshot),
+         :ok <- resume_present(state, owner_id, agent_id, command, snapshot, opts[:recovery]),
          eviction_opts = mail_eviction_opts(snapshot, agent_id, owner_id, command),
          {:ok, _previous, reserved} <-
            ConversationStore.update_with_previous(state.store_pid, fn current ->
@@ -4311,47 +4465,16 @@ defmodule SalixIM.ConversationActor do
           end
 
         reply =
-          with {:ok, _} <- result,
-               {:ok, _, updated} <-
-                 ConversationStore.update_with_previous(state.store_pid, fn current ->
-                   entry =
-                     current
-                     |> MailInteraction.raw_entry(command["key"])
-                     |> Map.delete("pending")
-                     |> then(fn map ->
-                       cond do
-                         is_binary(home_message_id) ->
-                           Map.put(map, "home_message_id", home_message_id)
+          with {:ok, _} <- result do
+            effects =
+              %{
+                "home_message_id" => home_message_id,
+                "presented_seq" => presented_seq,
+                "advised_text" => committed_advised_text
+              }
+              |> Map.reject(fn {_, value} -> value in [nil, ""] end)
 
-                         command["action"] in ~w(present handled close_advice) ->
-                           Map.delete(map, "home_message_id")
-
-                         true ->
-                           map
-                       end
-                     end)
-                     |> then(fn map ->
-                       if is_integer(presented_seq),
-                         do: Map.put(map, "presented_seq", presented_seq),
-                         else: map
-                     end)
-                     |> then(fn map ->
-                       if is_binary(committed_advised_text) and committed_advised_text != "",
-                         do: Map.put(map, "advised_text", committed_advised_text),
-                         else: map
-                     end)
-
-                   MailInteraction.commit(
-                     current,
-                     command["key"],
-                     entry,
-                     next_updated_at(current),
-                     now(),
-                     eviction_opts
-                   )
-                 end) do
-            publish_conversation_status(state, updated)
-            {:ok, MailInteraction.public(MailInteraction.raw_entry(updated, command["key"]))}
+            commit_reserved_mail(state, value, effects, eviction_opts)
           end
 
         {reply, state}
@@ -7393,8 +7516,7 @@ defmodule SalixIM.ConversationActor do
       do: {:noreply, %{state | task_run_switch_lock: nil}}
 
   def handle_info({:conversation_commit_indeterminate, store}, %{store_pid: store} = state) do
-    state = observe_store_result({:error, :commit_indeterminate}, state)
-    {:noreply, schedule_conversation_recovery_retry(state, :commit_indeterminate)}
+    {:noreply, mark_commit_indeterminate(state)}
   end
 
   def handle_info(
@@ -7499,6 +7621,11 @@ defmodule SalixIM.ConversationActor do
   def handle_info({:collaboration_wake_gate_result, eval_token, fence, outcome}, state) do
     {:noreply, handle_collaboration_wake_gate_result(state, eval_token, fence, outcome)}
   end
+
+  # Recovery may lift the fence while a Participant commit is still unknown. Its
+  # outcome then changes stored memberships behind this owner's cached ones.
+  def handle_info(:participant_commit_settled, state),
+    do: {:noreply, reload_participants(state)}
 
   def handle_info({:wake_participants, participant_ids}, state) do
     Enum.each(participant_ids, &wake_participant(state, &1))
@@ -11890,19 +12017,20 @@ defmodule SalixIM.ConversationActor do
            get_task_conversation_record(state.group_id, state.conversation_id),
          {:ok, schedule} when is_map(schedule) <- due_task_schedule(conversation, schedule_id),
          {:ok, command} <- require_task_command(schedule),
-         {:ok, append_result} <-
-           do_append_group_conversation_message(
-             state,
-             scheduled_task_command(
-               command,
-               schedule,
-               scheduled_for_ms,
-               now,
-               target_ids
-             ),
-             :system,
-             target_ids
-           ) do
+         {:append, {:ok, append_result}} <-
+           {:append,
+            do_append_group_conversation_message(
+              state,
+              scheduled_task_command(
+                command,
+                schedule,
+                scheduled_for_ms,
+                now,
+                target_ids
+              ),
+              :system,
+              target_ids
+            )} do
       {:ok,
        append_result
        |> Map.put("task_schedule_status", "fired")
@@ -11916,6 +12044,16 @@ defmodule SalixIM.ConversationActor do
 
       {:ok, {:paused, status}} ->
         {:ok, %{"task_schedule_status" => "paused", "task_status" => status}}
+
+      # By elimination: the Task was read above, and for a scheduled command
+      # the only step of the append that answers a bare `:not_found` is the
+      # Group read of `admit_teams_input/3`. A step added to the append that
+      # can answer `:not_found` too must be told apart here.
+      {:append, {:error, :not_found}} ->
+        {:error, :group_not_found}
+
+      {:append, other} ->
+        other
 
       other ->
         other

@@ -393,7 +393,7 @@ test "connector_runtime instances dir retiring tokens strict scope fail-closed a
     access_scope: None,
     expires_at: Some(8200L),
     station_device_cutover: false,
-    env: [].to_imm(),
+    env: ImmArray::new(),
   }
   let cfg1 = match rt.apply_token("ws_1", tok1, 1000000L, proxy=Some("http://127.0.0.1:7890")) {
     Ok(p) => p
@@ -480,7 +480,8 @@ test "local_file_snapshot station parseRecord layout 64MiB+ write and 409 wait-f
   let crash_cfg = inst_dir + "/ws-prev.json"
   let _ = fs_write_atomic(crash_cfg, "{\"comma\":{\"workspace_id\":\"ws_prev\"},\"connector\":{\"connector_token\":\"ctok_prev\"}}", mode_0600=true)
   let events : Array[StationEv] = []
-  let emit = fn(ev : StationEv) { events.push(ev) }
+  // (how this computer's own connection stands is told beside: local_connector_state_test.pion)
+  let emit = fn(ev : StationEv) { match ev { StationEv::LocalConnectorState(_, _, _) => (); _ => events.push(ev) } }
   station_step_at(500L, "", st, StationCmd::Start, emit)
   debug_assert(
     events.length() == 1 && match events[0] { StationEv::NeedRevokeToken("ws_prev", "ctok_prev", _) => true; _ => false },
@@ -603,7 +604,7 @@ test "connector_runtime writes bundled Windows cua-driver.exe into electron.comp
     access_scope: None,
     expires_at: None,
     station_device_cutover: false,
-    env: [].to_imm(),
+    env: ImmArray::new(),
   }
   let cfg_str = build_instance_config_json(
     "ws_win",
@@ -707,7 +708,7 @@ test "connector_runtime writes bundled macOS CommaComputerUseHelper.app into ele
     access_scope: None,
     expires_at: None,
     station_device_cutover: false,
-    env: [].to_imm(),
+    env: ImmArray::new(),
   }
   let cfg_str = build_instance_config_json(
     "ws_mac",
@@ -866,7 +867,7 @@ test "station loop: with no frame and nothing asked it ticks every 2 s and renew
   }
   station_step_at(wall0, "", st, StationCmd::AdmitWorkspace("ws_t"), emit)
   // (a credential living 4 s: renewed at 75% of it, 3 s on)
-  let tok = comma_protocol::ConnectorToken::{ token: "tok_t", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_t"), name: None, alias: None, access_scope: None, expires_at: Some(wall0 / 1000L + 4L), station_device_cutover: false, env: [].to_imm() }
+  let tok = comma_protocol::ConnectorToken::{ token: "tok_t", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_t"), name: None, alias: None, access_scope: None, expires_at: Some(wall0 / 1000L + 4L), station_device_cutover: false, env: ImmArray::new() }
   station_step_at(wall0, "", st, StationCmd::TokenCreated("ws_t", Ok(tok)), emit)
   serve_scripted(mono, 9050L, [], 0L, fn(cmd : StationCmd) {
     match cmd {
@@ -930,6 +931,9 @@ test "connector W22: the station dials Salix through the system's proxy the app'
   debug_assert(connector_proxy(s, "wss://skip.example/connector") is None, "a bypassed host direct")
   debug_assert(connector_proxy(comma_net::ProxySettings::direct(), "wss://api.example.invalid/connector") is None, "no proxy, direct")
   debug_assert(connector_proxy(s, "not a url") is None, "an address that is none, direct")
+  // (the station tunnels with CONNECT alone: a SOCKS5 proxy is never given to it as an HTTP one)
+  let socks = comma_net::proxy_settings_from_env(fn(n : String) -> String { if n == "all_proxy" { "socks5://proxy.corp:1080" } else { "" } }).unwrap_or(comma_net::ProxySettings::direct())
+  debug_assert(connector_proxy(socks, "wss://api.example.invalid/connector") is None, "a SOCKS5 proxy, direct")
 }
 
 test "connector W22: a new token's connection file names the proxy the system gives for its server, and none where it gives none" {
@@ -978,7 +982,7 @@ fn proxy_slot(tmp : String, ws : String, server : String, proxy : (String) -> Op
   let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os())
   let emit = fn(_ev : StationEv) { () }
   station_step_at(1000L, "", st, StationCmd::AdmitWorkspace(ws), emit, proxy~)
-  let tok = comma_protocol::ConnectorToken::{ token: "tok_follow", server, connect_url: None, device_id: Some("dev_follow"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: [].to_imm() }
+  let tok = comma_protocol::ConnectorToken::{ token: "tok_follow", server, connect_url: None, device_id: Some("dev_follow"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: ImmArray::new() }
   station_step_at(1000L, "", st, StationCmd::TokenCreated(ws, Ok(tok)), emit, proxy~)
   if state != "" {
     let _ = fs_write_atomic(connector_instance_status_path(tmp + "/station", ws), "{\"state\":\"" + state + "\",\"scope\":\"\"}", mode_0600=true)
@@ -1056,7 +1060,7 @@ test "an inheriting Windows build tells Station its Cua Driver's place even when
     access_scope: None,
     expires_at: None,
     station_device_cutover: false,
-    env: [].to_imm(),
+    env: ImmArray::new(),
   }
   let cfg = build_instance_config_json("ws_win", tok, "", "C:\\data\\connectors\\ws_win", "C:\\data\\local-file-index", "C:\\Comma\\current\\resources\\native\\station", "C:\\data", None, mesh=true, synch_data_dir="", computer_use_helper_app=given)
   match json::parse(cfg) {
@@ -1211,7 +1215,7 @@ test "the connection's root, where an Agent's relative paths and commands start,
   let st = StationWorkerState::new(tmp, tmp, home, desktop_os())
   let events : Array[StationEv] = []
   station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_root"), fn(ev : StationEv) { events.push(ev) })
-  let tok = comma_protocol::ConnectorToken::{ token: "tok_r", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_r"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: [].to_imm() }
+  let tok = comma_protocol::ConnectorToken::{ token: "tok_r", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_r"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: ImmArray::new() }
   station_step_at(1000L, "", st, StationCmd::TokenCreated("ws_root", Ok(tok)), fn(ev : StationEv) { events.push(ev) })
   let text = ls_fs_read_text(connector_instance_config_path(tmp + "/station", "ws_root")).unwrap_or("")
   let root = match json::parse(text) {
@@ -1272,7 +1276,7 @@ test "an Agent's commands: synch in the connection's bin_dir runs this computer'
   // (a person's own workspace, as the core's list says: it may use this computer's Drive)
   publish_drive_grants(st.connector.drive_grants, ["ws_s"])
   station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_s"), fn(ev : StationEv) { events.push(ev) })
-  let tok = comma_protocol::ConnectorToken::{ token: "tok_s", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_s"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: [].to_imm() }
+  let tok = comma_protocol::ConnectorToken::{ token: "tok_s", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_s"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: ImmArray::new() }
   station_step_at(1000L, "", st, StationCmd::TokenCreated("ws_s", Ok(tok)), fn(ev : StationEv) { events.push(ev) })
   let text = ls_fs_read_text(connector_instance_config_path(tmp + "/station", "ws_s")).unwrap_or("")
   let electron = match json::parse(text) {
@@ -1317,7 +1321,7 @@ test "an Agent's synch: none while the Drive node is held, then this computer's 
   // (a person's own workspace, as the core's list says: it may use this computer's Drive)
   publish_drive_grants(st.connector.drive_grants, ["ws_h"])
   station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_h"), none)
-  let tok = comma_protocol::ConnectorToken::{ token: "tok_h", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_h"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: [].to_imm() }
+  let tok = comma_protocol::ConnectorToken::{ token: "tok_h", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_h"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: ImmArray::new() }
   station_step_at(1000L, "", st, StationCmd::TokenCreated("ws_h", Ok(tok)), none)
   debug_assert(ls_fs_exists(connector_instance_config_path(tmp + "/station", "ws_h")), "the connection published")
   debug_assert(!ls_fs_exists(bin + "/synch"), "held: no synch")
@@ -1341,7 +1345,7 @@ test "an Agent's commands that cannot be written publish no connection" {
   // (a person's own workspace, as the core's list says: it may use this computer's Drive)
   publish_drive_grants(st.connector.drive_grants, ["ws_f"])
   station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_f"), emit)
-  let tok = comma_protocol::ConnectorToken::{ token: "tok_f", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_f"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: [].to_imm() }
+  let tok = comma_protocol::ConnectorToken::{ token: "tok_f", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_f"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: ImmArray::new() }
   events.clear()
   station_step_at(1000L, "", st, StationCmd::TokenCreated("ws_f", Ok(tok)), emit)
   debug_assert(!ls_fs_exists(connector_instance_config_path(tmp + "/station", "ws_f")), "no connection file names a bin_dir that is not one")

@@ -352,6 +352,15 @@ pub fn settings_tab_of(id : String) -> SettingsTab {
 }
 
 ///|
+/// A place in the history: the route, and the Tasks one opened from the Tasks page was listed among
+/// (`AppModel::task_sequence`; empty elsewhere).
+#derive(Eq)
+struct Visit {
+  route : Route
+  tasks : Array[String]
+}
+
+///|
 /// Where the app is: signed out (Login), or a page of the shell. Settings is not here: it is a modal over a route
 /// (`AppModel::settings`).
 #derive(Eq)
@@ -363,6 +372,16 @@ pub enum Route {
   Place(Nav)
   // The Inbox with a notification open beside its list (`/inbox/$ws/$group/$conv`): the task's id.
   InboxOpen(String)
+}
+
+///|
+/// Whether it is the place `other` is, as the address says it: a Tasks view or filter is the same place while the same
+/// Task is open.
+pub fn Route::same_place(self : Route, other : Route) -> Bool {
+  match (self, other) {
+    (Route::Tasks(_, _, a), Route::Tasks(_, _, b)) => a == b
+    _ => self == other
+  }
 }
 
 ///|

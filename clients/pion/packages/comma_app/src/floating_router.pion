@@ -283,7 +283,8 @@ fn router_window(area : view::View, f : Frame, r : RouterLive) -> Unit {
     .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 0.98 + 0.02 * e.shown(shell) } }), about=view::Pivot::At(1.0, 1.0))
     .offset(view::Live::By(fn() { if ui::reduced_motion() { (0.0, 0.0) } else { (0.0, 8.0 * (1.0 - e.shown(shell))) } }))
     .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=msg("router_floating_title"))) }))
-    .on_press(fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterInteract)) })
+    // (a press on it goes no further, to the page under it)
+    .on_press(fn() { () })
     comma_ui::face(shell, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().main_panel_bg }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_2xl, comma_tokens::shadow_dark_3xl) })
     // (`.comma-router-window-stage`: the header over the conversation, clipped to the window's corner; made the first
     // time the window opens, so a cold start keeps only the empty shell and zero header buttons/tooltips)

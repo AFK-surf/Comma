@@ -92,7 +92,7 @@ test "onboarding tasks e2e: a computer context the server took reads the workspa
     platform: Some("macos"),
     installed_apps: ["slack"].to_imm(),
     active_repos: [comma_protocol::ComputerRepo::{ name: "comma", branch: Some("main"), remote_host: Some("github.com"), updated_at: Some(1796000000L) }].to_imm(),
-    recent_docs: [].to_imm(),
+    recent_docs: ImmArray::new(),
   }
   // (no workspace: nothing put)
   h.cmd(CoreCmd::ReportComputerContext("", ctx))

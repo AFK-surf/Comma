@@ -40,6 +40,7 @@ test "Generated UI: a chart of a version this client shows is its web view's car
     }
     None => debug_assert(false, "a web view card")
   }
+  r.b.assert_current()
 }
 
 test "Generated UI: a version above this client's level, or none, shows its summary; options stay the native card" {
@@ -53,6 +54,7 @@ test "Generated UI: a version above this client's level, or none, shows its summ
     Some(comma_app_state::Card::Options(_, _, _)) => ()
     _ => debug_assert(false, "options drawn natively")
   }
+  r.b.assert_current()
 }
 
 test "Generated UI: a save reaches the core and comes back to the model; its proposal goes to the composer; only a safe link opens" {
@@ -76,6 +78,7 @@ test "Generated UI: a save reaches the core and comes back to the model; its pro
   debug_assert(r.opened.length() == 0, "none opened: \{r.opened.length()}")
   r.b.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiOpenLink("https://example.com/a?b=c#d")))
   debug_assert(r.opened == ["https://example.com/a?b=c#d"], "the https one opened")
+  r.b.assert_current()
 }
 
 test "Generated UI: a sign-out lets go of what the widgets saved; a proposal is counted in characters, not bytes" {
@@ -98,4 +101,5 @@ test "Generated UI: a sign-out lets go of what the widgets saved; a proposal is 
   r.b.act(comma_app_state::AppAction::SignOut)
   r.app.settle()
   debug_assert(m.ui_saved.get().length() == 0, "let go at the sign-out: \{m.ui_saved.get().length()}")
+  r.b.assert_current()
 }

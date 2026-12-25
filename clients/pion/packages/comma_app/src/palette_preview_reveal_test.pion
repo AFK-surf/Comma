@@ -131,8 +131,10 @@ test "palette: a hit chosen opens its Task at the hit's Message from its first f
   // Message at one place once the palette has gone)
   // (old behavior: the Task opened at its foot until the find's search answered, then moved to the Message)
   let mut at_y = -1.0
+  let mut lit = false
   for i in 0..<45 {
     t.run_shown(16.0)
+    if m.route.get() != comma_app_state::Route::Home && pmt_lit(t, target) { lit = true }
     debug_assert(ux_word_rect(t, foot) is None, "frame \{i}: never the Task's foot")
     match ux_word_rect(t, target) {
       Some(r) =>
@@ -146,7 +148,7 @@ test "palette: a hit chosen opens its Task at the hit's Message from its first f
     }
   }
   debug_assert(at_y >= 0.0 && at_y < 450.0, "the hit's Message near the top: \{at_y}")
-  debug_assert(pmt_lit(t, target), "the hit's Message lit")
+  debug_assert(lit, "the hit's Message lit")
   // (the find's search answers, its first match another Message: stepped to the hit's, nothing moved)
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Search(Some(comma_app_state::SearchFeed::{ thread: "t-pv", query: "step 10", hits: ["a-3", "a-10"], at: 0, status: "ready" })))))
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::SearchStep("t-pv", 1))), "the core told to step to the hit's Message")

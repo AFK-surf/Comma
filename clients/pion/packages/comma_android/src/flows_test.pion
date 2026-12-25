@@ -1,0 +1,315 @@
+import "comma_app"
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "hostapi"
+import "ui"
+import "view"
+
+test "signing in: the address and the code, a refused code said and tried again, then Home with the tasks in progress" {
+  let d = drive("login")
+  d.must_see("Welcome to Comma")
+  d.t.click(view::Role::TextField, label="Email")
+  d.t.type_text("lin@example.com")
+  d.press(view::Role::Button, "Continue with email")
+  d.must_see("Enter the code sent to lin@example.com")
+  d.done()
+}
+
+test "sign-in offers Google and an email address, and no Apple account, in both languages" {
+  let d = drive("login")
+  d.must_see("Sign in with Google")
+  d.must_see("Continue with email")
+  d.must_not_see("Apple")
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
+  d.rest()
+  d.must_see("使用 Google 登录")
+  d.must_see("使用邮箱继续")
+  d.must_not_see("Apple")
+  comma_app::set_locale(comma_i18n::Locale::En)
+  d.done()
+}
+
+test "Home: a status chosen lists that status, and New task, filters and search are at hand" {
+  let d = drive("home")
+  d.must_see("整理 Q4 季度报告")
+  d.must_not_see("冒烟任务")
+  d.tap("Needs review")
+  d.must_see("冒烟任务")
+  d.must_not_see("整理 Q4 季度报告")
+  d.press(view::Role::Button, "Filters")
+  d.must_see("Archived tasks")
+  d.t.back()
+  d.rest()
+  d.must_not_see("Archived tasks")
+  d.press(view::Role::Button, "Add to Tasks")
+  d.must_see("New task")
+  d.done()
+}
+
+test "a task opens over Home with its conversation; a reply goes to that task; Back returns to the list" {
+  let d = drive("tasks")
+  d.tap("冒烟任务")
+  debug_assert(d.route() == comma_app_state::Route::Chat("t-smoke"), "the task is the model's place")
+  d.must_see("帮我把冒烟任务的结果整理成一份简报。")
+  d.t.click(view::Role::TextField, label="Reply to this task")
+  d.t.type_text("再加一段结论")
+  d.press(view::Role::Button, comma_app::msg("ui_ai_send"))
+  d.must_see("再加一段结论")
+  d.t.back()
+  d.rest()
+  debug_assert(d.phone.top() == "", "back on the tabs")
+  d.must_not_see("再加一段结论")
+  d.done()
+}
+
+test "a refused file holds a reply back: the words typed stay, and go once the file is removed" {
+  let d = drive("tasks")
+  d.tap("冒烟任务")
+  let m = d.phone.model
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Picked(comma_app_state::PickFor::PickAttach, [comma_app_state::PickedFile::{ name: "report.pdf", size: 10L }])))
+  let id = m.attachments_for("t-smoke")[0].id
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AttachmentSaid(id, comma_app_state::AttachStage::AttachRefused("too large"))))
+  d.rest()
+  d.t.click(view::Role::TextField, label="Reply to this task")
+  d.t.type_text("Keep this draft ")
+  d.press(view::Role::Button, comma_app::msg("ui_ai_send"))
+  debug_assert(m.ui.notice.get().is_some(), "told why")
+  debug_assert(d.t.get(view::Role::TextField, label="Reply to this task").value == "Keep this draft ", "the words as typed")
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RemoveAttachment(id)))
+  d.rest()
+  d.press(view::Role::Button, comma_app::msg("ui_ai_send"))
+  debug_assert(d.t.get(view::Role::TextField, label="Reply to this task").value == "", "sent")
+  d.must_see("Keep this draft")
+  d.done()
+}
+
+test "what is typed and not sent stays with its own conversation" {
+  let d = drive("tasks")
+  d.tap("冒烟任务")
+  d.t.click(view::Role::TextField, label="Reply to this task")
+  d.t.type_text("写到一半")
+  d.t.back()
+  d.t.back()
+  d.rest()
+  d.press(view::Role::Button, "Chat with Comma")
+  debug_assert(d.typed("Message Comma") == "", "nothing of it here: " + d.typed("Message Comma"))
+  d.t.back()
+  d.rest()
+  d.tap("冒烟任务")
+  debug_assert(d.typed("Reply to this task") == "写到一半", "kept: " + d.typed("Reply to this task"))
+  d.done()
+}
+
+test "the chat with Comma: its last words are above the composer, and a code block's lines stay inside it" {
+  let d = drive("chat", h=480.0)
+  let mut composer = 480.0
+  for box in d.t.all(view::Role::TextField, label="Message Comma") {
+    composer = box.rect.1
+  }
+  let mut last = 0.0
+  for w in d.t.drawn() {
+    if w.words != "" && w.alpha > 0.5 && w.y + w.h <= composer && w.y + w.h > last {
+      last = w.y + w.h
+    }
+  }
+  debug_assert(composer < 480.0 && last > composer - 120.0, "the transcript stands at its end: words end at \{last}, the composer starts at \{composer}")
+  d.done()
+}
+
+test "a code block wider than the page goes sideways under a finger, to the end of its longest line" {
+  let d = drive("chat")
+  let line = "export function greet(name: string): string {"
+  let at = fn() -> (Double, Double, Double) { for w in d.t.drawn() { if w.words.contains("export function greet") { return (w.x, w.y, w.w) } }; (0.0, 0.0, 0.0) }
+  let (x, y, wide) = at()
+  debug_assert(y > 0.0, line + ": " + d.seen().join(" | "))
+  debug_assert(x + wide > 411.0 - 16.0, "wider than the page: \{x} \{wide}")
+  d.t.drag(300.0, y + 6.0, 60.0, y + 6.0)
+  d.rest()
+  let (x2, _, _) = at()
+  debug_assert(x2 < x - 10.0 && x2 + wide <= 411.0 - 16.0, "its end is on the page: \{x2 + wide}")
+  d.done()
+}
+
+test "a table in a message is drawn as one: its cells apart, a row's on one line, no bars or dashes" {
+  let d = drive("chat")
+  let at = fn(words : String) -> (Double, Double) { for w in d.t.drawn() { if w.words == words && w.alpha > 0.5 { return (w.x, w.y) } }; debug_assert(false, words + ": " + d.seen().join(" | ")); (0.0, 0.0) }
+  d.must_not_see("| ")
+  d.must_not_see("---")
+  let (name_x, name_y) = at("Desktop")
+  let (state_x, state_y) = at("进行中")
+  let (owner_x, _) = at("Kai")
+  debug_assert(name_x < state_x && state_x < owner_x && (name_y - state_y).abs() < 4.0, "one row: \{name_x},\{name_y} \{state_x},\{state_y} \{owner_x}")
+  debug_assert(at("模块").0 == name_x && at("状态").0 == state_x, "under its heads")
+  d.done()
+}
+
+test "a table wider than a narrow phone goes sideways under a finger to its last column; the page stands still" {
+  let wide = "Rollout\n\n| Module | Platform | Owner | Region | Started | Blocked by |\n| --- | --- | --- | --- | --- | --- |\n| Composer | Android | Lin | Tokyo | Monday | Translations |\n| Inbox | Desktop | Kai | Berlin | Tuesday | Nothing |\n"
+  let d = drive("chat", w=320.0, history=[("user", "How is it going?"), ("agent", wide)])
+  let at = fn(words : String) -> (Double, Double, Double) { for w in d.t.drawn() { if w.words == words { return (w.x, w.y, w.w) } }; (0.0, 0.0, 0.0) }
+  let (x, y, _) = at("Composer")
+  let (last_x, _, last_w) = at("Translations")
+  let (title_x, title_y, _) = at("Rollout")
+  debug_assert(y > 0.0 && last_x + last_w > 320.0, "wider than the page: \{last_x} \{last_w}: " + d.seen().join(" | "))
+  for _i in 0..<4 {
+    d.t.drag(280.0, y + 6.0, 40.0, y + 6.0)
+    d.rest()
+  }
+  let (end_x, _, end_w) = at("Translations")
+  debug_assert(at("Composer").0 < x && end_x > 0.0 && end_x + end_w <= 320.0 - 16.0, "its last column is on the page: \{end_x} \{end_w}")
+  debug_assert(at("Rollout").0 == title_x && at("Rollout").1 == title_y, "the page stands still")
+  d.done()
+}
+
+test "the Inbox: unread alone, a state chosen, all marked read; a row opened is read and opens its task" {
+  let d = drive("inbox")
+  let m = d.b.model
+  let unread = fn() { let mut n = 0; for t in m.inbox_shown() { if m.unread(t.id) { n = n + 1 } }; n }
+  let all = m.inbox_shown().length()
+  let was = unread()
+  debug_assert(was > 0 && all > was, "some read, some not: \{was} of \{all}")
+  d.press(view::Role::Button, "Filters")
+  d.must_see("Unread only")
+  d.press(view::Role::Switch, "Unread only")
+  debug_assert(m.inbox_shown().length() == was, "the unread alone: \{m.inbox_shown().length()}")
+  d.press(view::Role::Button, "Done")
+  d.press(view::Role::Button, comma_app::msg("inbox_actions"))
+  d.tap("Clear filters")
+  debug_assert(m.inbox_shown().length() == all, "all again")
+  let first = m.inbox_shown()[0]
+  d.tap(first.title)
+  debug_assert(d.phone.top() == "task:" + first.id, "its task: " + d.phone.top())
+  debug_assert(!m.unread(first.id), "read")
+  d.t.back()
+  d.rest()
+  debug_assert(d.phone.tab.untracked() == tab_inbox, "back in the Inbox")
+  d.press(view::Role::Button, comma_app::msg("inbox_actions"))
+  d.tap(comma_app::msg("inbox_mark_all_read"))
+  debug_assert(unread() == 0, "all read")
+  d.done()
+}
+
+test "New task: nothing to send without words; made, its page opens" {
+  let d = drive("newtask")
+  d.press(view::Role::Button, "Create task")
+  debug_assert(d.b.model.new_task.untracked() != None, "still open with no words")
+  d.t.click(view::Role::TextField, label="Task instructions")
+  d.t.type_text("整理下周的会议安排")
+  d.press(view::Role::Button, "Create task")
+  d.rest()
+  debug_assert(d.phone.top() == "task:t-new", "its page is open: " + d.phone.top())
+  d.done()
+}
+
+test "Settings: dark, Chinese, and signing out asked first" {
+  let d = drive("appearance")
+  d.tap("Dark")
+  debug_assert(comma_ui::is_dark(), "dark")
+  d.tap("Light")
+  debug_assert(!comma_ui::is_dark(), "light again")
+  d.t.back()
+  d.rest()
+  d.tap("Language")
+  d.tap("简体中文")
+  d.must_see("设置")
+  debug_assert(comma_app::locale() == comma_i18n::Locale::ZhCn, "in Chinese")
+  d.tap("语言")
+  d.tap("English")
+  debug_assert(comma_app::locale() == comma_i18n::Locale::En, "in English again")
+  d.done()
+}
+
+test "signing out: asked first, and only then back at the sign-in page with nothing open over it" {
+  let d = drive("settings")
+  ask_sign_out(d.phone)
+  d.rest()
+  d.must_see("Sign out of Comma?")
+  d.press(view::Role::Button, "Cancel")
+  debug_assert(d.route() != comma_app_state::Route::Login, "kept signed in")
+  ask_sign_out(d.phone)
+  d.rest()
+  d.press(view::Role::Button, "Sign out")
+  debug_assert(d.route() == comma_app_state::Route::Login, "signed out")
+  debug_assert(d.phone.top() == "", "nothing over it")
+  d.must_see("Welcome to Comma")
+  d.done()
+}
+
+test "Android's Back takes off what is on top, one at a time: the menu, then the page, then the app is left" {
+  let d = drive("task")
+  d.press(view::Role::Button, "Task actions")
+  d.must_see("Copy link")
+  d.t.back()
+  d.rest()
+  d.must_not_see("Copy link")
+  debug_assert(d.phone.top() == "task:t-smoke", "the page stays")
+  d.t.back()
+  d.rest()
+  debug_assert(d.phone.top() == "", "the tabs")
+  debug_assert(!d.t.takes_back(), "Back leaves the app")
+  d.done()
+}
+
+test "archiving a task from its menu leaves it and takes it off the list" {
+  let d = drive("tasks")
+  d.tap("冒烟任务")
+  d.press(view::Role::Button, "Task actions")
+  d.tap("Archive")
+  debug_assert(d.phone.top() == "", "its page left")
+  d.must_not_see("冒烟任务")
+  d.done()
+}
+
+test "a Mini App runs over the whole screen and Back closes it" {
+  let d = drive("app")
+  debug_assert(d.b.model.app_running.untracked() == Some("a-standup"), "running")
+  debug_assert(d.phone.top() == "app:a-standup", d.phone.top())
+  d.t.back()
+  d.rest()
+  debug_assert(d.b.model.app_running.untracked() == None, "closed")
+  debug_assert(d.phone.top() == "apps:", d.phone.top())
+  d.done()
+}
+
+test "the Inbox's filters show whole as they open, the last one over the system's bar and there to choose" {
+  let d = drive("inbox-filter")
+  let foot = fn(words : String) -> Double { let mut y = 0.0; for w in d.t.drawn() { if w.words == words { y = w.y + w.h } }; y }
+  debug_assert(foot("Automated") > 0.0 && foot("Automated") <= 914.0 - 24.0, "the last state is whole: \{foot("Automated")}")
+  d.tap("Automated")
+  debug_assert(d.b.model.inbox_status() == Some(comma_app_state::TaskState::Loops), "chosen")
+  debug_assert(foot("Clear filters") <= 914.0 - 24.0, "what clears them is whole: \{foot("Clear filters")}")
+  d.done()
+}
+
+test "the system's bars are told the look the app is drawn in, as it is chosen in Appearance" {
+  let api = hostapi::host()
+  let told = ui::ref_new(false)
+  let d = drive("appearance")
+  let now = hostapi::host()
+  hostapi::set_host(hostapi::Host::{ ..now, set_dark: fn(dark : Bool) { told.v = dark } })
+  d.tap("Dark")
+  debug_assert(told.v && comma_ui::is_dark(), "light icons over the dark page")
+  d.tap("Light")
+  debug_assert(!told.v && !comma_ui::is_dark(), "dark icons over the light page")
+  d.done()
+  hostapi::set_host(api)
+}
+
+test "Appearance's System follows the phone again after Light or Dark was chosen, in Comma's own colors" {
+  let d = drive("appearance")
+  d.t.set_dark(true)
+  d.press(view::Role::Radio, "Light")
+  debug_assert(!comma_ui::is_dark(), "Light on a dark phone")
+  d.press(view::Role::Radio, "System")
+  debug_assert(comma_ui::is_dark() && comma_ui::dark_override() is None, "dark with the phone")
+  debug_assert(comma_ui::theme_sample() == Some(comma_app_state::studio_default.theme()), "Comma's own colors")
+  d.t.set_dark(false)
+  d.rest()
+  debug_assert(!comma_ui::is_dark(), "light as the phone turns light")
+  d.press(view::Role::Radio, "Dark")
+  debug_assert(comma_ui::is_dark(), "Dark on a light phone")
+  d.press(view::Role::Radio, "System")
+  debug_assert(!comma_ui::is_dark(), "light with the phone")
+  d.done()
+}

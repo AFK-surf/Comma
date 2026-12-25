@@ -1,0 +1,253 @@
+// Drive drawn as Electron draws it (DriveFileList.tsx, DriveFileName.tsx, DriveDeleteDialog.tsx, DriveSyncPanel.tsx,
+// DriveSyncHistoryDialog.tsx, drive-rail.css): the versions badge a button, the files of a deletion listed, a long name
+// losing its middle wherever it is shown, the sync panel and history, the spaces rail folding away over 150 ms.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+let dlp_long : String = "Screenshot of the whole quarterly planning board taken on 2026-08-29 at 10.47.png"
+
+// (the long name shown with its middle lost: its tail drawn whole at the end of the room, the whole name read out)
+fn dlp_cut(t : ui::Tester) -> Int {
+  let (_, tail) = comma_app_state::split_drive_file_name(dlp_long)
+  let mut n = 0
+  for d in t.drawn() {
+    if d.words == tail && d.alpha > 0.5 {
+      n += 1
+    }
+  }
+  n
+}
+
+fn dlp_delete(t : ui::Tester) -> Unit {
+  t.click(view::Role::Button, label=msg("drive_delete_selected"))
+  t.run_for(500.0)
+}
+
+test "D-05 Drive: the versions badge is a button of its own: it opens the file, a selection under way or not" {
+  let f = comma_app_state::DriveFile::{ ..dg_file("f-1", "one.txt"), versions: 3 }
+  let (m, _fx, t) = dg_drive([f, dg_file("f-2", "two.txt")])
+  let label = msg("drive_versions_open", args=[("count", "3"), ("fileName", "one.txt")])
+  let r = t.get(view::Role::Button, label~).rect
+  debug_assert((r.3 - 24.0).abs() < 0.6 && r.2 > 60.0 && r.2 < drive_versions_width, "24 high around its words: \{r.2} × \{r.3}")
+  dpp_check(t, "two.txt")
+  t.click(view::Role::Button, label~)
+  t.run_for(300.0)
+  debug_assert(m.drive.get().preview == Some("f-1"), "open")
+  debug_assert(m.ui.drive_checked.get() == ["f-2"], "the selection as it was")
+  t.dispose()
+}
+
+test "D-06 Drive: deleting several files lists them; one file is named by the title alone" {
+  let deleted : Array[DriveDeletion] = []
+  dpp_writer(deleted)
+  let files : Array[comma_app_state::DriveFile] = [dg_file("f-0", dlp_long)]
+  for i in 1..<30 {
+    files.push(dg_file("f-\{i}", "file-\{100 + i}.txt"))
+  }
+  let (_m, _fx, t) = dg_drive(files)
+  let count = fn(w : String) { let mut n = 0; for d in t.drawn() { if d.words == w && d.alpha > 0.5 { n += 1 } }; n }
+  dpp_check(t, "file-101.txt")
+  dlp_delete(t)
+  debug_assert(count("file-101.txt") == 1, "one file: no list")
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  t.click(view::Role::Checkbox, label=msg("drive_select_all"))
+  t.run_for(300.0)
+  let cut = dlp_cut(t)
+  dlp_delete(t)
+  debug_assert(count("file-101.txt") == 2, "listed in the dialog over its row: \{count("file-101.txt")}")
+  debug_assert(dlp_cut(t) == cut + 1, "a long name loses its middle there")
+  let mut tall = 0.0
+  for a in t.all(view::Role::ScrollArea) {
+    if a.label == msg("drive_delete_title_many", args=[("count", "30")]) {
+      tall = a.rect.3
+    }
+  }
+  debug_assert((tall - 192.0).abs() < 0.6, "no taller than 192, scrolled past it: \{tall}")
+  set_drive_writer(None)
+  t.dispose()
+}
+
+test "D-07 Drive: a long name loses its middle, never its end, in the preview, the transfers and the sync history" {
+  let (m, _fx, t) = dg_drive([dg_file("f-1", dlp_long), dg_file("f-2", "two.txt")])
+  m.act(comma_app_state::AppAction::Resized(1440.0, 900.0, 0.0))
+  t.run_for(500.0)
+  let before = dlp_cut(t)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFiles(["f-1", "f-2"])))
+  t.run_for(500.0)
+  debug_assert(dlp_cut(t) == before + 1, "the transfer: \{dlp_cut(t)} of \{before + 1}")
+  t.dispose()
+  let (m2, _fx2, t2) = dg_drive([dg_file("f-1", dlp_long)])
+  let listed = dlp_cut(t2)
+  m2.act(comma_app_state::AppAction::PreviewFile(Some("f-1")))
+  t2.run_for(500.0)
+  debug_assert(dlp_cut(t2) == listed + 1, "the preview's toolbar: \{dlp_cut(t2)} of \{listed + 1}")
+  t2.dispose()
+  let (m3, _fx3, t3) = drive_local_setup()
+  let loc = m3.ui.drive_local.get()
+  let entry = comma_app_state::DriveSyncHistoryEntry::{ ..loc.sync_history[0], name: dlp_long, folder: false }
+  m3.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(comma_app_state::DriveLocalState::{ ..loc, sync_history: [entry] })))
+  t3.click(view::Role::Button, label=msg("drive_sync_on"))
+  t3.run_for(400.0)
+  t3.click(view::Role::Button, label=msg("drive_sync_history_view"))
+  t3.run_for(400.0)
+  debug_assert(dlp_cut(t3) == 1, "the sync history: \{dlp_cut(t3)}")
+  t3.dispose()
+}
+
+test "D-11 D-S1 Drive: the sync panel's buttons are small ones; the history closes by its corner alone" {
+  let (m, _fx, t) = drive_local_setup()
+  t.click(view::Role::Button, label=msg("drive_sync_on"))
+  t.run_for(400.0)
+  for l in [msg("drive_sync_location_open"), msg("drive_sync_history_view")] {
+    let r = t.get(view::Role::Button, label=l).rect
+    debug_assert((r.3 - 24.0).abs() < 0.6, "24 high: " + l + " \{r.3}")
+  }
+  // (`w-[420px]`, `offset={4}`: under its pill)
+  let pill = t.get(view::Role::Button, label=msg("drive_sync_on")).rect
+  let panel = t.get(view::Role::Dialog, label=msg("drive_sync_panel_title")).rect
+  debug_assert((panel.2 - 420.0).abs() < 0.6 && (panel.1 - pill.1 - pill.3 - 4.0).abs() < 0.6, "the panel: \{panel.2} wide, \{panel.1 - pill.1 - pill.3} under its pill")
+  // (`font-mono`)
+  let root = m.ui.drive_local.get().local_sync_root
+  let mut mono = false
+  for d in t.drawn() {
+    for r in d.runs {
+      mono = mono || (r.text == root && r.mono)
+    }
+  }
+  debug_assert(root != "" && mono, "the sync folder's path in the code face")
+  t.click(view::Role::Button, label=msg("drive_sync_history_view"))
+  t.run_for(400.0)
+  let title = match dg_drawn(t, msg("drive_sync_history_title")) { Some(d) => d; None => { debug_assert(false, "the history"); return } }
+  let closes : Array[(Double, Double, Double, Double)] = []
+  for b in t.all(view::Role::Button) {
+    if b.label == msg("common_close") {
+      closes.push(b.rect)
+    }
+  }
+  debug_assert(closes.length() == 1 && (closes[0].1 + closes[0].3 / 2.0 - (title.y + title.h / 2.0)).abs() < 12.0 && closes[0].0 > title.x + 400.0, "one, at the title's height on the right")
+  // (no actions, so no footer: its frame ends `p-xl` over its foot)
+  let dialog = t.get(view::Role::Dialog, label=msg("drive_sync_history_title")).rect
+  debug_assert((dialog.3 - 528.0).abs() < 1.0, "its height: \{dialog.3}")
+  // (All, `-ml-md`: drawn and pressed whole, out past the title's left edge)
+  t.click(view::Role::Button, label=msg("drive_sync_history_tab_failures"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("drive_sync_history_retry_all")) is Some(_), "the failures")
+  let all = t.get(view::Role::Button, label=msg("drive_sync_history_tab_history")).rect
+  debug_assert((title.x - all.0 - 8.0).abs() < 0.6, "8 out: \{title.x - all.0}")
+  t.tap(all.0 + 3.0, all.1 + all.3 / 2.0)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("drive_sync_history_retry_all")) is None, "back on All, pressed at its very edge")
+  t.click(view::Role::Button, label=msg("common_close"))
+  t.run_for(400.0)
+  debug_assert(dg_drawn(t, msg("drive_sync_history_title")) is None, "closed")
+  t.dispose()
+}
+
+test "Drive rail: folds away and comes back over 150 ms, its room with it, its content fading, never squeezed; at once with motion reduced" {
+  set_drive_writer(Some(DriveWriter::{ delete: fn(_d : DriveDeletion, _done : (String) -> Unit) { () } }))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(drive_rail_pref, "480"))))
+  let (_m, _fx, t) = dg_drive([dg_file("f-1", "one.txt")], w=960.0, h=800.0, m~)
+  // (where the list begins, and how much of the rail's space name shows)
+  let at = fn() { t.get(view::Role::Button, label="one.txt").rect.0 }
+  let ink = fn() {
+    let mut a = 0.0
+    for d in t.drawn() {
+      if d.words == "Smoke Workspace" && d.x < at() && d.alpha > 0.0 && d.alpha < 1.0 {
+        a = d.alpha
+      }
+    }
+    a
+  }
+  let open = at()
+  let r = t.get(view::Role::Button, label="one.txt").rect
+  t.move_to(r.0 + 40.0, r.1 + r.3 / 2.0)
+  t.run_for(100.0)
+  t.click(view::Role::Checkbox, label=msg("drive_select_file", args=[("fileName", "one.txt")]))
+  t.run_for(32.0)
+  let mid = at()
+  debug_assert(mid < open - 20.0 && mid > open - 460.0, "on its way: \{open} → \{mid}")
+  debug_assert(ink() > 0.0, "its content fading")
+  // (its `border-r` its own, going with it: no line stands at the list's edge on the way)
+  let lines = fn() {
+    let mut n = 0
+    for r in t.drawn_rects() {
+      if r.2 < 0.6 && r.3 > 300.0 && r.0 < at() {
+        n += 1
+      }
+    }
+    n
+  }
+  let on_way = lines()
+  t.run_for(400.0)
+  let shut = at()
+  debug_assert((open - shut - 480.0).abs() < 1.0, "all its room: \{open} → \{shut}")
+  debug_assert(on_way == lines(), "no line at the list's edge: \{on_way}, folded \{lines()}")
+  // (its columns by the room there is at the moment (`@container`): the last one goes as the room does, not before)
+  let modified = fn() { dg_drawn(t, msg("drive_column_modified")) is Some(_) }
+  debug_assert(modified(), "every column in the whole room")
+  t.click(view::Role::Button, label=msg("drive_clear_selection"))
+  t.run_for(1.0)
+  debug_assert(modified(), "still there as it sets off")
+  t.run_for(31.0)
+  debug_assert(at() > shut + 20.0 && at() < open - 1.0, "on its way back: \{at()}")
+  t.run_for(400.0)
+  debug_assert((at() - open).abs() < 1.0 && !modified(), "back, no room for the last column")
+  ui::set_reduced_motion(Some(true))
+  t.move_to(r.0 + 40.0, r.1 + r.3 / 2.0)
+  t.run_for(100.0)
+  t.click(view::Role::Checkbox, label=msg("drive_select_file", args=[("fileName", "one.txt")]))
+  t.run_for(20.0)
+  debug_assert((at() - shut).abs() < 1.0, "at once: \{at()}")
+  ui::set_reduced_motion(None)
+  set_drive_writer(None)
+  t.dispose()
+}
+
+test "Drive: each row stands 42 below the one before, a file with versions or not" {
+  let f = comma_app_state::DriveFile::{ ..dg_file("f-1", "one.txt"), versions: 3 }
+  let (_m, _fx, t) = dg_drive([dg_file("f-0", "a.txt"), f, dg_file("f-2", "two.txt"), dg_file("f-3", "zed.txt")])
+  let top = fn(name : String) { dg_y(t, name) }
+  let plain = top("two.txt") - top("a.txt")
+  debug_assert((plain - 84.0).abs() < 0.6, "two rows on: \{plain}")
+  debug_assert((top("zed.txt") - top("two.txt") - 42.0).abs() < 0.6, "one row on: \{top("zed.txt") - top("two.txt")}")
+  t.dispose()
+}
+
+test "Drive: the toolbar's, the selection bar's and the transfers' sizes are Electron's, Delete in the error ink" {
+  set_drive_writer(Some(DriveWriter::{ delete: fn(_d : DriveDeletion, _done : (String) -> Unit) { () } }))
+  let (m, _fx, t) = dg_drive([dg_file("f-1", "one.txt"), dg_file("f-2", "two.txt")])
+  let inside = fn(label : String) {
+    let r = t.get(view::Role::Button, label~).rect
+    let d = match dg_drawn(t, label) { Some(d) => d; None => { debug_assert(false, "no words: " + label); return (0.0, 0.0, 0.0) } }
+    (d.x - r.0, r.0 + r.2 - d.x - d.w, r.3)
+  }
+  let near = fn(a : Double, b : Double) { (a - b).abs() < 0.3 }
+  // (a 0.5px `border` at 2x; `pl-md pr-lg`, `px-md pe-sm`, a 16 glyph and `gap-xs`, words `px-xxs text-xs`)
+  let (l, r, h) = inside(msg("drive_toolbar_transfer"))
+  debug_assert(near(l, 30.5) && near(r, 14.5) && near(h, 27.0), "Transfer: \{l} \{r} \{h}")
+  let (l, r, h) = inside(msg("drive_toolbar_add_files"))
+  debug_assert(near(l, 10.5) && near(r, 28.5) && near(h, 27.0), "Add files: \{l} \{r} \{h}")
+  dpp_check(t, "one.txt")
+  t.run_for(300.0)
+  let (l, r, h) = inside(msg("drive_download_all"))
+  debug_assert(near(l, 30.5) && near(r, 10.5) && near(h, 29.0), "Download all: \{l} \{r} \{h}")
+  let (l, r, h) = inside(msg("drive_delete_selected"))
+  debug_assert(near(l, 30.5) && near(r, 14.5) && near(h, 29.0), "Delete: \{l} \{r} \{h}")
+  match dg_drawn(t, msg("drive_delete_selected")) {
+    Some(d) => debug_assert(d.ink == comma_ui::colors().text_error_primary, "it destroys")
+    None => ()
+  }
+  let bar = t.get(view::Role::Toolbar, label=msg("drive_selection_toolbar")).rect
+  debug_assert((bar.2 - drive_selection_bar_width(1, true, comma_tokens::border_width_0_5)).abs() < 1.5, "the width the rail folds by is the bar's: \{bar.2} \{drive_selection_bar_width(1, true, comma_tokens::border_width_0_5)}")
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFiles(["f-1", "f-2"])))
+  t.run_for(500.0)
+  let a = t.get(view::Role::Group, label="drive-transfer:one.txt").rect
+  let b = t.get(view::Role::Group, label="drive-transfer:two.txt").rect
+  debug_assert(near(a.3, 53.0) && near((b.1 - a.1).abs(), 61.0), "a transfer: \{a.3} high, \{b.1 - a.1} apart")
+  set_drive_writer(None)
+  t.dispose()
+}

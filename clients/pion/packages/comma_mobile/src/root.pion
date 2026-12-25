@@ -2,6 +2,8 @@
 // tab's page under the floating tab bar and its menu, the router chat over the tabs while it is open, and an open
 // Task's sheet over everything.
 
+import "comma_bridge"
+import "comma_phone"
 import "comma_app"
 import "comma_app_state"
 import "comma_ui"
@@ -20,13 +22,13 @@ pub fn set_dark(dark : Option[Bool]) -> Unit {
 /// A model of the phone app on the made-up data (Lin in Smoke Workspace): the phone's Tasks, Home's chat with Comma,
 /// two unread Inbox rows; at `route` (Login or Home) in a screen `w` × `h`.
 pub fn mobile_model(route~ : comma_app_state::Route = comma_app_state::Route::Home, w~ : Double = 393.0, h~ : Double = 852.0) -> comma_app_state::AppModel {
-  comma_app_state::AppModel::new(route~, w~, h~, tasks=mobile_tasks(), chat=comma_app_state::fixture_home_chat(), unread=["t-smoke", "t-notes"])
+  comma_app_state::AppModel::new(route~, w~, h~, tasks=comma_phone::mobile_tasks(), chat=comma_app_state::fixture_home_chat(), unread=["t-smoke", "t-notes"])
 }
 
 ///|
 /// The phone app in `root` for `m`, `nav` its navigation.
 /// `platforms` the connected apps Home's carousel shows.
-pub fn mobile_root(root : view::View, m : comma_app_state::AppModel, nav : MobileNav, platforms~ : Array[Platform] = fixture_platforms()) -> Unit {
+pub fn mobile_root(root : view::View, m : comma_app_state::AppModel, nav : MobileNav, platforms~ : Array[comma_phone::Platform] = comma_phone::fixture_platforms()) -> Unit {
   let _ = root.fill().ground(view::Live::By(page))
   comma_app::follow_device_prefs(root, m)
   root.reacts(at_start=true, comma_ui::dark_override, fn(d : Option[Bool]) {
@@ -105,7 +107,7 @@ pub fn tab_for_route(r : comma_app_state::Route) -> Option[Tab] {
   }
 }
 
-fn signed_in(v : view::View, m : comma_app_state::AppModel, nav : MobileNav, platforms : Array[Platform]) -> Unit {
+fn signed_in(v : view::View, m : comma_app_state::AppModel, nav : MobileNav, platforms : Array[comma_phone::Platform]) -> Unit {
   let name = fn() { m.account.get().name }
   // (only full-screen covers — the router chat and a settled Mini App cover — hide the tabs underneath; a Task sheet
   // leaves the dimmed page peeking above its 38pt top corners, so `tabs` stays visible while non-interactive)
@@ -137,7 +139,7 @@ fn signed_in(v : view::View, m : comma_app_state::AppModel, nav : MobileNav, pla
   })
   // (the menu's backdrop under the bar, so the bar's slots still answer while it is open; the panel over the page)
   tab_menu_backdrop(v, nav)
-  let _ = tab_bar(v, nav, name, fn() { inbox_has_unread(m) })
+  let _ = tab_bar(v, nav, name, fn() { comma_phone::inbox_has_unread(m) })
   tab_menu(v, nav, name)
   v.show(fn() { nav.router_open.get() }, fn(r : view::View) -> Unit {
     let _ = r.over(view::Live::Is(true))
@@ -158,4 +160,14 @@ fn signed_in(v : view::View, m : comma_app_state::AppModel, nav : MobileNav, pla
   }, card=true, dim=task_gap, shown=Some(nav.task_shown))
   // (a Mini App run over everything, MiniAppRunView's full-screen cover)
   app_sheet(v, m, up=app_up, shown=Some(nav.app_shown))
+}
+
+///|
+/// The phone app in `root` over `b`'s model, `nav` its navigation; `platforms` the connected apps Home shows (none
+/// where the host knows of none).
+pub fn mobile_app(root : view::View, b : comma_bridge::Bridge, nav : MobileNav, platforms~ : Array[comma_phone::Platform] = []) -> Unit {
+  mobile_root(root, b.model, nav, platforms~)
+  b.follow_model(root)
+  // (what the phone's place already moved in the model while the root was made crosses now)
+  b.sync()
 }

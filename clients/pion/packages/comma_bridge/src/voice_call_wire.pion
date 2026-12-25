@@ -100,7 +100,7 @@ fn Bridge::sync_voice_call(self : Bridge) -> Unit {
           w.ready_ws_failed = ""
         }
         None => {
-          if extra.voice_error && w.ready_ws_inflight == ws_id {
+          if extra.voice_line_error && !extra.voice_line_reading && w.ready_ws_inflight == ws_id {
             w.ready_ws_inflight = ""
             w.ready_ws_failed = ws_id
           }

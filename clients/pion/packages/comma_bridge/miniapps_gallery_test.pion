@@ -110,6 +110,7 @@ test "apps P1-185: while read only the loader; not read: why and Retry; none: th
   debug_assert(t.query(view::Role::TextField, label=comma_app::msg("mini_apps_search")) is None, "no search")
   debug_assert(t.query(view::Role::Button, label=comma_app::msg("mini_apps_view_gallery")) is None && t.query(view::Role::Button, label=comma_app::msg("mini_apps_view_list")) is None, "no view switch")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "apps P1-186: a disabled app or another Workspace's preview opens its settings; this Workspace's preview runs" {
@@ -134,6 +135,7 @@ test "apps P1-186: a disabled app or another Workspace's preview opens its setti
   debug_assert(t.query(view::Role::Group, label="mini-app-settings:a_off") is Some(_), "its settings")
   debug_assert(r.asks("GET", AG_LIST + "/a_off") >= 1, "its settings read")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "apps P1-083: a card shows its cover, else its icon, else the glyph; covers are read only near the view" {
@@ -156,6 +158,7 @@ test "apps P1-083: a card shows its cover, else its icon, else the glyph; covers
   debug_assert(covers > 0 && covers < 40, "only the covers near the view read")
   debug_assert(ag_asks(r, "GET", "/v1/comma/apps/a_far39/cover") == 0, "the last card's not")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "apps P1-084: an entry's More shows under the pointer and the keys, its menu opens the app in a window" {
@@ -201,6 +204,8 @@ test "apps P1-084: an entry's More shows under the pointer and the keys, its men
   t2.run_shown(200.0)
   debug_assert(t2.query(view::Role::Button, label=more) is Some(_), "a row's More")
   t2.dispose()
+  r.b.assert_current()
+  r2.b.assert_current()
 }
 
 // (an app run from the page: its session asked for, not answered; the web views counted)
@@ -240,6 +245,7 @@ test "apps P1-188: a paused app says so with Reload and no web view; a gone one 
   debug_assert(mounted.length() == 0, "still no web view")
   comma_app::set_web_views(None)
   t.dispose()
+  r.b.assert_current()
 }
 
 fn ag_open_running(r : PcbRun, t : ui::Tester, caps : String) -> String {
@@ -274,6 +280,7 @@ test "apps P1-189, P1-002: a link's confirm shows the whole URL and Cancel answe
   debug_assert(words.contains("第一行\n第二行") && !words.contains("{") && !words.contains("\\n"), "two lines of plain words: " + words)
   comma_app::set_web_views(None)
   t.dispose()
+  r.b.assert_current()
 }
 
 test "apps P1-001: an app's page gets Comma's tokens for the theme, and again as it changes" {
@@ -297,4 +304,5 @@ test "apps P1-001: an app's page gets Comma's tokens for the theme, and again as
   let light = mini_app_tokens()
   debug_assert(light.get_str("--comma-background") == Some(mini_app_css_color(comma_ui::colors().bg_primary)) && light.get_str("--comma-background") != Some(dark_bg), "light now")
   comma_ui::set_dark(None)
+  r.b.assert_current()
 }

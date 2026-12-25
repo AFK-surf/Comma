@@ -293,6 +293,7 @@ test "P-468: active non-waiting participant hides suggestions immediately; waiti
     Some(xs) => debug_assert(xs.length() == 1 && xs[0].id == "s2", "t_2 item preserved")
     None => debug_assert(false, "t_2 cache missing")
   }
+  b.assert_current()
 }
 
 test "P-468: standalone user_chat participant_status active non-waiting hides suggestions; waiting or cleared restores" {
@@ -302,6 +303,7 @@ test "P-468: standalone user_chat participant_status active non-waiting hides su
   debug_assert(w31_answer_exact(h, "GET", comma_protocol::conversation_path("g_1", "uc_1"), 200, w31_detail("g_1", "uc_1", "active", "user_chat", [w31_msg("u0", 1, "user"), w31_msg("mu1", 2, "agent")])), "user_chat detail ok")
   let uc_ev = comma_protocol::conversation_events_path("g_1", "uc_1", None)
   debug_assert(h.stream_accept(uc_ev, 200, ""), "user_chat stream accepted")
+  debug_assert(h.stream_push(uc_ev, "data: {\"type\":\"snapshot\"}\n\n"), "the stream's snapshot first")
   h.cmd(comma_core::CoreCmd::ShowSuggestions("g_1", "uc_1", "mu1", "en"))
   debug_assert(w31_answer_exact(h, "POST", sug_uc + "?locale=en&message_id=mu1", 200, "{\"data\":[{\"id\":\"u1\",\"label\":\"Reply\",\"prompt\":\"Reply\"}],\"status\":\"ready\",\"target_message_id\":\"mu1\"}"), "uc suggestions ready")
   w31_sync(h, sigs, b)
@@ -332,6 +334,7 @@ test "P-468: standalone user_chat participant_status active non-waiting hides su
     None => debug_assert(false, "expected restored uc suggestion after clear")
   }
   debug_assert(w31_sent_count(h, sug_uc) == uc_sent, "no extra POST on participant_status_cleared")
+  b.assert_current()
 }
 
 test "P-472: dismissing suggestions in en keeps zh-CN visible and preserves en dismissal across Bridge -> AppState" {
@@ -359,6 +362,7 @@ test "P-472: dismissing suggestions in en keeps zh-CN visible and preserves en d
   w31_set_locale(h, sigs, b, "en")
   debug_assert(w31_sent_count(h, sug_path + "?locale=en&message_id=m1") == en_sent_before, "en cache reused")
   debug_assert(w31_sug_ids(b, "t_1").length() == 0, "original en dismissal preserved after switching back")
+  b.assert_current()
 }
 
 test "P-469: collaborator viewing joined task in external host group emits 0 host-group HTTP/SSE/retry requests while own workspace task still requests" {
@@ -497,6 +501,8 @@ test "P-469: collaborator viewing joined task in external host group emits 0 hos
   debug_assert(w31_sent_count(h2, "/v1/comma/groups/g_host2/") == host2_sent_before, "404 on joined external host group does not retry")
   let ext2_cards = h2.core.chat_cards("t_ext2")
   debug_assert(ext2_cards.requests_error && ext2_cards.request_error == Some("not_found") && ext2_cards.requests.length() == 0, "race feed settles as not_found")
+  b.assert_current()
+  b2.assert_current()
 }
 
 test "P-469: already-active external host group emits 0 requests from first open through 60s" {
@@ -524,6 +530,7 @@ test "P-469: already-active external host group emits 0 requests from first open
   h.advance(60000L)
   w31_sync(h, sigs, b)
   debug_assert(w31_sent_count(h, "/v1/comma/groups/g_host/") == 0, "0 host-group requests after 60s")
+  b.assert_current()
 }
 
 test "P-469: accepting invited collaboration immediately refuses open host-group stream, cards, and suggestions before refresh GET settles" {
@@ -572,6 +579,7 @@ test "P-469: accepting invited collaboration immediately refuses open host-group
   let acc_cards2 = h.core.chat_cards("t_acc")
   debug_assert(acc_cards2.requests.length() == 0 && acc_cards2.request_error == Some("not_found"), "cards stay cleared after refresh 500")
   debug_assert(h.core.chat_suggestions("g_host_acc", "t_acc") == Some([]), "suggestions stay empty after refresh 500")
+  b.assert_current()
 }
 
 test "P-469: own-group concurrent card 404 does not stick sibling card busy" {
@@ -615,6 +623,7 @@ test "P-469: own-group concurrent card 404 does not stick sibling card busy" {
   h.cmd(comma_core::CoreCmd::DeclineRequest("g_1", "t_own_cards", "rq_b"))
   w31_sync(h, sigs, b)
   debug_assert(w31_sent_exact(h, dec_b) == 2, "card B retries cleanly after exiting busy")
+  b.assert_current()
 }
 
 test "P-463: task list refresh expires mention_tasks cache and immediately refetches open @ menu; reopen within 60s sees new task" {
@@ -686,4 +695,5 @@ test "P-463: task list refresh expires mention_tasks cache and immediately refet
   h.answer_id(r2_id, 200, [], w31_page([w31_task_row("g_1", "t5", "Stale 2", 50)]).to_bytes())
   w31_sync(h, sigs, b)
   debug_assert(w31_mention_labels(b) == ["Latest 6"], "out-of-order stale responses never overwrite latest mention_tasks")
+  b.assert_current()
 }

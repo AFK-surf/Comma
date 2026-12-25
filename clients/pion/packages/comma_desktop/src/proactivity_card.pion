@@ -468,6 +468,7 @@ pub fn ProactivityHost::apply_config(self : ProactivityHost, next : ProactivityC
   if filter_changed {
     self.service.privacy_vetoed = match self.lane_f_last_focus { Some(lf) => anchor_vetoed(lf, self.service.environment, self.service.veto_settings()); None => true }
     if self.service.privacy_vetoed { self.hide_card("settings_changed") }
+    if self.lane_f_last_focus is Some(lf) && self.front_private(lf) { self.prewarm.front_private = true }
   }
   let next_files = next.file_local_match_enabled || next.file_cloud_rank_enabled
   self.sync_file_watch_gate(invalidate_admission=(prev_files && !next_files) || (filter_changed && self.service.privacy_vetoed))
@@ -481,6 +482,7 @@ pub fn ProactivityHost::apply_config(self : ProactivityHost, next : ProactivityC
       }
     None => ()
   }
+  self.prewarm_if_due()
 }
 
 fn ProactivityHost::record_funnel(self : ProactivityHost, stage : String) -> Unit {

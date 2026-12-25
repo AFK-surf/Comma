@@ -1,0 +1,48 @@
+// What a person asked of a Task together (a message sent into it, people added or taken out, an invitation sent again or
+// answered) held across the same account's new session: its answer is what became of it, never waited on for ever
+// (Electron's `Api.#send`: Main's lease never closes in the core).
+
+test "a Task together: what was asked before the session changed ends as its answer says, done or refused" {
+  let add = "add:ws_1/t1"
+  let members = "/v1/comma/workspaces/ws_1/collaborations/t1/members"
+  let roster = "{\"data\":[],\"membership\":{\"open\":true,\"limit\":20,\"count\":1}}"
+  // (its command, its request, its answer when done, what it is known by)
+  let cases = [
+    (ChatMoreCmd::Forward("g_t", "th", "g_1", "t1", "m3", "fw-key-1", None), "POST", "/v1/comma/collaborations/g_t/th/forwards", "{}", ""),
+    (ChatMoreCmd::AddPeople("ws_1", "t1", ["u2"].to_imm()), "POST", members, roster, add),
+    (ChatMoreCmd::RemoveMember("ws_1", "t1", "u2"), "DELETE", members + "/u2", "{}", "remove:ws_1/t1/u2"),
+    (ChatMoreCmd::ResendInvite("ws_1", "t1", "seat2"), "POST", members + "/seat2/resend", "{}", "resend:ws_1/t1/seat2"),
+    (ChatMoreCmd::AnswerCollaboration("col_1", "decline"), "POST", "/v1/comma/collaborations/col_1/decline", "{}", "answer:col_1"),
+  ]
+  for c in cases {
+    let (cmd, method, path, done, key) = c
+    let state = fn(h : FakeHost) { if key == "" { h.core.forward_state("fw-key-1") } else { h.core.collaboration_change(key) } }
+    for refused in [false, true] {
+      let h = tq_host()
+      h.cmd(mx(cmd))
+      debug_assert(state(h) == Some(SendState::Sending), path + ": asked")
+      tq_session_changed(h)
+      debug_assert(phase(h) == "signed_in" && state(h) == Some(SendState::Sending), path + ": still under way in the new session")
+      if refused {
+        debug_assert(h.respond(method, path, 409, "{\"error\":{\"code\":\"session_changed\"}}"), path + ": refused for the old session")
+        debug_assert(state(h) == Some(SendState::SendFailed("session_changed")), path + ": failed")
+        debug_assert(phase(h) == "signed_in" && !h.has_request("GET", "/v1/comma/auth/session"), path + ": the session now is not asked about")
+        // (asked again, it goes in the session now)
+        h.cmd(mx(cmd))
+        debug_assert(state(h) == Some(SendState::Sending) && h.has_request(method, path), path + ": asked again")
+      } else {
+        debug_assert(h.respond(method, path, 200, done), path + ": done under the old session")
+        debug_assert(state(h) == Some(SendState::Sent), path + ": done")
+      }
+    }
+  }
+}
+
+test "a Task together: signed out, what was asked is no one's: its answer changes nothing" {
+  let h = tq_host()
+  h.cmd(mx(ChatMoreCmd::Forward("g_t", "th", "g_1", "t1", "m3", "fw-key-1", None)))
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}")
+  debug_assert(h.respond("POST", "/v1/comma/collaborations/g_t/th/forwards", 200, "{}"), "answered late")
+  debug_assert(h.core.forward_state("fw-key-1") is None, "nothing of it")
+}

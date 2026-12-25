@@ -1928,10 +1928,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmConnections do
     do: %{
       "id" => project.id,
       "name" => project.name,
-      "role" => role,
-      "operator" => BridgeForTeams.Operators.operator?(project),
-      "operator_paused" => not is_nil(project.operator_paused_at),
-      "operator_greeted" => not is_nil(project.operator_greeted_at)
+      "role" => role
     }
 
   defp audit_opts(user),

@@ -4597,7 +4597,6 @@ defmodule SalixIM.ProviderHTTP do
       group_id != "" and connect_id != "" and channel_id != "" and thread_ts != "" and
         message.metadata["app_authored"] != true and
         SalixIM.ControlCommand.parse(message.command_text) == :none and
-        not slack_operator_group_paused_or_unreadable?(group_id) and
         slack_router_thread_participating?(connect, message)
 
     if eligible? do
@@ -4742,22 +4741,6 @@ defmodule SalixIM.ProviderHTTP do
   end
 
   defp release_slack_triage_fork_handback(_none), do: :ok
-
-  defp slack_operator_group_paused_or_unreadable?(group_id) do
-    case SalixIM.GroupDirectory.get_group(group_id) do
-      {:ok, %{"operator" => true}} ->
-        case SalixIM.Ports.CmftVoice.swarm_paused?(group_id) do
-          {:ok, false} -> false
-          _paused_or_error -> true
-        end
-
-      {:ok, _group} ->
-        false
-
-      _error ->
-        true
-    end
-  end
 
   defp slack_ts_after?(msg_ts, sent_ts) when is_binary(msg_ts) and is_binary(sent_ts) do
     with {:ok, msg_pair} <- parse_slack_ts(msg_ts),

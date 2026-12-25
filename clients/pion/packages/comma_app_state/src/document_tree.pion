@@ -1,0 +1,1695 @@
+// A document as a tree, and the tree as Markdown: `documentTree` (the parser's reading of what document_lexer.pion
+// tokenises: parse.ts, tree.ts), what the editor makes of it (`editor_tree`: documentEditorModel.ts
+// `documentToEditor` then `editorToTree`) and `documentMarkdown` (documentExport.ts). Every client writes a document
+// through these three, so a page saved here is byte for byte what the other clients would have saved, but where they
+// lose something of it: a container's blocks, definitions, titles, what a fence says after its language, a row's cells
+// past its table's columns, a link around a picture or in an HTML element, an empty first item (`saved_whole`'s test).
+
+import "markdown"
+
+///|
+/// A node of a document (`MarkdownTreeNode`): words and what is in a line first, then the blocks.
+pub enum MdNode {
+  MdText(String)
+  MdSpan(MdMark, Array[MdNode])
+  MdCode(String)
+  // Its address, its title and its words.
+  MdLink(String, String, Array[MdNode])
+  // A picture: its address, its words and its title.
+  MdImage(String, String, String)
+  MdBreak
+  MdMath(String)
+  MdNote(String)
+  // Where a footnote's text ends.
+  MdNoteEnd
+  // An HTML tag alone, as written.
+  MdTag(String)
+  // An HTML element: its opening tag as written, what is in it and its closing tag.
+  MdElement(String, Array[MdNode], String)
+  // A colour of the palette: whether of the ground, its name, its words.
+  MdColored(Bool, String, Array[MdNode])
+  // Markdown kept as written, in a line or as a block.
+  MdKept(String)
+  MdBox(Bool)
+  MdHeading(Int, Array[MdNode])
+  MdWords(Array[MdNode])
+  // Its first number (-1 for bullets) and its items.
+  MdList(Int, Array[Array[MdNode]])
+  MdQuote(Array[MdNode])
+  // What is said after its marks as written (its language first), and its code.
+  MdFence(String, String)
+  MdRule
+  // Its header row, then the others: each cell past the header's number is in no column, so no reader draws it.
+  MdTable(Array[Array[MdCell]])
+  MdMathBlock(String)
+  MdHtml(String)
+  MdKeptBlock(String)
+  MdFootnote(String, Array[MdNode])
+  // A `:::` container: its source, and its blocks.
+  MdGroup(String, Array[MdNode])
+}
+
+///|
+/// A table's cell: its words, its column's alignment ("" as every reader's own).
+pub struct MdCell {
+  words : Array[MdNode]
+  align : String
+}
+
+// --- Reading -----------------------------------------------------------------------------------------------------
+
+struct Reading {
+  // (what the page was read with: its link definitions, by which any words in it are read, and which of them were)
+  lex : Lex
+  // (the names in brackets in what is kept as written: a reference there is still read by its definition)
+  held : Map[String, Bool]
+  notes : Array[MdNode]
+}
+
+fn no_reading() -> Reading {
+  Reading::{ lex: Lex::new(), held: Map::new(), notes: [] }
+}
+
+fn last_of[T](a : Array[T]) -> Option[T] {
+  if a.length() > 0 { Some(a[a.length() - 1]) } else { None }
+}
+
+// (words beside one another as one run of them)
+fn joined(nodes : Array[MdNode]) -> Array[MdNode] {
+  let out : Array[MdNode] = []
+  let mut i = 0
+  while i < nodes.length() {
+    match nodes[i] {
+      MdNode::MdText(t) => {
+        let mut words = t
+        if i + 1 < nodes.length() && nodes[i + 1] is MdNode::MdText(_) {
+          let sb = StringBuilder::new()
+          sb.write_string(t)
+          while i + 1 < nodes.length() {
+            match nodes[i + 1] {
+              MdNode::MdText(more) => sb.write_string(more)
+              _ => break
+            }
+            i += 1
+          }
+          words = sb.to_string()
+        }
+        if words != "" {
+          out.push(MdNode::MdText(words))
+        }
+      }
+      n => out.push(n)
+    }
+    i += 1
+  }
+  out
+}
+
+///|
+/// Character references (`&amp;`, `&#169;`, `&#x1F600;`) as the characters they name (entities.ts).
+pub fn decoded_references(t : String) -> String {
+  if !t.contains("&") {
+    return t
+  }
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < t.length() {
+    if t.code_unit_at(i) == 0x26 {
+      let e = reference_end(t, i)
+      if e > 0 {
+        match reference_named(part(t, i + 1, e)) {
+          Some(letters) => {
+            sb.write_string(letters)
+            i = e + 1
+            continue
+          }
+          None => ()
+        }
+      }
+    }
+    sb.write_byte(t.code_unit_at(i).to_byte())
+    i += 1
+  }
+  sb.to_string()
+}
+
+// (whether the `&` at `at` begins a character reference)
+fn names_a_letter(t : String, at : Int) -> Bool {
+  let e = reference_end(t, at)
+  e > 0 && reference_named(part(t, at + 1, e)) is Some(_)
+}
+
+// (where the `;` of what may be a reference at `at` is, -1 none; no name is longer than 32)
+fn reference_end(t : String, at : Int) -> Int {
+  let mut e = at + 1
+  while e - at <= 34 && e < t.length() && t.code_unit_at(e) != 0x3B {
+    e += 1
+  }
+  if e > at + 1 && e - at <= 34 && e < t.length() { e } else { -1 }
+}
+
+fn reference_named(name : String) -> Option[String] {
+  if !name.starts_with("#") {
+    for k in 0..<name.length() {
+      if !(is_letter_byte(name.code_unit_at(k)) || (k > 0 && is_digit_byte(name.code_unit_at(k)))) {
+        return None
+      }
+    }
+    return markdown::lookup_entity(name)
+  }
+  let hex = lower_byte(byte_at(name, 1)) == 0x78
+  let from = if hex { 2 } else { 1 }
+  let n = name.length() - from
+  if n < 1 || n > (if hex { 6 } else { 7 }) {
+    return None
+  }
+  let mut code = 0
+  for k in from..<name.length() {
+    let c = lower_byte(name.code_unit_at(k))
+    if is_digit_byte(c) {
+      code = code * (if hex { 16 } else { 10 }) + (c - 0x30)
+    } else if hex && c >= 0x61 && c <= 0x66 {
+      code = code * 16 + (c - 0x57)
+    } else {
+      return None
+    }
+  }
+  let sb = StringBuilder::new()
+  markdown::write_utf8(sb, code)
+  Some(sb.to_string())
+}
+
+// (an address with what a URL cannot hold as its codes)
+fn coded_address(url : String) -> String {
+  let sb = StringBuilder::new()
+  let digits = "0123456789ABCDEF"
+  let is_hex = fn(c : Int) -> Bool { is_digit_byte(c) || (lower_byte(c) >= 0x61 && lower_byte(c) <= 0x66) }
+  for i in 0..<url.length() {
+    let c = url.code_unit_at(i)
+    if (c == 0x25 && is_hex(byte_at(url, i + 1)) && is_hex(byte_at(url, i + 2))) || (c != 0x25 && is_url_byte(c)) {
+      sb.write_byte(c.to_byte())
+    } else {
+      sb.write_string("%" + part(digits, c / 16, c / 16 + 1) + part(digits, c % 16, c % 16 + 1))
+    }
+  }
+  sb.to_string()
+}
+
+fn link_node(url : String, title : String, words : Array[MdNode]) -> MdNode {
+  let href = coded_address(decoded_references(url))
+  // (its own address in its words, as code or not, is no link in it: each save would put one more around it)
+  let own : Array[MdNode] = []
+  for w in words {
+    match w {
+      MdNode::MdLink(to, "", kids) if to == href => own.extend(kids)
+      _ => own.push(w)
+    }
+  }
+  MdNode::MdLink(href, decoded_references(title), own)
+}
+
+// (what a node's text is, its marks left out)
+fn plain_of(nodes : Array[MdNode]) -> String {
+  let sb = StringBuilder::new()
+  for n in nodes {
+    match n {
+      MdNode::MdText(t) | MdNode::MdCode(t) | MdNode::MdMath(t) => sb.write_string(t)
+      MdNode::MdTag(tag) => sb.write_string(tag)
+      MdNode::MdElement(open, c, close) => sb.write_string(open + plain_of(c) + close)
+      MdNode::MdSpan(_, c) | MdNode::MdLink(_, _, c) => sb.write_string(plain_of(c))
+      MdNode::MdImage(_, alt, _) => sb.write_string(alt)
+      MdNode::MdNote(id) => sb.write_string("[^" + id + "]")
+      MdNode::MdBreak => sb.write_string("\n")
+      _ => ()
+    }
+  }
+  sb.to_string()
+}
+
+// (code that is nothing but a web address opens like a link)
+fn is_web_address(code : String) -> Bool {
+  let a = if str_at_any_case(code, 0, "https://") { 8 } else if str_at_any_case(code, 0, "http://") { 7 } else { return false }
+  let mut i = a
+  while i < code.length() {
+    let (cp, n) = letter_at(code, i)
+    if is_space_letter(cp) || cp == 0x3C || cp == 0x3E || cp == 0x7B || cp == 0x7D || cp == 0x22 || cp == 0x60 {
+      return false
+    }
+    i += n
+  }
+  i > a
+}
+
+fn definition_key(label : String) -> String {
+  utf16::to_lower(single_spaced(trim_all(label)))
+}
+
+// (Markdown kept as written: what it may refer to)
+fn Reading::hold(self : Reading, source : String) -> Unit {
+  if self.lex.links.length() == 0 {
+    return
+  }
+  let mut i = find_str(source, 0, "[")
+  while i >= 0 {
+    let mut e = i + 1
+    while e < source.length() && source.code_unit_at(e) != 0x5B && source.code_unit_at(e) != 0x5D {
+      e += if source.code_unit_at(e) == 0x5C { 2 } else { 1 }
+    }
+    if byte_at(source, e) == 0x5D {
+      self.held.set(definition_key(part(source, i + 1, e)), true)
+    }
+    i = find_str(source, i + 1, "[")
+  }
+}
+
+fn Reading::words(self : Reading, toks : Array[InTok]) -> Array[MdNode] {
+  let out : Array[MdNode] = []
+  for tok in toks {
+    match tok {
+      InTok::InText(t) => with_notes(out, t, true)
+      InTok::InEscape(t) => out.push(MdNode::MdText(t))
+      InTok::InKept(t) => {
+        self.hold(t)
+        out.push(MdNode::MdKept(t))
+      }
+      InTok::InTag(t) => {
+        let l = utf16::to_lower(t)
+        if l.starts_with("<br") && (skip_space(l, 3) == l.length() - 1 || (l.ends_with("/>") && skip_space(l, 3) == l.length() - 2)) {
+          out.push(MdNode::MdBreak)
+        } else {
+          out.push(MdNode::MdTag(t))
+        }
+      }
+      InTok::InLink(words, href, title, kids) =>
+        if words.starts_with("^") && words.length() > 1 {
+          out.push(MdNode::MdNote(part(words, 1, words.length())))
+        } else {
+          out.push(link_node(href, title, self.words(kids)))
+        }
+      InTok::InImage(alt, href, title) => out.push(MdNode::MdImage(coded_address(decoded_references(href)), decoded_references(alt), decoded_references(title)))
+      InTok::InMarked(mark, kids) => out.push(MdNode::MdSpan(mark, self.words(kids)))
+      InTok::InCode(code) => out.push(if is_web_address(code) { link_node(code, "", [MdNode::MdCode(code)]) } else { MdNode::MdCode(code) })
+      InTok::InBreak => out.push(MdNode::MdBreak)
+      InTok::InMath(tex) => out.push(MdNode::MdMath(tex))
+      InTok::InRef(picture, words, label, how) => self.reference(out, picture, words, label, how)
+    }
+  }
+  paired_tags(joined(out))
+}
+
+// (a reference as the link or the picture its definition makes it; the text it was written as where it has none)
+fn Reading::reference(self : Reading, out : Array[MdNode], picture : Bool, words : String, label : String, how : Int) -> Unit {
+  let kids = if picture { [MdNode::MdText(words)] } else { self.label_words(words) }
+  match self.lex.links.get(definition_key(label)) {
+    Some((url, title)) if url != "" && !label.starts_with("^") => {
+      self.lex.used.set(definition_key(label), true)
+      out.push(if picture { MdNode::MdImage(coded_address(decoded_references(url)), decoded_references(unescaped(words)), decoded_references(title)) } else { link_node(url, title, kids) })
+    }
+    _ => {
+      out.push(MdNode::MdText(if picture { "![" } else { "[" }))
+      for k in kids {
+        out.push(k)
+      }
+      if how == 2 {
+        out.push(MdNode::MdText("]["))
+        out.extend(self.label_words(label))
+      }
+      out.push(MdNode::MdText(if how == 1 { "][]" } else { "]" }))
+    }
+  }
+}
+
+fn Reading::label_words(self : Reading, words : String) -> Array[MdNode] {
+  // (a picture with a definition of its own, in a link)
+  if words.starts_with("![") && words.ends_with("]") {
+    let close = loose_label_end(words, 2)
+    if close >= 0 && byte_at(words, close + 1) == 0x5B && find_str(words, close + 2, "]") == words.length() - 1 {
+      let alt = part(words, 2, close)
+      let name = part(words, close + 2, words.length() - 1)
+      let out : Array[MdNode] = []
+      self.reference(out, true, alt, if name == "" { alt } else { name }, if name == "" { 1 } else { 2 })
+      return out
+    }
+  }
+  let out = self.words(self.lex.within(comma=false).inline(words))
+  if out.length() == 0 { [MdNode::MdText(words)] } else { out }
+}
+
+// (`(?:\[[^\]]*\]|[^\[\]])*` and its `]`)
+fn loose_label_end(s : String, from : Int) -> Int {
+  let mut i = from
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 0x5D {
+      return i
+    }
+    if c == 0x5B {
+      i = find_str(s, i + 1, "]")
+      if i < 0 {
+        return -1
+      }
+    }
+    i += 1
+  }
+  -1
+}
+
+// (text, the footnotes it names their own nodes)
+fn with_notes(out : Array[MdNode], t : String, decode : Bool) -> Unit {
+  let plain = fn(a : Int, b : Int) { out.push(MdNode::MdText(if decode { decoded_references(part(t, a, b)) } else { part(t, a, b) })) }
+  let mut from = 0
+  let mut i = find_str(t, 0, "[^")
+  while i >= 0 {
+    let mut e = i + 2
+    while is_note_byte(byte_at(t, e)) {
+      e += 1
+    }
+    if e > i + 2 && byte_at(t, e) == 0x5D {
+      plain(from, i)
+      out.push(MdNode::MdNote(part(t, i + 2, e)))
+      from = e + 1
+      i = find_str(t, from, "[^")
+    } else {
+      i = find_str(t, i + 1, "[^")
+    }
+  }
+  plain(from, t.length())
+}
+
+fn tag_name(tag : String) -> String {
+  let mut a = skip_space(tag, 1)
+  if byte_at(tag, a) == 0x2F {
+    a = skip_space(tag, a + 1)
+  }
+  let e = tag_name_end(tag, a)
+  if e < 0 { "" } else { utf16::to_lower(part(tag, a, e)) }
+}
+
+fn is_void_tag(name : String) -> Bool {
+  match name {
+    "area" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "source" | "track" | "wbr" => true
+    _ => false
+  }
+}
+
+// (an opening tag and its closing tag later in the run: one element around what is between them; a tag without its
+// other half is text. An element made in words in brackets is no tag: it stands as it is in the run they end up in)
+fn paired_tags(nodes : Array[MdNode]) -> Array[MdNode] {
+  let mut any = false
+  for n in nodes {
+    any = any || n is MdNode::MdTag(_)
+  }
+  if !any {
+    return nodes
+  }
+  // (each tag's name, and the next closing tag of that name)
+  let names : Array[String] = []
+  for n in nodes {
+    names.push(match n { MdNode::MdTag(tag) => tag_name(tag); _ => "" })
+  }
+  let closes = FixedArray::make(nodes.length(), -1)
+  let next : Map[String, Int] = Map::new()
+  for back in 0..<nodes.length() {
+    let k = nodes.length() - 1 - back
+    if names[k] != "" {
+      closes[k] = next.get(names[k]).unwrap_or(-1)
+      match nodes[k] {
+        MdNode::MdTag(tag) if byte_at(tag, skip_space(tag, 1)) == 0x2F => next.set(names[k], k)
+        _ => ()
+      }
+    }
+  }
+  let out : Array[MdNode] = []
+  let mut i = 0
+  while i < nodes.length() {
+    match nodes[i] {
+      MdNode::MdTag(tag) => {
+        let name = names[i]
+        if name == "" || tag.ends_with("/>") || is_void_tag(name) {
+          out.push(nodes[i])
+        } else {
+          let close = if tag.starts_with("</") { -1 } else { closes[i] }
+          if close >= 0 {
+            let inner : Array[MdNode] = []
+            for k in (i + 1)..<close {
+              inner.push(nodes[k])
+            }
+            // (a text colour in a ground's, as a block with both is written, is a colour too)
+            out.push(MdNode::MdElement(tag, if color_of_tag(tag) is Some(_) { paired_tags(inner) } else { inner }, plain_of([nodes[close]])))
+            i = close
+          } else {
+            out.push(MdNode::MdText(tag))
+          }
+        }
+      }
+      n => out.push(n)
+    }
+    i += 1
+  }
+  joined(out)
+}
+
+// (a block's words without the spaces that begin or end its lines)
+fn line_words(nodes : Array[MdNode]) -> Array[MdNode] {
+  let out : Array[MdNode] = []
+  for i, n in nodes {
+    match n {
+      MdNode::MdText(t) => {
+        let mut w = t
+        if t.contains("\n") {
+          let sb = StringBuilder::new()
+          let lines = t.split("\n")
+          for k, l in lines {
+            let line = l.to_string()
+            let a = if k > 0 { skip_blanks(line, 0) } else { 0 }
+            let mut b = line.length()
+            if k < lines.length() - 1 {
+              while b > a && (line.code_unit_at(b - 1) == 0x20 || line.code_unit_at(b - 1) == 0x09) {
+                b -= 1
+              }
+            }
+            if k > 0 {
+              sb.write_string("\n")
+            }
+            sb.write_string(part(line, a, b))
+          }
+          w = sb.to_string()
+        }
+        if i == 0 {
+          w = part(w, skip_blanks(w, 0), w.length())
+        }
+        if i == nodes.length() - 1 {
+          let mut b = w.length()
+          while b > 0 && (w.code_unit_at(b - 1) == 0x20 || w.code_unit_at(b - 1) == 0x09) {
+            b -= 1
+          }
+          w = part(w, 0, b)
+        }
+        if w != "" {
+          out.push(MdNode::MdText(w))
+        }
+      }
+      _ => out.push(n)
+    }
+  }
+  out
+}
+
+fn Reading::blocks(self : Reading, toks : Array[BlockTok]) -> Array[MdNode] {
+  let out : Array[MdNode] = []
+  for t in toks {
+    match self.block(t) {
+      Some(n) => out.push(n)
+      None => ()
+    }
+  }
+  out
+}
+
+fn Reading::block(self : Reading, t : BlockTok) -> Option[MdNode] {
+  match t.kind {
+    BlockKind::BSpace => None
+    // (`[^name]: word` where the parser's footnotes are not read, in a container: a definition of its first word)
+    BlockKind::BDef => {
+      if t.label.starts_with("^") && t.label.length() > 1 {
+        let words = self.words(self.lex.within(comma=false).inline(t.text + (if t.title != "" { " \"" + t.title + "\"" } else { "" })))
+        words.push(MdNode::MdNoteEnd)
+        self.notes.push(MdNode::MdFootnote(part(t.label, 1, t.label.length()), [MdNode::MdWords(words)]))
+        return None
+      }
+      // (its own name is no reference)
+      self.hold(part(t.raw, find_str(t.raw, 0, "]:") + 2, t.raw.length()))
+      Some(MdNode::MdKeptBlock(trim_newlines(t.raw)))
+    }
+    BlockKind::BKept => {
+      self.hold(t.raw)
+      Some(MdNode::MdKeptBlock(trim_newlines(t.raw)))
+    }
+    BlockKind::BWords => Some(MdNode::MdWords(line_words(self.words(t.words.toks))))
+    BlockKind::BHeading => Some(MdNode::MdHeading(t.depth, line_words(self.words(t.words.toks))))
+    BlockKind::BRule => Some(MdNode::MdRule)
+    BlockKind::BQuote => Some(MdNode::MdQuote(self.blocks(t.kids)))
+    BlockKind::BCode => Some(MdNode::MdFence(t.label, t.text + "\n"))
+    BlockKind::BMath => Some(MdNode::MdMathBlock(t.text))
+    BlockKind::BHtml => {
+      self.hold(t.text)
+      Some(MdNode::MdHtml(trim_newlines(t.text)))
+    }
+    BlockKind::BGroup => {
+      self.hold(t.raw)
+      // (its footnotes stay in it)
+      let own = Reading::{ ..self, notes: [] }
+      let kids = own.blocks(t.kids)
+      for n in own.notes {
+        kids.push(n)
+      }
+      Some(MdNode::MdGroup(trim_newlines(t.raw), kids))
+    }
+    BlockKind::BList => {
+      let items : Array[Array[MdNode]] = []
+      for item in t.items {
+        items.push(self.item(item))
+      }
+      Some(MdNode::MdList(t.start, items))
+    }
+    BlockKind::BTable => {
+      let rows : Array[Array[MdCell]] = []
+      for row in t.cells {
+        let cells : Array[MdCell] = []
+        for c, words in row {
+          cells.push(MdCell::{ words: line_words(self.words(words.toks)), align: if c < t.aligns.length() { t.aligns[c] } else { "" } })
+        }
+        rows.push(cells)
+      }
+      Some(MdNode::MdTable(rows))
+    }
+    BlockKind::BFoot => {
+      let kids = self.blocks(t.kids)
+      match last_of(kids) {
+        Some(MdNode::MdWords(w)) => {
+          let words = w.copy()
+          words.push(MdNode::MdNoteEnd)
+          kids[kids.length() - 1] = MdNode::MdWords(words)
+        }
+        _ => kids.push(MdNode::MdWords([MdNode::MdNoteEnd]))
+      }
+      self.notes.push(MdNode::MdFootnote(t.text, kids))
+      None
+    }
+  }
+}
+
+fn Reading::item(self : Reading, item : ItemTok) -> Array[MdNode] {
+  let kids = self.blocks(item.kids)
+  if item.task < 0 {
+    return kids
+  }
+  let box = MdNode::MdBox(item.task == 1)
+  if kids.length() > 0 {
+    match kids[0] {
+      MdNode::MdWords(w) => {
+        let words = [box]
+        for i, n in w {
+          match n {
+            MdNode::MdText(t) if i == 0 => words.push(MdNode::MdText(" " + t))
+            _ => words.push(n)
+          }
+        }
+        kids[0] = MdNode::MdWords(words)
+        return kids
+      }
+      _ => ()
+    }
+  }
+  let out = [MdNode::MdWords([box])]
+  for k in kids {
+    out.push(k)
+  }
+  out
+}
+
+// (a page's block tokens, what they are read with: its link definitions, and where its footnotes go)
+fn page_tokens(page : String) -> (Array[BlockTok], Reading) {
+  let lex = Lex::new()
+  let toks = lex.grouped_blocks(lex.read(page))
+  (toks, Reading::{ ..no_reading(), lex })
+}
+
+// (whether all a definition says is in the links read by it: no words after its address and title)
+fn BlockTok::says_all(self : BlockTok) -> Bool {
+  let at = find_str(self.raw, 0, "]:")
+  let from = skip_space(self.raw, at + 2)
+  if at < 0 || !str_at(self.raw, from, self.text) {
+    return false
+  }
+  let rest = trim_all(part(self.raw, from + self.text.length(), self.raw.length()))
+  rest == "" || (self.title != "" && rest.length() == self.title.length() + 2 && str_at(rest, 1, self.title))
+}
+
+// (a page's blocks, each its tokens and its node, but its footnotes and the definitions its links are read by, each
+// link written with its address: a definition nothing refers to, or that something kept as written refers to, is kept
+// as written, where the other clients drop it)
+fn Reading::page(self : Reading, toks : Array[BlockTok]) -> Array[(BlockTok, MdNode)] {
+  let all : Array[(BlockTok, MdNode)] = []
+  for t in toks {
+    match self.block(t) {
+      Some(n) => all.push((t, n))
+      None => ()
+    }
+  }
+  let out : Array[(BlockTok, MdNode)] = []
+  for pair in all {
+    let t = pair.0
+    let key = definition_key(t.label)
+    if t.kind is BlockKind::BDef && t.label != "" && self.lex.used.contains(key) && !self.held.contains(key) && self.lex.links.get(key) == Some((t.text, t.title)) && t.says_all() {
+      continue
+    }
+    out.push(pair)
+  }
+  out
+}
+
+///|
+/// A document's page as every client reads it (`documentTree`), its footnotes at its end.
+pub fn document_tree(page : String) -> Array[MdNode] {
+  let (toks, reading) = page_tokens(page)
+  let out : Array[MdNode] = []
+  for pair in reading.page(toks) {
+    out.push(pair.1)
+  }
+  for n in reading.notes {
+    out.push(n)
+  }
+  out
+}
+
+// --- Through the editor ------------------------------------------------------------------------------------------
+
+// (what is written once more from the editor: a run of words with its marks)
+enum EdRun {
+  EdText(String)
+  EdCode(String)
+  // (what the editor has no words for, as it is)
+  EdKept(MdNode)
+  EdBreak
+}
+
+// (the marks a run wears: its link's address and title, its colours, bold, italic, struck; "" and false none)
+#derive(Eq)
+struct EdMarks {
+  linked : Bool
+  href : String
+  title : String
+  ground : String
+  color : String
+  bold : Bool
+  italic : Bool
+  strike : Bool
+}
+
+fn no_marks() -> EdMarks {
+  EdMarks::{ linked: false, href: "", title: "", ground: "", color: "", bold: false, italic: false, strike: false }
+}
+
+// (what is no text wears its link, and no other mark)
+fn link_alone(marks : EdMarks) -> EdMarks {
+  EdMarks::{ ..no_marks(), linked: marks.linked, href: marks.href, title: marks.title }
+}
+
+///|
+/// The colour an element gives by its source (documentColors.ts `documentColorOf`): whether of the ground, its name.
+pub fn color_of_tag(tag : String) -> Option[(Bool, String)] {
+  let ground = tag.starts_with("<mark")
+  if !ground && !tag.starts_with("<span") {
+    return None
+  }
+  let a = skip_space(tag, 5)
+  let lit = "data-color=\""
+  if a == 5 || !str_at(tag, a, lit) {
+    return None
+  }
+  let from = a + lit.length()
+  let e = find_str(tag, from, "\"")
+  if e < 0 || byte_at(tag, skip_space(tag, e + 1)) != 0x3E {
+    return None
+  }
+  let name = part(tag, from, e)
+  if document_colors.contains(name) { Some((ground, name)) } else { None }
+}
+
+// (whether a link's words say its address, so that they alone lose nothing of it)
+fn says_address(href : String, title : String, words : Array[MdNode]) -> Bool {
+  let said = coded_address(plain_of(words))
+  title == "" && (said == href || "http://" + said == href || "mailto:" + said == href)
+}
+
+fn editor_runs(nodes : Array[MdNode], marks : EdMarks, out : Array[(EdRun, EdMarks)]) -> Unit {
+  for n in nodes {
+    match n {
+      MdNode::MdText(t) => if t != "" { out.push((EdRun::EdText(t.replace("\n", " ")), marks)) }
+      MdNode::MdSpan(MdMark::MarkBold, kids) => editor_runs(kids, EdMarks::{ ..marks, bold: true }, out)
+      MdNode::MdSpan(MdMark::MarkItalic, kids) => editor_runs(kids, EdMarks::{ ..marks, italic: true }, out)
+      MdNode::MdSpan(MdMark::MarkStrike, kids) => editor_runs(kids, EdMarks::{ ..marks, strike: true }, out)
+      MdNode::MdLink(href, title, kids) => {
+        // (a link in a link, or one without words, is kept as it is: no run would say its address)
+        let own : Array[(EdRun, EdMarks)] = []
+        if !marks.linked || says_address(href, title, kids) {
+          editor_runs(kids, if marks.linked { marks } else { EdMarks::{ ..marks, linked: true, href, title } }, own)
+        }
+        let mut said = false
+        for r in own {
+          said = said || !(r.0 is EdRun::EdBreak)
+        }
+        if said {
+          out.extend(own)
+        } else {
+          out.push((EdRun::EdKept(n), link_alone(marks)))
+        }
+      }
+      MdNode::MdCode(code) => if code != "" { out.push((EdRun::EdCode(code), marks)) }
+      MdNode::MdBreak => out.push((EdRun::EdBreak, no_marks()))
+      MdNode::MdElement(tag, kids, _) =>
+        match color_of_tag(tag) {
+          Some((true, name)) => editor_runs(kids, if marks.ground != "" { marks } else { EdMarks::{ ..marks, ground: name } }, out)
+          Some((false, name)) => editor_runs(kids, if marks.color != "" { marks } else { EdMarks::{ ..marks, color: name } }, out)
+          None => out.push((EdRun::EdKept(n), link_alone(marks)))
+        }
+      _ => out.push((EdRun::EdKept(n), link_alone(marks)))
+    }
+  }
+}
+
+// (runs as nested spans, a link outermost: text next to one another under one mark is one span of it)
+fn spans_of(runs : Array[(EdRun, EdMarks)], from : Int, to : Int, order : Int, out : Array[MdNode]) -> Unit {
+  if order == 6 {
+    for i in from..<to {
+      match runs[i].0 {
+        EdRun::EdText(t) => out.push(MdNode::MdText(t))
+        EdRun::EdCode(t) => out.push(MdNode::MdCode(t))
+        EdRun::EdKept(n) => out.push(n)
+        EdRun::EdBreak => out.push(MdNode::MdBreak)
+      }
+    }
+    return
+  }
+  let same = fn(a : EdMarks, b : EdMarks) -> Bool {
+    match order {
+      0 => a.linked == b.linked && a.href == b.href && a.title == b.title
+      1 => a.ground == b.ground
+      2 => a.color == b.color
+      3 => a.bold == b.bold
+      4 => a.italic == b.italic
+      _ => a.strike == b.strike
+    }
+  }
+  let mut at = from
+  while at < to {
+    let marks = runs[at].1
+    let mut end = at + 1
+    while end < to && same(runs[end].1, marks) {
+      end += 1
+    }
+    let worn = match order {
+      0 => marks.linked
+      1 => marks.ground != ""
+      2 => marks.color != ""
+      3 => marks.bold
+      4 => marks.italic
+      _ => marks.strike
+    }
+    if worn {
+      let within : Array[MdNode] = []
+      spans_of(runs, at, end, order + 1, within)
+      let inner = joined(within)
+      out.push(match order {
+        0 => MdNode::MdLink(marks.href, marks.title, inner)
+        1 => MdNode::MdColored(true, marks.ground, inner)
+        2 => MdNode::MdColored(false, marks.color, inner)
+        3 => MdNode::MdSpan(MdMark::MarkBold, inner)
+        4 => MdNode::MdSpan(MdMark::MarkItalic, inner)
+        _ => MdNode::MdSpan(MdMark::MarkStrike, inner)
+      })
+    } else {
+      spans_of(runs, at, end, order + 1, out)
+    }
+    at = end
+  }
+}
+
+fn editor_words(nodes : Array[MdNode], marks : EdMarks) -> Array[MdNode] {
+  let runs : Array[(EdRun, EdMarks)] = []
+  editor_runs(nodes, marks, runs)
+  run_words(runs)
+}
+
+// (runs in their marks as what is in a line)
+fn run_words(runs : Array[(EdRun, EdMarks)]) -> Array[MdNode] {
+  let out : Array[MdNode] = []
+  let mut from = 0
+  for i, r in runs {
+    if r.0 is EdRun::EdBreak {
+      spans_of(runs, from, i, 0, out)
+      out.push(MdNode::MdBreak)
+      from = i + 1
+    }
+  }
+  spans_of(runs, from, runs.length(), 0, out)
+  let words = joined(out)
+  for i in 0..<words.length() {
+    if bold_with_its_stop(words, i) is Some(source) {
+      words[i] = MdNode::MdKept(source)
+    }
+  }
+  words
+}
+
+// (`**标签：**正文`, which Comma reads as bold: saved so, where the other clients move its `：` out of the bold)
+fn bold_with_its_stop(words : Array[MdNode], at : Int) -> Option[String] {
+  guard words[at] is MdNode::MdSpan(MdMark::MarkBold, inner) else { return None }
+  if inner.length() != 1 || at + 1 >= words.length() || (at > 0 && !(words[at - 1] is MdNode::MdText(_))) {
+    return None
+  }
+  match (inner[0], words[at + 1]) {
+    (MdNode::MdText(t), MdNode::MdText(after)) => {
+      let (first, _) = letter_at(t, 0)
+      if first < 0 || is_space_letter(first, written=true) || t.contains("*") || t.contains("|") || !is_cjk_stop(markdown::utf8_decode_prev(t, t.length()).0) || !is_cjk_letter(letter_at(after, 0).0) {
+        return None
+      }
+      Some("**" + escaped_text(t, false) + "**")
+    }
+    _ => None
+  }
+}
+
+///|
+/// Whether `src` names a picture or a video by a file name alone: a file that goes with the document
+/// (`documentImageName`).
+pub fn is_document_file(src : String) -> Bool {
+  let mut dot = -1
+  let mut i = 0
+  while i < src.length() {
+    let (cp, n) = letter_at(src, i)
+    if is_space_letter(cp, written=true) || cp == 0x2F || cp == 0x5C || cp == 0x3F || cp == 0x23 || cp == 0x3A {
+      return false
+    }
+    if cp == 0x2E {
+      dot = i
+    }
+    i += n
+  }
+  if dot < 1 {
+    return false
+  }
+  match utf16::to_lower(part(src, dot + 1, src.length())) {
+    "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "webm" | "mp4" | "mov" => true
+    _ => false
+  }
+}
+
+// (an address with its coded letters as themselves; as it is where the codes are no letters)
+fn plain_address(address : String) -> String {
+  if !address.contains("%") {
+    return address
+  }
+  let sb = StringBuilder::new()
+  let hex = fn(i : Int) -> Int {
+    let c = lower_byte(byte_at(address, i))
+    if is_digit_byte(c) { c - 0x30 } else if c >= 0x61 && c <= 0x66 { c - 0x57 } else { -1 }
+  }
+  let mut i = 0
+  while i < address.length() {
+    if address.code_unit_at(i) == 0x25 {
+      if hex(i + 1) < 0 || hex(i + 2) < 0 {
+        return address
+      }
+      sb.write_byte((hex(i + 1) * 16 + hex(i + 2)).to_byte())
+      i += 3
+    } else {
+      sb.write_byte(address.code_unit_at(i).to_byte())
+      i += 1
+    }
+  }
+  let out = sb.to_string()
+  let mut k = 0
+  while k < out.length() {
+    let (cp, n) = letter_at(out, k)
+    if cp == 0xFFFD && n == 1 {
+      return address
+    }
+    k += n
+  }
+  out
+}
+
+fn attribute_text(t : String) -> String {
+  t.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+// (the line of HTML of a picture set to a side or given a width, written anew; None for any other HTML)
+fn picture_html(html : String) -> Option[String] {
+  let t = trim_all(html, written=true)
+  let mut i = 0
+  let take = fn(lit : String) -> Bool { str_at(t, i, lit) }
+  if !take("<p") {
+    return None
+  }
+  i = 2
+  let mut align = ""
+  for side in ["left", "center", "right"] {
+    let lit = " align=\"" + side + "\""
+    if take(lit) {
+      align = side
+      i += lit.length()
+      break
+    }
+  }
+  if !take(">") {
+    return None
+  }
+  i = skip_space(t, i + 1, written=true)
+  if take("<img src=\"") {
+    i += 10
+  } else if take("<video src=\"") {
+    i += 12
+  } else {
+    return None
+  }
+  let quoted = fn(from : Int) -> Int { find_str(t, from, "\"") }
+  let e = quoted(i)
+  if e <= i {
+    return None
+  }
+  let src = plain_address(part(t, i, e))
+  i = e + 1
+  let mut alt = ""
+  if take(" alt=\"") {
+    let z = quoted(i + 6)
+    if z < 0 {
+      return None
+    }
+    alt = part(t, i + 6, z).replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    i = z + 1
+  }
+  let mut width = 0
+  if take(" width=\"") {
+    let z = quoted(i + 8)
+    if z <= i + 8 || z - i - 8 > 5 {
+      return None
+    }
+    for k in (i + 8)..<z {
+      if !is_digit_byte(t.code_unit_at(k)) {
+        return None
+      }
+      width = width * 10 + (t.code_unit_at(k) - 0x30)
+    }
+    i = z + 1
+  }
+  if take(" controls") {
+    i += 9
+  }
+  i = skip_space(t, i, written=true)
+  if take("/") {
+    i += 1
+  }
+  if !take(">") {
+    return None
+  }
+  i += 1
+  if take("</video>") {
+    i += 8
+  }
+  i = skip_space(t, i, written=true)
+  if !take("</p>") || i + 4 != t.length() || !is_document_file(src) {
+    return None
+  }
+  if align == "" && width == 0 {
+    return Some(picture_markdown(src, alt, ""))
+  }
+  let name = utf16::to_lower(src)
+  let video = name.ends_with(".webm") || name.ends_with(".mp4") || name.ends_with(".mov")
+  let size = if width > 0 { " width=\"\{width}\"" } else { "" }
+  let words = if alt != "" { " alt=\"" + attribute_text(alt) + "\"" } else { "" }
+  Some("<p" + (if align != "" { " align=\"" + align + "\"" } else { "" }) + ">" + (if video { "<video src=\"" + src + "\"" + words + size + " controls></video>" } else { "<img src=\"" + src + "\"" + words + size + ">" }) + "</p>")
+}
+
+fn picture_markdown(src : String, alt : String, title : String) -> String {
+  "![" + alt.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]") + "](" + src + title_markdown(title.replace("\n", " ")) + ")"
+}
+
+fn kept_block(source : String) -> Array[MdNode] {
+  let t = trim_all(source, written=true)
+  if t == "" { [] } else { [MdNode::MdKeptBlock(t)] }
+}
+
+// (a task's words: an item's first paragraph opening with a box, without it; None for no task)
+fn task_words(item : Array[MdNode]) -> Option[(Bool, Array[MdNode])] {
+  if item.length() == 0 {
+    return None
+  }
+  match item[0] {
+    MdNode::MdWords(w) if w.length() > 0 =>
+      match w[0] {
+        MdNode::MdBox(done) => {
+          let rest : Array[MdNode] = []
+          for i in 1..<w.length() {
+            match w[i] {
+              MdNode::MdText(t) if i == 1 => rest.push(MdNode::MdText(part(t, skip_space(t, 0, written=true), t.length())))
+              n => rest.push(n)
+            }
+          }
+          Some((done, joined(rest)))
+        }
+        _ => None
+      }
+    _ => None
+  }
+}
+
+// (whether a paragraph is pictures alone: the page shows them, so each is kept as it was written)
+fn only_pictures(words : Array[MdNode]) -> Int {
+  let mut n = 0
+  for w in words {
+    match w {
+      MdNode::MdImage(_, _, _) => n += 1
+      MdNode::MdText(t) if trim_all(t, written=true) == "" => ()
+      _ => return 0
+    }
+  }
+  n
+}
+
+///|
+/// A block of the page as the editor holds it and writes it again (`toBlocks` then `fromBlocks`); `color` and
+/// `ground` worn by all of its words.
+pub fn editor_blocks(nodes : Array[MdNode], color~ : String = "", ground~ : String = "") -> Array[MdNode] {
+  let out : Array[MdNode] = []
+  let marks = EdMarks::{ ..no_marks(), color, ground }
+  for n in nodes {
+    editor_block(n, marks, out)
+  }
+  out
+}
+
+fn editor_kids(nodes : Array[MdNode], marks : EdMarks) -> Array[MdNode] {
+  let out : Array[MdNode] = []
+  for n in nodes {
+    editor_block(n, marks, out)
+  }
+  out
+}
+
+// (a list: one of tasks alone is a task list, its boxes the items' own; the marks each item's words wear in `worn`)
+fn editor_list(start : Int, items : Array[Array[MdNode]], worn : Array[EdMarks]) -> MdNode {
+  let tasks : Array[(Bool, Array[MdNode])] = []
+  for item in items {
+    match task_words(item) {
+      Some(t) => tasks.push(t)
+      None => break
+    }
+  }
+  let all = items.length() > 0 && tasks.length() == items.length()
+  let held : Array[Array[MdNode]] = []
+  for i, item in items {
+    if all {
+      let words = [MdNode::MdBox(tasks[i].0), MdNode::MdText(" ")]
+      for w in editor_words(tasks[i].1, worn[i]) {
+        words.push(w)
+      }
+      let kids = [MdNode::MdWords(words)]
+      for k in 1..<item.length() {
+        editor_block(item[k], worn[i], kids)
+      }
+      held.push(kids)
+    } else {
+      held.push(editor_kids(item, worn[i]))
+    }
+  }
+  MdNode::MdList(if all { -1 } else { start }, held)
+}
+
+fn editor_block(node : MdNode, marks : EdMarks, out : Array[MdNode]) -> Unit {
+  let put = fn(nodes : Array[MdNode]) {
+    for n in nodes {
+      out.push(n)
+    }
+  }
+  match node {
+    MdNode::MdHeading(level, words) => out.push(MdNode::MdHeading(level, editor_words(words, marks)))
+    MdNode::MdWords(words) => {
+      let pictures = only_pictures(words)
+      if pictures == 0 {
+        let inner = editor_words(words, marks)
+        if inner.length() > 0 {
+          out.push(MdNode::MdWords(inner))
+        }
+        return
+      }
+      for w in words {
+        match w {
+          MdNode::MdImage(src, alt, title) if pictures == 1 && is_document_file(plain_address(src)) => {
+            out.push(MdNode::MdKeptBlock(picture_markdown(plain_address(src), alt, title)))
+            return
+          }
+          _ => ()
+        }
+      }
+      put(kept_block(block_markdown(node).join("\n\n")))
+    }
+    MdNode::MdList(start, items) => {
+      let worn : Array[EdMarks] = []
+      for _item in items {
+        worn.push(marks)
+      }
+      out.push(editor_list(start, items, worn))
+    }
+    MdNode::MdQuote(kids) => out.push(MdNode::MdQuote(editor_kids(kids, marks)))
+    MdNode::MdFence(info, code) => out.push(MdNode::MdFence(info, if code.ends_with("\n") { code } else { code + "\n" }))
+    MdNode::MdRule | MdNode::MdKeptBlock(_) => out.push(node)
+    MdNode::MdGroup(source, _) => out.push(MdNode::MdKeptBlock(source))
+    MdNode::MdTable(rows) => {
+      let next : Array[Array[MdCell]] = []
+      for row in rows {
+        let cells : Array[MdCell] = []
+        for cell in row {
+          cells.push(MdCell::{ ..cell, words: editor_words(cell.words, marks) })
+        }
+        next.push(cells)
+      }
+      out.push(MdNode::MdTable(next))
+    }
+    _ => {
+      let source = block_markdown(node).join("\n\n")
+      match picture_html(source) {
+        Some(p) => out.push(MdNode::MdKeptBlock(p))
+        None => put(kept_block(source))
+      }
+    }
+  }
+}
+
+///|
+/// A code block's language: the first word of what its fence says after its marks.
+pub fn code_language(info : String) -> String {
+  let t = unescaped(info)
+  let a = skip_space(t, 0, written=true)
+  let mut e = a
+  while e < t.length() {
+    let (cp, n) = letter_at(t, e)
+    if is_space_letter(cp, written=true) {
+      break
+    }
+    e += n
+  }
+  part(t, a, e)
+}
+
+// --- Markdown ----------------------------------------------------------------------------------------------------
+
+// (text as Markdown that reads back as the same text (`escapeText`))
+fn escaped_text(t : String, cell : Bool) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < t.length() {
+    let c = t.code_unit_at(i)
+    if c == 0x5C || c == 0x60 || c == 0x2A || c == 0x5B || c == 0x5D || c == 0x24 {
+      sb.write_string("\\")
+    } else if c == 0x5F {
+      // (an underscore inside a word is only a letter)
+      if !is_word_letter(markdown::utf8_decode_prev(t, i).0) || !is_word_letter(letter_at(t, i + 1).0) {
+        sb.write_string("\\")
+      }
+    } else if c == 0x26 && names_a_letter(t, i) {
+      // (`&lt;` as words: read again, a `<`)
+      sb.write_string("&amp;")
+      i += 1
+      continue
+    } else if c == 0x7E && byte_at(t, i + 1) == 0x7E {
+      sb.write_string("\\~~")
+      i += 2
+      continue
+    } else if c == 0x3C {
+      let next = byte_at(t, i + 1)
+      if is_letter_byte(next) || next == 0x2F || next == 0x21 || next == 0x3F {
+        sb.write_string("\\")
+      }
+    }
+    sb.write_byte(c.to_byte())
+    i += 1
+  }
+  let out = escaped_numbers(escaped_starts(sb.to_string()))
+  if cell { out.replace("|", "\\|").replace("\n", " ") } else { out }
+}
+
+// (what would turn a line into a heading, a quote, an item or a rule)
+fn escaped_starts(t : String) -> String {
+  let sb = StringBuilder::new()
+  let mut done = 0
+  let mut p = 0
+  let mut q = -1
+  while p <= t.length() {
+    // (lines of spaces alone share the first word after them)
+    if p > q {
+      q = skip_space(t, p, written=true)
+    }
+    let c = byte_at(t, q)
+    let mut e = -1
+    if c == 0x3E {
+      e = q + 1
+    } else if c == 0x23 || c == 0x2D || c == 0x2B || c == 0x3D {
+      let n = run_from(t, q, c)
+      let (cp, w) = letter_at(t, q + n)
+      let spaced = cp >= 0 && is_space_letter(cp, written=true)
+      if (c == 0x23 && n <= 6 && spaced) || ((c == 0x2D || c == 0x2B) && n == 1 && spaced) {
+        e = q + n + w
+      } else if (c == 0x2D || c == 0x3D) && n >= 3 {
+        let a = skip_space(t, q + n, written=true)
+        if a >= t.length() || find_str(part(t, q + n, a), 0, "\n") >= 0 {
+          e = a
+        }
+      }
+    }
+    if e >= 0 {
+      sb.write_string(part(t, done, q) + "\\")
+      done = q
+      if e > p && byte_at(t, e - 1) == 0x0A {
+        p = e
+        continue
+      }
+      p = line_end(t, e) + 1
+    } else {
+      p = line_end(t, p) + 1
+    }
+  }
+  sb.write_string(part(t, done, t.length()))
+  sb.to_string()
+}
+
+fn escaped_numbers(t : String) -> String {
+  let sb = StringBuilder::new()
+  let mut done = 0
+  let mut p = 0
+  let mut q = -1
+  while p <= t.length() {
+    // (lines of spaces alone share the first word after them)
+    if p > q {
+      q = skip_space(t, p, written=true)
+    }
+    let mut e = q
+    while is_digit_byte(byte_at(t, e)) {
+      e += 1
+    }
+    let c = byte_at(t, e)
+    if e > q && (c == 0x2E || c == 0x29) {
+      let (cp, _) = letter_at(t, e + 1)
+      if cp >= 0 && is_space_letter(cp, written=true) {
+        sb.write_string(part(t, done, e) + "\\")
+        done = e
+      }
+    }
+    p = line_end(t, if e > p { e } else { p }) + 1
+  }
+  sb.write_string(part(t, done, t.length()))
+  sb.to_string()
+}
+
+// (the longest run of `mark`)
+fn longest_run(t : String, mark : Int) -> Int {
+  let mut longest = 0
+  let mut i = 0
+  while i < t.length() {
+    let n = run_from(t, i, mark)
+    if n > longest {
+      longest = n
+    }
+    i += if n > 0 { n } else { 1 }
+  }
+  longest
+}
+
+fn repeated(t : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _k in 0..<n {
+    sb.write_string(t)
+  }
+  sb.to_string()
+}
+
+fn code_markdown(code : String) -> String {
+  let fence = repeated("`", longest_run(code, 0x60) + 1)
+  let padded = code.starts_with("`") || code.ends_with("`") || (code.length() > 1 && code.starts_with(" ") && code.ends_with(" ") && !code.contains("\n"))
+  fence + (if padded { " " + code + " " } else { code }) + fence
+}
+
+///|
+/// A link's or a picture's title as Markdown, after its address; nothing for none. A bracket would pair with one of the
+/// words the title is read with, a `\` before it or not: it is written as the letter's number.
+pub fn title_markdown(title : String) -> String {
+  if title == "" {
+    return ""
+  }
+  let sb = StringBuilder::new()
+  for i in 0..<title.length() {
+    let c = title.code_unit_at(i)
+    if c == 0x5B || c == 0x5D {
+      sb.write_string("&#\{c};")
+    } else if c == 0x26 && names_a_letter(title, i) {
+      sb.write_string("&amp;")
+    } else {
+      if c == 0x5C || c == 0x22 {
+        sb.write_string("\\")
+      }
+      sb.write_byte(c.to_byte())
+    }
+  }
+  " \"" + sb.to_string() + "\""
+}
+
+///|
+/// The title that `written`, what is between its quotes, says.
+pub fn title_written(written : String) -> String {
+  decoded_references(unescaped(written))
+}
+
+// (a link's or a picture's address and title; in a table's cell, on one line and its pipes no column's)
+fn target_markdown(href : String, title : String, cell : Bool) -> String {
+  let mut odd = false
+  let mut i = 0
+  while i < href.length() {
+    let (cp, n) = letter_at(href, i)
+    odd = odd || is_space_letter(cp, written=true) || cp == 0x28 || cp == 0x29 || cp == 0x3C || cp == 0x3E
+    i += n
+  }
+  let target = if odd { "<" + href.replace("<", "").replace(">", "") + ">" } else { href }
+  if cell { cell_source(target + title_markdown(title)) } else { target + title_markdown(title) }
+}
+
+// (Markdown written as it is, in a table's cell)
+fn cell_source(source : String) -> String {
+  source.replace("|", "\\|").replace("\n", " ")
+}
+
+// (a mark may stand beside it and still open or close; a letter past the first plane is seen as half of itself)
+fn is_free(cp : Int) -> Bool {
+  cp < 0 || (cp <= 0xFFFF && (is_space_letter(cp, written=true) || is_mark_letter(cp)))
+}
+
+// (a span's words with what cannot stand inside its marks taken out, before and after)
+fn span_parts(kids : Array[MdNode], before : Int, after : Int) -> (String, Array[MdNode], String) {
+  let inner = kids.copy()
+  let mut lead = ""
+  let mut trail = ""
+  if inner.length() > 0 {
+    match inner[0] {
+      MdNode::MdText(t) => {
+        let mut k = skip_space(t, 0, written=true)
+        if !is_free(if k > 0 { 0x20 } else { before }) {
+          while is_mark_letter(letter_at(t, k).0) {
+            k += letter_at(t, k).1
+          }
+        }
+        lead = part(t, 0, k)
+        inner[0] = MdNode::MdText(part(t, k, t.length()))
+      }
+      _ => ()
+    }
+    match inner[inner.length() - 1] {
+      MdNode::MdText(t) => {
+        let mut k = space_before(t, t.length(), written=true)
+        if !is_free(if k < t.length() { 0x20 } else { after }) {
+          while k > 0 {
+            let (cp, at) = markdown::utf8_decode_prev(t, k)
+            if !is_mark_letter(cp) {
+              break
+            }
+            k = at
+          }
+        }
+        trail = part(t, k, t.length())
+        inner[inner.length() - 1] = MdNode::MdText(part(t, 0, k))
+      }
+      _ => ()
+    }
+  }
+  let kept : Array[MdNode] = []
+  for n in inner {
+    if !(n is MdNode::MdText("")) {
+      kept.push(n)
+    }
+  }
+  (lead, kept, trail)
+}
+
+// (the first letter a node writes: markup starts with punctuation)
+fn first_letter(nodes : Array[MdNode], at : Int) -> Int {
+  if at >= nodes.length() {
+    return -1
+  }
+  match nodes[at] {
+    MdNode::MdText(t) => letter_at(t, 0).0
+    MdNode::MdBreak => 0x20
+    _ => 0x2A
+  }
+}
+
+fn has_scheme(href : String) -> Bool {
+  if !is_letter_byte(byte_at(href, 0)) {
+    return false
+  }
+  let mut i = 1
+  while is_alnum_byte(byte_at(href, i)) || byte_at(href, i) == 0x2B || byte_at(href, i) == 0x2E || byte_at(href, i) == 0x2D {
+    i += 1
+  }
+  byte_at(href, i) == 0x3A
+}
+
+fn colored_markdown(ground : Bool, name : String, inner : String) -> String {
+  if !document_colors.contains(name) {
+    return inner
+  }
+  let tag = if ground { "mark" } else { "span" }
+  "<" + tag + " data-color=\"" + name + "\">" + inner + "</" + tag + ">"
+}
+
+fn inline_markdown(nodes : Array[MdNode], cell : Bool) -> String {
+  let out = StringBuilder::new()
+  // (the last letter written)
+  let mut last = -1
+  for i, n in nodes {
+    let marked = fn(mark : String, kids : Array[MdNode]) -> String {
+      let (lead, inner, trail) = span_parts(kids, last, first_letter(nodes, i + 1))
+      let body = inline_markdown(inner, cell)
+      escaped_text(lead, cell) + (if body != "" { mark + body + mark } else { "" }) + escaped_text(trail, cell)
+    }
+    let written = match n {
+      MdNode::MdText(t) => escaped_text(t, cell)
+      MdNode::MdSpan(MdMark::MarkBold, kids) => marked("**", kids)
+      MdNode::MdSpan(MdMark::MarkItalic, kids) => marked("*", kids)
+      MdNode::MdSpan(MdMark::MarkStrike, kids) => marked("~~", kids)
+      MdNode::MdSpan(MdMark::MarkHighlight, kids) => "<mark>" + inline_markdown(kids, cell) + "</mark>"
+      MdNode::MdSpan(MdMark::MarkSubscript, kids) => "<sub>" + inline_markdown(kids, cell) + "</sub>"
+      MdNode::MdSpan(MdMark::MarkSuperscript, kids) => "<sup>" + inline_markdown(kids, cell) + "</sup>"
+      MdNode::MdCode(code) => if cell { code_markdown(code).replace("|", "\\|") } else { code_markdown(code) }
+      MdNode::MdLink(href, title, kids) => {
+        if is_bare(href, title, kids) { "<" + href + ">" } else { "[" + inline_markdown(kids, cell) + "](" + target_markdown(href, title, cell) + ")" }
+      }
+      MdNode::MdImage(src, alt, title) => "![" + escaped_text(alt, cell) + "](" + target_markdown(src, title, cell) + ")"
+      MdNode::MdBreak => if cell { "<br>" } else { "  \n" }
+      MdNode::MdMath(tex) => if cell { cell_source("$" + tex + "$") } else { "$" + tex + "$" }
+      MdNode::MdNote(id) => "[^" + id + "]"
+      MdNode::MdKept(source) => if cell { cell_source(source) } else { source }
+      MdNode::MdTag(tag) => if cell { cell_source(tag) } else { tag }
+      MdNode::MdElement(open, kids, close) => (if cell { cell_source(open) } else { open }) + inline_markdown(kids, cell) + close
+      MdNode::MdColored(ground, name, kids) => colored_markdown(ground, name, inline_markdown(kids, cell))
+      MdNode::MdBox(done) => if done { "[x]" } else { "[ ]" }
+      MdNode::MdSpan(_, kids) | MdNode::MdHeading(_, kids) | MdNode::MdWords(kids) | MdNode::MdQuote(kids) | MdNode::MdFootnote(_, kids) | MdNode::MdGroup(_, kids) => inline_markdown(kids, cell)
+      MdNode::MdList(_, items) => {
+        let sb = StringBuilder::new()
+        for item in items {
+          sb.write_string(inline_markdown(item, cell))
+        }
+        sb.to_string()
+      }
+      MdNode::MdTable(rows) => {
+        let sb = StringBuilder::new()
+        for row in rows {
+          for c in row {
+            sb.write_string(inline_markdown(c.words, cell))
+          }
+        }
+        sb.to_string()
+      }
+      _ => ""
+    }
+    if written != "" {
+      last = markdown::utf8_decode_prev(written, written.length()).0
+      out.write_string(written)
+    }
+  }
+  out.to_string()
+}
+
+// (`block` with `prefix` before every line but its first, which has `first`; an empty line has it without its space)
+fn indented(block : String, prefix : String, first : String) -> String {
+  let sb = StringBuilder::new()
+  let bare = trim_right(prefix)
+  for i, l in block.split("\n") {
+    let line = l.to_string()
+    if i > 0 {
+      sb.write_string("\n")
+    }
+    sb.write_string((if i == 0 { first } else if line == "" { bare } else { prefix }) + line)
+  }
+  sb.to_string()
+}
+
+fn blocks_markdown(nodes : Array[MdNode]) -> Array[String] {
+  let out : Array[String] = []
+  for n in nodes {
+    for b in block_markdown(n) {
+      out.push(b)
+    }
+  }
+  out
+}
+
+fn table_line(cells : Array[String]) -> String {
+  "| " + cells.join(" | ") + " |"
+}
+
+// (a link that is its address alone)
+fn is_bare(href : String, title : String, words : Array[MdNode]) -> Bool {
+  title == "" && words.length() == 1 && has_scheme(href) && (match words[0] { MdNode::MdText(t) => t == href; _ => false })
+}
+
+// (a `]` after a link with no `[` between them, escaped or not, is read as the end of the link's own words, and the link
+// is none (`loose_close`): it is written as a character reference. `after`: whether the last bracket is a link's)
+fn links_apart(nodes : Array[MdNode], after : Array[Bool]) -> Array[MdNode] {
+  let out : Array[MdNode] = []
+  for n in nodes {
+    match n {
+      MdNode::MdText(t) => {
+        let mut from = 0
+        for i in 0..<t.length() {
+          let c = t.code_unit_at(i)
+          if c == 0x5B {
+            after[0] = false
+          } else if c == 0x5D && after[0] {
+            out.push(MdNode::MdText(part(t, from, i)))
+            out.push(MdNode::MdKept("&#93;"))
+            from = i + 1
+          }
+        }
+        out.push(if from == 0 { n } else { MdNode::MdText(part(t, from, t.length())) })
+      }
+      MdNode::MdLink(href, title, kids) if !is_bare(href, title, kids) => {
+        after[0] = false
+        out.push(MdNode::MdLink(href, title, links_apart(kids, after)))
+        after[0] = true
+      }
+      MdNode::MdImage(_, _, _) => {
+        after[0] = true
+        out.push(n)
+      }
+      MdNode::MdNote(_) => {
+        after[0] = false
+        out.push(n)
+      }
+      MdNode::MdSpan(mark, kids) => out.push(MdNode::MdSpan(mark, links_apart(kids, after)))
+      MdNode::MdColored(ground, name, kids) => out.push(MdNode::MdColored(ground, name, links_apart(kids, after)))
+      MdNode::MdElement(open, kids, close) => out.push(MdNode::MdElement(open, links_apart(kids, after), close))
+      _ => out.push(n)
+    }
+  }
+  out
+}
+
+// (a block's words as Markdown. A `\]` at a line's end would close an equation at any line before it that begins with
+// `\[`, all between them no longer read: a bracket there goes without its backslash, which it never needs, every `[`
+// before it having its own)
+fn words_markdown(words : Array[MdNode]) -> String {
+  let t = inline_markdown(links_apart(words, [false]), false)
+  if !t.contains("\\]") || (words.length() > 0 && words[0] is MdNode::MdKept(source) && source == t) {
+    return t
+  }
+  let out : Array[String] = []
+  for l in t.split("\n") {
+    let line = l.to_string()
+    let mut e = line.length()
+    while e > 0 && (line.code_unit_at(e - 1) == 0x20 || line.code_unit_at(e - 1) == 0x09) {
+      e -= 1
+    }
+    out.push(if e > 1 && str_at(line, e - 2, "\\]") { part(line, 0, e - 2) + part(line, e - 1, line.length()) } else { line })
+  }
+  out.join("\n")
+}
+
+///|
+/// A block as Markdown blocks (`blockMarkdown`); a blank line goes between two.
+fn block_markdown(node : MdNode) -> Array[String] {
+  match node {
+    MdNode::MdText(t) => if trim_all(t, written=true) == "" { [] } else { [escaped_text(t, false)] }
+    MdNode::MdHeading(level, words) => [repeated("#", if level < 1 { 1 } else if level > 6 { 6 } else { level }) + " " + words_markdown(words).replace("\n", " ")]
+    MdNode::MdWords(words) => {
+      if words.length() > 0 {
+        match words[0] {
+          MdNode::MdBox(done) => {
+            // (a task's box is syntax, with one space after it)
+            let rest : Array[MdNode] = []
+            for i in 1..<words.length() {
+              rest.push(words[i])
+            }
+            let t = words_markdown(rest)
+            return [(if done { "[x]" } else { "[ ]" }) + " " + part(t, skip_space(t, 0, written=true), t.length())]
+          }
+          _ => ()
+        }
+      }
+      [words_markdown(words)]
+    }
+    MdNode::MdList(start, items) => {
+      let parts : Array[String] = []
+      let mut close = true
+      for i, item in items {
+        let marker = if start >= 0 { "\{start + i}. " } else { "- " }
+        // (an item of one paragraph, with or without a list under it, is tight; any other has blank lines)
+        let tight = item.length() <= 1 || (item.length() == 2 && item[0] is MdNode::MdWords(_) && item[1] is MdNode::MdList(_, _))
+        close = close && tight
+        parts.push(indented(blocks_markdown(item).join(if tight { "\n" } else { "\n\n" }), repeated(" ", marker.length()), marker))
+      }
+      [parts.join(if close { "\n" } else { "\n\n" })]
+    }
+    MdNode::MdQuote(kids) => [indented(blocks_markdown(kids).join("\n\n"), "> ", "> ")]
+    MdNode::MdFence(info, code) => {
+      // (a backtick after backticks would make it no fence)
+      let (mark, c) = if info.contains("`") { ("~", 0x7E) } else { ("`", 0x60) }
+      let run = longest_run(code, c)
+      let fence = repeated(mark, if run < 3 { 3 } else { run + 1 })
+      [fence + info + "\n" + (if code.ends_with("\n") { part(code, 0, code.length() - 1) } else { code }) + "\n" + fence]
+    }
+    MdNode::MdTable(rows) => {
+      if rows.length() == 0 {
+        return [""]
+      }
+      let lines : Array[String] = []
+      for r, row in rows {
+        // (every row has the header's number of cells at least, or a strict reader drops the table; what a row holds past
+        // them is written too)
+        let cells : Array[String] = []
+        for c in 0..<(if row.length() > rows[0].length() { row.length() } else { rows[0].length() }) {
+          cells.push(if c < row.length() { trim_all(inline_markdown(links_apart(row[c].words, [false]), true), written=true) } else { "" })
+        }
+        lines.push(table_line(cells))
+        if r == 0 {
+          let rule : Array[String] = []
+          for cell in row {
+            rule.push(if cell.align == "center" { ":-:" } else if cell.align == "right" { "--:" } else { "---" })
+          }
+          lines.push(table_line(rule))
+        }
+      }
+      [lines.join("\n")]
+    }
+    MdNode::MdRule => ["---"]
+    MdNode::MdMathBlock(tex) => ["$$\n" + trim_all(tex, written=true) + "\n$$"]
+    MdNode::MdHtml(source) | MdNode::MdKeptBlock(source) => [source]
+    MdNode::MdFootnote(id, kids) => [indented(blocks_markdown(kids).join("\n\n"), "    ", "[^" + id + "]: ")]
+    // (other products have no such block: what is in it, block by block)
+    MdNode::MdGroup(_, kids) => blocks_markdown(kids)
+    _ => {
+      let t = inline_markdown([node], false)
+      if t == "" { [] } else { [t] }
+    }
+  }
+}
+
+///|
+/// A tree as Markdown a strict reader takes (`documentMarkdown`): blocks a blank line apart, one newline at the end.
+pub fn tree_markdown(tree : Array[MdNode]) -> String {
+  let out : Array[String] = []
+  for b in blocks_markdown(tree) {
+    if b != "" {
+      out.push(b)
+    }
+  }
+  if out.length() > 0 { out.join("\n\n") + "\n" } else { "" }
+}

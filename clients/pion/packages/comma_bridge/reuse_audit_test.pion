@@ -1,0 +1,362 @@
+// What is kept while a version stands still is what would be made now. `assert_current` makes every value the core's
+// signals and the bridge keep behind a version again and compares: a change its version did not count is named by the
+// view and the field that kept the old one. It changes what it looks at, so it is the last thing a case does: nothing
+// is judged after it. Nothing of it is in a build.
+//
+// Not looked at: gates that hand on what happened once (a send's end, a scan's, an upload's, a host call, a notice, a
+// setup answered) rather than show what is. Asked again they would find nothing, or say it twice.
+// A case that ends with the model alone told of something (signed out, another workspace, this computer's own access)
+// or in a sign-in's timed check, which moves no version, does without.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "signals"
+
+fn chat_row_differs(a : comma_core::ChatRow, b : comma_core::ChatRow) -> Bool {
+  match (a, b) {
+    (comma_core::ChatRow::Message(x), comma_core::ChatRow::Message(y)) => x.message_id != y.message_id || !x.raw.eq(y.raw)
+    (comma_core::ChatRow::Outgoing(x), comma_core::ChatRow::Outgoing(y)) => {
+      let same = match (x.status, y.status) {
+        (comma_core::SendStatus::Sending, comma_core::SendStatus::Sending) => true
+        (comma_core::SendStatus::Failed(p), comma_core::SendStatus::Failed(q)) => p == q
+        (comma_core::SendStatus::Accepted(p), comma_core::SendStatus::Accepted(q)) => p == q
+        _ => false
+      }
+      !same || x.client_request_id != y.client_request_id || x.text != y.text
+    }
+    (comma_core::ChatRow::Draft(x), comma_core::ChatRow::Draft(y)) => x.text != y.text || x.revision != y.revision || x.draft_id != y.draft_id
+    _ => true
+  }
+}
+
+// The first field two views of a chat differ in ("" none). `live` is left out: a stream opened again moves no version,
+// and no page reads it.
+fn chat_differs(a : comma_core::ChatView, b : comma_core::ChatView) -> String {
+  if a.rows.length() != b.rows.length() {
+    return "rows \{a.rows.length()}, now \{b.rows.length()}"
+  }
+  for i, x in a.rows {
+    if chat_row_differs(x, b.rows[i]) {
+      return "row \{i}"
+    }
+  }
+  first_of([
+    ("conversation_id", a.conversation_id != b.conversation_id), ("group_id", a.group_id != b.group_id), ("title", a.title != b.title),
+    ("composer", a.composer != b.composer), ("has_older", a.has_older != b.has_older), ("older_cursor", a.older_cursor != b.older_cursor),
+    ("loading", a.loading != b.loading), ("loading_older", a.loading_older != b.loading_older),
+    ("error", a.error != b.error), ("history_known", a.history_known != b.history_known), ("reply_to", a.reply_to != b.reply_to),
+    ("participant_status", a.participant_status != b.participant_status), ("sync_warning", a.sync_warning != b.sync_warning),
+    ("activity", a.activity != b.activity), ("reply_wait", a.reply_wait != b.reply_wait),
+  ])
+}
+
+fn first_of(fields : Array[(String, Bool)]) -> String {
+  for f in fields {
+    if f.1 {
+      return f.0
+    }
+  }
+  ""
+}
+
+fn home_differs(a : comma_core::HomeChatView, b : comma_core::HomeChatView) -> String {
+  let own = first_of([
+    ("workspace_id", a.workspace_id != b.workspace_id), ("status", a.status != b.status), ("conversation_id", a.conversation_id != b.conversation_id),
+    ("kept", a.kept != b.kept), ("error", a.error != b.error), ("queued", a.queued != b.queued), ("unread_count", a.unread_count != b.unread_count),
+    ("latest_message_id", a.latest_message_id != b.latest_message_id), ("read_error", a.read_error != b.read_error),
+  ])
+  if own != "" {
+    return own
+  }
+  match (a.chat, b.chat) {
+    (Some(x), Some(y)) => {
+      let d = chat_differs(x, y)
+      if d == "" { "" } else { "chat " + d }
+    }
+    (None, None) => ""
+    _ => "chat"
+  }
+}
+
+fn inbox_differs(a : comma_core::InboxView, b : comma_core::InboxView) -> String {
+  let rows = fn(v : comma_core::InboxView) {
+    let out : Array[(String, Bool, Bool, Double)] = []
+    for x in v.items {
+      out.push((x.id, x.unread, x.needs_review, x.updated_at))
+    }
+    out
+  }
+  first_of([
+    ("workspace_id", a.workspace_id != b.workspace_id), ("items", rows(a) != rows(b)), ("unread_count", a.unread_count != b.unread_count),
+    ("has_more", a.has_more != b.has_more), ("loading", a.loading != b.loading), ("loading_more", a.loading_more != b.loading_more),
+    ("error", a.error != b.error), ("more_error", a.more_error != b.more_error), ("live", a.live != b.live), ("source", a.source != b.source),
+  ])
+}
+
+fn tasks_differ(a : comma_core::TasksView, b : comma_core::TasksView) -> String {
+  first_of([
+    ("items", !same_tasks(a.items, b.items)), ("loading", a.loading != b.loading), ("error", a.error != b.error), ("live", a.live != b.live),
+    ("has_more", a.has_more != b.has_more), ("loading_more", a.loading_more != b.loading_more), ("more_failed", a.more_failed != b.more_failed),
+    ("known", a.known != b.known),
+  ])
+}
+
+// (`workspace_id` is left out: a workspace lost moves no Drive version, and no page reads it here)
+fn drive_differs(a : comma_core::DriveView, b : comma_core::DriveView) -> String {
+  let spaces = fn(v : comma_core::DriveView) {
+    let out : Array[(String, String, Bool, Bool)] = []
+    for x in v.spaces {
+      out.push((x.id, x.name, x.writable, x.truncated))
+    }
+    out
+  }
+  let files = fn(v : comma_core::DriveView) {
+    let out : Array[(String, String, Option[String], Int64, Bool)] = []
+    for x in v.files {
+      out.push((x.id, x.name, x.folder_path, x.modified_at, x.writable))
+    }
+    out
+  }
+  first_of([
+    ("spaces", spaces(a) != spaces(b)), ("files", files(a) != files(b)),
+    ("truncated", a.truncated != b.truncated), ("loading", a.loading != b.loading), ("error", a.error != b.error),
+  ])
+}
+
+fn plugins_differ(a : comma_core::PluginsView, b : comma_core::PluginsView) -> String {
+  let rows = fn(v : comma_core::PluginsView) {
+    let out : Array[(String, Bool, String, Option[String])] = []
+    for x in v.plugins {
+      out.push((x.plugin.id, x.plugin.installed, x.activity, x.error))
+    }
+    out
+  }
+  first_of([
+    ("workspace_id", a.workspace_id != b.workspace_id), ("plugins", rows(a) != rows(b)), ("loaded", a.loaded != b.loaded), ("loading", a.loading != b.loading),
+    ("error", a.error != b.error), ("mcp_servers", a.mcp_servers.length() != b.mcp_servers.length()), ("mcp_load", a.mcp_load != b.mcp_load),
+    ("authorization", a.authorization != b.authorization),
+  ])
+}
+
+// The first signal, just brought up to the core, that is not what the core says now ("" none).
+fn signals_stale(s : comma_core::CoreSignals, core : comma_core::Core) -> String {
+  let said = fn(view : String, field : String) { if field == "" { "" } else { "signal \{view}: \{field}" } }
+  let ids = fn(ws : Array[comma_protocol::Workspace]) {
+    let out : Array[(String, String, String, Option[String])] = []
+    for w in ws {
+      out.push((w.id, w.group_id, w.name, w.status))
+    }
+    out
+  }
+  let who = fn(p : Option[comma_protocol::UserProfile]) {
+    match p {
+      Some(x) => Some((x.id, x.email, x.name, x.avatar_id, x.locale))
+      None => None
+    }
+  }
+  let (sa, sb) = (s.session.untracked(), core.session())
+  let (ra, rb) = (s.recommendations.untracked(), core.recommendations())
+  let (ua, ub) = (s.upcoming_meetings.untracked(), core.upcoming_meetings())
+  let (da, db) = (s.task_devices.untracked(), core.task_devices())
+  let (pa, pb) = (s.push.untracked(), core.push())
+  let (aa, ab) = (s.auth.untracked(), core.auth())
+  let all = [
+    said("session", first_of([("generation", sa.generation != sb.generation), ("revision", sa.revision != sb.revision), ("phase", sa.phase_name() != sb.phase_name())])),
+    said("auth", first_of([("kind", aa.kind != ab.kind), ("email", aa.email != ab.email), ("awaiting_code", aa.awaiting_code != ab.awaiting_code), ("in_flight", aa.in_flight != ab.in_flight), ("error", aa.error != ab.error), ("error_rev", aa.error_rev != ab.error_rev)])),
+    said("account", first_of([("current_workspace", s.current_workspace.untracked() != core.current_workspace()), ("workspaces", ids(s.workspaces.untracked()) != ids(core.workspaces())), ("profile", who(s.profile.untracked()) != who(core.profile()))])),
+    said("home_chat", home_differs(s.home_chat.untracked(), core.home_chat())),
+    said("inbox", inbox_differs(s.inbox.untracked(), core.inbox())),
+    said("tasks", tasks_differ(s.tasks.untracked(), core.tasks_view())),
+    said("drive", drive_differs(s.drive.untracked(), core.drive())),
+    said("plugins", plugins_differ(s.plugins.untracked(), core.plugins())),
+    said("push", first_of([("status", pa.status != pb.status), ("error", pa.error != pb.error), ("registration_id", pa.registration_id != pb.registration_id)])),
+    said("recommendations", first_of([("workspace", ra.workspace != rb.workspace), ("envelope", ra.envelope != rb.envelope), ("failure", ra.failure != rb.failure), ("refreshing", ra.refreshing != rb.refreshing), ("discovering", ra.discovering != rb.discovering)])),
+    said("upcoming_meetings", first_of([("workspace", ua.workspace != ub.workspace), ("meetings", ua.meetings != ub.meetings), ("dismissed_keys", ua.dismissed_keys != ub.dismissed_keys), ("loading", ua.loading != ub.loading), ("error", ua.error != ub.error)])),
+    said("task_devices", first_of([("devices", da.devices != db.devices), ("loading", da.loading != db.loading), ("error", da.error != db.error), ("known", da.known != db.known)])),
+  ]
+  for x in all {
+    if x != "" {
+      return x
+    }
+  }
+  ""
+}
+
+// What was held of a view as it was first looked at behind the versions kept, by view, for the bridge looked at.
+let first_held : signals::Ref[Map[String, (MoreWire, String, String)]] = signals::ref_new(Map::new())
+
+// Whether `held` of `view` is another than at the first look behind these versions.
+fn Bridge::moved_since(self : Bridge, view : String, key : String, held : String) -> Bool {
+  match first_held.v.get(view) {
+    Some((w, k, h)) if physical_equal(w, self.wire) && k == key => h != held
+    _ => {
+      first_held.v.set(view, (self.wire, key, held))
+      false
+    }
+  }
+}
+
+// (this computer's connector says its own access, straight to the model: made again, the core's list is told over it,
+// and that is no change the core did not count)
+fn Bridge::devices_held(self : Bridge) -> String {
+  let v = self.model.devices.untracked()
+  let mut out = "\{v.access_failed}"
+  for r in v.rows {
+    out = out + " " + r.id + "=" + r.access
+  }
+  out
+}
+
+// Whether the model let go of a lease as its thread was left (`more_thread_left`), the core holding it still: it is told
+// again as it is read again. And whether a closed Task's lease is with the model still: the page asks for the open
+// Task's by its id, and shows no other's. A lease the core changed uncounted is another than at the first look, and none of this.
+fn Bridge::lease_let_go(self : Bridge) -> Bool {
+  let core = self.ports.core
+  let x = self.wire
+  let (ws, _) = self.ws_group()
+  let of_task = fn(t : String) { match core.task_keepalive(ws, t) { Some(k) => "\{k.active} \{opt_s(k.until)}"; None => "" } }
+  let all = match core.workspace_keepalive(ws) { Some(k) => "\{k.active} " + k.task_ids.join(","); None => "" }
+  if x.keepalive_for == "" && self.model.more.task_keepalive.untracked() is Some(_) {
+    return true
+  }
+  let (last, open) = (of_task(x.keepalive_last), of_task(x.keepalive_for))
+  let moved = self.moved_since("Team", "\{x.team_ver} \{x.ws_keepalive_ver}", all + "/" + last + "/" + open)
+  !moved && ((self.model.more.keepalive.untracked() is None && all + last != "") || (self.model.more.task_keepalive.untracked() is None && open != ""))
+}
+
+// One gate opened by hand: `make` runs again as if its versions had moved, and it changes nothing where they had not.
+// (one its own versions had opened anyway keeps nothing: what it says then is news, not something kept)
+fn Bridge::gate_stale[K : Eq](self : Bridge, view : String, key : () -> K, put : (K) -> Unit, none : K, make : () -> Unit) -> String {
+  let was = key()
+  if was == none {
+    return ""
+  }
+  put(none)
+  self.again = false
+  make()
+  if key() == none {
+    put(was)
+    return ""
+  }
+  if self.again && key() == was { "\{view}: made again it told the model something else (\{signals::last_set_at()})" } else { "" }
+}
+
+fn Bridge::home_stale(self : Bridge) -> String {
+  if !self.home_opened || self.home_projection is None {
+    return ""
+  }
+  let (was, thread, marks) = (self.home_projection, self.home_seen, self.home_marks_seen)
+  self.home_projection = None
+  self.home_from_core()
+  if self.home_projection != was {
+    return ""
+  }
+  first_of([("Home: its thread", self.home_seen != thread), ("Home: its cards' marks", self.home_marks_seen != marks)])
+}
+
+fn Bridge::threads_stale(self : Bridge) -> String {
+  let l = self.rt
+  if l.ver_seen is None {
+    return ""
+  }
+  // (Home's chat is read in the scope the reader's setting asks: asked again wherever the core did not take it)
+  let now = match self.ports.core.chat_scope(l.conv) { Some(s) => s.as_str(); None => "" }
+  if l.conv != "" && now != self.model.rt_scope() {
+    return "Router threads: Home's chat is read in '\{now}', the setting is '\{self.model.rt_scope()}'"
+  }
+  let (was, made) = (l.ver_seen, l.projections)
+  let (bars, streaming, order, pane) = (l.bars_seen, l.streaming_seen, l.order_seen, l.pane_seen)
+  let (folded, inbox, detail) = (l.folded_seen, l.inbox_seen, l.detail_seen)
+  l.ver_seen = None
+  self.rt_from_core()
+  if l.ver_seen is None {
+    l.ver_seen = was
+    return ""
+  }
+  if l.ver_seen != was {
+    return ""
+  }
+  // (Home reads its cards again after each time the threads are made: this one is none)
+  l.projections = made
+  first_of([
+    ("Router threads: the bars", l.bars_seen != bars), ("Router threads: the reply being written", l.streaming_seen != streaming),
+    ("Router threads: the order", l.order_seen != order), ("Router threads: the open thread's pane", l.pane_seen != pane),
+    ("Router threads: the dock's cards of folded threads", l.folded_seen != folded), ("Router threads: the Inbox's lists", l.inbox_seen != inbox),
+    ("Router threads: the Inbox's open thread", l.detail_seen != detail),
+  ])
+}
+
+// The first of the bridge's views that kept something the core no longer says ("" none).
+fn Bridge::views_stale(self : Bridge) -> String {
+  let x = self.wire
+  let e = self.extra
+  let f = self.follow
+  let w = x.work
+  let looks : Array[() -> String] = [
+    fn() { self.home_stale() },
+    fn() { self.threads_stale() },
+    fn() { if self.tasks_core_ver == self.ports.core.version_tasks() && !same_tasks(self.ports.core.tasks_in(None), self.tasks_seen) { "Tasks" } else { "" } },
+    fn() { self.gate_stale("Inbox", fn() { self.inbox_core_key }, fn(k) { self.inbox_core_key = k }, (-1, -1, -1), fn() { self.inbox_from_core() }) },
+    fn() { self.gate_stale("Generated UI kept", fn() { self.ui_ver_seen }, fn(k) { self.ui_ver_seen = k }, (-1, -1), fn() { self.ui_saved_from_core() }) },
+    fn() { self.gate_stale("Drive", fn() { self.drive_ver }, fn(k) { self.drive_ver = k }, -1, fn() { self.drive_from_core() }) },
+    fn() { self.gate_stale("Plugins", fn() { self.plugins_ver }, fn(k) { self.plugins_ver = k }, -1, fn() { self.plugins_from_core() }) },
+    fn() { self.gate_stale("Agent browser", fn() { self.agent_browser_ver }, fn(k) { self.agent_browser_ver = k }, -1, fn() { self.agent_browser_from_core() }) },
+    fn() { self.gate_stale("Task references", fn() { self.summary_version }, fn(k) { self.summary_version = k }, -1, fn() { self.summary_updates() }) },
+    fn() { if self.moved_since("Settings devices", "\{e.devices.seen}", self.devices_held()) { "" } else { self.gate_stale("Settings devices", fn() { e.devices.seen }, fn(k) { e.devices.seen = k }, -1, fn() { self.devices_from_core() }) } },
+    fn() { self.gate_stale("Device setup", fn() { e.devices.setup_seen }, fn(k) { e.devices.setup_seen = k }, -1, fn() { self.device_setup_from_core() }) },
+    fn() { self.gate_stale("Settings connectors", fn() { e.net.seen }, fn(k) { e.net.seen = k }, (-1, -1), fn() { self.net_from_core() }) },
+    fn() { self.gate_stale("Team settings", fn() { e.team_admin.seen }, fn(k) { e.team_admin.seen = k }, (-1, -1, -1, ""), fn() { self.team_admin_from_core() }) },
+    fn() { self.gate_stale("Onboarding tasks", fn() { f.obt_ver }, fn(k) { f.obt_ver = k }, -1, fn() { self.router_onboarding_follow() }) },
+    fn() { self.gate_stale("Task cards", fn() { f.meta_ver }, fn(k) { f.meta_ver = k }, -1, fn() { self.task_cards_from_core(self.ports.signals.tasks.untracked()) }) },
+    fn() { self.gate_stale("Channels", fn() { x.conn_ver }, fn(k) { x.conn_ver = k }, -1, fn() { self.channels_from_core() }) },
+    fn() { if self.lease_let_go() { "" } else { self.gate_stale("Team", fn() { x.team_ver }, fn(k) { x.team_ver = k }, -1, fn() { self.team_from_core() }) } },
+    fn() { self.gate_stale("Plugin detail", fn() { x.plugin_detail_ver }, fn(k) { x.plugin_detail_ver = k }, -1, fn() { self.plugin_detail_from_core() }) },
+    fn() { self.gate_stale("Plugin install", fn() { x.plugin_install_ver }, fn(k) { x.plugin_install_ver = k }, -1, fn() { self.plugin_install_from_core() }) },
+    fn() { self.gate_stale("Workspace's Group", fn() { x.preview_ws_ver }, fn(k) { x.preview_ws_ver = k }, -1, fn() { self.preview_groups_from_core() }) },
+    fn() { self.gate_stale("Palette's Tasks", fn() { x.preview_tasks_ver }, fn(k) { x.preview_tasks_ver = k }, -1, fn() { self.preview_groups_from_core() }) },
+    fn() { self.gate_stale("Palette's threads", fn() { x.preview_chats_ver }, fn(k) { x.preview_chats_ver = k }, -1, fn() { self.preview_groups_from_core() }) },
+    fn() { self.gate_stale("Task previews", fn() { x.task_previews_ver }, fn(k) { x.task_previews_ver = k }, -1, fn() { self.task_previews_from_core() }) },
+    fn() { self.gate_stale("Task order", fn() { x.task_orders_ver }, fn(k) { x.task_orders_ver = k }, -1, fn() { self.task_orders_from_core() }) },
+    fn() { self.gate_stale("Task feed", fn() { x.task_feed_ver }, fn(k) { x.task_feed_ver = k }, -1, fn() { self.task_feed_from_core() }) },
+    fn() { self.gate_stale("Task detail", fn() { x.task_detail_at }, fn(k) { x.task_detail_at = k }, ("", [], -1, -1, -1, -1, -1), fn() { self.task_detail_from_core() }) },
+    fn() { self.gate_stale("Tasks together", fn() { x.together_key }, fn(k) { x.together_key = k }, (-1, -1, -1), fn() { self.together_from_core() }) },
+    fn() { self.gate_stale("Task work", fn() { w.at }, fn(k) { w.at = k }, ([], -1, -1, -1, []), fn() { self.task_work_from_core() }) },
+    fn() {
+      for c in w.sides {
+        let stale = self.gate_stale("Task beside the route's", fn() { c.at }, fn(k) { c.at = k }, side_chat_unread, fn() { self.side_chat_from_core() })
+        if stale != "" { return stale }
+      }
+      ""
+    },
+    fn() { self.gate_stale("Public pages", fn() { x.public_ver }, fn(k) { x.public_ver = k }, -1, fn() { self.public_from_core() }) },
+  ]
+  for look in looks {
+    let stale = signals::untracked(look)
+    if stale != "" {
+      return stale
+    }
+  }
+  ""
+}
+
+// The core as it stands synced, then the look: a case's last lines, once all it judges is judged. The look makes every
+// view again, and what is made again is told to the model: what it finds stale it has also put right.
+fn Bridge::assert_current(self : Bridge) -> Unit {
+  for _ in 0..<3 {
+    let _ = self.ports.signals.apply(self.ports.core)
+    self.sync()
+  }
+  let kept = signals::untracked(fn() { signals_stale(self.ports.signals, self.ports.core) })
+  debug_assert(kept == "", "kept past a change: \{kept}")
+  if !self.signed_in {
+    return
+  }
+  // (what a look dispatches comes back here: it is the look's, no sync of its own)
+  self.busy = true
+  let stale = self.views_stale()
+  self.busy = false
+  self.again = false
+  debug_assert(stale == "", "kept past a change: \{stale}")
+}

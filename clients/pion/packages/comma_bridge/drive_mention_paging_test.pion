@@ -54,6 +54,7 @@ test "D-03 `@` Drive: the node's files with the hosted Drive's, a page of 50, th
   debug_assert(node_nested == "Lin's Mac / docs / q4" && hosted == 2, "where each is: \{node_nested}; the hosted ones too")
   dmp_more(b, comma_app_state::MoreCmd::MoreMentionDrive)
   debug_assert(dmp_files(b).length() == 123, "nothing more to ask for")
+  b.assert_current()
 }
 
 test "D-03 `@` Drive: words narrow the node's files (a name that starts with them first), back to the first page" {
@@ -80,6 +81,7 @@ test "D-03 `@` Drive: words narrow the node's files (a name that starts with the
   b.wire.drive_pages = 3
   b.wire.forget()
   debug_assert(b.wire.drive_pages == 1 && !b.wire.drive_more, "forgotten with the account or workspace")
+  b.assert_current()
 }
 
 test "P-447 mention_drive_rows: Unicode case, space name, cross-segment paths, mtime desc, tie-break, older local dup wins, 1002 dedup, ES ws" {
@@ -211,6 +213,8 @@ test "P-447 mention_drive_rows: Unicode case, space name, cross-segment paths, m
   b2.model.workspace_local_drive.set(true)
   let (dedup_top, dedup_more) = b2.mention_drive_rows("dup", 5)
   debug_assert(dedup_more && dedup_top.length() == 5 && dedup_top[0].id == "synch:comma-drive:dup/unique-1002.md" && dedup_top[1].detail == "Drive / dup", "rank-1002 unique hosted row survives dedup and ranks first over 100ms local copies with more=true")
+  b.assert_current()
+  b2.assert_current()
 }
 
 test "P-447 `@` Drive late arrival and local snapshot replacement refresh open menu without resending Mentions" {
@@ -293,4 +297,5 @@ test "P-447 `@` Drive late arrival and local snapshot replacement refresh open m
   b.sync()
   let after_reopen = dmp_files(b)
   debug_assert(after_reopen.length() == 2 && after_reopen[0].label == "plan-after-close.md" && after_reopen[1].label == "local-plan-v2.md", "reopening `@` immediately shows updated Drive file")
+  r.b.assert_current()
 }

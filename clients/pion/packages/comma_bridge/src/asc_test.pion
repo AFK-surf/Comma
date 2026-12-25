@@ -33,6 +33,7 @@ test "ASC New Tab subscribes only after installation, opens the returned task ou
   b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SelectTab(page)))
   ctw_sync(h, sigs, b)
   debug_assert(h.has_request("GET", base + "status"), "retry")
+  b.assert_current()
 }
 
 let asc_catalog_row : String = "{\"id\":\"app-store-connect\",\"name\":\"ASC\",\"summary\":\"\",\"category\":\"apps\",\"installed\":true,\"locked\":false,\"mcps\":[],\"skills\":[]}"
@@ -92,6 +93,7 @@ test "ASC quick workspace switches, late answers, an uninstalled workspace" {
   ctw_sync(h, sigs, b)
   let v = m.asc.get()
   debug_assert(!v.reading && v.read_at.is_some() && v.failed_action == "default-app", "IAP available with refusal")
+  b.assert_current()
 }
 
 test "ASC xcode cloud detail fetch, start build, rollback and workspace switch travel through the bridge" {
@@ -123,4 +125,5 @@ test "ASC xcode cloud detail fetch, start build, rollback and workspace switch t
   h.cmd(comma_core::CoreCmd::SelectWorkspace("ws_q"))
   ctw_sync(h, sigs, b)
   debug_assert(m.asc.get().xc_details.is_empty() && m.asc.get().workspace == "", "cleared on ws switch")
+  b.assert_current()
 }

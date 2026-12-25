@@ -350,3 +350,50 @@ test "gzip: overlapping copies and stored data taken out whole, a damaged member
     debug_assert(gunzip(member) is Err(ArchiveError::ArchiveUnread), "damaged")
   }
 }
+
+// React: ArchiveFilePreview.tsx:190-231
+test "Archive: the tree is one Tab stop; the arrows, Home and End go among its rows, Right opens and goes in, Left goes out and closes" {
+  set_locale(comma_i18n::Locale::En)
+  let data = fpd_zip([("docs/a.txt", "a"), ("docs/b.txt", "bb"), ("img/c.png", "c"), ("read.me", "r")])
+  let file = comma_app_state::DriveFile::{ ..dg_file("fpd-keys", "keys.zip"), mime: "application/zip" }
+  let m = comma_app_state::AppModel::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    archive_preview_node(root, m, file, data)
+    let _ = comma_ui::button_node(root, fn() { "After" }, fn() { () })
+  }, w=700.0, h=500.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(200.0)
+  let at = fn() -> String { match t.focused() { Some(n) => n.label; None => "" } }
+  let shut = data_preview("fpd-keys").closed
+  shut.set([])
+  t.run_for(100.0)
+  t.key(ui::key_tab)
+  debug_assert(at() == "docs", "Tab lands on the first row: \{at()}")
+  let go = fn(key : Int, want : String) {
+    t.key(key)
+    t.run_for(50.0)
+    debug_assert(at() == want, "\{key}: \{at()}, not \{want}")
+  }
+  go(ui::key_code_down, "docs/a.txt")
+  go(ui::key_code_down, "docs/b.txt")
+  go(ui::key_code_up, "docs/a.txt")
+  go(ui::key_code_end, "read.me")
+  go(ui::key_code_down, "read.me")
+  go(ui::key_code_home, "docs")
+  go(ui::key_code_up, "docs")
+  go(ui::key_code_right, "docs/a.txt")
+  go(ui::key_code_left, "docs")
+  debug_assert(shut.untracked().length() == 0, "still open")
+  go(ui::key_code_left, "docs")
+  debug_assert(shut.untracked() == ["docs"], "closed, the focus on it")
+  go(ui::key_code_down, "img")
+  go(ui::key_code_up, "docs")
+  go(ui::key_code_right, "docs")
+  debug_assert(shut.untracked().length() == 0, "opened again")
+  // (its one stop is the row left last)
+  go(ui::key_code_down, "docs/a.txt")
+  t.key(ui::key_tab)
+  debug_assert(at() == "After", "Tab leaves the tree: \{at()}")
+  t.key(ui::key_tab, mods=ui::mod_shift_key)
+  debug_assert(at() == "docs/a.txt", "and comes back where it was: \{at()}")
+  t.dispose()
+}

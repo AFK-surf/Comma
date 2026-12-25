@@ -2361,6 +2361,13 @@ function cellTextUnits(node: MarkdownNode): number {
   return units;
 }
 
+/** The side a column's words keep to (`| --: |`), where it is not the start. */
+function columnAlignClass(cell: MarkdownNode): string | undefined {
+  if (cell.align === "right") return "text-right";
+  if (cell.align === "center") return "text-center";
+  return undefined;
+}
+
 function CommaTableNode(props: CommaNodeProps<MarkdownNode>) {
   const config = useContext(MarkdownStreamContext);
   if (
@@ -2422,7 +2429,7 @@ function CommaTableNode(props: CommaNodeProps<MarkdownNode>) {
       edgeEffect="none"
       orientation="horizontal"
     >
-      <table className="w-auto min-w-full table-auto border-collapse text-left text-sm leading-5 text-markdown-text-primary">
+      <table className="w-auto min-w-full table-auto border-collapse text-left text-sm leading-5 tabular-nums text-markdown-text-primary">
         {headerCells.length > 0 ? (
           <thead className="bg-markdown-bg-table">
             <tr className="border-b-[0.5px] border-markdown-border-table">
@@ -2440,7 +2447,10 @@ function CommaTableNode(props: CommaNodeProps<MarkdownNode>) {
                 const metrics = columnMetrics[index];
                 return (
                   <th
-                    className="px-lg py-md font-semibold first:pl-xl last:pr-xl"
+                    className={cx(
+                      "px-lg py-md font-semibold first:pl-xl last:pr-xl",
+                      columnAlignClass(cell)
+                    )}
                     data-nowrap={metrics?.headerNoWrap ? "true" : undefined}
                     key={`${keyPrefix}-th-${index}`}
                   >
@@ -2471,7 +2481,10 @@ function CommaTableNode(props: CommaNodeProps<MarkdownNode>) {
               const metrics = columnMetrics[cellIndex];
               return (
                 <td
-                  className="px-lg py-lg align-top first:pl-xl last:pr-xl"
+                  className={cx(
+                    "px-lg py-lg align-top first:pl-xl last:pr-xl",
+                    columnAlignClass(cell)
+                  )}
                   data-nowrap={metrics?.isCompact ? "true" : undefined}
                   key={`${keyPrefix}-td-${rowIndex}-${cellIndex}`}
                   style={metrics?.minWidth ? { minWidth: metrics.minWidth } : undefined}

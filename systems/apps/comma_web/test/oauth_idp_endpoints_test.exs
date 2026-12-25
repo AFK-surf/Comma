@@ -335,6 +335,17 @@ defmodule CommaWeb.OauthIdpEndpointsTest do
   end
 
   describe "token endpoint" do
+    test "refuses a form with more than 10,000 fields" do
+      conn =
+        conn(:post, "/oauth2/token", Enum.map_join(1..10_001, "&", &"f#{&1}=1"))
+        |> put_req_header("content-type", "application/x-www-form-urlencoded")
+
+      error =
+        assert_raise Plug.Conn.InvalidQueryError, fn -> CommaWeb.Router.call(conn, @opts) end
+
+      assert Plug.Exception.status(error) == 400
+    end
+
     test "authorization_code + PKCE end to end over HTTP", %{user: user, client: client} do
       body = exchange_code(user, client)
 

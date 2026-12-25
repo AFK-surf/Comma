@@ -8,4 +8,5 @@ test "reply context without a Home conversation or an open task releases the loa
     b.more_effect(comma_app_state::MoreCmd::MessageContext(thread, "old"))
     debug_assert(b.model.change_of("reply-context:" + thread) == "failed:" + seq.to_string() + ":old", "unavailable context is retryable")
   }
+  b.assert_current()
 }

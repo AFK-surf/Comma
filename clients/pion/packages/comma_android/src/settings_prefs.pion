@@ -1,0 +1,135 @@
+///| Settings' preferences: how Comma answers, its notifications, how the app looks, what it may use of the phone.
+
+import "comma_app"
+import "comma_app_state"
+import "hostapi"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn general_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  col.show(fn() { !m.more.guest_session.get() }, fn(g : view::View) -> Unit {
+    let _ = mobile_ui::GroupHeader(g, title=said("settings_tone"))
+    choice_row(g, phone, said("settings_reply_style"), fn() { [("chat", comma_app::msg("settings_reply_style_chat")), ("default", comma_app::msg("settings_reply_style_standard"))] }, fn() {
+      match m.settings_feed.get().models {
+        Some(v) => v.reply_style
+        None => ""
+      }
+    }, fn(id) { set_do(m, comma_app_state::SettingsCmd::SetReplyStyle(id)) }, disabled=fn() { m.settings_feed.get().models is None || m.settings_busy("model:style") })
+    trouble(g, fn() { if m.settings_failed("model:style") { comma_app::msg("settings_reply_style_failed") } else { "" } })
+    about(g, fn() { comma_app::workspace_scoped(m, comma_app::msg("settings_reply_style_description")) })
+    let _ = mobile_ui::GroupHeader(g, title=said("settings_system_prompt"))
+    let _ = mobile_ui::PushRow(g, title=said("settings_system_prompt_custom"), disabled=fn() { m.settings_feed.get().instructions is None }, on_push=fn() { phone.push("prompt:") })
+    trouble(g, fn() { if m.settings_feed.get().instructions_failed { comma_app::msg("settings_system_prompt_load_failed") } else { "" } })
+    about(g, fn() { comma_app::workspace_scoped(m, comma_app::msg(if m.settings_feed.get().instructions.unwrap_or("") == "" { "settings_system_prompt_description" } else { "settings_system_prompt_set" })) })
+  }, at_once=true)
+  let _ = mobile_ui::GroupHeader(col, title=said("settings_general"))
+  language_row(col, phone)
+  col.show(fn() { m.rt_enabled() }, fn(g : view::View) -> Unit {
+    pref_row(g, m, said("settings_show_thread_replies"), key=comma_app_state::thread_replies_in_main_pref, default=false)
+    about(g, said("settings_show_thread_replies_description"))
+  }, at_once=true)
+}
+
+///| The instructions Comma follows in this workspace, written and saved.
+fn prompt_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let held = fn() { m.settings_feed.get().instructions.unwrap_or("") }
+  let field = ui::Field::new(text=signals::untracked(held))
+  form_page(v, phone, said("settings_system_prompt"), said("settings_system_prompt_dialog_description"), fn(p : view::View) {
+    let _ = mobile_ui::TextArea(p, field~, placeholder=said("settings_system_prompt_placeholder"), min_lines=8, max_lines=14)
+    send_button(p, phone, said("settings_system_prompt_save"), "instructions", fn() { if m.settings_failed("instructions") { comma_app::msg("settings_system_prompt_failed") } else { "" } }, fn() { field.text() != held() }, fn() { set_do(m, comma_app_state::SettingsCmd::SaveInstructions(field.text())) })
+  })
+}
+
+///| The button that sends a form's page: busy under `key` until it is answered, what was refused over it, the page left
+///| once it went through.
+fn send_button(p : view::View, phone : Phone, label : () -> String, key : String, refused : () -> String, ready : () -> Bool, send : () -> Unit) -> Unit {
+  let m = phone.model
+  let sent = signals::signal(false)
+  let busy = fn() { m.settings_busy(key) }
+  p.reacts(fn() { (busy(), refused()) }, fn(now : (Bool, String)) {
+    if sent.untracked() && !now.0 {
+      sent.set(false)
+      if now.1 == "" {
+        let _ = phone.back()
+      }
+    }
+  }, at_start=false)
+  p.show(fn() { refused() != "" && !busy() }, fn(e : view::View) -> Unit {
+    gap(e, mobile_tokens::Spacing::Lg)
+    let _ = mobile_ui::InlineNotice(e, text=refused, tone=mobile_ui::NoticeTone::Danger)
+  })
+  gap(p, mobile_tokens::Spacing::Xl)
+  let _ = mobile_ui::Button(p, label~, fill=true, loading=busy, disabled=fn() { !ready() }, on_press=fn() {
+    sent.set(true)
+    send()
+  })
+}
+
+///| Nothing sends to an Android phone yet (the server takes Apple's push tokens only): said, with no switch to set.
+fn notifications_category(col : view::View) -> Unit {
+  empty_page(col, "bell", said("phone_no_notifications"), message=said("phone_no_notifications_body"))
+}
+
+fn theme_id(t : comma_app_state::ThemeChoice) -> String {
+  match t {
+    comma_app_state::ThemeChoice::Light | comma_app_state::ThemeChoice::SignalLight => "light"
+    comma_app_state::ThemeChoice::Dark | comma_app_state::ThemeChoice::SignalDark => "dark"
+    _ => "system"
+  }
+}
+
+fn appearance_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let _ = mobile_ui::GroupHeader(col, title=said("settings_theme"))
+  for t in [
+    // (Theme Studio's System over Comma's own colors: `ThemeChoice::Default` is always light once it is chosen)
+    ("system", "devices", said("phone_system"), comma_app_state::AppAction::SetStudio(comma_app_state::studio_default)),
+    ("light", "sun", said("settings_appearance_light"), comma_app_state::AppAction::SetThemeChoice(comma_app_state::ThemeChoice::Light)),
+    ("dark", "moon", said("settings_appearance_dark"), comma_app_state::AppAction::SetThemeChoice(comma_app_state::ThemeChoice::Dark)),
+  ] {
+    let (id, icon, title, choice) = t
+    let _ = mobile_ui::RadioRow(col, title~, icon~, selected=fn() { theme_id(m.theme.get()) == id }, on_select=fn() { m.act(choice) })
+  }
+  let _ = mobile_ui::GroupHeader(col, title=said("phone_reading"))
+  choice_row(col, phone, said("settings_font_size"), fn() {
+    [
+      ("smaller", comma_app::msg("settings_font_size_smaller")),
+      ("small", comma_app::msg("settings_font_size_small")),
+      ("default", comma_app::msg("settings_default")),
+      ("large", comma_app::msg("settings_font_size_large")),
+      ("larger", comma_app::msg("settings_font_size_larger")),
+    ]
+  }, fn() { m.pref("fontSize", "default") }, fn(id) { set_do(m, comma_app_state::SettingsCmd::SetPref("fontSize", id)) })
+  pref_row(col, m, said("settings_reduce_motion"), key="reducedMotion", default=false)
+}
+
+fn privacy_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  // (this app cannot read where the phone is: sharing begun elsewhere can be stopped, never begun)
+  let sharing = fn() { m.location_sharing.get() }
+  let _ = mobile_ui::ToggleRow(col, title=said("settings_share_location"), on=sharing, on_change=fn(on) { m.act(comma_app_state::AppAction::SetLocationSharing(on)) }, disabled=fn() { !sharing() || m.location_sharing_pending.get() })
+  about(col, said("phone_no_location"))
+  let _ = mobile_ui::ToggleRow(col, title=said("phone_share_usage"), on=fn() { m.analytics_consent() == comma_app_state::AnalyticsConsent::ConsentOn }, on_change=fn(on) { set_do(m, comma_app_state::SettingsCmd::SetUsageAnalytics(on)) })
+  about(col, said("settings_usage_analytics_description"))
+}
+
+///| What the phone may let Comma use. Its manifest asks for none of them and Invar's Android host reads none: each said
+///| as not used, with nothing to allow. (Computer use is a computer's alone.)
+fn permissions_category(col : view::View) -> Unit {
+  for p in [
+    ("bell", said("settings_permission_notifications")),
+    ("map-pin", said("settings_permission_location")),
+    ("mic", said("settings_permission_microphone")),
+    ("camera", said("settings_mini_app_camera")),
+    ("calendar-days", said("plugins_mac_app_calendar")),
+  ] {
+    let (icon, title) = p
+    let _ = mobile_ui::ValueRow(col, title~, icon~, value=said("phone_permission_not_used"))
+  }
+  about(col, said("phone_permissions_not_used"))
+}

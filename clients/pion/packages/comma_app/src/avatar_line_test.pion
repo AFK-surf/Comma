@@ -1,0 +1,122 @@
+// What stands within a 0.5pt border: the marks in the small round avatars, a share of what the border leaves, and the
+// round corners inside a picture's or a page's; that border as thick as the screen lays it out (1px at 1x, half a point
+// at 2x).
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// The border as a screen of `scale` lays it out.
+fn al_line(scale : Double) -> Double {
+  if scale == 1.0 { 1.0 } else { comma_tokens::border_width_0_5 }
+}
+
+// The widest box of `t` narrower than `side`: the mark within an avatar `side` wide.
+fn al_mark(t : ui::Tester, side : Double) -> Double {
+  let mut w = 0.0
+  for b in t.boxes_held() {
+    if b.w < side - 0.01 && b.w > w {
+      w = b.w
+    }
+  }
+  w
+}
+
+// Whether `t` draws a square `side` across.
+fn al_square(t : ui::Tester, side : Double) -> Bool {
+  for b in t.boxes_held() {
+    if (b.w - side).abs() < 0.01 && (b.h - side).abs() < 0.01 {
+      return true
+    }
+  }
+  false
+}
+
+test "avatar marks: 85% of what the border leaves, at 1x and at 2x" {
+  for scale in [1.0, 2.0] {
+    let line = al_line(scale)
+    for vendor in ["comma", "openai"] {
+      let side = comma_tokens::space_2xl
+      let t = ui::Tester::tree(fn(root : view::View) { model_mark(root, vendor, side~) }, w=200.0, h=200.0, scale~, theme=comma_ui::ui_theme)
+      t.frame()
+      let got = al_mark(t, side)
+      let want = (side - 2.0 * line) * 0.85
+      debug_assert((got - want).abs() < 0.01, "\{vendor} at \{scale.to_string()}x: \{got.to_string()}, not \{want.to_string()}")
+      t.dispose()
+    }
+  }
+}
+
+test "avatar marks: the Router's in a Task's participants and a Worker's in Home's activity card, at 1x and at 2x" {
+  for scale in [1.0, 2.0] {
+    let line = al_line(scale)
+    let m = acd_model()
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("sessionHistoryEnabled", "true"))))
+    acd_participants(m, [acd_row("t-1", "Kai", "worker"), acd_row("t-1", "Comma", "router")])
+    let strip = ui::Tester::tree(fn(root : view::View) { session_participants_node(root, m, "t-1") }, w=800.0, h=200.0, scale~, theme=comma_ui::ui_theme, platform=0)
+    strip.frame()
+    let logo = (comma_tokens::space_2xl - 2.0 * line) * 0.68
+    debug_assert(al_square(strip, logo), "the Router's at \{scale.to_string()}x: \{logo.to_string()} across")
+    strip.dispose()
+    let card = ui::Tester::tree(fn(root : view::View) { activity_card_row(root, m, acd_task("t-1", "Draft the launch post"), fn(_id : String) { () }) }, w=340.0, h=200.0, scale~, theme=comma_ui::ui_theme, platform=0)
+    card.frame()
+    // (the avatar is 18 across)
+    let want = (18.0 - 2.0 * line) * 0.85
+    debug_assert(al_square(card, want), "the card's at \{scale.to_string()}x: \{want.to_string()} across")
+    card.dispose()
+  }
+}
+
+test "proactivity preview: a picture's and a page's corners follow the inside of their border, at 1x and at 2x" {
+  let png_2x2 = test_bytes_of([
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0xFD, 0xD4, 0x9A,
+    0x73, 0x00, 0x00, 0x00, 0x12, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xBC, 0xA3, 0xA1, 0xC1,
+    0xC0, 0xC0, 0xC0, 0xC4, 0x00, 0x06, 0x00, 0x0E, 0xEE, 0x01, 0x30, 0xFE, 0xF9, 0x88, 0x82, 0x00,
+    0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+  ])
+  for scale in [1.0, 2.0] {
+    let want = comma_tokens::radius_xl - al_line(scale)
+    let paged : Array[Double] = []
+    set_web_views(Some(fn(_slot : view::View, what : WebSlot) -> Bool {
+      match what {
+        WebSlot::HtmlPreviewSlot(_, _, corners) => {
+          paged.push(corners.0)
+          true
+        }
+        _ => false
+      }
+    }))
+    for kind in [ProactivePreviewKind::Image, ProactivePreviewKind::Demo] {
+      let m = ProactivePreviewWindowModel::new(status=ProactivePreviewStatus::Open, draft=Some(ProactivePreviewDraftModel::{ ..sample_preview_draft(kind), image_bytes: png_2x2, image_verified_dims: Some((2, 2)) }), local_run=sample_local_run())
+      // (opened in a window already drawn: the page's corners are told once, as it is mounted)
+      let open = signals::signal(false)
+      let t = ui::Tester::tree(fn(root : view::View) {
+        let _ = root.fill()
+        root.show(fn() { open.get() }, fn(page : view::View) {
+          let _ = page.fill()
+          let _ = proactivity_preview_window_node(page, m, cb=ProactivePreviewWindowCallbacks::noop())
+        })
+      }, w=760.0, h=640.0, scale~)
+      t.frame()
+      open.set(true)
+      t.run_for(64.0)
+      if kind is ProactivePreviewKind::Image {
+        let mut held = false
+        for b in t.boxes_held() {
+          if (b.radius - want).abs() < 0.01 {
+            held = true
+          }
+        }
+        debug_assert(held, "the picture's at \{scale.to_string()}x: \{want.to_string()}")
+      }
+      t.dispose()
+    }
+    set_web_views(None)
+    debug_assert(paged.length() == 1, "the page mounted once: \{paged.length()}")
+    debug_assert((paged[0] - want).abs() < 0.01, "the page's at \{scale.to_string()}x: \{paged[0].to_string()}, not \{want.to_string()}")
+  }
+}

@@ -57,7 +57,6 @@ import {
   sleepGuardAddonDistPath,
   sleepGuardBinaryName,
   sleepGuardDistPath,
-  skydiveHostDistPath,
   synchBinaryName,
   synchBinaryPath,
 } from "./native-paths";
@@ -79,6 +78,7 @@ import {
   buildNativeAddonWithXcrun,
 } from "./macos-xcrun-build";
 import { fetchOpenDropKit } from "./opendropkit-release";
+import { fetchSkydiveHost } from "./skydive-release";
 import {
   cuaCursorTheme,
   cuaDriverExecutables,
@@ -110,7 +110,6 @@ const fetchSkydiveScript = resolve(
   repoRoot,
   "clients/scripts/fetch-skydive-release.mjs"
 );
-const skydiveHostOutput = skydiveHostDistPath(appDir, platform, arch);
 const skydiveHostOnly = process.argv.includes("--skydive-host-only");
 const macAppsPackageDir = resolve(appDir, "native/macos/MacAppsHost");
 const sleepGuardDir = resolve(appDir, "native/macos/SleepGuard");
@@ -369,47 +368,22 @@ async function buildWindowsQuickChat() {
  * `COMMA_SKYDIVE_HOST` override) via the unified fail-closed script.
  */
 async function fetchSkydive() {
-  const required =
-    skydiveHostOnly ||
-    process.env.NODE_ENV === "production" ||
-    process.env.COMMA_REQUIRE_SKYDIVE_HOST === "1";
-  const hostOverride = process.env.COMMA_SKYDIVE_HOST?.trim() ?? "";
-  const cache = installCache(
-    "skydive-host",
-    {
-      fetcher: snapshotPaths([fetchSkydiveScript]),
-      ...(hostOverride
-        ? { override: snapshotPaths([hostOverride]) }
-        : { platform, arch }),
-    },
-    [skydiveHostOutput]
-  );
-  if (cache.reuse()) {
-    say("Native SkydiveHost unchanged.");
-    return;
-  }
-  const args = [
-    fetchSkydiveScript,
-    "--platform",
+  await fetchSkydiveHost({
+    appDir,
+    repoRoot,
     platform,
-    "--arch",
     arch,
-    "--out-dir",
-    platformOutputDir,
-  ];
-  if (hostOverride) args.push("--host", hostOverride);
-  try {
-    await run(process.execPath, args, repoRoot);
-  } catch (error) {
-    if (required) throw error;
-    say(
-      `Skipping SkydiveHost fetch: ${error instanceof Error ? error.message : String(error)}`
-    );
-    return;
-  }
-  assertFile(skydiveHostOutput, "Native SkydiveHost");
-  cache.save();
-  say(`Native SkydiveHost ready for ${platform}/${arch}.`);
+    configuration,
+    incremental,
+    required:
+      skydiveHostOnly ||
+      process.env.NODE_ENV === "production" ||
+      process.env.COMMA_REQUIRE_SKYDIVE_HOST === "1",
+    hostOverride: process.env.COMMA_SKYDIVE_HOST,
+    fetchScript: fetchSkydiveScript,
+    runScript: run,
+    say,
+  });
 }
 
 /** The privileged lid-sleep daemon and the addon Main talks to it through. */

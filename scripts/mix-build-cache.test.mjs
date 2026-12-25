@@ -16,7 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { prune } from "./mix-build-cache.mjs";
+import { mirror, prune, restore, save } from "./mix-build-cache.mjs";
 
 const tool = join(import.meta.dirname, "mix-build-cache.mjs");
 const run = (...args) => {
@@ -31,12 +31,16 @@ function put(path, content, mtimeSeconds) {
   if (mtimeSeconds !== undefined) utimesSync(path, mtimeSeconds, mtimeSeconds);
 }
 
-const mtime = (path) => statSync(path).mtimeMs;
+// In whole milliseconds, as the cache keeps them.
+const mtime = (path) => Math.floor(statSync(path).mtimeMs);
 
-// One image build: COPY writes the sources with new mtimes into a fresh tree
-// that holds the image's own build directory, then the build runs between
-// restore and save.
-function imageBuild(root, sources, compile) {
+const FIRST_BUILD = 1_700_000_000_123;
+const SECOND_BUILD = FIRST_BUILD + 60_000;
+
+// One image build at the time `now`: COPY writes the sources with new mtimes
+// into a fresh tree that holds the image's own build directory, then the build
+// runs between restore and save.
+function imageBuild(root, sources, compile, now = FIRST_BUILD) {
   const app = join(root, "app");
   const resources = join(root, "resources");
   rmSync(app, { recursive: true, force: true });
@@ -49,9 +53,9 @@ function imageBuild(root, sources, compile) {
   for (const [path, content] of Object.entries(sources))
     put(join(root, path), content, copied);
   const cache = join(root, "cache/key");
-  run("restore", cache, join(app, "_build"), app, resources);
+  restore(cache, join(app, "_build"), [app, resources], now);
   compile(app);
-  run("save", cache, join(app, "_build"));
+  save(cache, join(app, "_build"));
   return app;
 }
 
@@ -65,11 +69,15 @@ test("an unchanged source keeps the mtime of the build that compiled it", () => 
         "app/apps/b/lib/b.ex": "b1",
         "resources/catalog.json": "c1",
       },
-      (app) => put(join(app, "_build/prod/lib/a/ebin/a.beam"), "a1")
+      // Compiled in the millisecond of the restore, the closest a build can be.
+      (app) =>
+        put(join(app, "_build/prod/lib/a/ebin/a.beam"), "a1", (FIRST_BUILD + 0.5) / 1000)
     );
-    const firstMtime = mtime(join(root, "app/apps/a/lib/a.ex"));
-    const resourceMtime = mtime(join(root, "resources/catalog.json"));
-    assert.ok(firstMtime > 1_500_000, "a new source gets the restore time");
+    assert.equal(
+      mtime(join(root, "app/apps/a/lib/a.ex")),
+      FIRST_BUILD,
+      "a new source gets the restore time"
+    );
 
     const second = imageBuild(
       root,
@@ -86,22 +94,43 @@ test("an unchanged source keeps the mtime of the build that compiled it", () => 
           "a1"
         );
         const beam = mtime(join(app, "_build/prod/lib/a/ebin/a.beam"));
-        assert.ok(
-          mtime(join(app, "apps/a/lib/a.ex")) <= beam,
+        assert.equal(beam, FIRST_BUILD, "the build keeps its mtime");
+        assert.equal(
+          mtime(join(app, "apps/a/lib/a.ex")),
+          FIRST_BUILD,
           "unchanged source is not stale"
         );
-        assert.ok(
-          mtime(join(app, "apps/b/lib/b.ex")) > firstMtime,
+        assert.equal(
+          mtime(join(app, "apps/b/lib/b.ex")),
+          SECOND_BUILD,
           "changed source is stale"
         );
-        assert.ok(
-          mtime(join(app, "apps/new/lib/new.ex")) > firstMtime,
+        assert.equal(
+          mtime(join(app, "apps/new/lib/new.ex")),
+          SECOND_BUILD,
           "new source is stale"
         );
-      }
+      },
+      SECOND_BUILD
     );
-    assert.equal(mtime(join(second, "apps/a/lib/a.ex")), firstMtime);
-    assert.equal(mtime(join(root, "resources/catalog.json")), resourceMtime);
+    assert.equal(mtime(join(second, "apps/a/lib/a.ex")), FIRST_BUILD);
+    assert.equal(mtime(join(root, "resources/catalog.json")), FIRST_BUILD);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a copy of a copy keeps every millisecond", () => {
+  const root = mkdtempSync(join(tmpdir(), "mix-build-cache-"));
+  try {
+    const all = Array.from({ length: 1000 }, (_, i) => FIRST_BUILD + i);
+    for (const ms of all) put(join(root, "a", `${ms}`), "", (ms + 0.5) / 1000);
+    mirror(join(root, "a"), join(root, "b"));
+    mirror(join(root, "b"), join(root, "c"));
+    assert.deepEqual(
+      all.map((ms) => mtime(join(root, "c", `${ms}`))),
+      all
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

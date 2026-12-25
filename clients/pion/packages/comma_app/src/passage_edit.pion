@@ -13,141 +13,63 @@ struct PassageTarget {
   thread : String
   media : String
   file : comma_app_state::ChatFile
+  // (the page's text and where each line's begins in it, as of an edit)
   mut version : Int
+  mut text : String
   mut offsets : Map[String, Int]
   asking : signals::Signal[Option[comma_app_state::DraftPassage]]
 }
 
 let passage_serial : signals::Ref[Int] = signals::ref_new(0)
 
-// The editor holds Markdown. Map the raw field boundaries through the same
-// scanner as the field's ink, so the quote never contains link destinations.
-fn passage_text(w : String, a : Int, z : Int) -> (String, Int, Int) {
-  let n = utf16::len(w)
-  let hidden = Array::make(n, false)
-  let _ = doc_inline_scan(w, 0L, hidden~)
-  let parts : Array[String] = []
-  let mut start = a
-  let mut end = z
-  let mut from = 0
-  for i in 0..<n {
-    if hidden[i] {
-      if from < i { parts.push(utf16::slice(w, from, i)) }
-      from = i + 1
-      if i < a { start -= 1 }
-      if i < z { end -= 1 }
-    }
+// (what is selected as a passage of the page: its words as the page's text has them, and what is round them)
+fn selected_passage(t : PassageTarget, e : DocEditing) -> Option[comma_app_state::DraftPassage] {
+  let sel = e.ed.sel
+  if sel.empty() || sel.kind == comma_app_state::PmSelKind::PmOne { return None }
+  let (text, starts) = e.view.text()
+  let len = utf16::len(text)
+  let at = fn(pos : Int) -> Option[Int] {
+    let (l, off) = e.view.spot(pos)?
+    Some(starts.get(l.key)? + comma_app_state::line_text_at(l.node, off))
   }
-  if from < n { parts.push(utf16::slice(w, from, n)) }
-  (parts.join(""), start, end)
-}
-
-fn selected_passage(t : PassageTarget, e : DocEditing, p : DocFocus) -> Option[comma_app_state::DraftPassage] {
-  let (a, z) = picked_in(p)
-  if a >= z || p.at >= e.blocks.v.length() { return None }
-  let mut start = 0
-  let mut end = 0
-  let mut heading = ""
-  let mut len = 0
-  let parts : Array[String] = []
-  let append = fn(w : String, selected : Bool, inline : Bool) {
-    let (text, lo, hi) = if inline { passage_text(w, a, z) } else { (w, a, z) }
-    if selected {
-      start = len + lo
-      end = len + hi
-    }
-    parts.push(text)
-    len += utf16::len(text)
-  }
-  for i, b in e.blocks.v {
-    if b.cells.length() > 0 {
-      for row, cells in b.cells {
-        for col, w in cells { append(w, i == p.at && row * 1000 + col == p.cell, true) }
-      }
-    } else {
-      append(b.text, i == p.at, takes_inline(b.kind))
-      if i <= p.at && b.kind is comma_app_state::DocKind::DocHeading(_) { heading = parts[parts.length() - 1].trim(" \t\n\r").to_string() }
-    }
-  }
+  let (start, end) = match (at(sel.from()), at(sel.to())) { (Some(a), Some(z)) => (a, z); _ => return None }
   if start >= end || end > len || end - start > 4000 { return None }
-  let text = parts.join("")
   let quote = utf16::slice(text, start, end)
   if quote.trim(" \t\n\r").to_string() == "" { return None }
   passage_serial.v = passage_serial.v + 1
   Some(comma_app_state::DraftPassage::{
     key: comma_app_state::passage_prefix + passage_serial.v.to_string(), file: t.file.name, media: t.media,
-    reference: t.m.passage_reference(t.thread, t.file), start, quote, heading,
+    reference: t.m.passage_reference(t.thread, t.file), start, quote, heading: e.ed.doc.heading_over(sel.from()),
     before: utf16::slice(text, if start > 80 { start - 80 } else { 0 }, start),
     after: utf16::slice(text, end, if end + 80 < len { end + 80 } else { len }),
   })
 }
 
-fn page_field_sets(e : DocEditing, at : Int, cell : Int, w : String, mono : Bool) -> Array[ui::WordsSet] {
-  let sets = if mono { [] } else { doc_inline_sets(w, comma_ui::colors().markdown_text_link) }
-  match e.passage {
-    Some(target) => passage_marks(sets, target, e, at, cell, w, mono)
-    None => ()
-  }
-  sets
-}
-
-fn passage_marks(sets : Array[ui::WordsSet], t : PassageTarget, e : DocEditing, at : Int, cell : Int, w : String, mono : Bool) -> Unit {
+// (the passages asked about marked on a line: each stands where it was told while the page's words there are its own)
+fn passage_marks(sets : Array[ui::WordsSet], t : PassageTarget, e : DocEditing, l : comma_app_state::PageLine) -> Unit {
   let marks = t.m.passages_for(t.thread)
+  let asked = marks.length()
   match t.asking.get() { Some(p) => marks.push(p); None => () }
   if marks.length() == 0 { return }
-  // One prefix scan per revision, shared by every field that paints a mark.
+  // One prefix scan per revision, shared by every line that paints a mark.
   let version = e.changed.get()
   if t.version != version {
     t.version = version
-    t.offsets = Map::new()
-    let mut pos = 0
-    for i, b in e.blocks.v {
-      if b.cells.length() > 0 {
-        for row, cells in b.cells {
-          for col, words in cells {
-            t.offsets.set(i.to_string() + ":" + (row * 1000 + col).to_string(), pos)
-            pos += utf16::len(passage_text(words, 0, 0).0)
-          }
-        }
-      } else {
-        t.offsets.set(i.to_string() + ":-1", pos)
-        pos += utf16::len(if takes_inline(b.kind) { passage_text(b.text, 0, 0).0 } else { b.text })
-      }
-    }
+    let (text, starts) = e.view.text()
+    t.text = text
+    t.offsets = starts
   }
-  let offset = match t.offsets.get(at.to_string() + ":" + cell.to_string()) { Some(pos) => pos; None => return }
-  let n = utf16::len(w)
-  let mut nearby = false
-  for p in marks {
-    if p.media == t.media && p.start >= offset && p.start < offset + n { nearby = true; break }
-  }
-  if !nearby { return }
-  // Code and source fields show every character, including Markdown delimiters.
-  let hidden = if mono { [] } else { Array::make(n, false) }
-  let text = if mono { w } else {
-    let _ = doc_inline_scan(w, 0L, hidden~)
-    passage_text(w, 0, 0).0
-  }
-  for p in marks {
-    let a = p.start - offset
+  let from = match t.offsets.get(l.key) { Some(pos) => pos; None => return }
+  let n = utf16::len(comma_app_state::line_text(l.node))
+  for i, p in marks {
+    let a = p.start
     let z = a + utf16::len(p.quote)
-    if p.media != t.media || a < 0 || z > n { continue }
-    let mut lo = a
-    let mut hi = z
-    if !mono {
-      let mut count = 0
-      lo = -1
-      hi = -1
-      for j in 0..<n {
-        if !hidden[j] {
-          if count == a { lo = j }
-          count += 1
-          if count == z { hi = j + 1; break }
-        }
-      }
-    }
-    if lo >= 0 && hi > lo && utf16::slice(text, a, z) == p.quote {
-      sets.push(ui::WordsSet::{ from: lo, to: hi, weight: 0, style: ui::words_set_underline, color: 0L, ground: comma_ui::alpha(comma_ui::colors().bg_brand_solid, 0.14), leads: false, strike: false })
+    if p.media != t.media || a >= from + n || z <= from || utf16::slice(t.text, a, z) != p.quote { continue }
+    let lo = comma_app_state::line_text_at(l.node, if a > from { a - from } else { 0 }, back=true)
+    let hi = comma_app_state::line_text_at(l.node, if z < from + n { z - from } else { n }, back=true)
+    if hi > lo {
+      // (`.comma-document-edit-mark[data-open="true"]`: the one the window is about has no line under it)
+      sets.push(ui::WordsSet::{ from: lo, to: hi, weight: 0, style: if i < asked { ui::words_set_underline } else { 0 }, color: 0L, ground: comma_ui::alpha(comma_ui::colors().bg_brand_solid, 0.14), leads: false, strike: false })
     }
   }
 }
@@ -155,8 +77,8 @@ fn passage_marks(sets : Array[ui::WordsSet], t : PassageTarget, e : DocEditing, 
 fn passage_window(page : view::View, layer : comma_ui::Layer, e : DocEditing, t : PassageTarget) -> () -> Unit {
   let close = fn() { t.asking.set(None) }
   let open = fn() {
-    match signals::untracked(fn() { e.focused.get() }) {
-      Some(p) if p.view.alive() && !p.field.composing() => t.asking.set(signals::untracked(fn() { selected_passage(t, e, p) }))
+    match e.surface.v {
+      Some(s) if !s.is_composing() => t.asking.set(signals::untracked(fn() { selected_passage(t, e) }))
       _ => ()
     }
   }
@@ -165,13 +87,10 @@ fn passage_window(page : view::View, layer : comma_ui::Layer, e : DocEditing, t 
     false
   })
   layer.holder(page).show(fn() { t.asking.get() is Some(_) }, fn(slot : view::View) -> Unit {
-    let (p, q) = match signals::untracked(fn() { (e.focused.get(), t.asking.get()) }) {
-      (Some(p), Some(q)) => (p, q)
-      _ => return
-    }
+    let q = match signals::untracked(fn() { t.asking.get() }) { Some(q) => q; None => return }
     let field = ui::Field::new()
     let add = fn() {
-      if field.composing() || !slot.alive() || !p.view.alive() || t.asking.get() != Some(q) { return }
+      if field.composing() || !slot.alive() || t.asking.get() != Some(q) { return }
       let m = t.m
       // selectionsFit counts files only. A passage adds no file.
       if staged_count(m.pasted_for(t.thread), m.attachments_for(t.thread)) > comma_app_state::ATTACHMENTS_MAX {
@@ -182,7 +101,9 @@ fn passage_window(page : view::View, layer : comma_ui::Layer, e : DocEditing, t 
       m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StagePassage(t.thread, q, field.text()))))
     }
     let card = slot.box(fn(c : view::View) -> Unit {
-      let _ = c.over(view::Live::Is(true)).beside(p.view.id(), side=view::Side::Bottom, along=view::Along::Start, offset=comma_tokens::space_md, padding=comma_tokens::space_xl, piece=fn(_w, _h) { picked_piece(p) }, while_seen=true)
+      let come = comma_ui::opening(c, fn() { true }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_enter, in_ease=css_ease)
+      let _ = c.alpha(view::Live::By(fn() { come.shown(c) }))
+      let _ = c.over(view::Live::Is(true)).beside(page.id(), side=view::Side::Bottom, along=view::Along::Start, offset=comma_tokens::space_md, padding=comma_tokens::space_xl, piece=fn(_w, _h) { picked_piece(e, page) }, while_seen=true)
       let pad = comma_tokens::space_lg
       let _ = c.width(view::Live::By(fn() {
         let available = layer.node().rect().2 - comma_tokens::space_xl * 2.0
@@ -229,7 +150,7 @@ fn passage_window(page : view::View, layer : comma_ui::Layer, e : DocEditing, t 
         if x < l || x > l + w || y < top || y > top + h { close() }
       }
     }, at_start=false)
-    card.reacts(fn() { (picked_in(p), e.changed.get(), e.shape.get(), t.m.ui.workspace_id.get(), t.m.session_gate.get()) }, fn(_) { close() }, at_start=false)
+    card.reacts(fn() { ({ let _ = e.picked.get(); (e.ed.sel.anchor, e.ed.sel.head) }, e.changed.get(), t.m.ui.workspace_id.get(), t.m.session_gate.get()) }, fn(_) { close() }, at_start=false)
     card.reacts(fn() { card.focus_within() }, fn(on : Bool) { if !on && !card.window_held() { close() } }, at_start=false)
   }, at_once=true)
   open

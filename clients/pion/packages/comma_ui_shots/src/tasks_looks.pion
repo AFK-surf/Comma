@@ -1,0 +1,88 @@
+// Tasks' parts as the React app draws them (comma_app tasks.pion): the List's rows with their chips, wide and squeezed
+// into a narrow window; the Board's cards with the same chips; a reply open under a Feed entry; the filter's Updated
+// date windows; a list read that failed, said in its notice. Made-up names.
+//
+//   tasks-looks-list-light.png, -list-narrow-, -board-, -reply-, -dates- and -failed- (and dark)
+
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "film"
+import "view"
+
+fn tkl_meta(id : String, labels : Array[String]) -> comma_app_state::TaskMeta {
+  comma_app_state::TaskMeta::{ requested_by_avatar: "", host: None, id, activity: "active", labels, origin: "", pull: None, repeats: None, together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: comma_app_state::fixture_now_ms, client_platform: "" }
+}
+
+fn tkl_model(view : comma_app_state::TasksView, w : Double, h : Double, failed : Bool) -> comma_app_state::AppModel {
+  let ago = fn(min : Int64) { comma_app_state::fixture_now_ms - min * 60000L }
+  let task = fn(id : String, title : String, state : comma_app_state::TaskState, min : Int64) {
+    comma_app_state::TaskItem::{ id, title, state, assignee: "p-lin", priority: 1, updated_ms: ago(min), report: "" }
+  }
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(view, None, None), w=w, h=h, tasks=[
+    task("t-numbers", "Check the Q4 revenue of the three channels", comma_app_state::TaskState::InProgress, 4L),
+    task("t-app", "Get the Android app through review", comma_app_state::TaskState::InProgress, 12L),
+    task("t-q4", "Q4 report", comma_app_state::TaskState::NeedsReview, 26L),
+    task("t-trip", "Book the team's train to the offsite", comma_app_state::TaskState::NeedsReview, 50L),
+  ])
+  let label = fn(id : String, name : String, color : String) { comma_app_state::LabelRow::{ id, name, color, description: "", created_ms: 0L, task_count: None } }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([
+    label("l-fin", "Finance", "success"),
+    label("l-fol", "Customer feedback follow-up", "blue"),
+    label("l-rel", "Release", "purple"),
+    label("l-bug", "Bug", "error"),
+  ]) })))
+  let fed = fn(f : comma_app_state::MoreFeed) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f))) }
+  let daily = comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::Cron("0 9 * * *", "Asia/Shanghai"), next_run_ms: 0L }
+  fed(comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..tkl_meta("t-numbers", ["l-fin", "l-fol", "l-rel", "l-bug"]), origin: "slack" },
+    comma_app_state::TaskMeta::{ ..tkl_meta("t-app", ["l-rel", "l-bug"]), repeats: Some(daily) },
+    tkl_meta("t-q4", ["l-fin"]),
+    comma_app_state::TaskMeta::{ ..tkl_meta("t-trip", []), origin: "task_request", requested_by: "Alice", requested_by_id: "u_alice" },
+  ]))
+  let entry = fn(id : String, title : String, min : Int64, words : String) {
+    comma_app_state::FeedEntry::{ id: "e-" + id, conversation: id, group: "g-1", title, state: comma_app_state::TaskState::NeedsReview, origin: "", is_loop: false, loop_kind: "", task_updated_ms: ago(min), occurred_ms: ago(min), review_version: 2L, trigger_text: "", outcome_text: words, outcome_message_id: "m-" + id, milestones: [], milestone_count: 0, media: [], files: [], pull: None }
+  }
+  fed(comma_app_state::MoreFeed::TaskFeed(comma_app_state::TaskFeedData::{ ..comma_app_state::task_feed_none, loaded: true, entries: [
+    entry("t-q4", "Q4 report", 26L, "The report is ready to read."),
+    entry("t-trip", "Book the team's train to the offsite", 50L, "Two trains leave before nine. Which one do you want?"),
+  ] }))
+  if failed {
+    fed(comma_app_state::MoreFeed::TasksLoad(comma_app_state::TasksLoad::{ loading: false, error: "network", more_failed: true }))
+  }
+  m
+}
+
+fn tkl_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failures = 0
+  let filter = "tap " + comma_app::msg("tasks_filter_by_status") + "\nwait 400\ntap " + comma_app::msg("tasks_filter_dates") + "\nwait 400\ntap " + comma_app::msg("tasks_filter_updated_date") + "\nwait 600"
+  let shots : Array[(String, comma_app_state::TasksView, Double, Bool, String)] = [
+    ("list", comma_app_state::TasksView::List, 1440.0, false, ""),
+    ("list-narrow", comma_app_state::TasksView::List, 680.0, false, ""),
+    ("board", comma_app_state::TasksView::Board, 1440.0, false, ""),
+    ("reply", comma_app_state::TasksView::Feed, 1440.0, false, "tap " + comma_app::msg("task_feed_reply") + "\nwait 900"),
+    ("dates", comma_app_state::TasksView::List, 1440.0, false, filter),
+    ("failed", comma_app_state::TasksView::Board, 1440.0, true, "wait 600"),
+  ]
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    for s in shots {
+      let name = "tasks-looks-\{s.0}-\{mode}"
+      if !wanted(name) {
+        continue
+      }
+      let path = "\{dir}/\{name}.png"
+      let ok = film::picture(fn(root : view::View) -> Unit {
+        comma_app::set_web_views(None)
+        comma_ui::set_theme(None)
+        comma_app::app_root(root, tkl_model(s.1, s.2, 700.0, s.3))
+      }, path~, w=s.2, h=700.0, scale=2.0, dark~, script=s.4, at=1500.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failures += 1
+      }
+    }
+  }
+  failures
+}

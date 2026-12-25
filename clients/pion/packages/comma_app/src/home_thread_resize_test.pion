@@ -371,7 +371,7 @@ test "dock cards: beside Router threads a question on a thread's root is shown a
   t.dispose()
 }
 
-test "dock cards: without Router threads Answer brings the question into view as before, nothing lit" {
+test "dock cards: without Router threads Answer shows and lights the question's message in the chat, no thread opened" {
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   ui::set_pointing(None)
@@ -382,9 +382,13 @@ test "dock cards: without Router threads Answer brings the question into view as
   t.run_for(400.0)
   m.act(comma_app_state::AppAction::ChatLoaded("home", chat))
   t.run_for(600.0)
-  let before = m.more.step_reveal.get()
+  let before = m.more.step_reveal.get().2
   t.click(view::Role::Button, label=prompt)
-  t.run_for(800.0)
-  debug_assert(m.rt_open_root() == "" && m.more.step_reveal.get() == before, "as before threads: no thread, nothing lit")
+  t.run_for(200.0)
+  debug_assert(m.rt_open_root() == "" && m.more.step_reveal.get() == ("home", "qc", before + 1), "no thread opened, its message asked for")
+  let lit = comma_ui::colors().utility_brand_50
+  let mut seen = false
+  for d in t.drawn() { if d.ground == lit && d.alpha > 0.0 { seen = true } }
+  debug_assert(seen, "and lit where it is")
   t.dispose()
 }

@@ -57,7 +57,7 @@ pub struct Interrupt {
 
 pub fn Interrupt::new() -> Interrupt {
   let s : Array[Int] = [-1, 0, -1]
-  Interrupt::{ state: Mutex::new(s) }
+  Interrupt::{ state: Mutex::new(move s) }
 }
 
 // Ends the connection's read or write under way now; a connection opened after this is closed at once.

@@ -97,6 +97,7 @@ test "bridge attachments: a failed upload, pasted or picked, is sent again with 
   r.b.act(comma_app_state::AppAction::SendTo("home", "Read these"))
   debug_assert(home.length() == 1 && home[0].contains("/uploads/first.txt") && home[0].contains("/uploads/other.txt"), "both go with the message: " + home.join("|"))
   debug_assert(r.b.more.kept.length() == 0, "sent: their bytes let go")
+  r.b.assert_current()
 }
 
 test "bridge attachments: the pictures a composer holds reach the model, and leave it as they leave the composer" {
@@ -116,6 +117,7 @@ test "bridge attachments: the pictures a composer holds reach the model, and lea
   r.app.settle()
   r.b.sync()
   debug_assert(signals::untracked(fn() { m.more.attach_pictures.get() }).length() == 0 && r.b.more.kept.length() == 0, "signed out: none")
+  r.b.assert_current()
 }
 
 test "bridge commands: `/compact` as the composer writes it is the Router chat's message as it stands, shown /compact" {
@@ -138,6 +140,7 @@ test "bridge commands: `/compact` as the composer writes it is the Router chat's
     }
   }
   debug_assert(shown, "its bubble says /compact")
+  r.b.assert_current()
 }
 
 fn find_kept(xs : Array[KeptFile], key : String) -> Option[KeptFile] {
@@ -201,6 +204,7 @@ test "P1-301 bridge: local-path chunked upload streams without caching bytes, sy
   r.b.sync()
   debug_assert(r.app.host.core.group_uploads_active() == 0 && r.app.host.core.group_uploads_queued() == 0, "sign-out clears core uploads")
   debug_assert(signals::untracked(fn() { m.more.attach_progress.get() }).length() == 0, "sign-out clears progress map")
+  r.b.assert_current()
 }
 
 test "P1-301 bridge: non-image raw-byte buffers release promptly upon upload completion" {
@@ -209,6 +213,7 @@ test "P1-301 bridge: non-image raw-byte buffers release promptly upon upload com
   debug_assert(match find_kept(r.b.more.kept, "raw-1") { Some(k) => k.bytes.length() == 11; None => false }, "bytes kept while uploading for retry")
   attach_answer(r, 201, "{\"path\":\"/uploads/notes.txt\",\"name\":\"notes.txt\",\"size\":11}")
   debug_assert(match find_kept(r.b.more.kept, "raw-1") { Some(k) => k.bytes.length() == 0; None => false }, "non-image bytes released once Uploaded")
+  r.b.assert_current()
 }
 
 fn r5_home_failure() -> (Run, String, String) {
@@ -236,6 +241,7 @@ test "P1-301 R5: resolved Home publishes failed status and missing attachment th
   let (r, id, _) = r5_home_failure()
   debug_assert(r.b.model.send_failed(id).is_some(), "Home failed notice published to model")
   debug_assert(r.b.model.send_missing_attachments(id).length() == 1, "Home notice has real reattach action")
+  r.b.assert_current()
 }
 
 test "P1-301 R5: Home discard and rebind resolve logical home thread to real Home conversation" {
@@ -243,6 +249,7 @@ test "P1-301 R5: Home discard and rebind resolve logical home thread to real Hom
   attach_do(r, comma_app_state::MoreCmd::DiscardSend("home", id))
   debug_assert(r.app.host.core.missing_send_attachments(conv, id).length() == 0, "Home discard cleared failed row in Core")
   debug_assert(r.b.model.send_missing_attachments(id).length() == 0, "Home discard cleared missing attachments in model")
+  r.b.assert_current()
 }
 
 fn r7_review_app(saved : Map[String, String], workspaces : String) -> (comma_core::FakeHost, Bridge, () -> Unit) {
@@ -335,6 +342,12 @@ test "P1-301 R8: cold recovery uses single draft:home:<ws> key, preserves prior 
   debug_assert(next4.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "cold resolution 4")
   update4()
   debug_assert(view4.model.draft_for("home") == "fresh edit", "existing user edit preserved over returned draft")
+  b.assert_current()
+  view.assert_current()
+  cold.assert_current()
+  b3.assert_current()
+  view3.assert_current()
+  view4.assert_current()
 }
 
 test "P1-301 R9: immediate Home router retry inside 500ms draft debounce persists current Home draft atomically with source delete" {
@@ -376,4 +389,8 @@ test "P1-301 R9: immediate Home router retry inside 500ms draft debounce persist
   debug_assert(next2.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, answer), "cold resolution 2")
   update2()
   debug_assert(view2.model.draft_for("home") == "returned words edited", "cold field preserved edited draft on immediate retry: [" + view2.model.draft_for("home") + "]")
+  b.assert_current()
+  view.assert_current()
+  b2.assert_current()
+  view2.assert_current()
 }

@@ -81,7 +81,8 @@ pub fn Bridge::report_computer_context(self : Bridge, workspace : String, c : co
 }
 
 ///|
-/// The workspace open now ("" none).
-pub fn Bridge::workspace_open(self : Bridge) -> String {
-  self.workspace_seen
+/// The signed-in account's own workspace, the only one told what this computer has ("" while it is not ready or no one
+/// is signed in): never the workspace open, which may be a team's.
+pub fn Bridge::onboarding_workspace(self : Bridge) -> String {
+  self.ports.core.onboarding_workspace()
 }

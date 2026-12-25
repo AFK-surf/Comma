@@ -206,6 +206,7 @@ defmodule CommaWeb.StationEndpoints do
         url =
           origin
           |> String.replace_prefix("https://", "wss://")
+          # nosem: javascript.lang.security.detect-insecure-websocket -- the scheme follows the site's own origin (https gives wss://)
           |> String.replace_prefix("http://", "ws://")
 
         json(conn, 200, Map.put(ticket, "url", url <> "/v1/comma/station-relay"))

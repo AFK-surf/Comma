@@ -385,7 +385,8 @@ fn drive_mesh(s : Scope, way : Channel[Port]) -> Unit {
 fn Host::answer(self : Host, op : Int64, text : String, error : String, bytes : Option[Bytes]) -> Unit {
   self.waits.remove(op)
   let cell = match bytes {
-    Some(b) => Some(Mutex::new([b]))
+    // (a copy: the engine may still hold what came)
+    Some(b) => Some(Mutex::new([b.slice(0, b.length())]))
     None => None
   }
   the_gate.say(Said::{ id: op, json: text, error, bytes: cell })

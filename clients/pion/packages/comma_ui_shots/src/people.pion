@@ -1,0 +1,248 @@
+// People, Nearby and AirDrop, and the account menu in a Team Workspace.
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn people_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    ("13-people", 1440.0, 900.0, 25),
+    ("13-people-add-menu", 1440.0, 900.0, 80),
+    ("13-people-invite-dialog", 1440.0, 900.0, 81),
+    ("13-people-person-tasks", 1440.0, 900.0, 82),
+    ("13-people-together", 1440.0, 900.0, 83),
+    ("13-people-request", 1440.0, 900.0, 84),
+    // (no one yet; a Task row under the pointer; whom a Task together is with, its menu open)
+    ("13-people-empty", 1440.0, 900.0, 3801),
+    ("13-people-row-menu", 1440.0, 900.0, 3802),
+    ("13-people-together-picker", 1440.0, 900.0, 3803),
+    // (People as PeopleRoute.tsx lists them: by the name shown in any case, their pictures where they have one, no one
+    // chosen ("Select a person."); then one chosen, their picture large)
+    ("13-people-faces", 1440.0, 900.0, 236),
+    ("13-people-faces-person", 1440.0, 900.0, 237),
+    // (the account menu in a Team Workspace the account administers, Switch workspace open beside it: the account's
+    // email over its workspaces ("Personal" its own), an invitation, then Account: another account kept, Create team
+    // workspace…, Add an account…)
+    ("14-account-menu-switch", 1440.0, 900.0, 238),
+  ]
+}
+
+fn nearby_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // (Nearby and AirDrop: nearby.pion)
+    ("46-nearby-people-dialog", 1440.0, 900.0, 227),
+    ("46-nearby-connect-card", 1440.0, 900.0, 228),
+    ("46-nearby-connect-card-wave", 1440.0, 900.0, 229),
+    ("46-nearby-connect-card-connected", 1440.0, 900.0, 230),
+    ("46-airdrop-offer-toast", 1440.0, 900.0, 231),
+    ("46-airdrop-receiving-toasts", 1440.0, 900.0, 232),
+  ]
+}
+
+// (a picture of these drawn on a page of its own: whether `which` was one)
+fn people_own_page(root : view::View, which : Int, w : Double, h : Double) -> Bool {
+  if which >= 227 && which <= 232 {
+    nearby_shot_page(root, which, w, h)
+    return true
+  }
+  false
+}
+
+// (what the app holds in picture `which`, over the fixture: app_page.pion)
+fn people_state(m : comma_app_state::AppModel, which : Int) -> Unit {
+  match which {
+    25 => { let _ = m.dispatch(comma_app_state::AppAction::OpenPerson(Some("p-kai"))) }
+    80 | 81 | 82 | 83 | 84 | 3801 | 3802 | 3803 => shot_people(m, which)
+    236 | 237 => shot_people_faces(m, which)
+    238 => shot_account_menu(m)
+    _ => ()
+  }
+}
+
+// (what is done to picture `name` before it is taken, as a person would; "" nothing)
+fn people_script(name : String) -> String {
+  let said = match name {
+    "13-people-row-menu" => "move 900 454\nwait 600"
+    "13-people-together-picker" => "tap " + comma_app::msg("people_add_people") + "\nwait 600"
+    _ => ""
+  }
+  if said != "" {
+    return said
+  }
+  if name == "14-account-menu-switch" {
+    "tap Acme\nwait 500\ntap " + comma_app::msg("nav_workspace_switcher") + "\nwait 700"
+  } else if name == "46-nearby-connect-card-connected" {
+    "wait 3400\ntap " + comma_app::msg("nearby_connect") + "\nwait 1200"
+  } else if name == "46-nearby-people-dialog" {
+    "tap " + comma_app::msg("people_add") + "\nwait 400\ntap " + comma_app::msg("nearby_dialog_title") + "\nwait 1200"
+  } else if name == "13-people-add-menu" {
+    "tap " + comma_app::msg("people_add") + "\nwait 600"
+  } else if name == "13-people-invite-dialog" {
+    "tap " + comma_app::msg("people_add") + "\nwait 400\ntap " + comma_app::msg("people_add_enter") + "\nwait 400\ntap " + comma_app::msg("task_requests_invite_link") + "\npaste https://app.comma.surf/#/settings?category=task-requests&invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde\nwait 600"
+  } else if name == "13-people-request" {
+    "tap " + comma_app::msg("people_send_request") + "\nwait 500\ntap Ann Lee\nwait 600"
+  } else {
+    ""
+  }
+}
+
+// (People's pictures: made-up people (example.com))
+fn shot_people(m : comma_app_state::AppModel, which : Int) -> Unit {
+  // (a personal workspace People works in)
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "ws_lin", name: "Lin's workspace", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "ws_lin")))
+  let person = fn(id : String, name : String, sends : Option[(String, Bool)], receives : String) { comma_app_state::PersonRow::{ id, name, email: id + "@example.com", sends, receives, blocked: false, avatar: "" } }
+  let people = [
+    person("u_ann", "Ann Lee", Some(("g_ann", false)), "g_open"),
+    person("u_bo", "Bo Chen", Some(("g_bo", true)), ""),
+    person("u_long", "Alexandria Catherine Montgomery-Fitzgerald of Westminster Ab", None, ""),
+    person("u_mia", "Mia Park", Some(("g_mia", false)), ""),
+  ]
+  let now = comma_app_state::fixture_now_ms
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Me("u_lin")))))
+  let feed = comma_app_state::SettingsFeed::{
+    ..m.settings_feed.get(),
+    people: Some(if which == 3801 { [] } else { people }),
+    targets: [
+      comma_app_state::TargetRow::{ grant: "g_full", owner_id: "u_ann", owner: "Ann Lee", workspace: "Ann Home", sent_today: 20, daily_limit: 20, full: true },
+      comma_app_state::TargetRow::{ grant: "g_open", owner_id: "u_ann", owner: "Ann Lee", workspace: "Ann Lab", sent_today: 3, daily_limit: 20, full: false },
+    ],
+    incoming_requests: Some([
+      comma_app_state::IncomingRequestRow::{ avatar: "", id: "rq1", sender_id: "u_ann", task: "", sender: "Ann Lee", email: "u_ann@example.com", title: "Review the launch checklist", content: "Please", status: "pending", task_status: "", created_ms: now - 600000L, decline_reason: "", cft: None },
+      comma_app_state::IncomingRequestRow::{ avatar: "", id: "rq2", sender_id: "u_ann", task: "", sender: "Ann Lee", email: "u_ann@example.com", title: "Old copy edits", content: "Please", status: "declined", task_status: "", created_ms: now - 90000000L, decline_reason: "", cft: None },
+    ]),
+    sent_requests: Some([
+      comma_app_state::SentRequestRow::{ avatar: "", id: "s1", to_id: "u_ann", to: "Ann Lee", email: "u_ann@example.com", title: "Book the offsite venue", content: "", status: "pending", sender_status: "", decline_reason: "", task_status: "", reply: "", updated_ms: now - 7200000L },
+    ]),
+    entered: if which == 81 { Some(comma_app_state::EnteredLink::{ kind: "invite", ready: true, accepted: false, inviter: "Ray Ortiz", workspace: "Ray's workspace", own: false, provider: "", account: "", back: None, reciprocal: None, read: 0 }) } else { None },
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
+  let tasks = m.tasks.get().copy()
+  tasks.push(comma_app_state::TaskItem::{ id: "t-tog", title: "Plan the team offsite", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 0, updated_ms: now - 1800000L, report: "" })
+  let _ = m.dispatch(comma_app_state::AppAction::TasksLoaded(tasks))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([comma_app_state::TaskMeta::{ requested_by_avatar: "", host: None, id: "t-tog", activity: "running", labels: [], origin: "", pull: None, repeats: None, together: ["u_ann"], together_count: 1, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }]))))
+  match which {
+    82 | 84 | 3802 => { let _ = m.dispatch(comma_app_state::AppAction::OpenPerson(Some("u_ann"))) }
+    83 | 3803 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenPerson(Some("u_ann")))
+      let _ = m.dispatch(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherOpen(["u_ann", "u_bo"], false)))
+      let _ = m.dispatch(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherAddEmail("casey@example.com")))
+    }
+    _ => ()
+  }
+}
+
+// (People's faces: made-up people (example.com) named in mixed case, some known by their email only, most with a
+// picture (its bytes here, read as `person_avatar_key`); 237 one of them chosen)
+fn shot_people_faces(m : comma_app_state::AppModel, which : Int) -> Unit {
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "ws_lin", name: "Lin's workspace", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "ws_lin")))
+  let person = fn(id : String, name : String, email : String, face : Bool) {
+    comma_app_state::PersonRow::{ id, name, email, sends: None, receives: "", blocked: false, avatar: if face { comma_app::person_avatar_key(id, "rev-" + id) } else { "" } }
+  }
+  // (as the server lists them, the latest first: People orders them by name)
+  let people = [
+    person("u_zara", "Zara Lin", "zara@example.com", false),
+    person("u_jin", "JIN PARK", "jin@example.com", true),
+    person("u_sky", "sky dark", "sky@example.com", false),
+    person("u_ann", "", "ann@example.com", true),
+    person("u_zoe", "", "zoe.wu@example.com", true),
+    person("u_zed", "", "zed@example.com", true),
+  ]
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), people: Some(people) })))
+  for p in people {
+    if p.avatar != "" {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(p.avatar, comma_app_state::MediaState::MediaHere(comma_app::sample_png(), "image/png")))))
+    }
+  }
+  if which == 237 {
+    let _ = m.dispatch(comma_app_state::AppAction::OpenPerson(Some("u_jin")))
+  }
+}
+
+// (the account menu's pictures: a Team Workspace the account administers worked in, its own and another team's beside
+// it, an invitation waiting, another account kept on this device; all made up)
+fn shot_account_menu(m : comma_app_state::AppModel) -> Unit {
+  let fed = fn(f : comma_app_state::MoreFeed) { let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f))) }
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws_own", name: "Default workspace", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws_acme", name: "Acme", kind: "team", org_name: "Acme AI, Inc.", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws_design", name: "design-team", kind: "team", org_name: "", icon_hash: "ic1", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws_xp", name: "xp test", kind: "team", org_name: "", icon_hash: "", status: "", org_status: None },
+  ], "ws_acme")))
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspaceRights(true, true)))
+  // (the desktop app: accounts kept on this device, Add an account…)
+  fed(comma_app_state::MoreFeed::Abilities([comma_app_state::app_menu]))
+  let feed = m.settings_feed.get()
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, avatar_id: "av1", other_accounts: [("u_kai", "kai@example.com")] })))
+  fed(comma_app_state::MoreFeed::Media("team-avatar::av1", comma_app_state::MediaState::MediaHere(comma_app::sample_png(), "image/png")))
+  fed(comma_app_state::MoreFeed::Media(comma_app::org_icon_key("ws_design", "ic1"), comma_app_state::MediaState::MediaHere(comma_app::sample_png(), "image/png")))
+  fed(comma_app_state::MoreFeed::Invitations([comma_app_state::TeamInvitationRow::{ binding_id: "b-inv-1", binding_version: 1L, org_name: "Northwind Labs", invited_by: "Ray Ortiz", comma_email: "lin@example.com", invited_by_email: "ray@example.com" }], []))
+}
+
+// (Nearby and AirDrop: 227 People's Add someone nearby, the list found three, one asked and one connected; 228 the
+// connect card once the invite was read (229 its face coming out of the wave); 230 connected one way; 231 an AirDrop
+// offer to the conversation shown; 232 one arriving and one done, several files on a strip)
+fn nearby_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let route = if which == 227 { comma_app_state::Route::Place(comma_app_state::Nav::People) } else { comma_app_state::Route::Home }
+  let m = comma_app_state::AppModel::new(route~, clock=comma_app_state::fixture_now_ms, w~, h~)
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "ws_lin", name: "Lin", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "ws_lin")))
+  let person = fn(id : String, name : String) { comma_app_state::PersonRow::{ id, name, email: id + "@example.com", sends: None, receives: "", blocked: false, avatar: "" } }
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, people: Some([person("u_kai", "Kai Chen"), person("u_mia", "Mia Park")]) })))
+  let token = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"
+  let offers = if which >= 228 && which <= 230 { [comma_app_state::NearbyOffer::{ invite: token, request_id: "rq-1", sender_name: "Ada Lovelace’s Comma" }] } else { [] }
+  let _ = m.dispatch(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::Said(comma_app_state::NearbySnapshot::{
+    revision: 1,
+    available: true,
+    scan: "done",
+    peers: [
+      comma_app_state::NearbyPeer::{ id: "ad-9", name: "Ada Lovelace’s Comma", via: "airdrop" },
+      comma_app_state::NearbyPeer::{ id: "ad-7", name: "Ray Ortiz’s Comma", via: "airdrop" },
+      comma_app_state::NearbyPeer::{ id: "lan:r-2", name: "Kai Chen’s Comma", via: "wifi" },
+    ],
+    asks: [comma_app_state::NearbyAsk::{ peer_id: "ad-7", status: "asking" }, comma_app_state::NearbyAsk::{ peer_id: "lan:r-2", status: "accepted" }],
+    offers,
+  })))
+  if which >= 228 && which <= 230 {
+    let read = comma_app_state::NearbyInviteRead::{ token, ready: true, unreadable: false, name: "Ada Lovelace", email: "ada@example.com", own: false, back: "ws_ada", accepted: None, accept_failed: false }
+    let said = fn(r : comma_app_state::NearbyInviteRead) {
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, nearby_invite: Some(r) })))
+    }
+    said(read)
+    // (230: Connect asks the core (`NearbyAccept`); its answer, accepted one way, comes 3 frames later as the desktop's
+    // comes, by the bridge's sync before a frame (`Bridge::sync` → `dispatch`, no person's act): the card busy first)
+    if which == 230 {
+      let hook = [-1]
+      m.on_effect(fn(e : comma_app_state::Effect) {
+        match e {
+          comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::NearbyAccept(_, _)) if hook[0] < 0 => {
+            let frames = [0]
+            hook[0] = ui::on_before_frame(fn() {
+              frames[0] = frames[0] + 1
+              if frames[0] == 3 {
+                ui::remove_before_frame(hook[0])
+                said({ ..read, accepted: Some(false) })
+              }
+            })
+          }
+          _ => ()
+        }
+      })
+    }
+  }
+  if which == 231 || which == 232 {
+    let file = fn(kind : String, name : String) { comma_app_state::AirDropFile::{ kind, name, size: 2048L, preview: "", preview_w: 0, preview_h: 0 } }
+    let offer = comma_app_state::AirDropTransfer::{ request_id: "rq-1", phase: "offer", sender_name: "Ada’s iPhone", chat_title: "Plan the team offsite", workspace_label: "", files: [file("image", "IMG_0412.HEIC")], link_count: 0, progress: None, can_reveal: false, unattached: 0, failure: "" }
+    let transfers = if which == 231 {
+      [offer]
+    } else {
+      [
+        { ..offer, request_id: "rq-2", phase: "receiving", progress: Some(0.62), files: [file("image", "IMG_0412.HEIC"), file("document", "offsite-agenda.pdf"), file("video", "venue-tour.mov"), file("archive", "photos.zip")] },
+        { ..offer, request_id: "rq-3", phase: "completed", sender_name: "Ray’s MacBook Pro", files: [file("document", "budget.xlsx")], can_reveal: true, unattached: 1 },
+      ]
+    }
+    let _ = m.dispatch(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::AirDropSaid(comma_app_state::AirDropSnapshot::{ revision: 1, transfers })))
+  }
+  comma_app::app_root(root, m)
+}

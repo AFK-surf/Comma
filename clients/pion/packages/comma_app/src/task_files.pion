@@ -50,16 +50,7 @@ pub fn task_file_menu(m : comma_app_state::AppModel, thread : String, task : Str
     ui::clipboard_set(fl.name)
     m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("task_panel_file_name_copied"), fl.name, comma_app_state::NoticeTone::NoticeDone)))
   })
-  let apps : Array[comma_ui::MenuRow] = []
-  match open_with_port.v {
-    Some(o) => {
-      for app in (o.apps)(fl.name) {
-        let (app_id, name) = app
-        apps.push(comma_ui::menu_item(name, fn() { (o.open)(fl.key, app_id) }, icon=ic("WindowAppIcon")))
-      }
-    }
-    None => ()
-  }
+  let apps = open_in_apps(fl.name, fn(app : String) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenChatFile(fl.key, fl.name, app, true)))) })
   if apps.length() == 0 {
     apps.push(comma_ui::menu_item(msg("ui_file_open_in_unavailable"), fn() { () }, disabled=true))
   }
@@ -89,7 +80,7 @@ let CARD_TEXT_BYTES : Int64 = 262144L
 
 // (its first lines, at most 8, of at most the first 2 KB)
 fn text_head(b : Bytes) -> String {
-  let s = b.to_string()
+  let s = comma_app_state::file_text(b)
   let mut end = if s.length() > 2048 { 2048 } else { s.length() }
   let mut lines = 0
   for i in 0..<end {
@@ -361,18 +352,31 @@ fn repo_import_dialog(owner : view::View, f : Frame, id : String, open : signals
   }, at_start=false)
   let busy = fn() { pending.get() != "" }
   let unconnected = fn() { choices().status == "unconnected" }
-  comma_ui::dialog_node(f.layer, open, fn() { msg("repo_snapshot_title") }, description=fn() { msg(if unconnected() { "repo_snapshot_not_connected" } else { "repo_snapshot_description" }) }, body=fn(b : view::View) {
+  // (gone with its Task's page)
+  gone_with_workspace(owner, m, open, fn() { () })
+  comma_ui::dialog_node(f.layer, open, fn() { msg("repo_snapshot_title") }, owner~, description=fn() { msg(if unconnected() { "repo_snapshot_not_connected" } else { "repo_snapshot_description" }) }, dismiss_while=fn() { !busy() }, body=fn(b : view::View) {
     b.show(fn() { !unconnected() }, at_once=true, fn(v : view::View) -> Unit {
       let _ = v.gap(view::Live::Is(comma_tokens::space_lg))
-      v.switch_by(fn() { (choices().status, choices().repos, locale()) }, fn(d : view::View, k : (String, Array[(String, String, String)], comma_i18n::Locale)) -> Unit {
-        let names : Array[String] = []
-        for r in k.1 {
-          names.push(r.0 + "/" + r.1)
+      let _ = comma_ui::select_node(v, f.layer, fn() {
+        let out : Array[comma_ui::SelectItem] = []
+        for i, r in choices().repos {
+          out.push(comma_ui::select_item(i.to_string(), r.0 + "/" + r.1, icon=ic("GithubBrandIcon")))
         }
-        let _ = comma_ui::dropdown_node(d, f.layer, names, repo, label=msg("coding_repo"), placeholder=match k.0 { "failed" => msg("repo_snapshot_repos_failed"); "ready" => if names.length() == 0 { msg("coding_repo_none") } else { msg("coding_repo") }; _ => msg("common_loading") }, disabled=fn() { busy() || names.length() == 0 }, size=comma_ui::ControlSize::ControlSm)
-      })
-      v.switch_by(fn() { (branches(), locale()) }, fn(d : view::View, k : (Array[String], comma_i18n::Locale)) -> Unit {
-        let _ = comma_ui::dropdown_node(d, f.layer, k.0, branch, label=msg("repo_snapshot_branch"), placeholder=msg("repo_snapshot_branch"), disabled=fn() { busy() || k.0.length() == 0 }, size=comma_ui::ControlSize::ControlSm)
+        out
+      }, fn() { repo.get().to_string() }, fn(id : String) { pick_at(repo, choices().repos.length(), id) }, label=fn() { msg("coding_repo") }, label_shown=true, placeholder=fn() {
+        match choices().status { "failed" => msg("repo_snapshot_repos_failed"); "ready" => if choices().repos.length() == 0 { msg("coding_repo_none") } else { msg("coding_repo") }; _ => msg("coding_repo") }
+      }, disabled=fn() { busy() || choices().repos.length() == 0 }, rows=comma_ui::SelectRows::RowsSm, narrow=fn() { choices().repos.length() > 50 })
+      let _ = comma_ui::select_node(v, f.layer, fn() {
+        let out : Array[comma_ui::SelectItem] = []
+        for i, b in branches() {
+          out.push(comma_ui::select_item(i.to_string(), b, icon=ic("BranchIcon")))
+        }
+        out
+      }, fn() { branch.get().to_string() }, fn(id : String) { pick_at(branch, branches().length(), id) }, label=fn() { msg("repo_snapshot_branch") }, label_shown=true, placeholder=fn() { msg("repo_snapshot_branch") }, disabled=fn() { busy() || branches().length() == 0 }, rows=comma_ui::SelectRows::RowsSm, loading=fn() {
+        match chosen() {
+          Some((o, n, _)) if choices().branches_for != o + "/" + n || choices().branches is None => Some(msg("common_loading"))
+          _ => None
+        }
       })
       // (`rounded-lg bg-secondary px-lg py-md text-sm text-secondary`, its lock first)
       let _ = v.box(fn(n : view::View) -> Unit {
@@ -446,7 +450,9 @@ fn doc_import_dialog(owner : view::View, f : Frame, id : String, open : signals:
       _ => ()
     }
   }, at_start=false)
-  comma_ui::dialog_node(f.layer, open, fn() { msg("doc_import_title") }, body=fn(b : view::View) {
+  // (gone with its Task's page)
+  gone_with_workspace(owner, m, open, fn() { () })
+  comma_ui::dialog_node(f.layer, open, fn() { msg("doc_import_title") }, owner~, body=fn(b : view::View) {
     let _ = b.gap(view::Live::Is(comma_tokens::space_lg))
     let _ = b.box(fn(w : view::View) -> Unit {
       let _ = w.gap(view::Live::Is(comma_ui::tw(1.5)))
@@ -600,7 +606,9 @@ fn change_dialog(owner : view::View, f : Frame, id : String, open : signals::Sig
       body(w)
     })
   }
-  comma_ui::dialog_node(f.layer, open, fn() { msg("repo_snapshot_pr_title") }, width=comma_tokens::dialog_width_wide, body=fn(b : view::View) {
+  // (gone with its Task's page)
+  gone_with_workspace(owner, m, open, fn() { () })
+  comma_ui::dialog_node(f.layer, open, fn() { msg("repo_snapshot_pr_title") }, owner~, width=comma_tokens::dialog_width_wide, dismiss_while=fn() { !pending.get() }, body=fn(b : view::View) {
     let _ = b.gap(view::Live::Is(comma_tokens::space_lg))
     // (which snapshot and which change, where there is more than one)
     b.switch_by(fn() { match files() { Some(v) => { let rs : Array[String] = []; for r in v.repos { rs.push(r.name()) }; let cs : Array[String] = []; let root = "/task/" + id + "/"; for c in v.changes { cs.push(if c.0.starts_with(root) { c.0.slice(root.length(), c.0.length()) } else { c.0 }) }; (rs, cs) }; None => ([], []) } }, fn(v : view::View, k : (Array[String], Array[String])) -> Unit {
@@ -609,11 +617,17 @@ fn change_dialog(owner : view::View, f : Frame, id : String, open : signals::Sig
       }
       let _ = v.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg))
       let busy = fn() { pending.get() }
-      for x in [(k.0, repo_at, msg("repo_snapshot_pr_snapshot")), (k.1, change_at, msg("repo_snapshot_pr_changes"))] {
+      for x in [(k.0, repo_at, "repo_snapshot_pr_snapshot", Some(ic("GithubBrandIcon"))), (k.1, change_at, "repo_snapshot_pr_changes", None)] {
         if x.0.length() > 1 {
           let _ = v.box(fn(d : view::View) -> Unit {
             let _ = d.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-            let _ = comma_ui::dropdown_node(d, f.layer, x.0, x.1, label=x.2, disabled=busy, size=comma_ui::ControlSize::ControlSm)
+            let _ = comma_ui::select_node(d, f.layer, fn() {
+              let out : Array[comma_ui::SelectItem] = []
+              for i, words in x.0 {
+                out.push(comma_ui::select_item(i.to_string(), words, icon?=x.3))
+              }
+              out
+            }, fn() { x.1.get().to_string() }, fn(id : String) { pick_at(x.1, x.0.length(), id) }, label=fn() { msg(x.2) }, label_shown=true, disabled=busy, rows=comma_ui::SelectRows::RowsSm)
           })
         }
       }
@@ -759,7 +773,8 @@ pub fn task_files_section(p : view::View, f : Frame, id : String) -> Unit {
   repo_import_dialog(p, f, id, importing)
   doc_import_dialog(p, f, id, doc_importing)
   change_dialog(p, f, id, reviewing)
-  comma_ui::dialog_node(f.layer, asks_remove, fn() { msg("doc_snapshot_remove_title") }, description=fn() { msg("doc_snapshot_remove_description") }, actions=fn(a : view::View) {
+  gone_with_workspace(p, m, asks_remove, fn() { () })
+  comma_ui::dialog_node(f.layer, asks_remove, fn() { msg("doc_snapshot_remove_title") }, owner=p, description=fn() { msg("doc_snapshot_remove_description") }, actions=fn(a : view::View) {
     let _ = comma_ui::dialog_action_node(a, fn() { msg("doc_import_cancel") }, fn() { comma_ui::cause(fn() { asks_remove.set(false) }) })
     let _ = comma_ui::dialog_action_node(a, fn() { msg("doc_snapshot_remove") }, fn() {
       comma_ui::cause(fn() { asks_remove.set(false) })
@@ -934,4 +949,13 @@ pub fn doc_imports_open(m : comma_app_state::AppModel, id : String) -> Bool {
   let archived = match m.task_detail_of(id) { Some(d) => d.status == "archived"; None => false }
   let team = match m.task_files_view(id) { Some(v) => v.team; None => false }
   live && !archived && team
+}
+
+// (`at` the place `id` says of `n` options, each named by its place)
+fn pick_at(at : signals::Signal[Int], n : Int, id : String) -> Unit {
+  for i in 0..<n {
+    if i.to_string() == id {
+      comma_ui::cause(fn() { at.set(i) })
+    }
+  }
 }

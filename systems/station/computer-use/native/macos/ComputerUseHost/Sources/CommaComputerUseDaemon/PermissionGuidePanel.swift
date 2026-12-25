@@ -61,14 +61,13 @@ final class PermissionGuideController: ObservableObject {
     @Published private(set) var localeIdentifier: String?
     /// Where System Settings is from the panel, as the panel's arrow points.
     @Published fileprivate(set) var settingsDirection = PermissionGuideDirection.up
-    /// The app may control only the apps that the user chose. The panel's height changes with it.
+    /// The app may control only the apps that the user chose.
     var chosenAppsOnly = false {
-        didSet {
-            guard chosenAppsOnly != oldValue else { return }
-            objectWillChange.send()
-            panel?.placeAgain()
-        }
+        didSet { advance { $0.chosenAppsOnly = chosenAppsOnly } }
     }
+    /// How far the user is in the step guide.
+    @Published private(set) var progress = PermissionGuideProgress(pane: .accessibility)
+    private let now: () -> TimeInterval
     let variant: PermissionGuideVariant
 
     private let tracker = SystemSettingsWindowTracker()
@@ -99,8 +98,12 @@ final class PermissionGuideController: ObservableObject {
     private(set) var screenRecordingRequest: Task<Void, Never>?
     var onPanelClosed: (() -> Void)?
 
-    init(targetAppURL: URL? = nil, localeIdentifier: String? = nil, variant: PermissionGuideVariant = .current) {
+    init(
+        targetAppURL: URL? = nil, localeIdentifier: String? = nil, variant: PermissionGuideVariant = .current,
+        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
         self.variant = variant
+        self.now = now
         self.targetAppURL = targetAppURL
         self.localeIdentifier = localeIdentifier
         updateFrontmostAppState()
@@ -138,6 +141,7 @@ final class PermissionGuideController: ObservableObject {
         closeOtherActivePanelIfNeeded()
         rememberPreviousFrontmostApplication()
         currentPane = pane
+        progress = PermissionGuideProgress(pane: pane, chosenAppsOnly: chosenAppsOnly)
         if let appURL {
             targetAppURL = appURL.standardizedFileURL
         }
@@ -150,6 +154,7 @@ final class PermissionGuideController: ObservableObject {
             screenRecordingRequest = Task { @MainActor [weak self, waitForSettings] in
                 await waitForSettings()
                 guard let self, !Task.isCancelled else { return }
+                advance { $0.requested(at: self.now()) }
                 requestScreenRecording()
             }
         }
@@ -192,9 +197,38 @@ final class PermissionGuideController: ObservableObject {
         onPanelClosed?()
     }
 
-    /// Whether the guide can go to another page of System Settings now.
+    /// Whether the guide can go to another page of System Settings now. First all steps show as done for a moment.
+    /// A closed guide shows nothing and looks at no windows, so nothing waits for it.
     var canChangePage: Bool {
-        variant == .addToList || !tracker.hasDialog
+        variant == .addToList || panel == nil || (!tracker.hasDialog && !progress.isFinishing(at: now()))
+    }
+
+    /// The user goes to a step by hand.
+    func pick(_ step: PermissionGuideProgress.Step) {
+        advance { $0.pick(step) }
+    }
+
+    func follow(_ windows: [GuideWindow]) {
+        advance { $0.follow(windows, at: now()) }
+    }
+
+    /// The grant of a pane, from a check that started at `start`.
+    func checked(_ pane: PermissionPane, granted: Bool, start: TimeInterval) {
+        guard pane == currentPane else { return }
+        advance { $0.checked(granted: granted, start: start) }
+    }
+
+    /// Publishes only a change: the windows are looked at 30 times a second. The panel's height follows its steps.
+    private func advance(_ change: (inout PermissionGuideProgress) -> Void) {
+        guard variant == .steps else { return }
+        var next = progress
+        change(&next)
+        guard next != progress else { return }
+        let isResized = next.steps != progress.steps
+        // The copied path is for the + of this step.
+        if [.add, .turnOn].contains(progress.current), next.current != progress.current { actionFeedback = nil }
+        progress = next
+        if isResized { panel?.placeAgain() }
     }
 
     func keepSettingsVisible() {
@@ -207,7 +241,7 @@ final class PermissionGuideController: ObservableObject {
         copyPathToPasteboard(url.path)
         feedbackTask?.cancel()
         if variant == .steps {
-            // The feedback is the next step, so it stays; Finder would cover System Settings.
+            // The feedback says where to paste, so it stays during the step; Finder would cover System Settings.
             actionFeedback = .copiedAndRevealed
             return
         }
@@ -226,6 +260,9 @@ final class PermissionGuideController: ObservableObject {
                 guard let self else { return }
                 self.panel?.snap(to: frame)
             }
+        }
+        if variant == .steps {
+            tracker.onWindows = { [weak self] in self?.follow($0) }
         }
         tracker.onTrackingEnded = { [weak self] in
             Task { @MainActor [weak self] in
@@ -403,7 +440,10 @@ struct PermissionGuidePanelView: View {
     private let cardPadding: CGFloat = 14
     private let innerRadius: CGFloat = 14
 
+    private var isFrosted: Bool { controller.variant == .steps }
+
     private var arrowAccentColor: Color {
+        if isFrosted { return PermissionGuideLook.brand }
         // Comma brand color (`--color-bg-brand-solid`): #205BFF light, #3B7CFF dark.
         if colorScheme == .dark {
             return Color(red: 59.0 / 255.0, green: 124.0 / 255.0, blue: 1.0)
@@ -422,7 +462,7 @@ struct PermissionGuidePanelView: View {
         VStack(alignment: .leading, spacing: 14) {
             if let steps {
                 header(title: steps.title, subtitle: nil)
-                stepList(steps.steps)
+                stepList(steps)
                 copyPathBar(steps)
             } else {
                 header(title: copy.title, subtitle: copy.subtitle)
@@ -432,7 +472,9 @@ struct PermissionGuidePanelView: View {
         .padding(cardPadding)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .fixedSize(horizontal: false, vertical: true)
-        .modifier(PermissionGuideSurfaceModifier(cornerRadius: outerRadius, colorScheme: colorScheme))
+        .modifier(PermissionGuideSurfaceModifier(
+            cornerRadius: outerRadius, colorScheme: colorScheme, isFrosted: isFrosted
+        ))
     }
 
     private var steps: PermissionGuideSteps? {
@@ -440,29 +482,34 @@ struct PermissionGuidePanelView: View {
         return PermissionGuideSteps.make(
             pane: pane,
             appDisplayName: controller.appDisplayName,
-            localeIdentifier: controller.localeIdentifier,
-            chosenAppsOnly: controller.chosenAppsOnly
+            localeIdentifier: controller.localeIdentifier
         )
     }
 
-    private func stepList(_ steps: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
-                HStack(alignment: .firstTextBaseline, spacing: 14) {
-                    Text("\(index + 1)")
-                        .font(.system(size: 13.5, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(arrowAccentColor)
-                        .frame(width: 24)
-                    Text(step)
-                        .font(.system(size: 13.5, weight: .regular))
-                        .foregroundStyle(primaryTextColor)
-                        .fixedSize(horizontal: false, vertical: true)
+    private func stepList(_ words: PermissionGuideSteps) -> some View {
+        let progress = controller.progress
+        return VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(progress.steps.enumerated()), id: \.element) { index, step in
+                let state: PermissionGuideStepRow.State = progress.isDone ? .granted
+                    : step == progress.current ? .current : progress.isPassed(step) ? .done : .ahead
+                Button {
+                    controller.pick(step)
+                } label: {
+                    PermissionGuideStepRow(
+                        number: index + 1,
+                        words: words[step],
+                        astray: step == .override ? words.astray : nil,
+                        isAstray: progress.isAstray,
+                        state: state
+                    )
                 }
+                .buttonStyle(PermissionGuideRowStyle())
+                .allowsHitTesting(!progress.isDone)
                 .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(state == .current ? .isSelected : [])
+                .accessibilityValue(state == .done || state == .granted ? words.done : "")
             }
         }
-        .padding(.leading, 11)
-        .padding(.trailing, 6)
     }
 
     private func copyPathBar(_ steps: PermissionGuideSteps) -> some View {
@@ -537,6 +584,7 @@ struct PermissionGuidePanelView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            .frame(minHeight: subtitle == nil ? 26 : nil)
 
             Spacer(minLength: 8)
 
@@ -626,7 +674,8 @@ struct PermissionGuidePanelView: View {
     }
 
     private var primaryTextColor: Color {
-        colorScheme == .dark ? .white.opacity(0.94) : .black.opacity(0.88)
+        if isFrosted { return PermissionGuideLook.textPrimary }
+        return colorScheme == .dark ? .white.opacity(0.94) : .black.opacity(0.88)
     }
 
     private var secondaryTextColor: Color {
@@ -634,7 +683,8 @@ struct PermissionGuidePanelView: View {
     }
 
     private var iconMutedColor: Color {
-        colorScheme == .dark ? .white.opacity(0.58) : .black.opacity(0.52)
+        if isFrosted { return PermissionGuideLook.textSecondary }
+        return colorScheme == .dark ? .white.opacity(0.58) : .black.opacity(0.52)
     }
 
     private var dividerColor: Color {
@@ -642,6 +692,7 @@ struct PermissionGuidePanelView: View {
     }
 
     private var barFillColor: Color {
+        if isFrosted { return isBarHovered ? PermissionGuideLook.hover : PermissionGuideLook.well }
         if colorScheme == .dark {
             return .white.opacity(isBarHovered ? 0.12 : 0.075)
         }
@@ -656,7 +707,7 @@ struct PermissionGuidePanelView: View {
     }
 }
 
-private struct PointingHandHoverModifier: ViewModifier {
+struct PointingHandHoverModifier: ViewModifier {
     @Binding var isHovered: Bool
     @State private var pushed = false
 
@@ -685,10 +736,15 @@ private struct PointingHandHoverModifier: ViewModifier {
 private struct PermissionGuideSurfaceModifier: ViewModifier {
     let cornerRadius: CGFloat
     let colorScheme: ColorScheme
+    let isFrosted: Bool
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        if #available(macOS 26.0, *) {
+        if isFrosted {
+            content
+                .background(shape.fill(.regularMaterial))
+                .overlay(shape.strokeBorder(PermissionGuideLook.edge, lineWidth: 1))
+        } else if #available(macOS 26.0, *) {
             content
                 .glassEffect(.regular, in: shape)
                 .overlay(

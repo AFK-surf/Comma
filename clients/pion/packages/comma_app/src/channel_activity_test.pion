@@ -1,0 +1,332 @@
+// Home's status bubble while Comma works in a messaging channel's conversation (ActivityLine.tsx `workingProvider`: its
+// words, the channel's mark with Comma's on a white disc, the channel's colour over the words); the card's rows
+// (ActivityFocusCard.tsx StepLine, WorkerModelMark: when the step started, its shine, the model maker's mark); a Task named
+// in a message that no longer opens (InlineTask.tsx: unavailable, archived, read-only), its widths and its focus ring.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn cha_status(thread : String, state : String, provider : String, working~ : Array[String] = []) -> comma_app_state::ChatLive {
+  let st = comma_app_state::ParticipantStatusFeed::{ ..cas_status(thread, state), working_provider: provider, working }
+  comma_app_state::ChatLive::{ thread, status: Some(st), activity: None, older: false, older_cursor: "", reply: comma_app_state::ReplyWait::NotAwaited }
+}
+
+// (what is drawn in `r`, each picture's source and size, left to right as drawn)
+fn cha_pictures(t : ui::Tester, r : (Double, Double, Double, Double)) -> Array[(String, Double, Double)] {
+  let out : Array[(String, Double, Double)] = []
+  for d in t.drawn() {
+    match d.image {
+      Some((src, _, _)) if d.alpha > 0.5 && d.x >= r.0 - 0.5 && d.y >= r.1 - 0.5 && d.x + d.w <= r.0 + r.2 + 0.5 && d.y + d.h <= r.1 + r.3 + 0.5 => out.push((src, d.x, d.w))
+      _ => ()
+    }
+  }
+  out
+}
+
+test "Channel activity: the line says which channel Comma works in, on Home alone, only while it works" {
+  let m = comma_app_state::AppModel::new(tasks=[], chat=cas_messages(3))
+  let chat = cas_messages(3)
+  set_locale(comma_i18n::Locale::En)
+  for p in [("wechat", "chat_activity_working_wechat"), ("telegram", "chat_activity_working_telegram"), ("signal", "chat_activity_working_signal")] {
+    cas_live(m, [cha_status("home", "active", p.0)])
+    match slot_line(m, "home", chat) {
+      SlotLine::SlotActive(words, link, key, channel) => debug_assert(words == msg(p.1) && key == words && link == "" && channel == p.0, "\{p.0}: \{words}")
+      _ => debug_assert(false, "\{p.0}: at work")
+    }
+  }
+  // (none: the usual line)
+  cas_live(m, [cha_status("home", "active", "")])
+  match slot_line(m, "home", chat) {
+    SlotLine::SlotActive(words, _, _, channel) => debug_assert(channel == "" && words != "" && !words.contains("WeChat"), "the usual words: \{words}")
+    _ => debug_assert(false, "at work")
+  }
+  cas_live(m, [cha_status("home", "stopped", "wechat")])
+  debug_assert(slot_line(m, "home", chat) is SlotLine::SlotNone, "stopped: nothing")
+  // (a Task's line is its own)
+  let tm = cas_task_model("t-ch", chat)
+  cas_live(tm, [cha_status("t-ch", "active", "wechat")])
+  match slot_line(tm, "t-ch", chat) {
+    SlotLine::SlotActive(words, _, _, channel) => debug_assert(channel == "" && words != msg("chat_activity_working_wechat"), "a Task's line keeps its words: \{words}")
+    _ => debug_assert(false, "the Task's Worker at work")
+  }
+}
+
+test "Channel activity: answering a Task from a channel, the bubble says the channel and still opens the Task" {
+  let m = acd_model()
+  cas_live(m, [cha_status("home", "active", "telegram", working=["t-1"])])
+  match slot_line(m, "home", acd_chat(["t-1"])) {
+    SlotLine::SlotActive(words, link, _, channel) => debug_assert(words == msg("chat_activity_working_telegram") && link == "t-1" && channel == "telegram", "\{words} → \{link}")
+    _ => debug_assert(false, "at work")
+  }
+}
+
+test "Channel activity: a send of this chat's own still waiting for its reply is what the line says" {
+  let m = comma_app_state::AppModel::new(tasks=[], chat=cas_messages(3))
+  cas_live(m, [comma_app_state::ChatLive::{ ..cha_status("home", "active", "wechat"), reply: comma_app_state::ReplyWait::AwaitedHere }])
+  match slot_line(m, "home", cas_messages(3)) {
+    SlotLine::SlotActive(words, _, _, channel) => debug_assert(channel == "" && words != msg("chat_activity_working_wechat"), "its own words: \{words}")
+    _ => debug_assert(false, "at work")
+  }
+}
+
+test "Channel activity: the bubble wears the channel's mark, 18, and Comma's on a white disc, 16, one over it; the logo's loop again as it leaves the channel" {
+  let m = comma_app_state::AppModel::new(tasks=[], chat=cas_messages(3))
+  cas_live(m, [cha_status("home", "active", "wechat")])
+  let (t, _) = cas_tester(m)
+  let seen : Array[String] = []
+  for p in ["wechat", "telegram", "signal"] {
+    cas_live(m, [cha_status("home", "active", p)])
+    t.run_for(600.0)
+    let line = t.get(view::Role::Status, label=msg("chat_activity_working_" + p)).rect
+    let pics = cha_pictures(t, line)
+    debug_assert(pics.length() == 2, "\{p}: two marks: \{pics.length()}")
+    debug_assert((pics[0].2 - 18.0).abs() < 0.01 && (pics[1].2 - 14.266).abs() < 0.01, "\{p}: 18 and 14.266: \{pics[0].2} \{pics[1].2}")
+    debug_assert(!seen.contains(pics[0].0), "\{p}: its own mark")
+    seen.push(pics[0].0)
+    let mut disc = -1.0
+    for d in t.drawn() {
+      if d.w == 16.0 && d.h == 16.0 && d.ground == comma_tokens::palette_base_white && d.y >= line.1 && d.y + d.h <= line.1 + line.3 && d.x >= line.0 && d.x < line.0 + line.2 {
+        disc = d.x
+      }
+    }
+    debug_assert((disc - (pics[0].1 + 17.0)).abs() < 0.01, "\{p}: the disc one point over the mark: \{disc} \{pics[0].1}")
+  }
+  cas_live(m, [cha_status("home", "active", "")])
+  t.run_for(600.0)
+  for d in t.drawn() {
+    debug_assert(!(d.image is Some((src, _, _)) && seen.contains(src)), "no channel's mark left")
+  }
+  cas_done(t)
+}
+
+test "Channel activity: the light over the words is the channel's colour, solid 5 each side of its middle and gone at 14" {
+  let base = 0x808080FFL
+  let inks = (base, base, base)
+  let wechat = channel_shine("wechat")
+  let telegram = channel_shine("telegram")
+  let signal = channel_shine("signal")
+  debug_assert(wechat != 0L && telegram != 0L && signal != 0L && wechat != telegram && telegram != signal && wechat != signal && channel_shine("") == 0L, "each channel its own, none otherwise")
+  // (a hair of a glyph at the band's middle, 5 / sin 140deg from it, halfway out and past its end)
+  let at = fn(x : Double) { shine_glyph(Some((100.0, 40.0, inks, wechat)), cas_glyph_at(100.0 + x, 0.002)).color }
+  debug_assert(at(0.0) == Some(wechat) && at(7.7) == Some(wechat) && at(-7.7) == Some(wechat), "solid to 5 along its line")
+  debug_assert(at(14.78) is Some(c) && c != wechat && c != base, "between the two past it")
+  debug_assert(at(21.9) is None && at(-21.9) is None, "nothing past 14, however wide the words' own band")
+  // (in the app: a green light crosses WeChat's words, not the brand's blue)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=cas_messages(3))
+  cas_live(m, [cha_status("home", "active", "wechat")])
+  let (t, _) = cas_tester(m)
+  let d = match cas_drawn(t, msg("chat_activity_working_wechat")) { Some(v) => v; None => { debug_assert(false, "its words"); return } }
+  let mut green = false
+  for _ in 0..<23 {
+    t.run_shown(100.0)
+    for g in t.drawn_glyphs() {
+      if g.0 >= d.x - 2.0 && g.0 <= d.x + d.w + 2.0 && g.1 >= d.y - 6.0 && g.1 <= d.y + d.h + 6.0 && ((g.2 >> 16) & 0xFFL) - ((g.2 >> 24) & 0xFFL) > 60L && ((g.2 >> 16) & 0xFFL) - ((g.2 >> 8) & 0xFFL) > 60L {
+        green = true
+      }
+    }
+  }
+  debug_assert(green, "green over WeChat's words")
+  cas_done(t)
+}
+
+// (Home answering t-1 and t-2, its card open: t-1 worked by Kai on `vendor`'s model, its step begun at `at`)
+fn cha_card(at : Int64, working : Bool, vendor : String) -> (ui::Tester, comma_app_state::AppModel) {
+  let m = acd_model()
+  acd_participants(m, [comma_app_state::TaskParticipantRow::{ ..acd_row("t-1", "Kai", "worker"), vendor }, acd_row("t-2", "Comma", "router")])
+  let fed = fn(f : comma_app_state::MoreFeed) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f))) }
+  fed(comma_app_state::MoreFeed::TaskSteps([("t-1", "Writing the intro")]))
+  fed(comma_app_state::MoreFeed::TaskStepMarks([("t-1", at, working), ("t-2", at, true)]))
+  acd_following(m, ["t-1", "t-2"])
+  let (t, _) = cas_tester(m)
+  let b = t.get(view::Role::Button, label=msg("chat_activity_following_tasks", args=[("count", "2")])).rect
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  t.move_to(b.0 + b.2 * 0.5, b.1 + b.3 * 0.5)
+  t.run_for(700.0)
+  (t, m)
+}
+
+test "Activity card: a row's step says when it started before its words, by the 24-hour clock; a status says no time" {
+  let at = comma_app_state::fixture_now_ms - 3600000L
+  let (t, _) = cha_card(at, true, "")
+  let clock = comma_app_state::clock_time(at, true)
+  let time = match cas_drawn(t, clock) { Some(d) => d; None => { debug_assert(false, "its time \{clock}"); return } }
+  let words = match cas_drawn(t, "Writing the intro") { Some(d) => d; None => { debug_assert(false, "its words"); return } }
+  debug_assert((words.x - (time.x + time.w) - 6.0).abs() < 0.6 && (words.y - time.y).abs() < 0.6, "6 before its words: \{time.x}+\{time.w} \{words.x}")
+  let mut times = 0
+  for d in t.drawn() {
+    if d.words == clock { times += 1 }
+  }
+  debug_assert(times == 1, "t-2 shows its status, no time: \{times}")
+  cas_done(t)
+  let (t2, _) = cha_card(0L, true, "")
+  debug_assert(cas_drawn(t2, "Writing the intro") is Some(_) && cas_drawn(t2, comma_app_state::clock_time(0L, true)) is None, "a start not said shows none")
+  cas_done(t2)
+}
+
+test "Activity card: a row's step shines toward text-secondary while its Worker works, and rests once it stops" {
+  let inks = fn(t : ui::Tester) -> Array[Int64] {
+    let out : Array[Int64] = []
+    for _ in 0..<90 {
+      t.run_shown(40.0)
+      match cas_drawn(t, "Writing the intro") { Some(d) => if !out.contains(d.ink) { out.push(d.ink) }; None => () }
+    }
+    out
+  }
+  let (t, m) = cha_card(comma_app_state::fixture_now_ms, true, "")
+  let c = comma_ui::colors()
+  let seen = inks(t)
+  debug_assert(seen.length() > 3 && seen.contains(c.text_quaternary), "it shines: \{seen.length()} inks")
+  // (never past text-secondary, as the page's own shines go to text-primary)
+  let dark = fn(x : Int64) { (x >> 24) & 0xFFL }
+  let mut most = 255L
+  for x in seen {
+    if dark(x) < most { most = dark(x) }
+  }
+  let peak = dark(comma_ui::mix(c.text_secondary, comma_ui::shine_share(0.5), c.text_quaternary))
+  debug_assert(most >= peak - 1L && most <= peak + 4L, "to text-secondary as the band is on it whole: \{most} of \{peak}")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskStepMarks([("t-1", comma_app_state::fixture_now_ms, false)]))))
+  t.run_shown(100.0)
+  let rest = inks(t)
+  debug_assert(rest.length() == 1 && rest[0] == c.text_quaternary, "still: \{rest.length()}")
+  cas_done(t)
+}
+
+test "Activity card: a Worker is the mark of its model's maker; Comma's own where that is not told; no mark with no Worker" {
+  let mark = fn(vendor : String) -> Array[String] {
+    let (t, _) = cha_card(0L, false, vendor)
+    let name = match cas_drawn(t, "Kai") { Some(d) => d; None => panic("Kai's row") }
+    let out : Array[String] = []
+    for p in cha_pictures(t, (name.x - 28.0, name.y - 4.0, 28.0, name.h + 8.0)) {
+      out.push(p.0)
+    }
+    let none = match cas_drawn(t, msg("chat_activity_card_no_worker")) { Some(d) => d; None => panic("t-2's row") }
+    debug_assert(cha_pictures(t, (none.x - 28.0, none.y - 4.0, 28.0, none.h + 8.0)).length() == 0, "No Worker yet: an empty disc")
+    cas_done(t)
+    out
+  }
+  let own = mark("")
+  let comma = mark("comma")
+  let anthropic = mark("anthropic")
+  let openai = mark("openai")
+  debug_assert(own.length() == 1 && own == comma, "Comma's mark until the maker is told")
+  debug_assert(anthropic.length() == 1 && openai.length() == 1 && anthropic != own && openai != own && anthropic != openai, "each maker its own")
+}
+
+fn cha_named(ids : Array[String], tasks : Array[comma_app_state::TaskItem], from~ : String = "Comma") -> comma_app_state::AppModel {
+  let parts : Array[comma_app_state::Part] = []
+  for id in ids {
+    parts.push(comma_app_state::Part::TaskMention("See ", id, " now"))
+  }
+  comma_app_state::AppModel::new(tasks~, chat=[comma_app_state::Message::{ id: "m-named", from, at_ms: comma_app_state::fixture_now_ms, parts }])
+}
+
+fn cha_feed(m : comma_app_state::AppModel, f : comma_app_state::MoreFeed) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f)))
+}
+
+test "Inline Task: one not open to the person and one archived are grey words, nothing to press and nothing under the pointer; restored, it opens again" {
+  let m = cha_named(["t-live", "t-gone", "t-old"], [acd_task("t-live", "Book the venue"), acd_task("t-old", "Close the old launch", state=comma_app_state::TaskState::Done)])
+  cha_feed(m, comma_app_state::MoreFeed::TaskRefMisses(["t-gone"]))
+  cha_feed(m, comma_app_state::MoreFeed::TaskRefArchived(["t-old"]))
+  let (t, _) = cas_tester(m)
+  let c = comma_ui::colors()
+  let gone = msg("chat_ref_task_unavailable")
+  // (in the message: the sidebar's row says the same words before it)
+  let named = fn(w : String) -> Option[view::Drawn] {
+    let mut out : Option[view::Drawn] = None
+    for d in t.drawn() {
+      if d.words == w && d.alpha > 0.5 { out = Some(d) }
+    }
+    out
+  }
+  let ink = fn(w : String) { match named(w) { Some(d) => d.ink; None => 0L } }
+  debug_assert(ink("Book the venue") == c.markdown_text_primary && ink(gone) == c.text_tertiary && ink("Close the old launch") == c.text_disabled, "each its ink")
+  debug_assert(t.query(view::Role::Button, label="Book the venue") is Some(_), "the live one opens")
+  debug_assert(t.query(view::Role::Button, label=gone) is None && t.query(view::Role::Button, label="Close the old launch") is None, "the others do not")
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  // (the ground under `w`: the smallest one drawn round it)
+  let ground = fn(w : String) -> Int64 {
+    let d = match named(w) { Some(v) => v; None => panic(w) }
+    let mut best = 1.0e9
+    let mut found = 0L
+    for g in t.drawn() {
+      if g.ground != 0L && g.x <= d.x && g.y <= d.y && g.x + g.w >= d.x + d.w && g.y + g.h >= d.y + d.h && g.w * g.h < best {
+        best = g.w * g.h
+        found = g.ground
+      }
+    }
+    found
+  }
+  for w in [("Book the venue", true), (gone, false), ("Close the old launch", false)] {
+    let d = match named(w.0) { Some(v) => v; None => panic(w.0) }
+    t.move_to(d.x + d.w * 0.5, d.y + d.h * 0.5)
+    t.run_for(400.0)
+    debug_assert(ground(w.0) == (if w.1 { c.fg_quinary } else { c.fg_senary }), "\{w.0} under the pointer")
+  }
+  cha_feed(m, comma_app_state::MoreFeed::TaskRefArchived([]))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label="Close the old launch") is Some(_), "restored: it opens")
+  cas_done(t)
+}
+
+test "Inline Task: in the person's own words too, one that no longer opens is half as strong and not a link" {
+  let m = cha_named(["t-old"], [acd_task("t-old", "Close the old launch")], from="")
+  let (t, _) = cas_tester(m)
+  let run = fn() -> (String, Int64) {
+    for d in t.drawn() {
+      for r in d.runs {
+        if r.text == "Close the old launch" { return (r.link, r.color) }
+      }
+    }
+    panic("the Task's capsule")
+  }
+  let live = run()
+  debug_assert(live.0 != "", "it opens")
+  cha_feed(m, comma_app_state::MoreFeed::TaskRefArchived(["t-old"]))
+  t.run_for(300.0)
+  let off = run()
+  debug_assert(off.0 == "" && (off.1 & 0xFFL) < (live.1 & 0xFFL), "archived: half its ink, no link")
+  cas_done(t)
+}
+
+test "Inline Task: a long title is one line cut at 384 in its chip, kept inside a narrow bubble; read-only it is words alone" {
+  let long = "Prepare the quarterly review of every region with the notes from each team and the open questions for finance"
+  for w in [900.0, 220.0] {
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.box(fn(b : view::View) -> Unit {
+        let _ = b.row(view::Live::Is(true)).width(view::Live::Is(Some(w)))
+        let _ = inline_task_node(b, acd_task("t-long", long))
+      })
+    }, w=1000.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(100.0)
+    let d = match cas_drawn(t, long) { Some(v) => v; None => panic("the title") }
+    debug_assert(d.h <= 21.0, "one line: \{d.h}")
+    if w > 448.0 {
+      debug_assert((d.w - 384.0).abs() < 0.6, "24rem: \{d.w}")
+    } else {
+      debug_assert(d.x + d.w <= w + 0.6 && d.w > 100.0, "inside: \{d.x}+\{d.w}")
+    }
+    debug_assert(t.all(view::Role::Button).length() == 0, "no Task opens here: nothing to press")
+    t.dispose()
+  }
+}
+
+test "Inline Task: the keyboard's focus rings it 2 wide, 2 out, in border-brand" {
+  let m = cha_named([], [])
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(b : view::View) -> Unit { let _ = inline_task_node(b, acd_task("t-1", "Book the venue"), model=m) })
+  }, w=600.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(100.0)
+  t.key(ui::key_tab)
+  t.run_for(100.0)
+  let mut rings = 0
+  for d in t.drawn() {
+    if d.ring == (2.0, 2.0, comma_ui::colors().border_brand) { rings += 1 }
+  }
+  debug_assert(rings == 1, "its ring: \{rings}")
+  t.dispose()
+}

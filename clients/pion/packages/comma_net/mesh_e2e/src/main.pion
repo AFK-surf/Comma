@@ -224,7 +224,7 @@ fn mesh_thread_sleeps(world : World, station : String, at : String, failures : A
   let none : Array[String] = []
   let link = station + "@ws_sleep"
   let ask = fn(id : Int, path : String) -> comma_net::MeshJob {
-    comma_net::MeshJob::Ask(id, link, station, none.to_imm(), [at].to_imm(), "good", "GET", path, [].to_imm(), "", 20000, false)
+    comma_net::MeshJob::Ask(id, link, station, none.to_imm(), [at].to_imm(), "good", "GET", path, ImmArray::new(), "", 20000, false)
   }
   let done = fn() -> (Int, String) {
     while true {
@@ -273,7 +273,7 @@ fn mesh_thread_sleeps(world : World, station : String, at : String, failures : A
     io_println("mesh thread: " + wakes.load().to_string() + " waits ended in " + all.to_string() + " ms, " + answers.load().to_string() + " for an answer")
     // A followed station's event stream (StationActivity's), open with nothing to say for a minute, as in a hidden
     // window: the thread sleeps through it (the stream has no deadline past its head), and nothing reaches the core.
-    comma_net::send_mesh_job(jobs, comma_net::MeshJob::Ask(4, link, station, none.to_imm(), [at].to_imm(), "good", "GET", "/events", [].to_imm(), "", 30000, true))
+    comma_net::send_mesh_job(jobs, comma_net::MeshJob::Ask(4, link, station, none.to_imm(), [at].to_imm(), "good", "GET", "/events", ImmArray::new(), "", 30000, true))
     let why = stream_events_by(world, events, 4, ["ab.2", "ab.3"], 10000L)
     check(world, why == "", "a followed station's stream opened and said its two events " + why, failures)
     sleep_ms(world, 500)
@@ -360,7 +360,7 @@ pub fn main(world : World) -> Int {
   let empty : Array[String] = []
   let salix = env(world, "COMMA_SALIX_URL")
   let carried = env(world, "COMMA_CARRIED_ID")
-  let srv = Server::{ fd: lfd, port: tcp_local_port(world, lfd), log: Mutex::new(empty), creds: AtomicInt::new(0), stop: AtomicInt::new(0), salix, relays: AtomicInt::new(0) }
+  let srv = Server::{ fd: lfd, port: tcp_local_port(world, lfd), log: Mutex::new(move empty), creds: AtomicInt::new(0), stop: AtomicInt::new(0), salix, relays: AtomicInt::new(0) }
   let api = "http://127.0.0.1:" + srv.port.to_string()
   io_println("mock Comma API on " + api + "; station " + station + " at " + at)
   let info = comma_core::HostInfo::{

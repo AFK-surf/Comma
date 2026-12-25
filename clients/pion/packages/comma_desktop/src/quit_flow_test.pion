@@ -2,6 +2,9 @@
 // entered as the tray's Quit enters it, so the station and the Drive node are asked to stop first; the installer runs
 // once, as the quit ends, whether the loop's last frame or the code after the loop ends the process.
 
+import "hostapi"
+import "signals"
+
 // (main.pion's quit, recorded: what entering it asks, and the end the last frame makes)
 fn uq_rig() -> (QuitFlow, UpdateAtQuit, Array[String], () -> Bool, () -> Unit) {
   let quit = QuitFlow::new()
@@ -13,10 +16,12 @@ fn uq_rig() -> (QuitFlow, UpdateAtQuit, Array[String], () -> Bool, () -> Unit) {
     log.push("window hidden")
   }) }
   let frame = fn(ready : Bool) {
-    quit.frame(ready, fn() { () }, fn() {
-      log.push("app quit")
-      uq.apply_once(fn(v : String) { log.push("apply " + v) })
+    quit.frame(ready, fn() { () }, fn() { log.push("app quit") }, fn() -> Bool {
+      if !uq.settle(fn(v : String) { log.push("apply " + v) }, fn() { false }) {
+        return false
+      }
       log.push("exit")
+      true
     })
   }
   (quit, uq, log, begin, fn() { frame(true) })
@@ -26,11 +31,11 @@ test "restart now: the services asked to stop and the window gone first, the ins
   let (quit, uq, log, begin, end_frame) = uq_rig()
   debug_assert(uq.quit_for(quit, "0.1.901", begin), "quit_for")
   // (the waiter has not said ready: nothing applied yet)
-  quit.frame(false, fn() { () }, fn() { log.push("ended early") })
+  quit.frame(false, fn() { () }, fn() { log.push("stopped early") }, fn() -> Bool { log.push("ended early"); true })
   debug_assert(log == ["station shutdown", "node close", "window hidden"], "the order: " + log.join(", "))
   end_frame()
   // (the code after the loop, reached after the frame ended it: nothing applied a second time)
-  uq.apply_once(fn(v : String) { log.push("apply again " + v) })
+  debug_assert(uq.settle(fn(v : String) { log.push("apply again " + v) }, fn() { false }), "nothing to wait for")
   end_frame()
   debug_assert(log == ["station shutdown", "node close", "window hidden", "app quit", "apply 0.1.901", "exit"], "the order: " + log.join(", "))
 }
@@ -39,7 +44,7 @@ test "restart now with the loop ended under the quit: the code after it applies 
   let (quit, uq, log, begin, end_frame) = uq_rig()
   debug_assert(uq.quit_for(quit, "0.1.901", begin), "quit_for")
   // (after the loop, once the waiter said ready)
-  uq.apply_once(fn(v : String) { log.push("after the loop apply " + v) })
+  debug_assert(uq.settle(fn(v : String) { log.push("after the loop apply " + v) }, fn() { false }), "refused at once: the process may end")
   end_frame()
   debug_assert(log == ["station shutdown", "node close", "window hidden", "after the loop apply 0.1.901", "app quit", "exit"], "the order: " + log.join(", "))
 }
@@ -58,22 +63,65 @@ test "a second click, or restart now while the tray's Quit is under way, enters 
   debug_assert(log2 == ["station shutdown", "node close", "window hidden", "app quit", "exit"], "the order: " + log2.join(", "))
 }
 
-test "the waiter's deadline inside the loop's hand-over: no forced end until the installer's call returned, one start" {
+test "the waiter's deadline inside the loop's hand-over: no forced end while the host is at it, one start" {
   let (quit, uq, log, begin, _) = uq_rig()
   debug_assert(uq.quit_for(quit, "0.1.901", begin), "quit_for")
+  let installing = signals::ref_new(true)
+  let settle = fn() -> Bool { uq.settle(fn(v : String) { log.push("apply " + v) }, fn() { installing.v }) }
   // (the loop's end claims first; the host still reading the installer when the waiter's 3 s are up)
-  uq.apply_once(fn(v : String) {
-    log.push("reading " + v)
-    if uq.force_end_now() {
-      log.push("forced end")
-    }
-    debug_assert(!uq.handed(), "not handed while the call runs")
-    log.push("installer started " + v)
-  })
-  debug_assert(uq.handed(), "handed once the call returned")
+  debug_assert(!settle(), "the end held while the host is at it")
+  debug_assert(!uq.force_end_now() && !uq.over(), "the loop's end, still waiting for the host")
+  debug_assert(!settle(), "held on the next frame too")
+  installing.v = false
+  debug_assert(settle() && uq.over(), "given up by the host: the process may end")
   debug_assert(!uq.force_end_now(), "still the loop's end")
-  uq.apply_once(fn(v : String) { log.push("installer started again " + v) })
-  debug_assert(log == ["station shutdown", "node close", "window hidden", "reading 0.1.901", "installer started 0.1.901"], "the order: " + log.join(", "))
+  debug_assert(log == ["station shutdown", "node close", "window hidden", "apply 0.1.901"], "the order: " + log.join(", "))
+}
+
+// (the quit as main.pion drives it, "Restart now" pressed: a host whose update says `phase` from its apply on, and the
+// waiter's thread run here, its clock its own sleeps, `on_wake` a frame of the loop)
+fn uq_host_quit(w : World, phase : signals::Ref[String], on_sleep : (Int64, () -> Unit) -> Unit) -> (Array[String], Int64) {
+  let native = hostapi::host()
+  let (prior_apply, prior_state) = (native.update_apply, native.update_state)
+  let log : Array[String] = []
+  let now = signals::ref_new(0L)
+  let applied = signals::ref_new(false)
+  native.update_apply = fn(v : String) { log.push("apply " + v); applied.v = true }
+  native.update_state = fn() -> String { "{\"phase\":\"" + (if applied.v { phase.v } else { "ready" }) + "\",\"percent\":-1,\"error\":\"\",\"file\":\"Comma.exe\"}" }
+  let ctl = QuitController::new()
+  let frame = fn() { ctl.on_frame(fn() { () }, fn() { log.push("app quit") }, fn() { log.push("exit at " + now.v.to_string()) }) }
+  debug_assert(ctl.update_at_quit.quit_for(ctl.flow, "0.1.901", fn() -> Bool { ctl.begin(now_ms=fn() { now.v }) }), "the quit entered")
+  ctl.waiter_handle().run(
+    w,
+    say=fn(_ : String) { log.push("said late") },
+    wake=frame,
+    sleep_fn=fn(ms : Int) { now.v = now.v + ms.to_int64(); on_sleep(now.v, frame) },
+    now_ms=fn() { now.v },
+    force_exit=fn() { log.push("forced") },
+  )
+  ctl.close()
+  native.update_apply = prior_apply
+  native.update_state = prior_state
+  (log, now.v)
+}
+
+test "restart now: the process is kept while the host hands the update over, and ended once it gave it up" (w : World) {
+  // (5 s to read the installer and start it; every sleep of the waiter's a frame here)
+  for end in ["failed", "ready"] {
+    let phase = signals::ref_new("installing")
+    let (log, _) = uq_host_quit(w, phase, fn(now : Int64, frame : () -> Unit) {
+      if now >= 5000L { phase.v = end }
+      frame()
+    })
+    debug_assert(log == ["app quit", "apply Comma 0.1.901", "exit at 5000", "forced"], end + ": " + log.join(", "))
+  }
+}
+
+test "restart now: a host that never ends the hand-over holds the quit no longer than its limit" (w : World) {
+  let (log, ended) = uq_host_quit(w, signals::ref_new("installing"), fn(_ : Int64, frame : () -> Unit) { frame() })
+  let limit = QUIT_EXIT_GRACE_MS.to_int64() + UPDATE_HAND_OVER_LIMIT_MS
+  debug_assert(log == ["app quit", "apply Comma 0.1.901", "said late", "exit at " + limit.to_string(), "forced"], log.join(", "))
+  debug_assert(ended == limit + QUIT_EXIT_GRACE_MS.to_int64(), "the last resort a grace later: " + ended.to_string())
 }
 
 test "the waiter first (the loop stuck): the process ended without the update, the loop's end then starts nothing" {
@@ -484,7 +532,7 @@ test "QuitController: begin triggers registered stop hooks, waiter blocks until 
     if woke.load() != 0 || forced.load() != 0 {
       bad.push("waiter woke or forced exit before managed_worker exited")
     }
-    ctl.on_frame(fn() { hid = hid + 1 }, fn() { finished = finished + 1 })
+    ctl.on_frame(fn() { hid = hid + 1 }, fn() { () }, fn() { finished = finished + 1 })
     if hid != 1 || finished != 0 {
       bad.push("on_frame before ready must hide window without finishing exit")
     }
@@ -497,8 +545,8 @@ test "QuitController: begin triggers registered stop hooks, waiter blocks until 
     if !ctl.ready() || woke.load() != 1 || forced.load() != 1 {
       bad.push("waiter did not mark ready, wake, and reach force_exit after worker finished")
     }
-    ctl.on_frame(fn() { hid = hid + 1 }, fn() { finished = finished + 1 })
-    ctl.on_frame(fn() { hid = hid + 1 }, fn() { finished = finished + 1 })
+    ctl.on_frame(fn() { hid = hid + 1 }, fn() { () }, fn() { finished = finished + 1 })
+    ctl.on_frame(fn() { hid = hid + 1 }, fn() { () }, fn() { finished = finished + 1 })
     if finished != 1 {
       bad.push("on_frame after ready must call finish_exit exactly once, got " + finished.to_string())
     }

@@ -8,40 +8,20 @@ fn sys_feed(m : comma_app_state::AppModel, x : comma_app_state::SystemFilesFeed)
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SystemFiles(x))))
 }
 
-fn sys_row(path : String) -> comma_app_state::SystemFileRow {
-  comma_app_state::SystemFileRow::{ path, size: 1L, hash: "h:" + path }
-}
-
-fn sys_page() -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+test "system files: listed as Drive opens; no space of theirs until the core has them; then its folders as a space does" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
   let fx = effects_of(m)
   let t = page(m)
   t.run_for(300.0)
-  t.tap_text(msg("drive_system_files_space"))
-  t.run_for(200.0)
-  (m, fx, t)
-}
-
-test "system files: a failed load says so with a retry, never empty folders; a loaded one lists its folders as a space does" {
-  let (m, fx, t) = sys_page()
+  let rail = t.get(view::Role::Group, label=msg("drive_spaces"))
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ListSystemFiles("/"))), "loaded on entry")
+  // (drive/index.ts `#system`: a listing that failed leaves no row in the rail)
   sys_feed(m, comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, load_failed: "internal_error" })
   t.run_for(200.0)
-  // (old: one line "System Files could not be loaded: <code>"; now DriveNodeState's title, its reason and Try again, as
-  // Drive's own listing says a failure)
-  debug_assert(shows(t, "System Files couldn't be loaded") && shows(t, drive_load_words("internal_error")), "the failure said")
-  debug_assert(!shows(t, msg("drive_empty_folder_title")) && !shows(t, "memory"), "no folder shown as empty")
-  let before = fx.length()
-  t.click(view::Role::Button, label=msg("drive_node_retry"))
-  t.run_for(100.0)
-  let mut again = false
-  for i, e in fx {
-    if i >= before && e == comma_app_state::Effect::More(comma_app_state::MoreCmd::ListSystemFiles("/")) {
-      again = true
-    }
-  }
-  debug_assert(again, "Try again loads them again")
-  sys_feed(m, comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [sys_row("/memory/index.md"), sys_row("/Comma/Notebook.md"), sys_row("/Skills/Standup.md"), sys_row("/Instructions.md")] })
+  debug_assert(t.query(view::Role::Button, label=msg("drive_system_files_space"), within=rail) is None, "not listed")
+  dg_sys_list(m, ["/memory/index.md", "/Comma/Notebook.md", "/Skills/Standup.md", "/Instructions.md"])
+  t.run_for(200.0)
+  t.tap_text(msg("drive_system_files_space"))
   t.run_for(200.0)
   // (old: every root with "/" and an empty one said empty; now its folders as rows (DriveFolderRow), the instructions
   // beside them, as React lists System Files' space: a folder is what files sit under)
@@ -56,7 +36,7 @@ test "system files: a failed load says so with a retry, never empty folders; a l
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadSystemFile("/Skills/Standup.md"))), "read")
   sys_feed(m, comma_app_state::SystemFilesFeed::{ ..m.more.system_files.get(), open: Some(("/Skills/Standup.md", "# Standup", "")) })
   t.run_for(500.0)
-  debug_assert(shows(t, "Standup") && t.query(view::Role::Button, label=msg("drive_editor_edit")) is None && t.query(view::Role::Button, label=msg("drive_file_menu_delete")) is None, "read-only")
+  debug_assert(t.query(view::Role::Heading, label="Standup") is Some(_) && t.query(view::Role::Button, label=msg("drive_editor_edit")) is None && t.query(view::Role::Button, label=msg("drive_file_menu_delete")) is None, "read-only")
   t.dispose()
 }
 
@@ -70,5 +50,14 @@ test "system file deep links parse safely and open Drive System Files preview" {
   let fx = effects_of(m)
   open_link_url(Some(m), "comma:system-file/Comma/Notebook.md")
   debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive), "navigates to Drive")
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ListSystemFiles("/"))), "System Files asked for")
+  let at = m.drive.get()
+  debug_assert(at.space == comma_app_state::drive_system_space && at.path == ["Comma"] && at.preview == Some(comma_app_state::system_file_tab("/Comma/Notebook.md")), "its folder, the notebook in the Chat Sidebar")
+  // (listed only now: still where the link led, its text read as it is shown)
+  dg_sys_list(m, ["/Comma/Notebook.md", "/Instructions.md"])
+  debug_assert(m.drive.get() == at, "kept as they come")
+  let t = page(m)
+  t.run_for(400.0)
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadSystemFile("/Comma/Notebook.md"))), "reads notebook")
+  t.dispose()
 }

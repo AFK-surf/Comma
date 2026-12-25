@@ -1,0 +1,285 @@
+// The Tasks open in the Feed's columns, through the bridge: each a live conversation of its own (FeedColumnTaskChat.tsx
+// holds a ConversationView `rail`), sharing its draft, files and sends with the Chat Sidebar's where both show one Task
+// (`useConversation`'s one channel per Task), let go with the workspace.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+let FC_ONE : String = "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"},{\"id\":\"ws_2\",\"group_id\":\"g_2\",\"name\":\"Lab\",\"status\":\"ready\"}]}"
+
+fn fc_task(id : String, status : String, at : Int) -> String {
+  "{\"group_id\":\"g_1\",\"id\":\"\{id}\",\"kind\":\"agent_task\",\"status\":\"\{status}\",\"title\":\"Task \{id}\",\"updated_at\":\{at}}"
+}
+
+fn fc_msg(id : String, seq : Int, actor : String, text : String) -> String {
+  "{\"message_id\":\"\{id}\",\"seq\":\{seq},\"kind\":\"message\",\"actor_type\":\"\{actor}\",\"content\":[{\"type\":\"text\",\"text\":\"\{text}\"}]}"
+}
+
+fn fc_page(rows : Array[String]) -> String {
+  "{\"data\":[" + rows.join(",") + "]}"
+}
+
+// (at the Feed, t_1 to be reviewed and t_2 under way listed)
+fn fc_open() -> (comma_core::FakeHost, Bridge, () -> Unit) {
+  let (host, b, settle) = signed_in_host(FC_ONE)
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, fc_page([fc_task("t_1", "needs_review", 1720000100), fc_task("t_2", "active", 1720000050)])), "the Tasks:" + waiting_paths(host))
+  settle()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None)))
+  settle()
+  (host, b, settle)
+}
+
+fn fc_column(b : Bridge, settle : () -> Unit, task : String, on : Bool) -> Unit {
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::FeedChat(task, "g_1", on)))
+  settle()
+}
+
+fn fc_side(b : Bridge, settle : () -> Unit, on : Bool) -> Unit {
+  b.act(comma_app_state::AppAction::Sidebar(if on { comma_app_state::SidebarAct::OpenTask("t_1") } else { comma_app_state::SidebarAct::CloseTab("task:t_1") }))
+  settle()
+}
+
+fn fc_says(b : Bridge, task : String, text : String) -> Bool {
+  said(b.model.thread_messages(task), text)
+}
+
+fn fc_reads(host : comma_core::FakeHost, task : String) -> Int {
+  let base = "/v1/comma/groups/g_1/conversations/" + task
+  let mut n = 0
+  for s in host.sent {
+    if s.req.method == "GET" && (s.req.path == base || s.req.path.starts_with(base + "?after_seq=")) { n = n + 1 }
+  }
+  n
+}
+
+fn fc_posts(host : comma_core::FakeHost, path : String) -> Int {
+  let mut n = 0
+  for s in host.sent {
+    if s.req.method == "POST" && s.req.path.starts_with(path) { n = n + 1 }
+  }
+  n
+}
+
+test "feed chat: two columns and the sidebar each hold their Task live, one shown twice read once" {
+  let (host, b, settle) = fc_open()
+  fc_column(b, settle, "t_1", true)
+  debug_assert(b.model.more.work.side_loading.get().contains("t_1"), "read for the first time")
+  debug_assert(host.answer_detail("g_1", "t_1", fc_page([fc_msg("a1", 1, "agent", "First")])), "its conversation read:" + waiting_paths(host))
+  settle()
+  debug_assert(fc_says(b, "t_1", "First") && !b.model.more.work.side_loading.get().contains("t_1"), "shown")
+  fc_column(b, settle, "t_2", true)
+  debug_assert(host.answer_detail("g_1", "t_2", fc_page([fc_msg("b1", 1, "agent", "Other")])), "the second column's read")
+  settle()
+  let before = fc_reads(host, "t_1")
+  fc_side(b, settle, true)
+  debug_assert(fc_reads(host, "t_1") == before && fc_says(b, "t_1", "First"), "the sidebar shows what the column holds, not read again")
+  debug_assert(host.task_said("g_1", "t_1", "v2", fc_page([fc_msg("a2", 2, "agent", "Second")])), "t_1 goes on")
+  settle()
+  debug_assert(host.task_said("g_1", "t_2", "v2", fc_page([fc_msg("b2", 2, "agent", "More")])), "and t_2")
+  settle()
+  debug_assert(fc_says(b, "t_1", "Second") && fc_says(b, "t_2", "More"), "both columns follow their Task")
+  b.assert_current()
+}
+
+test "feed chat: the sidebar's closed or the column left, the other goes on: its updates, the message being sent, the file being uploaded" {
+  for side_first in [true, false] {
+    let (host, b, settle) = fc_open()
+    fc_side(b, settle, true)
+    fc_column(b, settle, "t_1", true)
+    debug_assert(host.answer_detail("g_1", "t_1", fc_page([fc_msg("a1", 1, "agent", "First")])), "read")
+    settle()
+    // (a file uploading, a message under way as one of them goes)
+    b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SendTask("t_1", "Ship it")))
+    settle()
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach("t_1", [("k-1", "plan.txt", "a plan".to_bytes())], true))))
+    settle()
+    let post = "/v1/comma/groups/g_1/conversations/t_1/messages"
+    debug_assert(host.has_request("POST", post) && host.has_request("POST", "/v1/comma/groups/g_1/files"), "both under way:" + waiting_paths(host))
+    if side_first { fc_side(b, settle, false) } else { fc_column(b, settle, "t_1", false) }
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"path\":\"/uploads/plan.txt\",\"name\":\"plan.txt\",\"size\":6}"), "the upload not cut off (side closed: \{side_first})")
+    settle()
+    let files = b.model.pasted_for("t_1").items
+    debug_assert(files.length() == 1 && files[0].status == comma_app_state::AttachmentStatus::Uploaded("/uploads/plan.txt"), "uploaded, on the composer they share")
+    debug_assert(host.respond("POST", post, 202, "{\"message_id\":\"u2\",\"seq\":2}"), "the send not cut off")
+    settle()
+    debug_assert(fc_says(b, "t_1", "Ship it") && fc_posts(host, post) == 1, "sent once")
+    // (past the 30 s a conversation nobody shows is held)
+    host.advance(31000L)
+    settle()
+    debug_assert(host.task_said("g_1", "t_1", "v3", fc_page([fc_msg("a3", 3, "agent", "Shipped")])), "still followed:" + waiting_paths(host))
+    settle()
+    debug_assert(fc_says(b, "t_1", "Shipped"), "its updates go on")
+    b.assert_current()
+  }
+}
+
+test "feed chat: a column left, its Task goes on where the page itself shows it, or another column does" {
+  // (the Task opened whole on the page, its column gone with the Feed: the two told in either order, or at once)
+  for how in ["page first", "column first", "at once"] {
+    let (host, b, settle) = fc_open()
+    fc_column(b, settle, "t_2", true)
+    debug_assert(host.answer_detail("g_1", "t_2", fc_page([fc_msg("a1", 1, "agent", "First")])), "read")
+    let follows = comma_protocol::task_events_path("g_1", "t_2")
+    debug_assert(host.stream_accept(follows, 200, ""), "followed")
+    settle()
+    let whole = comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, Some("t_2")))
+    let left = comma_app_state::AppAction::More(comma_app_state::MoreAct::FeedChat("t_2", "g_1", false))
+    match how {
+      "page first" => { b.act(whole); settle(); b.act(left) }
+      "column first" => { b.act(left); b.act(whole) }
+      _ => { b.act(whole); b.act(left) }
+    }
+    settle()
+    debug_assert(b.model.side_tasks() == [] && b.ports.core.chat_open("t_2"), "\{how}: the page's own, open")
+    // (told on every stream of it: the page's details follow it on one of their own)
+    let _ = host.stream_push_all(follows, "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v2\"}\n\n")
+    debug_assert(host.answer_detail("g_1", "t_2", fc_page([fc_msg("a2", 2, "agent", "Second")])), "\{how}: it goes on:" + waiting_paths(host))
+    settle()
+    debug_assert(fc_says(b, "t_2", "First") && fc_says(b, "t_2", "Second"), "\{how}: shown on the page")
+    // (past the 30 s a conversation nobody shows is held)
+    host.advance(31000L)
+    settle()
+    debug_assert(b.ports.core.chat_open("t_2") && fc_says(b, "t_2", "Second"), "\{how}: still held")
+    b.assert_current()
+  }
+  // (left while its first read is still under way: the page goes on with that read, none let go or begun again)
+  let (host, b, settle) = fc_open()
+  fc_column(b, settle, "t_2", true)
+  let reads = fc_reads(host, "t_2")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, Some("t_2"))))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::FeedChat("t_2", "g_1", false)))
+  settle()
+  debug_assert(reads == 1 && fc_reads(host, "t_2") == 1, "read once: \{reads}, then \{fc_reads(host, "t_2")}")
+  debug_assert(host.answer_detail("g_1", "t_2", fc_page([fc_msg("a1", 1, "agent", "First")])), "the read it began")
+  settle()
+  debug_assert(b.ports.core.chat_open("t_2") && fc_says(b, "t_2", "First"), "shown on the page")
+  // (two columns of one Task: one left, the other's stays)
+  let stream = comma_protocol::task_events_path("g_1", "t_1")
+  let (host, b, settle) = fc_open()
+  fc_column(b, settle, "t_1", true)
+  fc_column(b, settle, "t_1", true)
+  debug_assert(host.answer_detail("g_1", "t_1", fc_page([fc_msg("a1", 1, "agent", "First")])), "read")
+  settle()
+  fc_column(b, settle, "t_1", false)
+  host.advance(31000L)
+  settle()
+  debug_assert(b.model.side_tasks() == [("t_1", "g_1")] && host.stream_open(stream), "the other column still follows it")
+  b.assert_current()
+}
+
+test "feed chat: both gone, the Task is let go" {
+  let (host, b, settle) = fc_open()
+  let stream = comma_protocol::task_events_path("g_1", "t_1")
+  fc_column(b, settle, "t_1", true)
+  fc_side(b, settle, true)
+  debug_assert(host.answer_detail("g_1", "t_1", fc_page([])), "read")
+  settle()
+  fc_side(b, settle, false)
+  host.advance(31000L)
+  settle()
+  debug_assert(host.stream_open(stream), "the column still follows it")
+  fc_column(b, settle, "t_1", false)
+  host.advance(31000L)
+  settle()
+  debug_assert(!host.stream_open(stream) && !b.ports.core.chat_open("t_1"), "nobody shows it: closed")
+  b.assert_current()
+}
+
+test "feed chat: another workspace closes every Task open, a late answer is written nowhere" {
+  let (host, b, settle) = fc_open()
+  fc_column(b, settle, "t_1", true)
+  fc_column(b, settle, "t_2", true)
+  debug_assert(host.answer_detail("g_1", "t_1", fc_page([fc_msg("a1", 1, "agent", "First")])), "t_1 read, t_2 still being read")
+  settle()
+  let late = host.find("GET", "/v1/comma/groups/g_1/conversations/t_2")
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
+  settle()
+  debug_assert(host.core.current_workspace() == Some("ws_2") && b.model.side_tasks() == [] && b.wire.work.sides.length() == 0, "none held")
+  debug_assert(!b.ports.core.chat_open("t_1") && !b.ports.core.chat_open("t_2"), "each closed")
+  match late {
+    Some(r) => { let _ = host.answer_id(r.id, 200, [], ("{\"group_id\":\"g_1\",\"id\":\"t_2\",\"title\":\"\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[" + fc_msg("b1", 1, "agent", "Late") + "]}").to_bytes()) }
+    None => debug_assert(false, "t_2's read under way")
+  }
+  settle()
+  debug_assert(!fc_says(b, "t_1", "First") && !fc_says(b, "t_2", "Late"), "nothing of the workspace before")
+  debug_assert(!host.stream_open(comma_protocol::task_events_path("g_1", "t_1")) && !host.stream_open(comma_protocol::task_events_path("g_1", "t_2")), "no stream of theirs left")
+  b.assert_current()
+}
+
+test "feed chat: the account signed out, every Task open is closed" {
+  let (host, b, settle) = fc_open()
+  fc_column(b, settle, "t_1", true)
+  fc_column(b, settle, "t_2", true)
+  debug_assert(host.answer_detail("g_1", "t_1", fc_page([fc_msg("a1", 1, "agent", "First")])), "t_1 read")
+  settle()
+  host.cmd(comma_core::CoreCmd::SignOut)
+  settle()
+  debug_assert(b.model.side_tasks() == [] && b.wire.work.sides.length() == 0 && !fc_says(b, "t_1", "First"), "nothing of the account before")
+  debug_assert(!host.stream_open(comma_protocol::task_events_path("g_1", "t_1")) && !host.stream_open(comma_protocol::task_events_path("g_1", "t_2")), "no stream of theirs left")
+}
+
+test "feed chat: a Task to be reviewed is seen once its conversation shows in the column at the list's revision, not before" {
+  let (host, b, settle) = fc_open()
+  debug_assert(b.model.unread("t_1"), "its dot")
+  fc_column(b, settle, "t_1", true)
+  debug_assert(b.model.unread("t_1"), "opened, not read yet: kept")
+  let read = "/v1/comma/groups/g_1/conversations/t_1?message_limit"
+  debug_assert(host.answer_detail("g_1", "t_1", fc_page([fc_msg("a1", 1, "agent", "Ready")])), "its conversation:" + waiting_paths(host))
+  settle()
+  debug_assert(fc_says(b, "t_1", "Ready") && b.model.unread("t_1"), "its revision not known yet: kept")
+  // (read at an older revision than the list's: asked again, the dot kept)
+  debug_assert(host.respond("GET", read, 200, fc_task("t_1", "needs_review", 1720000000)), "read:" + waiting_paths(host))
+  settle()
+  debug_assert(b.model.unread("t_1"), "an older revision shown: kept")
+  debug_assert(host.respond("GET", read, 200, fc_task("t_1", "needs_review", 1720000100)), "read again:" + waiting_paths(host))
+  settle()
+  // (the dot's mark is the core's: heard at the next frame)
+  settle()
+  debug_assert(!b.model.unread("t_1"), "shown at the list's revision: seen")
+  debug_assert(!host.has_request("GET", read), "and read no more")
+  b.assert_current()
+}
+
+test "feed chat: a Task open in a column reads its earlier messages, and its result is accepted there" {
+  let (host, b, settle) = fc_open()
+  fc_column(b, settle, "t_1", true)
+  let detail = fn(rows : String, more : String) { "{\"group_id\":\"g_1\",\"id\":\"t_1\",\"title\":\"\",\"status\":\"ready_for_review\",\"kind\":\"agent_task\",\"review_version\":7,\"updated_at\":1720000100,\"message_count\":2" + more + ",\"messages\":[" + rows + "]}" }
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations/t_1", 200, detail(fc_msg("a2", 2, "agent", "Latest"), "")), "read:" + waiting_paths(host))
+  settle()
+  debug_assert(b.model.more.task_reviews.untracked() == [("t_1", "g_1", 7L)], "its result to accept")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadOlder("t_1"))))
+  settle()
+  let earlier = "/v1/comma/groups/g_1/conversations/t_1/messages"
+  debug_assert(host.respond("GET", earlier, 200, "{\"data\":[" + fc_msg("a1", 1, "agent", "Earliest") + "],\"covered\":{\"first\":1,\"last\":1},\"has_older\":false}"), "the page before asked:" + waiting_paths(host))
+  settle()
+  debug_assert(fc_says(b, "t_1", "Earliest") && fc_says(b, "t_1", "Latest"), "both held")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::FeedAccept("g_1", "t_1", 7L))))
+  settle()
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/conversations/t_1/accept", 200, fc_task("t_1", "completed", 1720000200)), "accepted:" + waiting_paths(host))
+  settle()
+  b.assert_current()
+}
+
+test "feed chat: a question asked in a column's Task is answered there" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None)))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::FeedChat("t-trip", "g_demo", true)))
+  r.app.settle()
+  match card_in(m.thread_messages("t-trip"), "m-q") {
+    Some(q) => {
+      r.b.act(comma_app_state::AppAction::CardPick("m-q", "h2"))
+      r.b.act(comma_app_state::AppAction::CardSubmit(q))
+      debug_assert(sent(r, "AnswerCard") == 1 && m.card_state(q).answer == comma_app_state::CardAnswer::Picked("h2"), "the server's answer on its card")
+    }
+    None => debug_assert(false, "the question card")
+  }
+  debug_assert(card_in(m.thread_messages("t-trip"), "rq:rq-linear") is Some(_), "and the Agent's request")
+  r.b.assert_current()
+}

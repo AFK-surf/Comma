@@ -1,7 +1,7 @@
 // The preview a chat message's link shows under the pointer (ChatLinkHoverCard.tsx over HoverCard.tsx): 250ms after the
 // pointer rests on a link of a message's words (its runs' links, `ui::runs_links`), a card under the link's line (`bottom
 // start`, `md` under it, kept inside the window) says where it goes; it closes 180ms after the pointer left both the link
-// and the card, at once on a press on the link (which still opens it) or Escape; another link pointed while it is open
+// and the card, at once on a press on the link (which still opens it), a menu opened, or Escape; another link pointed while it is open
 // takes it over at once. A link the core can read (an email, a still.fail chat: `link_tab_kind`) is read only once its
 // card first opens, its card a skeleton till then, then the rich card; any other link, or one that could not be read,
 // shows the destination tile: the provider's mark (`providerFromHref`, else the puzzle), the link's words, and
@@ -208,6 +208,27 @@ let link_card_open : signals::Ref[Option[(Int, () -> Unit)]] = signals::ref_new(
 
 let link_card_ids : signals::Ref[Int] = signals::ref_new(0)
 
+// (the menu opened last in a conversation, on which view, and where it was asked for: HoverCard.tsx `suspendHoverCards`)
+let link_card_menu : signals::Ref[Option[(view::View, comma_ui::ContextMenu, Double, Double)]] = signals::ref_new(None)
+
+// The card open now shut, and none opened while `menu`, about to open on `v` at (`x`, `y`) of the window, is open.
+fn link_cards_wait(v : view::View, menu : comma_ui::ContextMenu, x : Double, y : Double) -> Unit {
+  link_card_menu.v = Some((v, menu, x, y))
+  match link_card_open.v {
+    Some((_, close)) => close()
+    None => ()
+  }
+}
+
+// (whether no card opens now: a menu is open, or one closed and left the pointer where it was asked for, on the link still
+// under it)
+fn link_cards_waiting(v : view::View) -> Bool {
+  match link_card_menu.v {
+    Some((on, menu, x, y)) if on.alive() => signals::untracked(fn() { menu.is_open() }) || v.tree.pointer_said() == (x, y)
+    _ => false
+  }
+}
+
 ///|
 /// The previews of the links of `words` (a node of words in pieces, its links pressed through `links`), `runs` its runs
 /// as they are now, floating in the conversation's layer; the rich ones read through `model`.
@@ -315,6 +336,9 @@ fn link_hover_attach(
       if signals::untracked(fn() { open.get() }) { close_later() }
       return
     }
+    if link_cards_waiting(anchor) {
+      return
+    }
     let now_open = signals::untracked(fn() { open.get() })
     let other_open = match link_card_open.v { Some((other, _)) => other != id; None => false }
     if now_open || other_open {
@@ -322,7 +346,7 @@ fn link_hover_attach(
     } else {
       timer.v = ui::after(anchor, link_hover_open_ms, fn() {
         timer.v = fn() { () }
-        if signals::untracked(pointed_link) == (k, href) { show_link(k, href, false) }
+        if signals::untracked(pointed_link) == (k, href) && !link_cards_waiting(anchor) { show_link(k, href, false) }
       })
     }
   }, at_start=false)

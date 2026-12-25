@@ -1,0 +1,108 @@
+// Click or hold to dictate (useVoiceRecording.ts): a microphone button, or Ctrl+D, starts it as it goes down; let go
+// `voice_hold_ms` or more after, while it still records, it is confirmed, wherever the pointer is by then. Let go
+// sooner it was a click: it goes on recording. The button keeps its place, unseen, while it is held (`by`), for a node
+// let go of is told nothing of the finger on it.
+
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+// (`VOICE_HOLD_THRESHOLD_MS`)
+let voice_hold_ms : Double = 350.0
+
+// What holds it: a composer's microphone in Send's place, the one beside Send, or Ctrl+D.
+#derive(Eq)
+enum VoiceHeld {
+  NotHeld
+  HeldMain
+  HeldBeside
+  HeldKeys
+}
+
+struct VoiceHold {
+  by : signals::Signal[VoiceHeld]
+  since : signals::Ref[Double]
+  // (the finger on the button: another's letting go is not its)
+  finger : signals::Ref[Int]
+  // (Ctrl+D down, its letting go listened for: a key repeating starts nothing, whatever became of the dictation)
+  keys : signals::Ref[Option[() -> Unit]]
+  // (whether it started: not in a call, nor while another composer's goes on)
+  start : () -> Bool
+  recording : () -> Bool
+  confirm : () -> Unit
+}
+
+// `busy`: this composer's dictation under way; `recording`: not yet confirmed.
+fn VoiceHold::new(host : view::View, busy : () -> Bool, recording~ : () -> Bool, start~ : () -> Bool, confirm~ : () -> Unit) -> VoiceHold {
+  let h = VoiceHold::{ by: signals::signal(VoiceHeld::NotHeld), since: signals::ref_new(0.0), finger: signals::ref_new(0), keys: signals::ref_new(None), start, recording, confirm }
+  // (over while held (cancelled, failed, another workspace): the letting go is nothing's)
+  host.reacts(busy, fn(on : Bool) -> Unit { if !on { h.by.set(VoiceHeld::NotHeld) } }, at_start=false)
+  // (Control let go, told as the window's modifiers)
+  host.reacts(fn() { (ui::key_modifiers() & ui::mod_ctrl) != 0 }, fn(on : Bool) -> Unit { if !on { h.keys_up() } }, at_start=false)
+  host.owns(fn() { h.unlisten() })
+  h
+}
+
+fn VoiceHold::down(self : VoiceHold, by : VoiceHeld, at : Double) -> Unit {
+  // (held before it starts: the button is not let go of as the strip takes its place)
+  self.by.set(by)
+  self.since.v = at
+  if !(self.start)() {
+    self.by.set(VoiceHeld::NotHeld)
+  }
+}
+
+fn VoiceHold::up(self : VoiceHold, by : VoiceHeld, at : Double) -> Unit {
+  if self.by.untracked() != by {
+    return
+  }
+  self.by.set(VoiceHeld::NotHeld)
+  if at - self.since.v >= voice_hold_ms && signals::untracked(self.recording) {
+    (self.confirm)()
+  }
+}
+
+fn VoiceHold::unlisten(self : VoiceHold) -> Unit {
+  match self.keys.v {
+    Some(stop) => {
+      self.keys.v = None
+      stop()
+    }
+    None => ()
+  }
+}
+
+fn VoiceHold::keys_up(self : VoiceHold) -> Unit {
+  if self.keys.v is Some(_) {
+    self.unlisten()
+    self.up(VoiceHeld::HeldKeys, hostapi::now())
+  }
+}
+
+// Ctrl+D pressed, none under way.
+fn VoiceHold::keys_down(self : VoiceHold) -> Unit {
+  if self.keys.v is Some(_) {
+    return
+  }
+  self.keys.v = Some(ui::on_window_key_up(fn(code : Int, _mods : Int) -> Bool {
+    if code == key_d { self.keys_up() }
+    false
+  }))
+  self.down(VoiceHeld::HeldKeys, hostapi::now())
+}
+
+// The microphone button `b`, which is `by`: a press by keys or a screen reader stays the button's own.
+fn VoiceHold::on(self : VoiceHold, b : view::View, by : VoiceHeld, disabled~ : () -> Bool = fn() { false }) -> Unit {
+  let _ = b.on_drag(fn(d : view::Drag) -> Unit {
+    match d.kind {
+      view::DragIs::Down =>
+        if self.by.untracked() == VoiceHeld::NotHeld && !signals::untracked(disabled) {
+          self.finger.v = d.finger
+          self.down(by, d.at)
+        }
+      view::DragIs::Moved => ()
+      view::DragIs::Up | view::DragIs::Off => if d.finger == self.finger.v { self.up(by, d.at) }
+    }
+  }, fingers=10)
+}

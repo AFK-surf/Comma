@@ -31,4 +31,5 @@ test "P0 ⌘K: a Task beyond the lists opens in the workspace's Group, its messa
   let thread = signals::untracked(fn() { m.thread_messages("t-old") })
   debug_assert(thread.length() == 2, "both its messages in the thread: \{thread.length()}")
   debug_assert(!signals::untracked(fn() { m.chat_loading.get() }), "Loading task let go")
+  r.b.assert_current()
 }

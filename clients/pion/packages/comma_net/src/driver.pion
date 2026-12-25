@@ -422,7 +422,7 @@ pub struct NetHost {
 // `events` is the host's one inbox: the calls sent to it and the results its threads post.
 pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store : dyn comma_store::KvStore, cache_log~ : (String) -> Unit = fn(_line : String) { () }, cold_read~ : Option[Result[Array[(String, String)], String]] = None) -> NetHost {
   NetHost::{
-    vault: CredentialVault::open(secrets),
+    vault: CredentialVault::open(secrets, log=cache_log),
     store,
     cache_log,
     cache_write_failing: false,
@@ -439,9 +439,9 @@ pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store
     live_control_ws: VoiceSocketManager::new(),
     mesh_on: false,
     mesh: None,
-    mesh_peers: [].to_imm(),
-    web_hosts: [].to_imm(),
-    web_serve: [].to_imm(),
+    mesh_peers: ImmArray::new(),
+    web_hosts: ImmArray::new(),
+    web_serve: ImmArray::new(),
     web_dials: AtomicInt::new(0),
     analytics: AnalyticsSends::new(),
     analytics_fixture: None,
@@ -528,11 +528,12 @@ pub fn NetHost::set_downloads(self : NetHost, dir : String) -> Unit {
 // this thread). A `Command` is handed on as it is.
 pub fn NetHost::run(self : NetHost, w : World, deliver : (NetEvent) -> Bool) -> Unit {
   scope(w, fn(s : Scope) -> Unit {
-    self.serve(w, s, deliver)
+    self.serve(w, s, fn(_s : Scope, ev : NetEvent) -> Bool { deliver(ev) })
   })
 }
 
-fn NetHost::serve(self : NetHost, w : World, s : Scope, deliver : (NetEvent) -> Bool) -> Unit {
+// `run` in the caller's scope `s`, which `deliver` is handed too: what it starts is over before the scope is.
+fn NetHost::serve(self : NetHost, w : World, s : Scope, deliver : (Scope, NetEvent) -> Bool) -> Unit {
   let events = self.events
   // (a store that does not read whole starts the core with nothing of it, and says so: never a part for all)
   let read = match self.cold_read {
@@ -544,7 +545,7 @@ fn NetHost::serve(self : NetHost, w : World, s : Scope, deliver : (NetEvent) -> 
     Ok(es) => es
     Err(_) => [(comma_core::STORE_UNREAD_ENTRY, "1")]
   }
-  if !deliver(NetEvent::Kept(kept.to_imm(), clock_now_ms(w), clock_monotonic_us())) {
+  if !deliver(s, NetEvent::Kept(kept.to_imm(), clock_now_ms(w), clock_monotonic_us())) {
     self.shut(w)
     return
   }
@@ -557,7 +558,7 @@ fn NetHost::serve(self : NetHost, w : World, s : Scope, deliver : (NetEvent) -> 
       Some(NetEvent::Quit) => break
       Some(NetEvent::CommitDrafts(ops, done)) => self.apply_store_call(HostCall::StoreBatch(ops), reply=done)
       Some(NetEvent::Call(c)) => self.call(w, s, c)
-      Some(ev) => if !deliver(self.receive(ev)) { break }
+      Some(ev) => if !deliver(s, self.receive(ev)) { break }
     }
   }
   self.shut(w)
@@ -689,7 +690,7 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
       let bytes = match file {
         Some(f) => match fs_read_range_nofollow(w, f.path, f.offset, f.length, f.size) {
           Ok(b) if b.length() == f.length => b.to_string()
-          _ => { let _ = events.send(NetEvent::MeshDone(id, 2, 0, [].to_imm(), "", "local_read", "")); return }
+          _ => { let _ = events.send(NetEvent::MeshDone(id, 2, 0, ImmArray::new(), "", "local_read", "")); return }
         }
         None => body
       }
@@ -1510,7 +1511,7 @@ pub fn NetDriver::run(
   on_step : (comma_core::Core) -> Bool,
 ) -> Unit {
   scope(w, fn(s : Scope) -> Unit {
-    self.host.serve(w, s, fn(ev : NetEvent) -> Bool {
+    self.host.serve(w, s, fn(s : Scope, ev : NetEvent) -> Bool {
       match ev {
         NetEvent::OpenBrowser(u) => {
           open_browser(u)

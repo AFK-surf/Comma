@@ -118,6 +118,39 @@ test "agent browser live busy notice shows alert only with neither Reconnect nor
   t.dispose()
 }
 
+test "agent browser tab picker asks to choose while the tab it is on is not among its tabs, in the person's language" {
+  let m = ab_model_on_task()
+  let on = fn(tab : String) {
+    m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+      ..m.agent_browser.get(),
+      tabs: [
+        comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "Docs", url: "https://example.com" },
+        comma_app_state::AgentBrowserTab::{ tab_id: "t2", title: "News", url: "https://example.com/news" },
+      ],
+      tab,
+      status: comma_app_state::AgentBrowserStatus::Agent,
+      controlling: false,
+      error: None,
+      has_frame: true,
+    })))
+  }
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+  on("gone")
+  let t = page(m)
+  t.run_for(300.0)
+  debug_assert(shows(t, "Select option"), "asks to choose")
+  set_locale(comma_i18n::Locale::ZhCn)
+  t.run_for(300.0)
+  let zh = msg("ui_select_option")
+  let said = shows(t, zh)
+  set_locale(comma_i18n::Locale::En)
+  debug_assert(said && zh != "Select option", "in Chinese")
+  on("t2")
+  t.run_for(300.0)
+  debug_assert(!shows(t, "Select option") && shows(t, "News"), "the tab it is on")
+  t.dispose()
+}
+
 test "agent browser blank tab shows empty state copy for agent and controlling viewer" {
   let m = ab_model_on_task()
   m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
@@ -223,30 +256,30 @@ test "agent browser screen renders JPEG frames and forwards mouse, wheel, and ke
   let mut saw_arrow_up = false
   for e in fx {
     match e {
-      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Mouse("down", _, _, "left")) => saw_down = true
-      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Mouse("move", _, _, "left")) => saw_move = true
-      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Mouse("up", _, _, "left")) => saw_up = true
-      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Wheel(_, _, _, _)) => saw_wheel = true
-      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "Enter", 0)) => saw_key = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Mouse("down", _, _, "left", _, _, _)) => saw_down = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Mouse("move", _, _, "left", _, _, _)) => saw_move = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Mouse("up", _, _, "left", _, _, _)) => saw_up = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Wheel(_, _, _, _, _)) => saw_wheel = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "Enter", _, _, 0)) => saw_key = true
       comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::SendText("A")) => saw_text_A = true
       comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::SendText("Ł")) => saw_text_L = true
       comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::SendText("É")) => saw_text_Eacute = true
       comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::SendText("Α")) => saw_text_Alpha = true
       comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::SendText("Я")) => saw_text_Ya = true
       comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::SendText("+")) => saw_plus_bug = true
-      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "Insert", 0)) => saw_insert_down = true
-      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("up", "Insert", 0)) => saw_insert_up = true
-      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "F1", 0)) => saw_f1_down = true
-      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "F2", 0)) => saw_f2_down = true
-      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("up", "F2", 0)) => saw_f2_up = true
-      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "PageDown", 0)) => saw_pagedown_down = true
-      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("up", "PageDown", 0)) => saw_pagedown_up = true
-      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "c", 2)) => saw_ctrl_c_down = true
-      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("up", "c", 2)) => saw_ctrl_c_up = true
-      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "a", 2)) => saw_ctrl_a_down = true
-      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "x", 2)) => saw_ctrl_x_down = true
-      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "ArrowLeft", 10)) => saw_arrow_down = true
-      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("up", "ArrowLeft", 10)) => saw_arrow_up = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "Insert", _, _, 0)) => saw_insert_down = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("up", "Insert", _, _, 0)) => saw_insert_up = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "F1", _, _, 0)) => saw_f1_down = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "F2", _, _, 0)) => saw_f2_down = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("up", "F2", _, _, 0)) => saw_f2_up = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "PageDown", _, _, 0)) => saw_pagedown_down = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("up", "PageDown", _, _, 0)) => saw_pagedown_up = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "c", _, _, 2)) => saw_ctrl_c_down = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("up", "c", _, _, 2)) => saw_ctrl_c_up = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "a", _, _, 2)) => saw_ctrl_a_down = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "x", _, _, 2)) => saw_ctrl_x_down = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "ArrowLeft", _, _, 10)) => saw_arrow_down = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("up", "ArrowLeft", _, _, 10)) => saw_arrow_up = true
       _ => ()
     }
   }
@@ -536,4 +569,298 @@ test "agent browser inline chat card embeds live browser, pops out to floating, 
   let (_m2, _fx2, t2) = rp_card_page(comma_app_state::Card::Agent(done_ask))
   debug_assert(shows(t2, msg("agent_request_browser_returned")), "returned receipt shown once settled")
   t2.dispose()
+}
+
+// (the screen on the task's floating panel, the reader in control, its tab's address known so its frame shows)
+fn ab_controlled(m : comma_app_state::AppModel) -> (ui::Tester, (Double, Double, Double, Double)) {
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "Sign in", url: "https://example.com/login" }],
+    tab: "t1",
+    status: comma_app_state::AgentBrowserStatus::Human,
+    controlling: true,
+    error: None,
+    has_frame: true,
+    frame_width: 1280.0,
+    frame_height: 720.0,
+  })))
+  let t = page(m)
+  t.run_for(400.0)
+  (t, t.get(view::Role::TextField, label=msg("chat_browser_screen")).rect)
+}
+
+// What was sent since, one a line: "down Backspace Backspace 8 0" (key, code, keyCode, modifiers), "text a",
+// "press 640,360 left 1 x1 0" (where, button, buttons, clickCount, modifiers), "wheel 0,40 0"; then forgotten.
+fn ab_sent(fx : Array[comma_app_state::Effect]) -> String {
+  let out : Array[String] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::SendText(s)) => out.push("text " + s)
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key(kind, key, code, key_code, mods)) => out.push("\{kind} \{key} \{code} \{key_code} \{mods}")
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Mouse(kind, x, y, button, buttons, clicks, mods)) =>
+        out.push("\{kind} \{x.round().to_int()},\{y.round().to_int()} \{button} \{buttons} x\{clicks} \{mods}")
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Wheel(_, _, dx, dy, mods)) => out.push("wheel \{dx.round().to_int()},\{dy.round().to_int()} \{mods}")
+      _ => ()
+    }
+  }
+  fx.clear()
+  out.join("\n")
+}
+
+fn ab_is(fx : Array[comma_app_state::Effect], what : String, want : Array[String]) -> Unit {
+  let got = ab_sent(fx)
+  debug_assert(got == want.join("\n"), what + ":\n" + got + "\nnot\n" + want.join("\n"))
+}
+
+// (what `BrowserScreen.tsx` with `browserInput.ts` sends for the same keys in Chrome, recorded there)
+test "agent browser keys: each goes with the code and keyCode a browser gives it, so an edit or a shortcut works on the tab" {
+  let m = ab_model_on_task()
+  let fx = effects_of(m)
+  let (t, r) = ab_controlled(m)
+  t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  t.run_for(200.0)
+  fx.clear()
+  for k in [
+    (ui::key_code_backspace, "Backspace", 8), (ui::key_code_delete, "Delete", 46), (ui::key_code_left, "ArrowLeft", 37), (ui::key_code_up, "ArrowUp", 38),
+    (ui::key_code_right, "ArrowRight", 39), (ui::key_code_down, "ArrowDown", 40), (ui::key_code_home, "Home", 36), (ui::key_code_end, "End", 35),
+    (ui::key_code_page_up, "PageUp", 33), (ui::key_code_page_down, "PageDown", 34), (ui::key_enter, "Enter", 13), (ui::key_tab, "Tab", 9),
+    (ui::key_escape, "Escape", 27), (ui::key_code_insert, "Insert", 45), (ui::key_code_f1, "F1", 112), (ui::key_code_f1 + 11, "F12", 123),
+  ] {
+    let (code, name, key_code) = k
+    t.key(code)
+    t.key_release(code)
+    ab_is(fx, name, ["down \{name} \{name} \{key_code} 0", "up \{name} \{name} \{key_code} 0"])
+  }
+  // (the space is a character too: its text as it goes down, again while held; a key with a shortcut's modifier)
+  t.key(ui::key_space)
+  t.key(ui::key_space)
+  t.key_release(ui::key_space)
+  ab_is(fx, "Space", ["text  ", "text  ", "up   Space 32 0"])
+  t.hold_mods(ui::mod_shift_key)
+  t.key(ui::key_space, mods=ui::mod_shift_key)
+  t.key_release(ui::key_space, mods=ui::mod_shift_key)
+  t.hold_mods(0)
+  t.run_for(50.0)
+  ab_is(fx, "Shift+Space", ["down Shift ShiftLeft 16 8", "text  ", "up   Space 32 8", "up Shift ShiftLeft 16 0"])
+  t.hold_mods(ui::mod_ctrl)
+  t.key(ui::key_space, mods=ui::mod_ctrl)
+  t.key_release(ui::key_space, mods=ui::mod_ctrl)
+  t.hold_mods(0)
+  t.run_for(50.0)
+  ab_is(fx, "Ctrl+Space", ["down Control ControlLeft 17 2", "down   Space 32 2", "up   Space 32 2", "up Control ControlLeft 17 0"])
+  // (a modifier told of by the key alone, no frame between: down before the key)
+  t.key(ui::key_code_left, mods=ui::mod_cmd)
+  ab_is(fx, "Meta and ArrowLeft at once", ["down Meta MetaLeft 91 4", "down ArrowLeft ArrowLeft 37 4"])
+  t.key_release(ui::key_code_left)
+  t.run_for(50.0)
+  ab_is(fx, "let go of at once", ["up Meta MetaLeft 91 0", "up ArrowLeft ArrowLeft 37 0"])
+  // (a typed character: its text, then its key let go of)
+  t.type_text("a")
+  ab_is(fx, "a letter", ["text a", "up a KeyA 65 0"])
+  t.type_text("7")
+  ab_is(fx, "a digit", ["text 7", "up 7 Digit7 55 0"])
+  t.type_text("я")
+  ab_is(fx, "Cyrillic", ["text я", "up я KeyZ 90 0"])
+  // (words from an input method or a paste are no key's)
+  t.type_text("你好")
+  t.type_text("中")
+  ab_is(fx, "words", ["text 你好", "text 中"])
+  // (shortcuts, their modifier a key of its own first and let go of last)
+  t.hold_mods(ui::mod_ctrl)
+  t.key(ui::key_of_char('a'), mods=ui::mod_ctrl)
+  t.key_release(ui::key_of_char('a'), mods=ui::mod_ctrl)
+  t.hold_mods(0)
+  t.run_for(50.0)
+  ab_is(fx, "Ctrl+A", ["down Control ControlLeft 17 2", "down a KeyA 65 2", "up a KeyA 65 2", "up Control ControlLeft 17 0"])
+  t.hold_mods(ui::mod_cmd)
+  t.key(ui::key_of_char('='), mods=ui::mod_cmd)
+  t.key_release(ui::key_of_char('='), mods=ui::mod_cmd)
+  t.hold_mods(0)
+  t.run_for(50.0)
+  ab_is(fx, "Meta+=", ["down Meta MetaLeft 91 4", "down = Equal 187 4", "up = Equal 187 4", "up Meta MetaLeft 91 0"])
+  t.hold_mods(ui::mod_shift_key)
+  t.type_text("!")
+  t.key(ui::key_code_left, mods=ui::mod_shift_key)
+  t.key_release(ui::key_code_left, mods=ui::mod_shift_key)
+  t.hold_mods(ui::mod_shift_key | ui::mod_alt)
+  t.hold_mods(0)
+  t.run_for(50.0)
+  ab_is(fx, "Shift", ["down Shift ShiftLeft 16 8", "text !", "up ! Digit1 49 8", "down ArrowLeft ArrowLeft 37 8", "up ArrowLeft ArrowLeft 37 8", "down Alt AltLeft 18 9", "up Shift ShiftLeft 16 1", "up Alt AltLeft 18 0"])
+  // (the keys gone elsewhere with Shift held: every modifier let go of, `modifierReleases`; nothing after)
+  t.hold_mods(ui::mod_shift_key)
+  t.run_for(50.0)
+  ab_is(fx, "Shift down", ["down Shift ShiftLeft 16 8"])
+  t.app_state(true, false)
+  t.run_for(50.0)
+  let released = ["up Shift Shift 0 0", "up Control Control 0 0", "up Alt Alt 0 0", "up Meta Meta 0 0"]
+  ab_is(fx, "the window left", released)
+  t.app_state(true, true)
+  t.hold_mods(0)
+  t.run_for(50.0)
+  ab_is(fx, "back, the key held since told as it goes", ["up Shift ShiftLeft 16 0"])
+  t.click(view::Role::TextField, label=msg("chat_browser_address"))
+  t.run_for(50.0)
+  ab_is(fx, "the address bar has the keys", released)
+  t.dispose()
+}
+
+test "agent browser mouse: every button, presses in a row, modifiers, and the pointer over it, ten moves a second at most" {
+  let m = ab_model_on_task()
+  let fx = effects_of(m)
+  let (t, r) = ab_controlled(m)
+  let (cx, cy) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  let presses = fn() -> Array[String] {
+    let out : Array[String] = []
+    for l in ab_sent(fx).split("\n") {
+      let l = l.to_string()
+      if l.starts_with("down 6") || l.starts_with("up 6") {
+        out.push(l)
+      }
+    }
+    out
+  }
+  t.run_for(1000.0)
+  fx.clear()
+  for _i in 0..<3 {
+    t.press_at(cx, cy)
+    t.release(cx, cy)
+  }
+  let rows = presses()
+  debug_assert(rows == ["down 640,360 left 1 x1 0", "up 640,360 left 0 x1 0", "down 640,360 left 1 x2 0", "up 640,360 left 0 x2 0", "down 640,360 left 1 x3 0", "up 640,360 left 0 x3 0"], "a click, a double, a triple: \{rows.join(" | ")}")
+  t.button_down(cx, cy, 2)
+  t.button_up(cx, cy, 2)
+  t.button_down(cx, cy, 3)
+  t.button_up(cx, cy, 3)
+  let rows = presses()
+  debug_assert(rows == ["down 640,360 right 2 x1 0", "up 640,360 right 0 x1 0", "down 640,360 middle 4 x1 0", "up 640,360 middle 0 x1 0"], "the secondary and the middle: \{rows.join(" | ")}")
+  debug_assert(t.all(view::Role::Menu).length() == 0, "no menu of ours")
+  t.run_for(1000.0)
+  t.hold_mods(ui::mod_ctrl)
+  t.press_at(cx, cy)
+  t.release(cx, cy)
+  t.hold_mods(0)
+  let rows = presses()
+  debug_assert(rows == ["down 640,360 left 1 x1 2", "up 640,360 left 0 x1 2"], "Ctrl held: \{rows.join(" | ")}")
+  // (one pressed over another held is a move, the last let go of the release)
+  t.run_for(1000.0)
+  fx.clear()
+  t.button_down(cx, cy, 2)
+  t.run_for(200.0)
+  t.button_down(cx, cy, 3)
+  t.run_for(200.0)
+  t.button_up(cx, cy, 2)
+  t.button_up(cx, cy, 3)
+  ab_is(fx, "two held", ["down 640,360 right 2 x1 0", "move 640,360 right 6 x1 0", "move 640,360 right 4 x1 0", "up 640,360 middle 0 x1 0"])
+  // (over it, no button down)
+  t.run_for(1000.0)
+  t.move_to(cx, cy)
+  t.run_for(120.0)
+  fx.clear()
+  for i in 1..=30 {
+    t.move_to(cx + i.to_double(), cy)
+    t.run_for(10.0)
+  }
+  let moves = ab_sent(fx).split("\n")
+  let mut n = 0
+  for l in moves {
+    n += 1
+    debug_assert(l.to_string().starts_with("move ") && l.to_string().contains(",360 none 0 x1 0"), "over it: " + l.to_string())
+  }
+  debug_assert(n >= 2 && n <= 4, "30 moves in 300 ms: \{n} sent")
+  // (dragged)
+  t.run_for(200.0)
+  t.press_at(cx, cy)
+  t.run_for(200.0)
+  fx.clear()
+  t.hold_move(cx + 40.0, cy)
+  ab_is(fx, "dragged", ["move " + (640.0 + 40.0 * 1280.0 / r.2).round().to_int().to_string() + ",360 left 1 x1 0"])
+  t.release(cx + 40.0, cy)
+  // (called off by the system: let go of all the same, and the next press a press)
+  t.run_for(1000.0)
+  t.press_at(cx, cy)
+  fx.clear()
+  t.touch(3, cx, cy)
+  t.run_for(50.0)
+  ab_is(fx, "called off", ["up 640,360 left 0 x1 0"])
+  t.run_for(1000.0)
+  t.press_at(cx, cy)
+  let rows = presses()
+  debug_assert(rows == ["down 640,360 left 1 x1 0"], "pressed again: \{rows.join(" | ")}")
+  t.release(cx, cy)
+  t.dispose()
+}
+
+test "agent browser wheel: its modifiers go too, a sweep is cut to what the tab takes, and none goes while another drives" {
+  let m = ab_model_on_task()
+  let fx = effects_of(m)
+  let (t, r) = ab_controlled(m)
+  let (cx, cy) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  fx.clear()
+  t.wheel_with(cx, cy, 0.0, 120.0, ui::wheel_mod_ctrl)
+  t.wheel_with(cx, cy, 9000.0, -9000.0, 0)
+  ab_is(fx, "wheels", ["wheel 0,120 2", "wheel 4000,-4000 0"])
+  // (two fingers spread on a trackpad: a browser's wheel upward with Ctrl, though no key is held)
+  t.pinch_begin(cx, cy)
+  t.pinch_to(cx, cy, 0.25)
+  t.pinch_end(cx, cy)
+  ab_is(fx, "a pinch", ["wheel 0,-25 2"])
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{ ..m.agent_browser.get(), status: comma_app_state::AgentBrowserStatus::Agent, controlling: false })))
+  t.run_for(300.0)
+  fx.clear()
+  t.wheel(cx, cy, 120.0)
+  t.move_to(cx + 3.0, cy)
+  t.button_down(cx, cy, 2)
+  t.button_up(cx, cy, 2)
+  t.tap(cx, cy)
+  t.key(ui::key_code_backspace)
+  ab_is(fx, "the Agent drives", [])
+  t.dispose()
+}
+
+test "agent browser wheel in the chat: scrolls the chat until the reader has control, then the tab alone" {
+  let ask = comma_app_state::agent_ask("rq:browser-2", comma_app_state::AskKind::AskBrowserControl("ag_1", "s_1", "https://example.com/login"), msg("agent_request_browser_title"))
+  let msgs : Array[comma_app_state::Message] = []
+  for i in 0..<20 {
+    msgs.push(comma_app_state::Message::{ id: "m-\{i}", from: if i % 2 == 0 { "" } else { "Comma" }, at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Line \{i}")] })
+  }
+  msgs.push(comma_app_state::Message::{ id: "m-ask", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Card(comma_app_state::Card::Agent(ask))] })
+  let m = comma_app_state::AppModel::new(chat=msgs, tasks=[])
+  let fx = effects_of(m)
+  let t = page(m, h=800.0)
+  let binding = comma_app_state::AgentBrowserBinding::{ ..ab_binding(), conversation_id: "c_1" }
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetBinding(Some(binding))))
+  t.run_for(600.0)
+  let control = fn(on : Bool) {
+    m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+      ..m.agent_browser.get(),
+      tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "Sign in", url: "https://example.com/login" }],
+      tab: "t1",
+      status: if on { comma_app_state::AgentBrowserStatus::Human } else { comma_app_state::AgentBrowserStatus::Agent },
+      controlling: on,
+      error: None,
+      has_frame: true,
+      frame_width: 1280.0,
+      frame_height: 720.0,
+    })))
+    t.run_for(600.0)
+  }
+  let screen = fn() { t.get(view::Role::TextField, label=msg("chat_browser_screen")).rect }
+  let turned = fn(dy : Double) -> Double {
+    let r = screen()
+    t.wheel(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, dy)
+    t.run_for(300.0)
+    screen().1 - r.1
+  }
+  control(false)
+  fx.clear()
+  let by = turned(-60.0)
+  debug_assert((by - 60.0).abs() < 1.0, "the Agent drives: the chat goes back, the screen \{by} down")
+  ab_is(fx, "nothing of it the tab's", [])
+  control(true)
+  fx.clear()
+  let by = turned(-60.0)
+  debug_assert(by.abs() < 0.5, "the reader drives: the chat stays, the screen \{by} down")
+  ab_is(fx, "the tab's", ["wheel 0,-60 0"])
+  t.dispose()
 }

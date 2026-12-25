@@ -1,0 +1,162 @@
+// A System File's page in the Chat Sidebar (DrivePreviewPanel.tsx over FilePreviewPanel): its
+// file drawn as any Drive file's of its name is, its Space, Path, Size and Modified under it, and Download with the
+// apps that open it.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn sfp_row(path : String, size : Int64, at : Int64) -> comma_app_state::SystemFileRow {
+  comma_app_state::SystemFileRow::{ path, size, hash: "h1", modified_ms: at }
+}
+
+fn sfp_feed(m : comma_app_state::AppModel, x : comma_app_state::SystemFilesFeed) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SystemFiles(x))))
+}
+
+// (its tab in the sidebar, opened from a link on Home, nothing read yet)
+fn sfp_tab(path : String, rows_most~ : Int = 50) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Home))
+  let fx = effects_of(m)
+  let t = page(m, rows_most~)
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenInComma("comma:system-file" + path, "")))
+  t.run_for(600.0)
+  (m, fx, t)
+}
+
+// (the same with its text here, as the bridge reads it: from the core by its id)
+fn sfp_open(path : String, text : String, at~ : Int64 = 1719900000000L, rows_most~ : Int = 50) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  set_file_reader(Some(fn(id : String) { if id == comma_app_state::system_file_tab(path) { Some(Ok(text.to_bytes())) } else { None } }))
+  let (m, fx, t) = sfp_tab(path, rows_most~)
+  sfp_feed(m, comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [sfp_row(path, 2150L, at)], open: Some((path, text, "h1")) })
+  t.run_for(500.0)
+  (m, fx, t)
+}
+
+fn sfp_part(t : ui::Tester, words : String) -> Bool {
+  for x in drawn_words(t) {
+    if x.contains(words) {
+      return true
+    }
+  }
+  false
+}
+
+test "P-664 a System File's page: its Space, Path, Size and Modified under it, no Device or Contents; the instructions by name, their time unknown" {
+  let (_, _, t) = sfp_open("/memory/index.md", "# Index\n\nLin owns the release.")
+  for w in [msg("drive_preview_meta_space"), msg("drive_system_files_space"), msg("drive_preview_meta_path"), "/memory/index.md", msg("drive_preview_meta_size"), comma_app_state::drive_size_label(2150L), msg("drive_preview_meta_modified"), comma_app_state::drive_stamp(1719900000000L, false)] {
+    debug_assert(shows(t, w), "shown: " + w)
+  }
+  debug_assert(!shows(t, msg("drive_preview_meta_device")) && !shows(t, msg("drive_preview_meta_contents")), "nothing of a device")
+  debug_assert(t.query(view::Role::Heading, label="Index") is Some(_) && t.query(view::Role::Text, label="Lin owns the release.") is Some(_), "over them, its text")
+  t.dispose()
+  let (_, _, t2) = sfp_open("/Instructions.md", "Be brief.", at=0L)
+  debug_assert(!shows(t2, "/Instructions.md") && shows(t2, "Instructions.md") && shows(t2, msg("drive_preview_meta_modified")) && !sfp_part(t2, "1970"), "by its name, no made-up date")
+  t2.dispose()
+  set_file_reader(None)
+}
+
+test "P-664 a System File opened from a link asks for the listing its size and time come from; listed again, they stay meanwhile" {
+  let (m, fx, t) = sfp_tab("/memory/index.md")
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadSystemFile("/memory/index.md"))) && fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::ListSystemFiles("/"))), "its text and the listing")
+  debug_assert(shows(t, msg("file_preview_loading")) && !shows(t, msg("drive_preview_meta_size")), "read, its facts not known yet")
+  let feed = comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [sfp_row("/memory/index.md", 2150L, 1719900000000L)], open: Some(("/memory/index.md", "Notes", "h1")) }
+  sfp_feed(m, feed)
+  t.run_for(300.0)
+  debug_assert(shows(t, comma_app_state::drive_size_label(2150L)), "listed")
+  sfp_feed(m, comma_app_state::SystemFilesFeed::{ ..feed, files: [], loading: true })
+  t.run_for(300.0)
+  debug_assert(shows(t, comma_app_state::drive_size_label(2150L)), "kept while it is listed again")
+  t.dispose()
+}
+
+test "P-664 a skill opened from a link before the listing names it is read once it does" {
+  let (m, fx, t) = sfp_tab("/Skills/Standup.md")
+  sfp_feed(m, comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, loading: true, read_failed: "not_found" })
+  t.run_for(200.0)
+  let reads = fn() {
+    let mut n = 0
+    for e in fx {
+      if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadSystemFile("/Skills/Standup.md")) {
+        n += 1
+      }
+    }
+    n
+  }
+  let before = reads()
+  sfp_feed(m, comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [sfp_row("/Skills/Standup.md", 0L, 0L)], read_failed: "not_found" })
+  t.run_for(200.0)
+  debug_assert(reads() == before + 1, "read again, once: \{before} \{reads()}")
+  t.dispose()
+}
+
+test "P-664 a System File is drawn by its kind: a JSON tree with its Source, a table, code, text as written; one whose name says nothing as Markdown" {
+  let (_, _, j) = sfp_open("/imports/slack/export.json", "{\"team\":\"acme\",\"channels\":[1,2]}")
+  debug_assert(j.query(view::Role::Button, label=msg("file_preview_expand_all")) is Some(_), "a JSON tree's Expand all in the toolbar")
+  j.dispose()
+  let (_, _, c) = sfp_open("/imports/people.csv", "name,role\nLin,Owner")
+  debug_assert(shows(c, "Lin") && shows(c, "Owner") && !sfp_part(c, "Lin,Owner"), "a table's cells")
+  c.dispose()
+  let (_, _, y) = sfp_open("/imports/ci/build.gradle", "# not a heading")
+  debug_assert(!shows(y, "not a heading") && !shows(y, msg("file_preview_unavailable")), "source, never Markdown")
+  y.dispose()
+  let (_, _, l) = sfp_open("/imports/run.log", "# started")
+  debug_assert(shows(l, "# started"), "a log as written")
+  l.dispose()
+  let (_, _, u) = sfp_open("/imports/README", "# Welcome")
+  debug_assert(u.query(view::Role::Heading, label="Welcome") is Some(_), "Markdown")
+  u.dispose()
+  set_file_reader(None)
+}
+
+test "P-664 a System File's toolbar: a document's outline and Copy as Markdown, then Download with the apps that open it and its place on disk, no window of its own" {
+  let opened : Array[String] = []
+  set_open_with(Some(OpenWith::{ apps: fn(name : String) { if name == "index.md" { [("app.editor", "Editor")] } else { [] } }, open: fn(file : String, app : String) { opened.push(file + ">" + app) } }))
+  let (_, fx, t) = sfp_open("/memory/index.md", "# One\n\nFirst\n\n# Two\n\nSecond")
+  let id = comma_app_state::system_file_tab("/memory/index.md")
+  debug_assert(t.query(view::Role::Button, label=msg("file_preview_document_copy_markdown")) is Some(_), "Copy as Markdown")
+  t.click(view::Role::Button, label=msg("file_preview_document_outline"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label="Two") is Some(_), "its headings")
+  t.click(view::Role::MenuItem, label="Two")
+  t.run_for(300.0)
+  let menu = fn() {
+    t.click(view::Role::Button, label=msg("drive_preview_download", args=[("fileName", "index.md")]))
+    t.run_for(300.0)
+  }
+  menu()
+  debug_assert(t.query(view::Role::MenuItem, label=msg("mini_app_open_in_window")) is None, "no window of its own")
+  t.click(view::Role::MenuItem, label="Editor")
+  t.run_for(300.0)
+  debug_assert(opened == [id + ">app.editor"], "opened with the app chosen: " + opened.join(","))
+  menu()
+  t.click(view::Role::MenuItem, label=msg("file_download_reveal_in_finder"))
+  t.run_for(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::Reveal(id))), "revealed")
+  menu()
+  t.click(view::Role::MenuItem, label=msg("ui_file_download"))
+  t.run_for(300.0)
+  let mut saved = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::SaveFile(_, f, "index.md")) => if f == id { saved = true }
+      _ => ()
+    }
+  }
+  debug_assert(saved, "saved under its name")
+  t.dispose()
+  set_open_with(None)
+  set_file_reader(None)
+}
+
+test "P-664 a System File that could not be read says so as any file's preview does, with Retry" {
+  let (m, fx, t) = sfp_tab("/memory/index.md")
+  sfp_feed(m, comma_app_state::SystemFilesFeed::{ ..comma_app_state::system_files_none, files: [sfp_row("/memory/index.md", 8L, 0L)], read_failed: "internal_error" })
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("file_preview_failed")) && !sfp_part(t, "internal_error"), "why in words, no code")
+  t.click(view::Role::Button, label=msg("common_retry"))
+  t.run_for(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::ReadFile(comma_app_state::system_file_tab("/memory/index.md")))), "read again")
+  t.dispose()
+}

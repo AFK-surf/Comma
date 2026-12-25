@@ -262,6 +262,7 @@ test "share_image: closing dialog or readback failure cancels in-flight export w
   t.frame(ms=16.0)
   debug_assert(!fail_snap.is_live(), "failed readback must release snapshot")
   debug_assert(!signals::untracked(fn() { sh_share_image_saving.get() }), "failed readback must clear saving state")
+  t.run_for(100.0)
   debug_assert(saved_count[0] == 0 && shows(t, msg("chat_share_image_save_failed")), "failed readback must show save_failed toast")
 
   // 3) Re-triggering Copy cancels previous Copy's snapshot without writing twice
@@ -390,6 +391,7 @@ test "share_image: deferred clipboard write begins synchronously on Copy click a
   t.frame(ms=16.0)
   debug_assert(cancelled_clips.contains(clip4), "readback error must cancel deferred clipboard write")
   debug_assert(sh_pending_copy_clip.v is None && sh_pending_copy_snap.v is None, "slots must clear on readback error")
+  t.run_for(100.0)
   debug_assert(shows(t, msg("chat_share_image_copy_failed")), "readback error must show copy_failed toast")
   t.run_for(400.0)
 

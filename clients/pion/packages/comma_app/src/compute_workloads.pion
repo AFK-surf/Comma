@@ -604,6 +604,7 @@ pub fn compute_workload_rows(card : view::View, m : comma_app_state::AppModel, f
         let _ = words_node(idn, fn() { label }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
         let _ = words_node(idn, fn() { if attention != "" { attention } else { line } }, comma_tokens::type_small, fn() { if attention != "" { comma_ui::colors().text_tertiary } else { comma_ui::colors().text_quaternary } }, wrap=true)
       })
+      device_state_share.provide(b, view::Live::Is(Some(0.4)))
       if attention != "" {
         device_state_words(b, msg("settings_devices_needs_attention"), "warning")
       } else { device_state_words(b, workload_status(v, w), cw_tone(v, w), pending=!v.observation_paused && !uncertain && (w.phase == "allocating" || w.phase == "starting")) }
@@ -699,6 +700,14 @@ fn cw_banner(page : view::View, title : String, about : String, action : (view::
   })
 }
 
+// (`compute-notice` on a page of its own: `bg-secondary rounded-2xl px-xl py-lg text-xs`, a section's distance below)
+fn cw_notice(page : view::View, words : String) -> Unit {
+  let _ = page.box(fn(n : view::View) -> Unit {
+    let _ = n.margin(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, 0.0))).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg))).radius(view::Live::Is(comma_tokens::radius_2xl)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })).says(view::Live::Is(Some(view::said(view::Role::Status, label=words))))
+    let _ = words_node(n, fn() { words }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, wrap=true)
+  })
+}
+
 // (what the screens are made from)
 #derive(Eq)
 struct CwKey {
@@ -784,7 +793,7 @@ fn cw_workload_screen(page : view::View, m : comma_app_state::AppModel, k : CwKe
       let label = if v.deletion.4 { msg("compute_continue_deletion") } else if reconfirm { msg("compute_reconfirm_deletion") } else { msg("compute_check_status") }
       compute_act(a, label, fn() { if v.deletion.4 { cw_resume_deletion(v) } else if reconfirm { cw_open_dialog("delete", item) } else { cw_check_deletion(v) } }, disabled=k.pending)
     } else if k.errors.1 != "" {
-      let _ = comma_ui::button_node(a, fn() { msg("compute_check_status") }, fn() { cw_open_workload(item) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, leading=ic("ReloadIcon"), disabled=busy, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
+      let _ = comma_ui::button_node(a, fn() { msg("compute_check_status") }, fn() { cw_open_workload(item) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, leading=ic(if k.pending { "LoadingCircleIcon" } else { "ReloadIcon" }), spins=k.pending, disabled=busy, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
     }
   })
   if problem != "" || retry {
@@ -792,18 +801,25 @@ fn cw_workload_screen(page : view::View, m : comma_app_state::AppModel, k : CwKe
   }
   let action_error = if k.errors.1 != "" { k.errors.1 } else { match k.errors.2 { Some((id, words, _, _)) if id == item.id && !uncertain => words; _ => "" } }
   if action_error != "" { compute_line(page, action_error, error=true) }
-  if item.phase == "cloud_retired" { compute_line(page, msg("compute_cloud_retired_local_data")) }
+  if item.phase == "cloud_retired" { cw_notice(page, msg("compute_cloud_retired_local_data")) }
   match item.deletion {
-    Some(d) if d.phase != "complete" && d.phase != "cloud_retired" => compute_line(page, if d.error == "original_device_offline" { msg("compute_delete_original_device_help") } else { msg("compute_delete_cleanup_pending") })
+    Some(d) if d.phase != "complete" && d.phase != "cloud_retired" => cw_notice(page, if d.error == "original_device_offline" { msg("compute_delete_original_device_help") } else { msg("compute_delete_cleanup_pending") })
     _ => ()
   }
   if item.owned || item.uses.length() > 0 {
     device_section(page, msg("compute_usage"), fn(_a : view::View) { () }, fn(s : view::View) {
-      compute_line(s, msg("compute_ui_owner_note"))
-      let uses : Array[(String, String)] = []
-      for u in item.uses { uses.push((if u.2 != "" { u.2 } else if u.0 == "meeting" { msg("settings_meeting") } else { msg("compute_use_service") }, "")) }
-      if uses.length() > 0 { cw_facts(s, uses) }
-      if item.uses_truncated { compute_line(s, msg("compute_more_uses")) }
+      compute_line(s, msg("compute_ui_owner_note"), flush=true)
+      // (`compute-actions compute-note`: what uses it, side by side)
+      let _ = s.box(fn(b : view::View) -> Unit {
+        let _ = b.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, 0.0)))
+        compute_actions(b, fn(a : view::View) {
+          for u in item.uses {
+            let words = if u.2 != "" { u.2 } else if u.0 == "meeting" { msg("settings_meeting") } else { msg("compute_use_service") }
+            let _ = words_node(a, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+          }
+        })
+      })
+      if item.uses_truncated { compute_plain(s, msg("compute_more_uses")) }
     })
   }
   let can_rename = !item.owned && !uncertain && item.can_rename
@@ -847,7 +863,7 @@ pub fn compute_workloads_dialogs(f : Frame) -> Unit {
   let _ = f.layer.node().reacts(fn() { open.get() }, fn(on : Bool) -> Unit { if !on && signals::untracked(fn() { cw_dialog.get() }) != "" { cw_dialog.set("") } }, at_start=false)
   comma_ui::dialog_node(f.layer, open, fn() { if rename() { msg("compute_rename") } else { msg("compute_delete_workload_title", args=[("name", workload_label(target()))]) } }, description=fn() { if rename() { "" } else { msg("compute_delete_shell_confirm") } }, body=fn(b : view::View) {
     b.show(rename, fn(x : view::View) -> Unit {
-      let _ = comma_ui::input_node(x, cw_name, label=msg("compute_name"), max_length=80, disabled=fn() { cw_pending.get() }, submitted=fn(_t : String) { cw_mutate() })
+      let _ = comma_ui::input_node(x, cw_name, label=msg("compute_name"), max_length=80, disabled=fn() { cw_pending.get() }, submitted=fn(_t : String) { cw_mutate() }, autofocus=true)
     })
     // (where it runs, where the page can name it)
     b.show(fn() { let t = target(); !rename() && (t.provider == "cloudflare" || (t.device_id != "" && (t.device_id == m.devices.get().local || m.devices.get().row(t.device_id).is_some()))) }, fn(x : view::View) -> Unit {

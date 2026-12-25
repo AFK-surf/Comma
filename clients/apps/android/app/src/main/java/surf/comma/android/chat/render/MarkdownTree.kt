@@ -412,6 +412,7 @@ object MarkdownSpans {
                 MarkdownStyle.MATH -> span.latex?.let { latex -> math?.invoke(latex, false)?.let(::mark) }
             }
         }
+        HanLatinGap.addTo(out)
         return out
     }
 }

@@ -56,6 +56,7 @@ test "Requests e2e: a card sits in the Agent's reply after the message its turn 
     None => ()
   }
   debug_assert(r.opened == ["https://github.com/login/device"], "the provider's page opened")
+  r.b.assert_current()
 }
 
 test "Requests e2e: Share once asks the host where the device is and sends it once; a host with no way to read one says unavailable and nothing is sent" {
@@ -115,6 +116,8 @@ test "Requests e2e: Share once asks the host where the device is and sends it on
     Some((after, message)) => debug_assert(after.end(0L) == comma_app_state::AskEnd::AskDone && message == "a-2", "the shared receipt in the Agent's reply")
     None => debug_assert(false, "the receipt in the reply that owns it")
   }
+  r0.b.assert_current()
+  r.b.assert_current()
 }
 
 test "Requests e2e: Add on a plugin request's card is the plugin's install (the catalog read first if no Plugins page was shown), not a decision sent in its place" {
@@ -136,6 +139,7 @@ test "Requests e2e: Add on a plugin request's card is the plugin's install (the 
   debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/plugins") >= 1, "the catalog read for it")
   debug_assert(asked(r, "POST", comma_protocol::plugin_install_path("ws_demo", "github")) == 1, "the plugin's install asked of the server, once")
   debug_assert(sent(r, "DecideRequest") == 0 && asked(r, "POST", "/v1/comma/groups/g_demo/conversations/r-demo/requests/rq-gh-plugin/decision") == 0, "no decision goes in its place")
+  r.b.assert_current()
 }
 
 test "Questions e2e: three questions in a row in Home fold the first two as replaced; the person's words in the chat fold an unanswered one as replied" {
@@ -150,6 +154,7 @@ test "Questions e2e: three questions in a row in Home fold the first two as repl
   debug_assert(r.app.host.stream_push(HOME_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + question("q-1", 1) + "," + question("q-2", 2) + "," + question("q-3", 3) + "," + demo_msg("u-4", 4, "user", "just ship them all", "") + "]}\n\n"), "the person's words")
   r.app.settle()
   debug_assert(state("q-3") == comma_app_state::CardAnswer::Replied && state("q-1") == comma_app_state::CardAnswer::Replaced, "answered in the chat; the older ones stay replaced")
+  r.b.assert_current()
 }
 
 test "Inbox e2e: the workspace's requests and the ones sent are read as the Inbox opens; a request opened is no conversation; accepted, its Task opens in its place" {
@@ -184,12 +189,42 @@ test "Inbox e2e: the workspace's requests and the ones sent are read as the Inbo
   debug_assert(sent(r, "RefreshTasks") == refreshed + 1 && sent(r, "OpenTask") + sent(r, "OpenInboxItem") == opened + 1, "after the switch back: not opened again")
   // The workspace's kind is the account's own fact: told with the workspaces, no Settings read needed.
   debug_assert(!m.workspace_team.get() && comma_protocol::incoming_task_request_accept_path("ws_demo", "rq-demo-1") == accept, "a personal workspace: not a team's")
+  r.b.assert_current()
+}
+
+test "Inbox e2e: a request opened that no page read lists is asked for by its id, and one that is gone says so to its pane" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::LookupTaskRequest("rq-gone"))))
+  debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/task-requests/rq-gone") == 1, "asked by its id")
+  let mut refused = false
+  for x in m.settings_feed.get().request_results {
+    if x.key == "task_request_lookup:rq-gone" && x.failed != "" {
+      refused = true
+    }
+  }
+  debug_assert(refused, "the page is told it is gone")
+  r.b.assert_current()
+}
+
+test "Inbox e2e: Create task from the pane: the Task made waits for the request's card to leave, then opens in its place" {
+  let r = signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  let request = comma_app_state::Route::InboxOpen(comma_app_state::inbox_request_id("rq-demo-1"))
+  r.b.act(comma_app_state::AppAction::Navigate(request))
+  r.b.act(comma_app_state::AppAction::InboxRequestCreate("rq-demo-1", comma_app_state::RequestPlace::RequestCloud("", "")))
+  debug_assert(m.route.get() == request && m.ui.request_launch.get() == Some(("rq-demo-1", "t-demo")), "made, its card still here")
+  r.b.act(comma_app_state::AppAction::InboxRequestLaunched("rq-demo-1", "t-demo"))
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("t-demo") && m.ui.request_launched.get() == "t-demo", "the Task in its place")
+  r.b.assert_current()
 }
 
 test "Forward e2e: a message sent into a new Task together starts the Task with the people picked, its words the first message; one with more than words follows into it" {
   let r = rp_home(demo_msg("u-1", 1, "user", "Please review the launch plan", "") + "," + demo_msg("a-1", 2, "agent", "Here is the plan.", ""))
   let before = sent(r, "StartCollaboration")
-  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForwardNew("", ["u_mia"], "u-1", "new-1-1", true))))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForwardNew("", ["u_mia"], "u-1", "fwd_u-1_1766600000000_1_new1", "fwd_u-1_1766600000000_1", "Launch plan", true))))
   debug_assert(sent(r, "StartCollaboration") == before + 1, "the Task together asked of the core, once")
   let mut body = ""
   for s in r.app.host.sent {
@@ -197,7 +232,8 @@ test "Forward e2e: a message sent into a new Task together starts the Task with 
       body = s.req.body.unwrap_or("")
     }
   }
-  debug_assert(body.contains("\"people\":[\"u_mia\"]") && body.contains("\"content\":\"Please review the launch plan\""), "the people picked and the message's words as the first message: " + body)
+  debug_assert(body.contains("\"people\":[\"u_mia\"]") && body.contains("\"content\":\"Please review the launch plan\"") && body.contains("\"title\":\"Launch plan\""), "the people picked, the message's words as the first message, the title: " + body)
+  r.b.assert_current()
 }
 
 test "Forward e2e: a reply in Home's Router chat goes into a Task together from Home's own conversation" {
@@ -213,6 +249,7 @@ test "Forward e2e: a reply in Home's Router chat goes into a Task together from 
     }
   }
   debug_assert(body.contains("\"source_group_id\":\"g_demo\"") && body.contains("\"source_conversation_id\":\"r-demo\"") && body.contains("\"source_message_id\":\"a-1\""), "sent from Home's conversation: " + body)
+  r.b.assert_current()
 }
 
 test "Forward e2e: sent after another Task is opened, a message goes from where Send to collaboration opened for it, never from the Task open now" {
@@ -239,6 +276,7 @@ test "Forward e2e: sent after another Task is opened, a message goes from where 
   debug_assert(bodies.length() == 1, "one send, the lost one refused: " + bodies.join(" || "))
   debug_assert(bodies[0].contains("\"source_conversation_id\":\"t-trip\"") && bodies[0].contains("\"source_message_id\":\"picked\""), "from where it was opened: " + bodies[0])
   debug_assert(r.b.model.change_of("fwd-lost") == "failed:invalid", "the lost one said failed: " + r.b.model.change_of("fwd-lost"))
+  r.b.assert_current()
 }
 
 test "R4 E2E: location card Always preserves native sample_ts_ms in the next outgoing message POST read_at" {
@@ -271,6 +309,7 @@ test "R4 E2E: location card Always preserves native sample_ts_ms in the next out
     msg_body.contains("\"client_location\"") && msg_body.contains("\"read_at\":\"2026-12-09T15:10:00Z\"") && msg_body.contains("35.6762"),
     "next POST after Always card must preserve native CLLocation.timestamp read_at: " + msg_body,
   )
+  r.b.assert_current()
 }
 
 test "Automatic location answers batch pending ids, wait for a grant and retry failures only on a new update" {
@@ -334,6 +373,7 @@ test "Automatic location answers batch pending ids, wait for a grant and retry f
     if r.req.path.starts_with(prefix) && r.req.method == "POST" { posts = posts + 1 }
   }
   debug_assert(posts == 2 && reads.length() == 5, "no stale answers even when sharing is enabled in both workspaces")
+  b.assert_current()
 }
 
 test "Automatic location answers leave an open card usable on failure and update it on success" {
@@ -373,4 +413,5 @@ test "Automatic location answers leave an open card usable on failure and update
       debug_assert(after.requests[0].id == id && after.requests[0].outcome == Some("shared"), "receipt without another stream event")
     }
   }
+  b.assert_current()
 }

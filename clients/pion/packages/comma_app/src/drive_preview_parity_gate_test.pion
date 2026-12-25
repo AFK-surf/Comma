@@ -52,14 +52,16 @@ fn dpp_saved(fx : Array[comma_app_state::Effect], id : String) -> Bool {
   false
 }
 
-fn dpp_attached(fx : Array[comma_app_state::Effect], id : String) -> Bool {
+// (the files handed to the host for Comma, each its id and size)
+fn dpp_asked(fx : Array[comma_app_state::Effect]) -> Array[(String, Int64)] {
+  let out : Array[(String, Int64)] = []
   for e in fx {
     match e {
-      comma_app_state::Effect::More(comma_app_state::MoreCmd::AttachDriveFile("home", x, _)) => if x == id { return true }
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::AskDriveFiles(files)) => { for f in files { out.push((f.0, f.2)) } }
       _ => ()
     }
   }
-  false
+  out
 }
 
 fn dpp_right_click(t : ui::Tester, label : String) -> Unit {
@@ -68,16 +70,13 @@ fn dpp_right_click(t : ui::Tester, label : String) -> Unit {
   t.run_for(300.0)
 }
 
-fn dpp_writer(deleted : Array[String], made : Array[String]) -> Unit {
+// (a host that deletes: what it is asked kept, answered at once as `why` says)
+fn dpp_writer(deleted : Array[DriveDeletion], why~ : String = "") -> Unit {
   set_drive_writer(Some(DriveWriter::{
-    delete: fn(ids : Array[String]) {
-      for i in ids {
-        deleted.push(i)
-      }
+    delete: fn(d : DriveDeletion, done : (String) -> Unit) {
+      deleted.push(d)
+      done(why)
     },
-    new_folder: fn(space : String, path : Array[String], name : String) { made.push(space + ":" + path.join("/") + ":" + name) },
-    delete_with_etag: None,
-    can_new_folder: true,
   }))
 }
 
@@ -140,16 +139,15 @@ test "Drive rows P1-044: a file row's hover Download puts it in the transfers an
   t.dispose()
 }
 
-test "Drive rows P1-045: a row's secondary press opens Ask Comma Agent and Download, Delete where the space takes it; a selected row's acts on the selection; the rail's New folder and Upload folder" {
-  let deleted : Array[String] = []
-  let made : Array[String] = []
+test "Drive rows P1-045: a row's secondary press opens Ask Comma Agent and Download, Delete where the space takes it; a selected row's acts on the selection; the rail's Upload folder, and New folder with this device's node" {
+  let deleted : Array[DriveDeletion] = []
   let (m, fx, t) = dpp_drive()
   dpp_right_click(t, "greet.ts")
   debug_assert(t.query(view::Role::MenuItem, label=msg("drive_file_menu_download")) is Some(_) && t.query(view::Role::MenuItem, label=msg("drive_file_menu_delete")) is None, "no Delete without a host that deletes")
   t.click(view::Role::MenuItem, label=msg("drive_file_menu_download"))
   t.run_for(300.0)
   debug_assert(dpp_saved(fx, "f-greet"), "Download")
-  dpp_writer(deleted, made)
+  dpp_writer(deleted)
   // (two files checked: a right press on one of them acts on both)
   dpp_check(t, "greet.ts")
   dpp_check(t, "smoke-brief.md")
@@ -160,7 +158,9 @@ test "Drive rows P1-045: a row's secondary press opens Ask Comma Agent and Downl
   debug_assert(shows(t, msg("drive_delete_title_many", args=[("count", "2")])), "asked first: \{joined(drawn_words(t))}")
   t.click(view::Role::Button, label=msg("drive_delete_confirm"))
   t.run_for(300.0)
-  debug_assert(deleted.contains("f-greet") && deleted.contains("f-brief") && deleted.length() == 2, "both deleted by the host: \{deleted.join(",")}")
+  let ids : Array[String] = []
+  for d in deleted { for f in d.files { ids.push(f.id) } }
+  debug_assert(deleted.length() == 1 && ids.contains("f-greet") && ids.contains("f-brief") && ids.length() == 2, "both deleted by the host, asked once: \{ids.join(",")}")
   // (the rail's blank space)
   let rail = t.get(view::Role::Group, label=msg("drive_spaces")).rect
   t.right_click(rail.0 + rail.2 / 2.0, rail.1 + rail.3 - 40.0)
@@ -168,14 +168,19 @@ test "Drive rows P1-045: a row's secondary press opens Ask Comma Agent and Downl
   t.click(view::Role::MenuItem, label=msg("drive_rail_menu_upload_folder"))
   t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(comma_app_state::PickFor::PickUploadFolder))), "Upload folder asks the picker for a folder")
+  // (New folder shares a folder of this device: not there without its node, asked of the host's picker with it)
+  t.right_click(rail.0 + rail.2 / 2.0, rail.1 + rail.3 - 40.0)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("drive_rail_menu_upload_folder")) is Some(_) && t.query(view::Role::MenuItem, label=msg("drive_rail_menu_new_folder")) is None, "no node, no New folder")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(comma_app_state::fixture_drive_local())))
+  t.run_for(300.0)
   t.right_click(rail.0 + rail.2 / 2.0, rail.1 + rail.3 - 40.0)
   t.run_for(300.0)
   t.click(view::Role::MenuItem, label=msg("drive_rail_menu_new_folder"))
   t.run_for(300.0)
-  t.click(view::Role::Button, label=msg("drive_new_folder_create"))
-  t.run_for(300.0)
-  debug_assert(made == ["s-smoke::" + msg("drive_new_folder_default_name")], "made where the list is: \{made.join(",")}")
-  let _ = m
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveAddSpace)), "New folder picks a folder to share")
   set_drive_writer(None)
   t.dispose()
 }
@@ -249,21 +254,24 @@ test "Drive P1-217 P2-032: a folder counts every file under it; its checkbox che
   t.dispose()
 }
 
-test "Drive P1-218: Ask Comma Agent attaches the files to Home's composer, its draft untouched; one past 10 MB is left out and said; none within it stays" {
+test "Drive P1-218: Ask Comma Agent hands the checked files over and stays as it is until they are on Home's composer: then the selection is done and the Floating Router opens, its draft untouched" {
   let big = dpp_file("f-big", "big.mov", size=11000000L)
   let (m, fx, t) = dpp_drive(files=[big])
   dpp_check(t, "big.mov")
   t.click(view::Role::Button, label=msg("drive_ask_comma_agent"))
   t.run_for(300.0)
-  debug_assert(!dpp_attached(fx, "f-big") && m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive), "only an 11 MB file: nothing attached, still in Drive")
-  debug_assert(shows(t, msg("drive_ask_comma_skipped", args=[("count", "1")])), "said: \{joined(drawn_words(t))}")
+  // (none of them a message takes: the host says it, and nothing here moves)
+  debug_assert(dpp_asked(fx) == [("f-big", 11000000L)], "the file and its size, for the host to say whether a message takes it")
+  debug_assert(!m.router_open() && shows(t, msg("drive_selected_count", args=[("count", "1")])), "not opened, the selection kept")
   dpp_check(t, "greet.ts")
   let draft = m.ui.draft.get()
   t.click(view::Role::Button, label=msg("drive_ask_comma_agent"))
   t.run_for(300.0)
-  debug_assert(dpp_attached(fx, "f-greet") && !dpp_attached(fx, "f-big"), "greet.ts attached, big.mov not")
-  // (the composer's words never written: the files go as attachments, old: "@greet.ts" put in the draft)
-  debug_assert(m.router_open() && m.ui.draft.get() == draft, "Floating Router opened, its draft as it was")
+  debug_assert(dpp_asked(fx).length() == 3 && dpp_asked(fx).contains(("f-greet", 412L)), "both handed over")
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveAsked))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Toolbar, label=msg("drive_selection_toolbar")) is None, "the selection done")
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive) && m.router_open() && m.ui.draft.get() == draft, "Floating Router opened over Drive, its draft as it was")
   t.dispose()
 }
 

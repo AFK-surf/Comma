@@ -28,7 +28,7 @@ function captureCardGhost(source: HTMLElement): HTMLDivElement {
   ghost.className = source.className;
   ghost.setAttribute("aria-hidden", "true");
   ghost.inert = true;
-  ghost.innerHTML = source.innerHTML;
+  ghost.append(...Array.from(source.childNodes, (node) => node.cloneNode(true)));
   const interactive = Array.from(
     ghost.querySelectorAll("input, button, textarea, output")
   ).slice(0, 64);

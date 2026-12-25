@@ -59,10 +59,9 @@ defmodule BridgeForTeams.Triage do
   def resolve_scope(_tenant_id, _group_id, _router_agent_id), do: :none
 
   @doc """
-  Resolves active non-paused, non-operator standard `{project_id, agent_id}` for
-  Router workspace knowledge. Returns `:none` when inactive, archived, paused,
-  operator-templated, non-standard, or missing in Salix, and
-  `{:error, :unavailable}` on storage failure.
+  Resolves active standard `{project_id, agent_id}` for Router workspace
+  knowledge. Returns `:none` when inactive, archived, non-standard, or missing
+  in Salix, and `{:error, :unavailable}` on storage failure.
   """
   @spec resolve_workspace_knowledge_scope(String.t(), String.t(), String.t()) ::
           {:ok, %{project_id: String.t(), agent_id: String.t()}}
@@ -84,8 +83,6 @@ defmodule BridgeForTeams.Triage do
             p.status == "active" and
             p.kind == "standard" and
             is_nil(p.archived_at) and
-            is_nil(p.operator_role_template) and
-            is_nil(p.operator_paused_at) and
             a.salix_agent_id == ^router_agent_id and
             a.role == "router",
         select: %{project_id: p.id, agent_id: a.id},

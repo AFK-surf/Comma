@@ -1,0 +1,565 @@
+///| A team's own Settings: the organization, its members, how its people sign in, and what it has used.
+
+import "comma_app"
+import "comma_app_state"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn team_of(phone : Phone) -> comma_app_state::TeamFeed {
+  phone.model.more.team.get()
+}
+
+fn team_org(m : comma_app_state::AppModel) -> String {
+  let ta = comma_app::team_admin_now(m)
+  if ta.name != "" { ta.name } else { m.more.team.get().name }
+}
+
+fn team_slug(m : comma_app_state::AppModel) -> String {
+  let ta = comma_app::team_admin_now(m)
+  if ta.slug != "" { ta.slug } else { m.more.team.get().slug }
+}
+
+///| A page over what the team's core read: said to be loading, or refused with another try, until it is there.
+fn team_page(col : view::View, phone : Phone, body : (view::View) -> Unit) -> Unit {
+  let m = phone.model
+  col.switch_by(fn() {
+    let ta = comma_app::team_admin_now(m)
+    let t = team_of(phone)
+    let ready = ta.loaded || t.loaded || t.role != ""
+    let code = if ready || ta.reading { "" } else if ta.read_failed != "" { ta.read_failed } else { t.load_error }
+    (ready, code)
+  }, fn(s : view::View, k : (Bool, String)) -> Unit {
+    if k.0 {
+      body(s)
+      return
+    }
+    reading(s, if k.1 == "" { "" } else { comma_app::msg(if comma_app::team_load_forbidden(k.1) { "team_settings_load_forbidden" } else { "team_settings_load_failed" }) }, fn() {
+      set_do(m, comma_app_state::SettingsCmd::RefreshTeam)
+      more_do(m, comma_app_state::MoreCmd::OpenTeam(""))
+    })
+  })
+}
+
+///| The button that ends a form of the organization's: `send` asks the core, whose answer is kept under `key`. Taken, the
+///| page is left with `done` said; refused, why is said over the button.
+fn team_send_button(
+  p : view::View,
+  phone : Phone,
+  label : () -> String,
+  key : () -> String,
+  refused : (String) -> String,
+  done : () -> String,
+  ready : () -> Bool,
+  send : () -> Unit,
+  leave~ : Bool = true,
+) -> Unit {
+  let m = phone.model
+  let sent = signals::signal(false)
+  let why = signals::signal("")
+  let now = fn() { comma_app::team_admin_now(m).write(key()) }
+  p.reacts(fn() { (sent.get(), now()) }, fn(st : (Bool, String)) {
+    if st.0 && st.1 != "busy" && st.1 != "" {
+      sent.set(false)
+      if st.1.starts_with("ok") {
+        why.set("")
+        say_done(phone, signals::untracked(done))
+        if leave {
+          let _ = phone.back()
+        }
+      } else {
+        why.set(refused(st.1))
+      }
+    }
+  }, at_start=false)
+  p.show(fn() { why.get() != "" }, fn(e : view::View) -> Unit {
+    gap(e, mobile_tokens::Spacing::Lg)
+    let _ = mobile_ui::InlineNotice(e, text=fn() { why.get() }, tone=mobile_ui::NoticeTone::Danger)
+  })
+  gap(p, mobile_tokens::Spacing::Xl)
+  let _ = mobile_ui::Button(p, label~, fill=true, loading=fn() { sent.get() || now() == "busy" }, disabled=fn() { !ready() }, on_press=fn() {
+    why.set("")
+    send()
+    sent.set(true)
+  })
+}
+
+// --- General ----------------------------------------------------------------------------------------------------------
+
+fn team_general_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  team_page(col, phone, fn(s : view::View) {
+    let edits = fn() { comma_app::team_can_update_org(m) }
+    let _ = mobile_ui::PageInset(s, above=mobile_tokens::Spacing::Lg.pt(), below=mobile_tokens::Spacing::Xl.pt(), centered=true, children=fn(p : view::View) -> Unit {
+      let _ = mobile_ui::Avatar(p, size=mobile_ui::AvatarSize::L, content=fn() {
+        match comma_app::team_org_icon_src(comma_app::team_admin_now(m)) {
+          Some(src) => mobile_ui::AvatarContent::Image(src)
+          None => mobile_ui::AvatarContent::Initials(mobile_ui::avatar_initials(team_org(m)))
+        }
+      }, tint_by=fn() { mobile_ui::avatar_tint_of(team_org(m)) })
+      p.show(edits, fn(e : view::View) -> Unit {
+        let saving = fn() { comma_app::team_admin_now(m).write("icon") == "busy" }
+        gap(e, mobile_tokens::Spacing::Md)
+        let _ = mobile_ui::Button(e, label=said("team_settings_icon_upload"), said_by=fn() { comma_app::msg("team_settings_icon_upload") + ": " + comma_app::msg("team_settings_icon") }, kind=mobile_ui::ButtonKind::Text, size=mobile_ui::ButtonSize::M, loading=saving, on_press=fn() { pick_picture(m) })
+        e.show(fn() { comma_app::team_admin_now(m).has_icon }, fn(r : view::View) -> Unit {
+          let _ = mobile_ui::Button(r, label=said("common_remove"), said_by=fn() { comma_app::msg("common_remove") + ": " + comma_app::msg("team_settings_icon") }, kind=mobile_ui::ButtonKind::Text, size=mobile_ui::ButtonSize::M, disabled=saving, on_press=fn() { set_do(m, comma_app_state::SettingsCmd::SaveTeamIcon(None)) })
+        }, at_once=true)
+      })
+    })
+    trouble(s, fn() { let st = comma_app::team_admin_now(m).write("icon"); if m.avatar_refused.get() { comma_app::msg("team_settings_icon_invalid") } else if st == "" || st == "busy" || st.starts_with("ok") { "" } else { comma_app::team_save_error(st) } })
+    s.switch_by(edits, fn(g : view::View, edits : Bool) -> Unit {
+      let name = fn() { team_org(m) }
+      let slug = fn() { team_slug(m) }
+      let language = fn() { if comma_app::team_admin_now(m).locale == "zh_Hans" { "zh_Hans" } else { "en" } }
+      let languages = fn() { [("en", comma_app::msg("team_settings_language_en")), ("zh_Hans", comma_app::msg("team_settings_language_zh"))] }
+      if edits {
+        let _ = mobile_ui::PushRow(g, title=said("team_settings_name"), value=name, on_push=fn() { phone.push("teamname:") })
+        let _ = mobile_ui::PushRow(g, title=said("team_settings_slug"), value=slug, on_push=fn() { phone.push("teamslug:") })
+        choice_row(g, phone, said("team_settings_language"), languages, language, fn(id) {
+          if id != signals::untracked(language) {
+            set_do(m, comma_app_state::SettingsCmd::SaveTeamLocale(id))
+          }
+        })
+        about(g, said("team_settings_language_description"))
+      } else {
+        let _ = mobile_ui::ValueRow(g, title=said("team_settings_name"), value=name)
+        let _ = mobile_ui::ValueRow(g, title=said("team_settings_slug"), value=slug)
+        let _ = mobile_ui::ValueRow(g, title=said("team_settings_language"), value=fn() { languages()[if language() == "en" { 0 } else { 1 }].1 })
+        about(g, said("team_settings_read_only"))
+      }
+    })
+    let _ = mobile_ui::ValueRow(s, title=said("team_settings_your_role"), value=fn() { role_name(comma_app::team_effective_role(m)) })
+    let _ = mobile_ui::ValueRow(s, title=said("team_settings_members"), value=fn() { "\{team_of(phone).member_count}" })
+    let _ = mobile_ui::GroupRule(s, above=mobile_tokens::Spacing::Xl.pt())
+    gap(s, mobile_tokens::Spacing::Md)
+    // (the only owner cannot leave before another is made one)
+    let sole = fn() { comma_app::team_is_sole_owner(m) }
+    let asked = signals::signal(false)
+    s.reacts(fn() { (asked.get(), m.more_busy("team:leave"), team_of(phone).leave_failed) }, fn(st : (Bool, Bool, String)) {
+      if st.0 && !st.1 {
+        asked.set(false)
+        if st.2 == "sole_owner_must_transfer" || st.2 == "last_owner" {
+          say_refused(phone, comma_app::msg("team_settings_sole_owner_hint"))
+        } else if st.2 != "" {
+          say_refused(phone, comma_app::msg("team_settings_leave_failed"))
+        }
+      }
+    }, at_start=false)
+    let _ = mobile_ui::DestructiveRow(s, title=said("team_settings_leave"), icon="log-out", disabled=fn() { sole() || m.more_busy("team:leave") }, on_press=fn() {
+      ask_first(phone, said("team_settings_leave_title"), fn() { comma_app::msg("team_settings_leave_body", args=[("org", team_org(m))]) }, said("team_settings_leave_button"), fn() {
+        more_do(m, comma_app_state::MoreCmd::LeaveTeam)
+        asked.set(true)
+      })
+    })
+    about(s, fn() { if sole() { comma_app::msg("team_settings_sole_owner_hint") } else { comma_app::msg("team_settings_leave_description", args=[("org", team_org(m))]) } })
+  })
+}
+
+fn team_name_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let was = signals::untracked(fn() { team_org(m) })
+  let field = ui::Field::new(text=was)
+  form_page(v, phone, said("team_settings_name_dialog_title"), said("team_settings_name_description"), fn(p : view::View) {
+    let fits = fn() { let n = trimmed(field).length(); n >= 2 && n <= 80 }
+    named_field(p, field~, label=said("team_settings_name"), placeholder=fn() { was }, error=fn() { if fits() || trimmed(field) == "" { None } else { Some(comma_app::msg("team_settings_name_invalid")) } })
+    team_send_button(p, phone, said("settings_profile_save"), fn() { "general:name" }, comma_app::team_save_error, said("team_settings_saved"), fn() { fits() && trimmed(field) != was }, fn() { set_do(m, comma_app_state::SettingsCmd::SaveTeamName(trimmed(field))) })
+  })
+  focus_on(v, field)
+}
+
+fn team_slug_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let was = signals::untracked(fn() { team_slug(m) })
+  let field = ui::Field::new(text=was)
+  let wanted = fn() -> String { comma_app_state::ascii_lower(trimmed(field)) }
+  // (asked of the server as it is typed; what it says of another address is not said of this one)
+  v.reacts(wanted, fn(s : String) {
+    if s != was && comma_app::slug_ok(s) {
+      more_do(m, comma_app_state::MoreCmd::CheckSlug(s))
+    }
+  }, at_start=false)
+  let told = fn() -> (String, Bool) {
+    let s = wanted()
+    if s == "" || s == was {
+      return ("team_settings_slug_rule", false)
+    }
+    if !comma_app::slug_ok(s) {
+      return ("team_settings_slug_invalid", true)
+    }
+    let t = team_of(phone)
+    if t.slug_failed == s {
+      return ("team_settings_slug_check_failed", false)
+    }
+    match t.slug_check {
+      Some((checked, ok, reason)) if checked == s =>
+        if ok {
+          ("team_settings_slug_available", false)
+        } else {
+          (match reason { "taken" => "team_settings_slug_taken"; "reserved" => "team_settings_slug_reserved"; _ => "team_settings_slug_invalid" }, true)
+        }
+      _ => ("team_settings_slug_checking", false)
+    }
+  }
+  form_page(v, phone, said("team_settings_slug_edit"), said("team_settings_slug_dialog_description"), fn(p : view::View) {
+    named_field(p, field~, label=said("team_settings_slug"), placeholder=fn() { was }, help=fn() { comma_app::msg(told().0) }, error=fn() { let (key, bad) = told(); if bad { Some(comma_app::msg(key)) } else { None } })
+    team_send_button(p, phone, said("settings_profile_save"), fn() { "general:slug" }, comma_app::team_save_error, said("team_settings_saved"), fn() { let s = wanted(); s != was && comma_app::slug_ok(s) && !told().1 }, fn() { set_do(m, comma_app_state::SettingsCmd::SaveTeamSlug(signals::untracked(wanted))) })
+  })
+  focus_on(v, field)
+}
+
+// --- Members ----------------------------------------------------------------------------------------------------------
+
+///| The member writes asked from a page, each answered once: `done` with what the answer noted, `refused` with why not.
+struct TeamWrites {
+  phone : Phone
+  waits : Array[(String, (String) -> Unit, (String) -> Unit)]
+  rev : signals::Signal[Int]
+}
+
+fn TeamWrites::new(v : view::View, phone : Phone) -> TeamWrites {
+  let me = TeamWrites::{ phone, waits: [], rev: signals::signal(0) }
+  let m = phone.model
+  let under = fn(pairs : Array[(String, String)], key : String) {
+    for x in pairs {
+      if x.0 == key {
+        return x.1
+      }
+    }
+    ""
+  }
+  v.reacts(fn() { let t = m.more.team.get(); (me.rev.get(), m.more.busy.get(), t.write_failed, t.write_notes) }, fn(st : (Int, Array[String], Array[(String, String)], Array[(String, String)])) {
+    let over : Array[(String, (String) -> Unit, (String) -> Unit)] = []
+    let still : Array[(String, (String) -> Unit, (String) -> Unit)] = []
+    for w in me.waits {
+      if st.1.contains("team:" + w.0) { still.push(w) } else { over.push(w) }
+    }
+    me.waits.clear()
+    for w in still {
+      me.waits.push(w)
+    }
+    for w in over {
+      let code = under(st.2, w.0)
+      if code != "" { (w.2)(code) } else { (w.1)(under(st.3, w.0)) }
+    }
+  }, at_start=false)
+  me
+}
+
+fn TeamWrites::send(self : TeamWrites, cmd : comma_app_state::MoreCmd, done : (String) -> Unit, refused : (String) -> Unit) -> Unit {
+  let m = self.phone.model
+  match comma_app_state::team_write_key(cmd) {
+    Some(key) =>
+      if !signals::untracked(fn() { m.more_busy("team:" + key) }) {
+        more_do(m, cmd)
+        self.waits.push((key, done, refused))
+        self.rev.set(self.rev.untracked() + 1)
+      }
+    None => ()
+  }
+}
+
+///| Sent, its outcome said over the page.
+fn TeamWrites::send_said(self : TeamWrites, cmd : comma_app_state::MoreCmd, words : String) -> Unit {
+  let phone = self.phone
+  self.send(cmd, fn(note : String) { say_done(phone, if note.contains("pending_sync") { comma_app::msg("team_settings_member_pending_sync") } else { words }) }, fn(code : String) { say_refused(phone, comma_app::member_write_words(code)) })
+}
+
+// (a search is sent once the typing rests this long)
+let member_search_rest_ms : Double = 300.0
+
+fn team_members_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let writes = TeamWrites::new(col, phone)
+  let query = ui::Field::new()
+  let asked = ui::ref_new(("", 0))
+  let ask = fn(q : String, offset : Int) {
+    asked.v = (q, offset)
+    more_do(m, comma_app_state::MoreCmd::TeamMembersPage(q, offset))
+  }
+  let _ = ui::after(col, 0.0, fn() { ask("", 0) })
+  let typing : signals::Ref[Option[() -> Unit]] = ui::ref_new(None)
+  col.reacts(fn() { trimmed(query) }, fn(q : String) {
+    match typing.v { Some(stop) => stop(); None => () }
+    typing.v = if q == asked.v.0 { None } else { Some(ui::after(col, member_search_rest_ms, fn() { typing.v = None; ask(q, 0) })) }
+  }, at_start=false)
+  // (the other pages read the first of them)
+  let _ = col.on_leaving(fn() {
+    if asked.v != ("", 0) {
+      more_do(m, comma_app_state::MoreCmd::OpenTeam(""))
+    }
+  })
+  team_page(col, phone, fn(s : view::View) {
+    let team = fn() { team_of(phone) }
+    let runs = fn() { let r = comma_app::team_effective_role(m); r == "owner" || r == "admin" }
+    let manages = fn() { runs() && team().can_manage }
+    s.show(manages, fn(g : view::View) -> Unit { let _ = mobile_ui::ListRow(g, title=said("team_settings_invite_title"), icon="user-plus", on_press=fn() { phone.push("teaminvite:") }) }, at_once=true)
+    s.show(fn() { runs() && team().seats_over }, fn(g : view::View) -> Unit { about(g, said("team_settings_seats_over")) }, at_once=true)
+    let _ = mobile_ui::PageInset(s, above=mobile_tokens::Spacing::Md.pt(), below=mobile_tokens::Spacing::Md.pt(), children=fn(p : view::View) -> Unit {
+      let _ = mobile_ui::SearchField(p, field=query, placeholder=said("team_settings_member_search_name_email"), label=said("team_settings_member_search"))
+    })
+    trouble(s, fn() { if team().load_error != "" { comma_app::msg("team_settings_member_list_failed") } else { "" } })
+    // (who is there in the order of how they stand: at work, asked, paused, without a workspace)
+    s.switch_by(fn() { let t = team(); (t.page_view, t.page_query, t.page_offset, t.members.length() == 0) }, fn(list : view::View, k : (String, String, Int, Bool)) -> Unit {
+      if k.3 {
+        nothing_yet(list, fn() { if k.0 == "" { comma_app::msg("team_settings_member_list_loading") } else if k.1 != "" { comma_app::msg("team_settings_member_search_empty", args=[("query", k.1)]) } else { comma_app::msg("team_settings_member_empty") } })
+        return
+      }
+      let states = if signals::untracked(runs) && k.0 == "admin" { [("active", "team_settings_binding_active"), ("pending", "team_settings_binding_pending"), ("paused", "team_settings_binding_paused"), ("none", "team_settings_binding_none")] } else { [("", "team_settings_members")] }
+      for st in states {
+        let (state, key) = st
+        let held = fn() {
+          let out : Array[comma_app_state::TeamMemberRow] = []
+          for p in team().members {
+            if state == "" || comma_app_state::team_binding_state(p.binding_status) == state {
+              out.push(p)
+            }
+          }
+          out
+        }
+        list.show(fn() { held().length() > 0 }, fn(g : view::View) -> Unit {
+          let _ = mobile_ui::GroupHeader(g, title=said(key))
+          g.each(held, fn(x : comma_app_state::TeamMemberRow) -> String { x.id }, fn(row : view::View, x : signals::Signal[comma_app_state::TeamMemberRow]) -> Unit { member_row(row, phone, x, writes) }, at_once=true)
+        }, at_once=true)
+      }
+      list.show(fn() { team().page_offset > 0 || team().page_next is Some(_) }, fn(g : view::View) -> Unit {
+        about(g, fn() {
+          let t = team()
+          comma_app::msg("team_settings_member_list_range", args=[("from", comma_app::member_count_words(t.page_offset + 1)), ("to", comma_app::member_count_words(t.page_offset + t.members.length())), ("total", comma_app::member_count_words(t.page_total))])
+        })
+        let _ = mobile_ui::ListRow(g, title=said("team_settings_member_page_next"), icon="arrow-down", disabled=fn() { team().page_next is None }, on_press=fn() { match signals::untracked(fn() { team().page_next }) { Some(n) => ask(asked.v.0, n); None => () } })
+        let _ = mobile_ui::ListRow(g, title=said("team_settings_member_page_previous"), icon="arrow-up", disabled=fn() { team().page_offset == 0 }, on_press=fn() { let t = signals::untracked(team); let to = t.page_offset - t.page_limit; ask(asked.v.0, if to < 0 { 0 } else { to }) })
+      }, at_once=true)
+    })
+  })
+}
+
+// One of the organization's people: who they are and what they have used; pressed, what may be done about them.
+fn member_row(row : view::View, phone : Phone, x : signals::Signal[comma_app_state::TeamMemberRow], writes : TeamWrites) -> Unit {
+  let m = phone.model
+  let name = fn() { let p = x.get(); if p.is_self { comma_app::msg("team_settings_member_self", args=[("name", p.name)]) } else { p.name } }
+  let viewer = fn() { let t = team_of(phone); if t.page_view == "admin" && t.can_manage { comma_app::team_effective_role(m) } else { "" } }
+  let at = anchor()
+  row.switch_by(fn() { comma_app::member_actions(viewer(), x.get()).length() > 0 }, fn(r : view::View, acts : Bool) -> Unit {
+    let press = if acts { Some(fn() { menu_from(phone, at, fn() { member_menu(phone, signals::untracked(fn() { x.get() }), signals::untracked(viewer), writes) }) }) } else { None }
+    at.v = Some(mobile_ui::ListRow(r, title=name, subtitle=fn() { member_line(x.get()) }, lead_centred=true, leading=fn(l) {
+      let _ = mobile_ui::Avatar(l, content=fn() { mobile_ui::AvatarContent::Initials(mobile_ui::avatar_initials(x.get().name)) }, tint_by=fn() { mobile_ui::avatar_tint_of(x.get().name) })
+    }, trailing=fn(e) { let _ = mobile_ui::Tag(e, label=fn() { role_name(x.get().role) }) }, on_press?=press))
+  })
+}
+
+// (their address; to whom runs the organization, over what they have used of their limit)
+fn member_line(p : comma_app_state::TeamMemberRow) -> String {
+  let mail = if p.email != "" { p.email } else { comma_app::msg("team_settings_member_no_email") }
+  match p.monthly_used_credits {
+    None => mail
+    Some(used) => {
+      let spent = match p.cap_credits {
+        Some(cap) => comma_app::msg("team_settings_member_usage_value", args=[("used", comma_app::usd_words(used, cents=true)), ("cap", comma_app::usd_words(cap))])
+        None => comma_app::msg("team_settings_member_usage_used", args=[("used", comma_app::usd_words(used, cents=true))])
+      }
+      mail + ", " + spent
+    }
+  }
+}
+
+fn member_menu(phone : Phone, p : comma_app_state::TeamMemberRow, viewer : String, writes : TeamWrites) -> Array[mobile_ui::MenuItem] {
+  let m = phone.model
+  let org = signals::untracked(fn() { team_org(m) })
+  let out : Array[mobile_ui::MenuItem] = []
+  // (asked first, with what comes of it said under the question)
+  let ask = fn(title : String, body : String, effects : Array[(String, Bool)], confirm : String, hard : Bool, cmd : comma_app_state::MoreCmd, words : String) {
+    phone.dialog.show(title=said(title), message=fn() {
+      let mut all = comma_app::msg(body, args=[("org", org)])
+      for e in effects {
+        all = all + "\n\n" + comma_app::msg(e.0, args=if e.1 { [("org", org)] } else { [] })
+      }
+      all
+    }, actions=fn() { [mobile_ui::DialogAction::new(comma_app::msg(confirm), destructive=hard, on_press=fn() { writes.send_said(cmd, words) })] })
+  }
+  for a in comma_app::member_actions(viewer, p) {
+    let act = a
+    let (icon, go) : (String, () -> Unit) = match act {
+      comma_app::MemberAction::MakeRole(role) => {
+        let cmd = comma_app_state::MoreCmd::SetRole(p.id, role)
+        let words = comma_app::msg("team_settings_role_saved", args=[("name", p.name), ("role", role_name(role))])
+        ("shield", fn() {
+          if role == "owner" {
+            ask("team_settings_owner_confirm_title", "team_settings_owner_confirm_body", [("team_settings_owner_effect_rights", false), ("team_settings_owner_effect_stay", false)], "team_settings_owner_confirm", false, cmd, words)
+          } else if p.is_self && p.role == "owner" {
+            ask("team_settings_demote_self_title", "team_settings_demote_self_body", [], "team_settings_demote_self_confirm", true, cmd, words)
+          } else {
+            writes.send_said(cmd, words)
+          }
+        })
+      }
+      comma_app::MemberAction::EditCap => ("gauge", fn() { phone.push("teamcap:" + p.id) })
+      comma_app::MemberAction::Pause => ("pause", fn() { ask("team_settings_pause_title", "team_settings_pause_body", [("team_settings_pause_effect_access", false), ("team_settings_pause_effect_data", true), ("team_settings_pause_effect_seat", false)], "team_settings_pause_confirm", false, comma_app_state::MoreCmd::PauseMember(p.id), comma_app::msg("team_settings_paused", args=[("name", p.name)])) })
+      comma_app::MemberAction::Reinvite => ("mail", fn() { writes.send_said(comma_app_state::MoreCmd::Invite(p.email, ""), comma_app::msg("team_settings_invited", args=[("email", p.email)])) })
+      comma_app::MemberAction::Remove => ("trash", fn() { ask("team_settings_remove_title", "team_settings_remove_body", [("team_settings_remove_effect_archive", true), ("team_settings_remove_effect_seat", false), ("team_settings_remove_effect_rejoin", false)], "team_settings_remove_confirm", true, comma_app_state::MoreCmd::RemoveTeamMember(p.id), comma_app::msg("team_settings_removed", args=[("name", p.name)])) })
+    }
+    out.push(mobile_ui::MenuItem::new(comma_app::member_action_words(act), icon~, on_press=go, destructive=act is comma_app::MemberAction::Remove))
+  }
+  out
+}
+
+///| How much a member may use each month: an amount of their own, or the organization's.
+fn team_cap_page(v : view::View, phone : Phone, id : String) -> Unit {
+  let m = phone.model
+  let who = signals::untracked(fn() {
+    let mut found = comma_app_state::team_member_none
+    for p in team_of(phone).members {
+      if p.id == id {
+        found = p
+      }
+    }
+    found
+  })
+  let own = if who.cap_is_custom { who.cap_credits } else { None }
+  let amount = ui::Field::new(text=match own { Some(c) => comma_app::credits_as_dollars(c); None => "" })
+  let writes = TeamWrites::new(v, phone)
+  let why = signals::signal("")
+  let busy = fn() { m.more_busy("team:cap:" + id) }
+  let save = fn(credits : Int64, words : String) {
+    why.set("")
+    writes.send(comma_app_state::MoreCmd::SetMemberCap(id, credits), fn(note : String) {
+      say_done(phone, comma_app::msg(if note.contains("pending_sync") { "team_settings_member_pending_sync" } else { words }))
+      let _ = phone.back()
+    }, fn(code : String) { why.set(comma_app::member_write_words(code)) })
+  }
+  form_page(v, phone, said("team_settings_cap_title"), fn() { comma_app::msg("team_settings_cap_description", args=[("name", who.name)]) }, fn(p : view::View) {
+    let bad = fn() { trimmed(amount) != "" && comma_app::dollars_to_credits(trimmed(amount)) == None }
+    named_field(p, field=amount, label=said("team_settings_cap_amount"), placeholder=fn() { "50" }, error=fn() { if bad() { Some(comma_app::msg("team_settings_cap_invalid")) } else { None } }, help=fn() {
+      match own {
+        Some(c) => comma_app::msg("team_settings_cap_now_custom", args=[("cap", comma_app::usd_words(c))])
+        None => match team_of(phone).default_cap { Some(d) => comma_app::msg("team_settings_cap_now_default", args=[("cap", comma_app::usd_words(d))]); None => comma_app::msg("team_settings_cap_now_default_plain") }
+      }
+    })
+    trouble(p, fn() { why.get() })
+    gap(p, mobile_tokens::Spacing::Xl)
+    let _ = mobile_ui::Button(p, label=said("settings_profile_save"), fill=true, loading=busy, disabled=fn() { trimmed(amount) == "" || bad() }, on_press=fn() { match comma_app::dollars_to_credits(trimmed(amount)) { Some(c) => save(c, "team_settings_cap_saved"); None => () } })
+    if own is Some(_) {
+      gap(p, mobile_tokens::Spacing::Md)
+      let _ = mobile_ui::Button(p, label=said("team_settings_cap_reset"), kind=mobile_ui::ButtonKind::Secondary, fill=true, disabled=busy, on_press=fn() { save(-1L, "team_settings_cap_reset_done") })
+    }
+  })
+  focus_on(v, amount)
+}
+
+fn team_invite_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let email = ui::Field::new()
+  let cap = ui::Field::new()
+  let other = ui::Field::new()
+  let role = signals::signal("member")
+  let another = signals::signal(false)
+  let owner = fn() { comma_app::team_effective_role(m) == "owner" }
+  form_page(v, phone, said("team_settings_invite_title"), fn() { comma_app::msg("team_settings_invite_description", args=[("org", team_org(m))]) }, fn(p : view::View) {
+    let bad_cap = fn() { trimmed(cap) != "" && comma_app::dollars_to_credits(trimmed(cap)) == None }
+    named_field(p, field=email, label=said("team_settings_invite_email"), placeholder=said("team_settings_invite_email_placeholder"))
+    gap(p, mobile_tokens::Spacing::Xl)
+    p.switch_by(owner, fn(r : view::View, owner : Bool) -> Unit {
+      if owner {
+        let _ = mobile_ui::Segmented(r, labels=fn() { [role_name("member"), role_name("admin")] }, selected=fn() { if role.get() == "admin" { 1 } else { 0 } }, on_select=fn(i) { role.set(if i == 1 { "admin" } else { "member" }) }, label=said("team_settings_invite_role"), fill=true)
+      } else {
+        let _ = mobile_ui::Footnote(r, text=said("team_settings_invite_role_admin_hint"))
+      }
+    })
+    gap(p, mobile_tokens::Spacing::Xl)
+    named_field(p, field=cap, label=said("team_settings_invite_cap"), placeholder=said("team_settings_invite_cap_placeholder"), error=fn() { if bad_cap() { Some(comma_app::msg("team_settings_cap_invalid")) } else { None } }, help=fn() { match team_of(phone).default_cap { Some(d) => comma_app::msg("team_settings_invite_cap_hint", args=[("cap", comma_app::usd_words(d))]); None => comma_app::msg("team_settings_invite_cap_hint_plain") } })
+    gap(p, mobile_tokens::Spacing::Xl)
+    let _ = mobile_ui::WellGroup(p, label=said("team_settings_invite_comma_email_toggle"), children=fn(w : view::View) -> Unit { let _ = mobile_ui::ToggleRow(w, title=said("team_settings_invite_comma_email_toggle"), on=fn() { another.get() }, on_change=fn(on) { another.set(on) }) })
+    p.show(fn() { another.get() }, fn(o : view::View) -> Unit {
+      gap(o, mobile_tokens::Spacing::Lg)
+      named_field(o, field=other, label=said("team_settings_invite_comma_email"), placeholder=said("team_settings_invite_email_placeholder"), help=said("team_settings_invite_comma_email_hint"))
+    })
+    team_send_button(p, phone, said("team_settings_invite_send"), fn() { "invite:" + trimmed(email) }, comma_app::member_write_words, fn() {
+      let answer = comma_app::team_admin_now(m).write("invite:" + trimmed(email))
+      comma_app::msg(if answer.contains("unchanged") { "team_settings_invite_unchanged" } else { "team_settings_invited" }, args=[("email", trimmed(email))])
+    }, fn() { comma_app::valid_email(trimmed(email)) && !bad_cap() && (!another.get() || comma_app::valid_email(trimmed(other))) }, fn() {
+      let credits = match comma_app::dollars_to_credits(trimmed(cap)) { Some(c) => c; None => -1L }
+      set_do(m, comma_app_state::SettingsCmd::InviteTeamMember(trimmed(email), if signals::untracked(owner) { role.untracked() } else { "" }, if another.untracked() { trimmed(other) } else { "" }, credits))
+    })
+  })
+  focus_on(v, email)
+}
+
+// --- Security ---------------------------------------------------------------------------------------------------------
+
+fn team_security_category(col : view::View, phone : Phone) -> Unit {
+  let team = fn() { team_of(phone) }
+  team_page(col, phone, fn(s : view::View) {
+    let runs = fn() { let r = team().role; r != "" && r != "member" }
+    let _ = mobile_ui::GroupHeader(s, title=said("team_settings_sign_in"))
+    let _ = mobile_ui::ValueRow(s, title=said("team_settings_sso"), value=fn() { comma_app::msg(if team().sso_enabled { "team_settings_sso_on" } else { "team_settings_sso_off" }) }, icon="key")
+    s.show(fn() { runs() && team().sso_enabled }, fn(g : view::View) -> Unit {
+      let _ = mobile_ui::ListRow(g, title=said("team_settings_sso_domains"), subtitle=fn() { let d = team().sso_domains; if d.length() == 0 { comma_app::msg("team_settings_none") } else { d.join("\n") } })
+      let _ = mobile_ui::ValueRow(g, title=said("team_settings_sso_default_role"), value=fn() { comma_app::team_role_label(team().sso_default_role) })
+      let _ = mobile_ui::ValueRow(g, title=said("team_settings_sso_secret"), value=fn() { comma_app::msg(if team().sso_secret_configured { "team_settings_sso_secret_set" } else { "team_settings_sso_secret_unset" }) })
+      let _ = mobile_ui::ValueRow(g, title=said("team_settings_sso_verified"), value=fn() { let day = comma_app::format_sso_day(team().sso_last_verified_at); if day != "" { day } else { comma_app::msg("team_settings_sso_never") } })
+    }, at_once=true)
+    s.show(fn() { runs() && team().sso_manage_url != "" }, fn(g : view::View) -> Unit {
+      let _ = mobile_ui::LinkRow(g, title=fn() { comma_app::msg(if team().sso_enabled { "team_settings_sso_manage" } else { "team_settings_sso_set_up" }) }, on_open=fn() { open_link(phone, signals::untracked(fn() { team().sso_manage_url })) })
+    }, at_once=true)
+    about(s, fn() {
+      let t = team()
+      if !runs() { comma_app::msg("team_settings_sso_member_description") } else if t.sso_enabled && t.sso_provider != "" { comma_app::msg("team_settings_sso_provider", args=[("provider", t.sso_provider)]) } else { comma_app::msg("team_settings_sso_off_description") }
+    })
+    let _ = mobile_ui::GroupHeader(s, title=said("team_settings_isolation"))
+    let _ = mobile_ui::ListRow(s, title=said("team_settings_isolation_title"), icon="shield")
+    about(s, said("team_settings_isolation_description"))
+  })
+}
+
+// --- Usage ------------------------------------------------------------------------------------------------------------
+
+fn team_usage_category(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let team = fn() { team_of(phone) }
+  let admin = fn() { comma_app::team_admin_now(m) }
+  let runs = fn() { admin().admin() || team().can_manage }
+  let usd = fn(n : Option[Int64]) { match n { Some(x) => comma_app::usd_words(x); None => comma_app::msg("team_settings_unavailable") } }
+  let day = fn(iso : String) { comma_app::format_team_day(iso, is_zh()) }
+  team_page(col, phone, fn(s : view::View) {
+    trouble(s, fn() {
+      match admin().exhaustion {
+        "team_pool_exhausted" => comma_app::msg(if runs() { "team_settings_alert_pool_admin" } else { "team_settings_alert_pool_member" })
+        "member_cap_exhausted" => comma_app::msg("team_settings_alert_member_description")
+        _ => ""
+      }
+    })
+    let _ = mobile_ui::GroupHeader(s, title=said("team_settings_my_usage"))
+    s.show(fn() { day(admin().period_start) != "" && day(admin().period_end) != "" }, fn(g : view::View) -> Unit {
+      let _ = mobile_ui::ValueRow(g, title=said("team_settings_period"), value=fn() { comma_app::msg("team_settings_period_range", args=[("start", day(admin().period_start)), ("end", day(admin().period_end))]) })
+    }, at_once=true)
+    let _ = mobile_ui::ValueRow(s, title=said("team_settings_my_used"), value=fn() { usd(team().my_used) })
+    let _ = mobile_ui::ValueRow(s, title=said("team_settings_my_cap"), value=fn() { match team().my_cap { Some(x) => comma_app::usd_words(x); None => comma_app::msg("team_settings_my_usage_no_cap") } })
+    s.show(fn() { let t = team(); (t.my_used is Some(_)) && t.my_cap.unwrap_or(0L) > 0L }, fn(g : view::View) -> Unit {
+      let _ = mobile_ui::PageInset(g, above=mobile_tokens::Spacing::Md.pt(), below=mobile_tokens::Spacing::Md.pt(), children=fn(p : view::View) -> Unit {
+        let _ = mobile_ui::ProgressBar(p, value=fn() {
+          let t = team()
+          let cap = t.my_cap.unwrap_or(0L)
+          let part = if cap <= 0L { 0.0 } else { t.my_used.unwrap_or(0L).to_double() / cap.to_double() }
+          if part > 1.0 { 1.0 } else { part }
+        }, label=said("team_settings_my_used"))
+      })
+      about(g, fn() { comma_app::msg(if team().my_cap_custom { "team_settings_my_cap_custom" } else { "team_settings_my_cap_default" }) })
+    }, at_once=true)
+    s.show(fn() { let t = team(); match t.my_cap { Some(cap) => cap > 0L && t.my_used.unwrap_or(0L) > cap; None => false } }, fn(g : view::View) -> Unit {
+      let _ = mobile_ui::ValueRow(g, title=said("team_settings_my_over"), value=fn() { let t = team(); comma_app::usd_words(t.my_used.unwrap_or(0L) - t.my_cap.unwrap_or(0L)) })
+    }, at_once=true)
+    s.show(runs, fn(g : view::View) -> Unit {
+      let _ = mobile_ui::GroupHeader(g, title=said("team_settings_pool"))
+      let _ = mobile_ui::ValueRow(g, title=said("team_settings_pool_balance"), value=fn() { usd(team().pool_balance) })
+      g.show(fn() { team().pool_expiring is Some(_) }, fn(x : view::View) -> Unit { let _ = mobile_ui::ValueRow(x, title=said("team_settings_pool_expiring"), value=fn() { usd(team().pool_expiring) }) }, at_once=true)
+      g.show(fn() { team().pool_prepaid is Some(_) }, fn(x : view::View) -> Unit { let _ = mobile_ui::ValueRow(x, title=said("team_settings_pool_prepaid"), value=fn() { usd(team().pool_prepaid) }) }, at_once=true)
+      let console = fn() {
+        let t = team()
+        let url = if admin().console_url != "" { admin().console_url } else { t.console_url }
+        if t.billing_tier == "managed" || t.billing_tier == "unmanaged" { comma_app::team_billing_console_url(url, team_slug(m)) } else { "" }
+      }
+      g.show(fn() { console() != "" }, fn(x : view::View) -> Unit { let _ = mobile_ui::LinkRow(x, title=said("team_settings_open_billing_console"), on_open=fn() { open_link(phone, signals::untracked(console)) }) }, at_once=true)
+    }, at_once=true)
+  })
+}

@@ -13,7 +13,7 @@ defmodule SalixStore.TriageProductRuntime do
       prepare_context_candidate: 3
     ]
 
-  alias SalixStore.{CredentialRedaction, Repo, TriageContextCandidate, TriageContextQuery}
+  alias SalixStore.{Repo, TriageContextCandidate, TriageContextQuery}
 
   @max_recent 100
   @max_group_triage_candidates 3
@@ -209,124 +209,6 @@ defmodule SalixStore.TriageProductRuntime do
       :invalid -> Repo.rollback(:invalid)
       {:ok, %{rows: []}} -> Repo.rollback(:not_found)
       {:error, _} -> Repo.rollback(:unavailable)
-    end
-  end
-
-  @doc """
-  Moves a due active `project`-scoped `follow_up` to a later future `next_check_at`.
-
-  The replacement entry keeps the content, sources, and evidence watermark of the
-  locked entry, so it is not new evidence. An exact replay returns `duplicate`.
-  A missing, retired, or not yet due target returns `stale_ignored`. A malformed or
-  credential-bearing entry returns `{:error, :invalid}` and stays unchanged.
-  """
-  @spec reschedule_due_follow_up(
-          String.t(),
-          String.t(),
-          String.t(),
-          String.t(),
-          DateTime.t() | String.t() | integer(),
-          keyword()
-        ) :: {:ok, map()} | {:error, :invalid | :unavailable}
-  def reschedule_due_follow_up(project_id, agent_id, obligation_id, entry_id, next_at, opts \\ [])
-
-  def reschedule_due_follow_up(pid, aid, obligation_id, eid, next_at, []) do
-    with true <- Enum.all?([pid, aid, obligation_id, eid], &nonempty?/1),
-         true <- byte_size(eid) <= 256,
-         {:ok, next_at} <- parse_next_check_at(next_at) do
-      case Repo.transaction(fn -> do_reschedule!(pid, aid, obligation_id, eid, next_at) end) do
-        {:ok, result} -> {:ok, result}
-        {:error, :invalid} -> {:error, :invalid}
-        {:error, _reason} -> {:error, :unavailable}
-      end
-    else
-      _ -> {:error, :invalid}
-    end
-  rescue
-    _ -> {:error, :unavailable}
-  catch
-    :exit, _ -> {:error, :unavailable}
-  end
-
-  def reschedule_due_follow_up(_pid, _aid, _obligation_id, _eid, _next_at, _opts),
-    do: {:error, :invalid}
-
-  defp do_reschedule!(pid, aid, obligation_id, eid, next_at) do
-    from =
-      "FROM triage_context_entries WHERE project_id = $1 AND entry_id = $2 AND kind = 'follow_up' AND payload->>'knowledge_scope' = 'project'"
-
-    # Same order as record and resolve: slot advisory lock first, then the row lock.
-    with {:ok, %{rows: [[sk]]}} <- Repo.query("SELECT subject_key #{from}", [pid, eid]),
-         :ok <- lock_subject_xact!(pid, "follow_up", sk),
-         {:ok, %{rows: [[state, payload, due_at, sup_by]]}} <-
-           Repo.query(
-             "SELECT state, payload, next_check_at, superseded_by #{from} FOR UPDATE",
-             [pid, eid]
-           ) do
-      now = SystemsClock.utc_now()
-
-      cond do
-        state == "superseded" and is_binary(sup_by) ->
-          replayed_reschedule(pid, sk, obligation_id, eid, sup_by, next_at)
-
-        state == "active" and due_at != nil and DateTime.compare(due_at, now) != :gt and
-          DateTime.compare(next_at, now) == :gt and DateTime.compare(next_at, due_at) == :gt ->
-          unless reschedulable_payload?(payload), do: Repo.rollback(:invalid)
-          candidate = Map.merge(payload, %{"kind" => "follow_up", "next_check_at" => next_at})
-          item = prepare_context_candidate(pid, candidate, 0)
-          # The replacement must stay in the slot this transaction locked.
-          if item.subject_key != sk, do: Repo.rollback(:invalid)
-
-          next_payload =
-            Map.merge(payload, %{
-              "entry_id" => item.entry_id,
-              "obligation_id" => obligation_id,
-              "last_obligation_id" => obligation_id
-            })
-
-          %{entry_id: eid}
-          |> replace_context_entries(pid, aid, item, next_payload)
-          |> Map.put("subject", payload["subject"])
-
-        true ->
-          stale_ignored(eid)
-      end
-    else
-      {:ok, _} -> stale_ignored(eid)
-      {:error, _} -> Repo.rollback(:unavailable)
-    end
-  end
-
-  defp reschedulable_payload?(%{"subject" => s, "value" => v, "source_refs" => [_ | _] = refs}) do
-    Enum.all?([s, v | refs], &nonempty?/1) and
-      not CredentialRedaction.contains_credential?([s, v, "#{s}: #{v}" | refs])
-  end
-
-  defp reschedulable_payload?(_payload), do: false
-
-  # Reinforcement changes last_obligation_id, so only the original obligation_id
-  # proves that this same request made the successor.
-  defp replayed_reschedule(pid, sk, obligation_id, eid, successor_id, next_at) do
-    sql =
-      "SELECT payload FROM triage_context_entries WHERE project_id = $1 AND entry_id = $2 AND kind = 'follow_up' AND subject_key = $3 AND state = 'active' AND next_check_at = $4 AND payload->>'obligation_id' = $5 AND payload->>'knowledge_scope' = 'project'"
-
-    case Repo.query(sql, [pid, successor_id, sk, next_at, obligation_id]) do
-      {:ok, %{rows: [[payload]]}} ->
-        unless reschedulable_payload?(payload), do: Repo.rollback(:invalid)
-
-        %{
-          "entry_id" => successor_id,
-          "state" => "active",
-          "disposition" => "duplicate",
-          "subject" => payload["subject"],
-          "next_check_at" => DateTime.to_iso8601(next_at)
-        }
-
-      {:ok, %{rows: []}} ->
-        stale_ignored(eid)
-
-      {:error, _} ->
-        Repo.rollback(:unavailable)
     end
   end
 

@@ -388,6 +388,32 @@ test "Inbox requests: a second page is read by its cursor and kept across a re-r
   debug_assert(!stale && h.core.extra().incoming_requests_more && !h.core.extra().busy.contains("task_requests_more"), "the stale page is not shown and the newer cursor stands")
 }
 
+test "Inbox requests: one no page read lists is read by its id and kept across a re-read, never as one that arrived; one that is gone says so" {
+  let page = "{\"data\":[" + rp_incoming("rq_1", "pending", "") + "],\"next_cursor\":\"cur_2\"}"
+  let h = rp_inbox(page)
+  let pages = h.core.extra().incoming_page_gen
+  h.cmd(wx(ExtraCmd::LookupTaskRequest("rq_far")))
+  h.cmd(wx(ExtraCmd::LookupTaskRequest("rq_far")))
+  debug_assert(lv_count(h, "GET", RP_REQUESTS + "/rq_far") == 1 && h.core.extra().busy.contains("task_request_lookup:rq_far"), "asked once")
+  debug_assert(h.respond("GET", RP_REQUESTS + "/rq_far", 200, rp_incoming("rq_far", "pending", "")), "answered")
+  let ids = fn() -> Array[String] {
+    let out : Array[String] = []
+    for r in h.core.extra().incoming_requests.unwrap_or([]) {
+      out.push(r.id)
+    }
+    out
+  }
+  debug_assert(ids() == ["rq_1", "rq_far"] && h.core.extra().incoming_requests_more, "listed beside the page, the next page still to read: " + ids().join(","))
+  debug_assert(h.core.extra().incoming_page_gen > pages, "as a page's row, not an arrival")
+  debug_assert(!h.core.extra().busy.contains("task_request_lookup:rq_far") && h.core.extra().request_failed("task_request_lookup:rq_far") is None, "done")
+  h.cmd(wx(ExtraCmd::Open("incoming_requests")))
+  debug_assert(rq_page(h, incoming=page, sent=RP_SENT), "the page again")
+  debug_assert(ids() == ["rq_1", "rq_far"], "kept: " + ids().join(","))
+  h.cmd(wx(ExtraCmd::LookupTaskRequest("rq_gone")))
+  debug_assert(h.respond("GET", RP_REQUESTS + "/rq_gone", 404, "{\"error\":\"not_found\"}"), "refused")
+  debug_assert(h.core.extra().request_failed("task_request_lookup:rq_gone") == Some("not_found") && ids().length() == 2, "said so to who asked")
+}
+
 test "Inbox requests: accepted where chosen, the Task it became is told once; one closed first (409) and a failed one (500) are refusals; a sent one is withdrawn or hidden" {
   let h = rp_inbox("{\"data\":[" + rp_incoming("rq_1", "pending", "") + "," + rp_incoming("rq_2", "pending", "") + "]}")
   let accept = RP_REQUESTS + "/rq_1/accept"

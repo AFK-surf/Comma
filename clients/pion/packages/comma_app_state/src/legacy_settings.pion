@@ -635,8 +635,11 @@ pub fn legacy_settings(text : String) -> LegacySettings {
     Some(json::Json::Null) => desk.push(("airDropName", json::Json::Str("")))
     _ => ()
   }
-  if p.get("notchSideWidth") is Some(_) {
-    skipped.push("notchSideWidth")
+  match p.get("notchSideWidth") {
+    Some(json::Json::Int(n)) => desk.push(("notchSideWidth", json::Json::Int(n)))
+    // (a whole number however written: `ls_range` took it)
+    Some(json::Json::Float(f)) => desk.push(("notchSideWidth", json::Json::Int(f.to_int64())))
+    _ => ()
   }
   let mut locale : Option[String] = None
   match p.get("clientSettings") {
@@ -798,7 +801,33 @@ pub fn legacy_settings(text : String) -> LegacySettings {
         Some(json::Json::Str("salix")) => prefs.push(("computerMesh", "salix"))
         _ => ()
       }
-      if c.get("proactivity") is Some(_) { skipped.push("proactivity") }
+      // (Settings › Proactive suggestions: its switches as said, its lists as this app keeps one; an empty list is the
+      // default, nothing to add)
+      match c.get("proactivity") {
+        Some(a) => {
+          put_bool(a.get("sensorEnabled"), "proactivitySensorEnabled")
+          put_bool(a.get("fileLocalMatchEnabled"), "proactivityFileLocalMatchEnabled")
+          put_bool(a.get("fileCloudRankEnabled"), "proactivityFileCloudRankEnabled")
+          for kv in [("authorizedDocRoots", proactivity_doc_roots_pref), ("blockedAppBundleIds", proactivity_blocked_apps_pref), ("blockedWindowPatterns", proactivity_blocked_windows_pref)] {
+            match a.get(kv.0) {
+              Some(json::Json::Array(xs)) => {
+                let items : Array[String] = []
+                for x in xs {
+                  match x {
+                    json::Json::Str(t) => items.push(t)
+                    _ => ()
+                  }
+                }
+                if items.length() > 0 {
+                  prefs.push((kv.1, proactivity_list_text(items)))
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        None => ()
+      }
     }
     // (no client settings: every one the old app's default, usage analytics on)
     None => prefs.push(("usageAnalyticsEnabled", "true"))

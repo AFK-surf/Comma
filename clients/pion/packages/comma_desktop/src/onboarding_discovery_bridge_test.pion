@@ -1,0 +1,113 @@
+// What this computer has is told to the signed-in account's own workspace alone (workspaces.ts `onboardingWorkspace`),
+// the core, the bridge and the discovery together: a team's workspace opened is never told, whoever is signed in.
+// Old behavior: the workspace open was told, a team's too, and told again every 30 minutes.
+
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+
+let OB_BOOT : String = "/v1/comma/me/bootstrap"
+
+struct ObRig {
+  host : comma_core::FakeHost
+  signals : comma_core::CoreSignals
+  b : comma_bridge::Bridge
+  d : OnboardingDiscovery
+  now : Array[Int64]
+  scans : Array[String]
+}
+
+fn ob_rig() -> ObRig {
+  let host = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Staging, 7L))
+  let signals = comma_core::CoreSignals::new(host.core)
+  let b = comma_bridge::Bridge::new(comma_bridge::BridgePorts::{
+    core: host.core,
+    signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = signals.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: platform_now(),
+    traffic_lights: false,
+  })
+  let now = [0L]
+  let scans : Array[String] = []
+  let d = bridge_discovery(b, fn() { now[0] }, fn(ws : String) {
+    scans.push(ws)
+    true
+  })
+  host.start()
+  ObRig::{ host, signals, b, d, now, scans }
+}
+
+fn ObRig::frame(self : ObRig) -> Unit {
+  let _ = self.signals.apply(self.host.core)
+  self.b.sync()
+  self.d.tick()
+}
+
+// (signed in with a team's workspace listed first and the account's own one, the bootstrap not answered yet)
+fn ObRig::sign_in(self : ObRig, user : String) -> Unit {
+  let h = self.host
+  h.cmd(comma_core::CoreCmd::RequestEmailCode(user + "@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  h.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_" + user + "\",\"token\":\"tok_" + user + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + user + "@example.com\",\"name\":\"Lin\"}}"), "verify")
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"" + user + "\",\"email\":\"" + user + "@example.com\",\"name\":\"Lin\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"team\",\"group_id\":\"g_t\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"},{\"id\":\"own_" + user + "\",\"group_id\":\"g_" + user + "\",\"name\":\"Lin\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  self.frame()
+}
+
+fn ObRig::ready(self : ObRig, user : String) -> Unit {
+  debug_assert(self.host.respond("POST", OB_BOOT, 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"own_" + user + "\",\"group_id\":\"g_" + user + "\",\"name\":\"Lin\"}}"), "bootstrap")
+  self.frame()
+}
+
+fn ObRig::open(self : ObRig, ws : String) -> Unit {
+  self.host.cmd(comma_core::CoreCmd::SelectWorkspace(ws))
+  self.frame()
+}
+
+fn ObRig::scanned(self : ObRig, ws : String) -> Unit {
+  self.d.scanned(ws, comma_protocol::ComputerContext::{ device_name: Some("Lin-Mac"), platform: Some("macos"), installed_apps: ImmArray::new(), active_repos: ImmArray::new(), recent_docs: ImmArray::new() })
+}
+
+fn ObRig::told(self : ObRig, ws : String) -> Bool {
+  self.host.respond("PUT", "/v1/comma/workspaces/" + ws + "/onboarding/computer-context", 200, "{\"ok\":true,\"observed_at\":1796000000}")
+}
+
+test "discovery over the bridge: the account's own workspace is told once; a team's opened is never told" {
+  let r = ob_rig()
+  r.sign_in("u_1")
+  debug_assert(r.host.core.current_workspace() == Some("team") && r.scans.length() == 0, "a team open, nothing scanned before the own one is ready")
+  r.ready("u_1")
+  debug_assert(r.scans == ["own_u_1"], "the own workspace, while the team is open")
+  r.scanned("own_u_1")
+  debug_assert(r.told("own_u_1") && !r.told("team"), "told to the own one")
+  for ws in ["own_u_1", "team", "own_u_1"] {
+    r.now[0] = r.now[0] + 31L * 60L * 1000L
+    r.open(ws)
+  }
+  debug_assert(r.host.core.current_workspace() == Some("own_u_1") && r.scans.length() == 1 && !r.host.has_request("PUT", "/v1/comma/workspaces"), "a switch of workspace or an hour more tells nothing")
+}
+
+test "discovery over the bridge: an account's scan is never told under another's session or once signed out" {
+  let r = ob_rig()
+  r.sign_in("u_1")
+  r.ready("u_1")
+  r.host.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::AddAccount))
+  r.sign_in("u_2")
+  r.scanned("own_u_1")
+  r.ready("u_2")
+  debug_assert(r.scans == ["own_u_1", "own_u_2"] && !r.host.has_request("PUT", "/v1/comma/workspaces"), "the first account's is told to no one")
+  r.scanned("own_u_2")
+  debug_assert(r.told("own_u_2"), "the second's to its own")
+  // (back to the first: its own workspace is known at once, kept on this device)
+  r.host.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::SwitchAccount("u_1")))
+  r.frame()
+  debug_assert(r.scans == ["own_u_1", "own_u_2", "own_u_1"], "not told yet: scanned for again")
+  r.host.cmd(comma_core::CoreCmd::SignOut)
+  r.scanned("own_u_1")
+  debug_assert(!r.host.has_request("PUT", "/v1/comma/workspaces"), "signed out: told to no one")
+}

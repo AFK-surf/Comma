@@ -1,0 +1,109 @@
+// Equations written in TeX (equation.pion): drawn in the middle of their surface, in the page's ink or their own, and
+// shown as written where they cannot be.
+
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+fn eqt_page(tex : String, wide : Double) -> ui::Tester {
+  let t = ui::Tester::tree(fn(r : view::View) {
+    let _ = r.box(fn(p : view::View) -> Unit {
+      let _ = p.width(view::Live::Is(Some(wide)))
+      let _ = equation_block_node(p, tex)
+    })
+  }, w=800.0, h=600.0, theme=ui_theme, platform=0)
+  t.run_for(100.0)
+  t
+}
+
+fn eqt_words(t : ui::Tester) -> String {
+  let out : Array[String] = []
+  for w in t.words() { out.push(w.0) }
+  out.join(" ")
+}
+
+test "P-631 an equation is drawn in the middle of its surface, its TeX its name" {
+  let t = eqt_page("\\frac{a}{b} + \\sum_{i=1}^{n} x_i^2", 600.0)
+  let (x, y, w, h) = t.get(view::Role::Image, label="\\frac{a}{b} + \\sum_{i=1}^{n} x_i^2").rect
+  debug_assert((x + w / 2.0 - 300.0).abs() < 1.0, "in the middle: \{x} \{w}")
+  debug_assert(w > 60.0 && w < 200.0 && h > 30.0 && y > 0.0, "its own size: \{w}×\{h}")
+  debug_assert(!eqt_words(t).contains("frac"), "no TeX to read")
+  t.dispose()
+}
+
+test "P-631 what is no TeX is shown as written in KaTeX's red; what cannot be drawn here in the page's own ink" {
+  for c in [("\\frac{", true), ("\\ce{H2O}", false), ("\\text{中文}", false), ("x = 1 \\tag{3}", false), ("\\cee{x}", true)] {
+    let t = eqt_page(c.0, 600.0)
+    debug_assert(eqt_words(t).contains(c.0), "written out: \{eqt_words(t)}")
+    debug_assert(t.query(view::Role::Image, label=c.0) is None, "not drawn: \{c.0}")
+    let mut red = false
+    // (KaTeX's `errorColor`)
+    for d in t.drawn() { if d.words == c.0 { red = d.ink == 0xCC0000FFL } }
+    debug_assert(red == c.1, "its ink: \{c.0}")
+    debug_assert((equation_drawn(c.0, 16.0, 0xFFL) is Err(EquationWritten::NotTex)) == c.1, "why: \{c.0}")
+    t.dispose()
+  }
+}
+
+test "P-631 an equation wider than its page goes sideways inside its surface" {
+  let tex = "a + b + c + d + e + f + g + h + i + j + k + l + m + n + o + p + q + r + s + t"
+  let t = eqt_page(tex, 240.0)
+  let at = fn() { t.get(view::Role::Image, label=tex).rect }
+  let (x, y, w, h) = at()
+  debug_assert(w > 240.0 && x > 0.0 && x < 40.0, "from its start: \{x} \{w}")
+  t.move_to(120.0, y + h / 2.0)
+  t.wheel_with(120.0, y + h / 2.0, 100.0, 0.0, 0)
+  t.run_for(600.0)
+  debug_assert(at().0 < x - 50.0, "moved along: \{at().0} from \{x}")
+  t.dispose()
+}
+
+test "P-631 an equation's own colours stay, the rest is the page's ink" {
+  match equation_drawn("\\color{red} x", 16.0, 0x112233FFL) {
+    Ok(d) => debug_assert(d.inked, "its own colour")
+    Err(_) => abort("not drawn")
+  }
+  match equation_drawn("x + \\textcolor{blue}{y}", 16.0, 0x112233FFL) {
+    Ok(d) => debug_assert(d.inked && d.svg.contains("#112233FF"), d.svg)
+    Err(_) => abort("not drawn")
+  }
+  match equation_drawn("x", 16.0, 0x112233FFL) {
+    Ok(d) => debug_assert(!d.inked && d.svg.contains("currentColor") && d.above > 0.0, d.svg)
+    Err(_) => abort("not drawn")
+  }
+}
+
+test "P-631 an equation as large as it asks, or of thousands of letters, is shown as written: it is drawn into one picture" {
+  let row = StringBuilder::new()
+  for i in 0..<100 { row.write_string(if i == 0 { "1" } else { "&1" }) }
+  let rows = StringBuilder::new()
+  for i in 0..<100 { rows.write_string((if i == 0 { "" } else { "\\\\" }) + row.to_string()) }
+  for tex in ["\\rule{100000000em}{100000000em}", "\\rule{100000000em}{0.00001em}", "\\rule{0.00001em}{100000000em}", "\\rule{100em}{100em}", "\\begin{matrix}" + rows.to_string() + "\\end{matrix}"] {
+    debug_assert(equation_drawn(tex, 16.0, 0xFFL) is Err(EquationWritten::NotDrawn), tex.slice(0, 12).to_string())
+  }
+  debug_assert(equation_drawn("\\begin{matrix}" + rows.to_string() + "\\end{matrix}", 4.0, 0xFFL) is Err(EquationWritten::NotDrawn), "its letters alone are too many")
+  let t = eqt_page("\\rule{100000000em}{100000000em}", 600.0)
+  debug_assert(eqt_words(t).contains("rule") && t.image_nodes().length() == 0, "its words alone")
+  t.dispose()
+  // (what is written by hand is far under it: a matrix of 20 by 20, a line of 200 letters)
+  let small = StringBuilder::new()
+  for r in 0..<20 { for c in 0..<20 { small.write_string((if c > 0 { "&" } else if r > 0 { "\\\\" } else { "" }) + "a_1") } }
+  let long = StringBuilder::new()
+  for _ in 0..<100 { long.write_string("x+") }
+  for tex in ["\\begin{matrix}" + small.to_string() + "\\end{matrix}", long.to_string() + "x"] {
+    debug_assert(equation_drawn(tex, 19.36, 0xFFL) is Ok(_), tex.slice(0, 12).to_string())
+  }
+}
+
+test "P-631 an equation reaching left of where it starts is drawn whole, in the page's ink" {
+  match equation_drawn("\\kern{-2em} x", 16.0, 0xFFL) {
+    Ok(d) => debug_assert(d.x < -20.0 && d.w > 5.0 && d.w < 20.0, "\{d.x} \{d.w}")
+    Err(_) => abort("not drawn")
+  }
+  let t = eqt_page("x", 600.0)
+  let mut tinted = false
+  for d in t.drawn() { tinted = tinted || (d.image is Some(_) && d.tint == colors().markdown_text_primary) }
+  debug_assert(tinted, "the page's ink")
+  t.dispose()
+}

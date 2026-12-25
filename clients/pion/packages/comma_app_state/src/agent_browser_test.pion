@@ -140,3 +140,26 @@ test "agent browser OpenInline guards empty workspace, returns seamlessly from F
   debug_assert(fx_ci == [Effect::AgentBrowser(AgentBrowserFx::CloseView)], "CloseInline closes Inline view")
   debug_assert(m.agent_browser.get().place == AgentBrowserPlace::Closed && m.agent_browser.get().active_inline is None, "Inline closed and active_inline cleared")
 }
+
+test "agent browser keys: other keyboards' characters have the keyCode a browser gives them there" {
+  let gives = fn(key : String, shift : Bool, code : String, key_code : Int) {
+    let (c, n) = agent_browser_key(key, "", shift)
+    debug_assert(c == code && n == key_code, "\{key}: \{c} \{n}")
+  }
+  gives("a", false, "KeyA", 65)
+  gives("Z", true, "KeyZ", 90)
+  gives("с", false, "KeyC", 67)
+  gives("С", true, "KeyC", 67)
+  gives("і", false, "KeyS", 83)
+  gives("ω", false, "KeyV", 86)
+  gives("Σ", true, "KeyS", 83)
+  gives("ב", false, "KeyC", 67)
+  gives("ش", false, "KeyA", 65)
+  gives("&", true, "Digit7", 55)
+  gives("&", false, "Digit1", 49)
+  gives("é", false, "Digit2", 50)
+  gives("?", true, "Slash", 191)
+  gives(" ", false, "Space", 32)
+  gives("中", false, "", 0)
+  debug_assert(agent_browser_key("Shift", "ShiftLeft", true) == ("ShiftLeft", 16), "a named key keeps its code")
+}

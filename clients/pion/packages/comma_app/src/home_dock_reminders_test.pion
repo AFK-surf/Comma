@@ -37,7 +37,7 @@ test "Team Workspace Home (#6904): its briefing read with no app connected shows
   let t = fr_page(m)
   debug_assert(fr_shows(t, msg("home_daily_connect_title")) && fr_shows(t, msg("home_daily_connect_body")), "the Daily reminders sheet: " + fr_words(t).join(" | "))
   debug_assert(t.query(view::Role::Button, label=msg("home_daily_connect_action")) is Some(_), "+ Connect apps on it")
-  debug_assert(greeting_subtitle(m) == "" && !fr_shows(t, msg("recommendations_status_cleared")), "no All cleared before any briefing was made")
+  debug_assert(greeting_subtitle(m) == msg("home_deck_title") && !fr_shows(t, msg("recommendations_status_cleared")), "no All cleared before any briefing was made")
   // (the apps the briefing reads: the column's footer, Manage, in a Team Workspace too)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..m.recommendations.get(), sources: [comma_app_state::RoutineSource::named("GitHub"), comma_app_state::RoutineSource::named("Slack")] }))
   t.run_for(400.0)

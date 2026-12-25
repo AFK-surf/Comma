@@ -34,7 +34,10 @@ fn p407a_kept() -> () -> Unit {
 }
 
 fn p407a_bw(scale : Double) -> Double {
-  if scale >= 2.0 { comma_tokens::border_width_0_5 } else { comma_tokens::border_width_default }
+  // (Chromium lays out a border as its whole device pixels, one at least: 1px is 1 of them at 1.25x and 1.5x, 0.5px 1 at 3x)
+  let said = if scale >= 2.0 { comma_tokens::border_width_0_5 } else { comma_tokens::border_width_default }
+  let px = (said * scale).floor()
+  (if px < 1.0 { 1.0 } else { px }) / scale
 }
 
 fn p407a_chromium(size : Double, line : Double, scale : Double) -> Double {
@@ -241,6 +244,43 @@ test "P-407 board_card: 0.5px inset-shadow stroke stays 0.5 at 1x and 2x" {
       }
     }
     p407a_check(bad, "board_card@\{scale}x.edge", card_edge, comma_tokens::border_width_0_5)
+    t.dispose()
+  }
+  was()
+  debug_assert(bad.length() == 0, bad.join("; "))
+}
+
+test "P-407 settings rows: a card's 0.5px border and rules take the device pixels Chromium gives them, at every scale" {
+  let was = p407a_kept()
+  comma_ui::set_lines_as_web(true)
+  let bad : Array[String] = []
+  // (`border-[0.5px]` and `border-b-[0.5px]` measured in Chromium: one device pixel at each of these scales)
+  for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+    let line = 1.0 / scale
+    let mark = 0x123456FFL
+    let cards : Array[view::View] = []
+    let t = p407a_run(fn(root : view::View) {
+      device_card(root, fn(card : view::View) {
+        cards.push(card)
+        for i in 0..<4 {
+          stack_row(card, "Row \{i}", fn(c : view::View) {
+            let _ = c.box(fn(x : view::View) { let _ = x.width(view::Live::Is(Some(200.0))).height(view::Live::Is(Some(20.0))).ground(view::Live::Is(mark)) })
+          }, last=i == 3)
+        }
+      })
+    }, scale~)
+    t.draw()
+    let (_, top, _, tall) = cards[0].placed_now()
+    let row = 2.0 * comma_tokens::space_lg + 20.0 + line
+    let mut i = 0
+    for d in t.drawn() {
+      if d.ground == mark {
+        p407a_check(bad, "settings_row\{i}@\{scale}x.top", d.y - top, line + comma_tokens::space_lg + i.to_double() * row)
+        i += 1
+      }
+    }
+    p407a_check(bad, "settings_rows@\{scale}x", i.to_double(), 4.0)
+    p407a_check(bad, "settings_card@\{scale}x.h", tall, line + 4.0 * row)
     t.dispose()
   }
   was()

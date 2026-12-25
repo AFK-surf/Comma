@@ -149,7 +149,7 @@ fn label_color_picker(r : view::View, f : Frame, open : signals::Signal[Bool], c
     let sm = comma_tokens::space_sm
     let xs = comma_tokens::space_xs
     let size = comma_tokens::space_3xl
-    let width = 11.0 * (size + sm) + comma_tokens::border_width_default + 2.0 * (md + xs)
+    let width = view::Live::By(fn() { Some(11.0 * (size + sm) + comma_ui::default_border_width(p) + 2.0 * (md + xs)) })
     let _ = p.beside(trigger.id(), side=view::Side::Bottom, along=view::Along::Start, offset=xs)
       .width(width).padding((md,md,md,md)).gap(md).says(Some(view::said(view::Role::Dialog, label=title)))
     let enter = comma_ui::opening(p, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
@@ -176,7 +176,7 @@ fn label_color_picker(r : view::View, f : Frame, open : signals::Signal[Bool], c
         let wheel = v == "custom"
         if wheel {
           let _ = row.box(fn(line : view::View) -> Unit {
-            let _ = line.width(comma_tokens::border_width_default).height(size).margin((xs,0.0,xs,0.0))
+            let _ = line.width(view::Live::By(fn() { Some(comma_ui::default_border_width(line)) })).height(size).margin((xs,0.0,xs,0.0))
               .ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
           })
         }

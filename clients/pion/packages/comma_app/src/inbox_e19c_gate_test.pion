@@ -189,6 +189,7 @@ test "P1-229 batch: single snapshot with 2 incoming requests + 1 invite join ren
   }
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(arrived)))
   t.run_for(500.0)
+  toasts_opened(t, 1280.0, 800.0)
   let t1 = msg("task_requests_arrived", args=[("name", "Maya Lin")])
   let t2 = msg("task_requests_arrived", args=[("name", "Bo Chen")])
   let t3 = msg("people_joined", args=[("name", "Sam Ortiz")])

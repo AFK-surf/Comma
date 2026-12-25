@@ -1,0 +1,519 @@
+///| The cards an agent puts in a chat: a question, options to choose from, steps, a request (values, a sign-in, a place, a
+///| phone, a plugin, a New task), a Mini App, an item of the person's calendar and the rest. What one asks stands on the
+///| canvas in the reading column, its choices or fields in one well under it, its answer in a row of buttons; answered,
+///| it is one line saying so.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_phone"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+///| The card `card` of a message.
+fn chat_card(v : view::View, phone : Phone, card : comma_app_state::Card) -> Unit {
+  let m = phone.model
+  match card {
+    comma_app_state::Card::Question(id, prompt, choices, meta) => question_card(v, m, card, id, prompt, choices, meta)
+    comma_app_state::Card::Options(id, prompt, options) => options_card(v, m, card, id, prompt, options)
+    comma_app_state::Card::Stages(_, title, stages, note) => stages_card(v, title, stages, note)
+    comma_app_state::Card::Request(id, title, reason, fields) => request_card(v, m, card, id, title, reason, fields)
+    comma_app_state::Card::Agent(a) =>
+      match a.kind {
+        // (the agent's own browser, drawn from its frames: the app's one renderer of it)
+        comma_app_state::AskKind::AskBrowserControl(_, _, _) => {
+          let _ = mobile_ui::PageInset(v, side=mobile_ui::InsetSide::Chrome, children=fn(p : view::View) -> Unit { let _ = comma_app::card_node(p, m, card, allow_pop_out=false) })
+        }
+        _ => agent_card(v, phone, a)
+      }
+    comma_app_state::Card::MiniApp(app) => mini_app_card(v, m, app)
+    comma_app_state::Card::MacAppItem(item) => item_card(v, item)
+    comma_app_state::Card::UiFailed(_, kind) => {
+      let _ = mobile_ui::PageInset(v, side=mobile_ui::InsetSide::Chrome, children=fn(p : view::View) -> Unit {
+        let _ = mobile_ui::Banner(p, tone=mobile_ui::NoticeTone::Warning, title=said(if kind == "load" { "chat_ui_load_failed" } else { "chat_ui_display_failed" }), text=said(if kind == "load" { "chat_ui_load_failed_detail" } else { "chat_ui_display_failed_detail" }), action=(said("common_retry"), fn() { m.act(comma_app_state::AppAction::CardSubmit(card)) }))
+      })
+    }
+    // (what an agent drew, in the host's sandboxed web view)
+    comma_app_state::Card::UiWidget(w) => {
+      let _ = mobile_ui::PageInset(v, side=mobile_ui::InsetSide::Chrome, children=fn(p : view::View) -> Unit { let _ = comma_app::ui_widget_node(p, m, w) })
+    }
+  }
+}
+
+///| What a card asks: `title` over why.
+fn card_head(v : view::View, title : () -> String, reason : () -> String) -> Unit {
+  let _ = mobile_ui::PageInset(v, above=mobile_tokens::sp_4, below=mobile_tokens::sp_12, children=fn(p : view::View) -> Unit {
+    let _ = mobile_ui::Body(p, text=title, weight=mobile_tokens::w_semibold)
+    p.show(fn() { reason() != "" }, fn(r : view::View) -> Unit {
+      gap(r, mobile_tokens::Spacing::Xs)
+      let _ = mobile_ui::Footnote(r, text=reason)
+    }, at_once=true)
+  })
+}
+
+///| A card's answers: its buttons in a row, wrapped where they do not fit.
+fn card_keys(v : view::View, keys : (view::View) -> Unit) -> Unit {
+  let _ = mobile_ui::PageInset(v, side=mobile_ui::InsetSide::Chrome, above=mobile_tokens::sp_12, children=fn(p : view::View) -> Unit {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.row(view::Live::Is(true)).wraps(view::Live::Is(Some(mobile_tokens::sp_8))).gap(view::Live::Is(mobile_tokens::sp_8))
+      keys(row)
+    })
+  })
+}
+
+///| Words of a card's own under its fields ("" none), red where they say what went wrong.
+fn card_note(v : view::View, words : () -> String, bad~ : () -> Bool = fn() { false }) -> Unit {
+  v.show(fn() { words() != "" }, fn(n : view::View) -> Unit {
+    let _ = mobile_ui::PageInset(n, above=mobile_tokens::sp_8, children=fn(p : view::View) -> Unit {
+      let _ = mobile_ui::Label(p, text=words, style=mobile_tokens::TextStyle::Footnote, wrap=true, ink_by=fn() { mobile_ui::ink_of(mobile_tokens::theme(p), if bad() { mobile_ui::Ink::Danger } else { mobile_ui::Ink::Secondary }) })
+    })
+  }, at_once=true)
+}
+
+///| A card answered: what it asked and how it ended, in one line.
+fn receipt(v : view::View, title : () -> String, answer : () -> String, icon~ : String = "check-circle") -> Unit {
+  let _ = mobile_ui::ListRow(v, title=answer, subtitle=title, icon~, icon_ink=if icon == "check-circle" { mobile_ui::Ink::Positive } else { mobile_ui::Ink::Tertiary })
+}
+
+fn is_open(m : comma_app_state::AppModel, card : comma_app_state::Card) -> Bool {
+  m.card_state(card).answer == comma_app_state::CardAnswer::Open
+}
+
+///| `make` while the card waits for its answer, `done` once it has one.
+fn while_open(v : view::View, open : () -> Bool, make : (view::View) -> Unit, done : (view::View) -> Unit) -> Unit {
+  v.show(open, make, at_once=true)
+  v.show(fn() { !open() }, done, at_once=true)
+}
+
+fn question_card(v : view::View, m : comma_app_state::AppModel, card : comma_app_state::Card, id : String, prompt : String, choices : Array[comma_app_state::Choice], meta : comma_app_state::QuestionMeta) -> Unit {
+  let st = fn() { m.card_state(card) }
+  while_open(v, fn() { is_open(m, card) }, fn(q : view::View) -> Unit {
+    let tried = signals::signal(false)
+    card_head(q, fn() { prompt }, fn() { if meta.multi { comma_app::msg("chat_question_multi") } else { "" } })
+    let _ = mobile_ui::WellGroup(q, label=fn() { prompt }, children=fn(w) {
+      let row = fn(name : String, detail : () -> String, on : () -> Bool, pick : () -> Unit) {
+        if meta.multi {
+          let _ = mobile_ui::CheckRow(w, title=fn() { name }, subtitle=detail, checked=on, on_press=pick)
+        } else {
+          let _ = mobile_ui::RadioRow(w, title=fn() { name }, subtitle=detail, selected=on, on_select=pick)
+        }
+      }
+      for c in choices {
+        let choice = c
+        row(choice.label, fn() { if choice.detail == "" && choice.recommended { comma_app::msg("chat_question_recommended") } else { choice.detail } }, fn() { let s = st(); if meta.multi { s.picks.contains(choice.id) } else { s.pick == choice.id && !s.other_on } }, fn() { m.act(comma_app_state::AppAction::CardPick(id, choice.id)) })
+      }
+      if meta.allow_other {
+        row(comma_app::msg("chat_question_other"), fn() { "" }, fn() { st().other_on }, fn() { m.act(comma_app_state::AppAction::CardPick(id, comma_app_state::card_other)) })
+      }
+    })
+    q.show(fn() { st().other_on }, fn(o : view::View) -> Unit {
+      let field = ui::Field::new()
+      field.set(signals::untracked(fn() { st().other }))
+      o.reacts(fn() { field.text() }, fn(t : String) { m.act(comma_app_state::AppAction::CardType(id, comma_app_state::card_other, t)) }, at_start=false)
+      let _ = mobile_ui::PageInset(o, side=mobile_ui::InsetSide::Chrome, above=mobile_tokens::sp_8, children=fn(p : view::View) -> Unit {
+        let _ = mobile_ui::TextArea(p, field~, min_lines=1, placeholder=said("chat_question_other_placeholder"), label=said("chat_question_other"))
+      })
+    })
+    let blocked = fn() { comma_app_state::question_blocked(card, st(), images=m.card_images(id)) }
+    card_note(q, fn() {
+      if st().failed {
+        comma_app::msg("chat_question_failed")
+      } else if tried.get() && blocked() != "" {
+        comma_app::msg(blocked())
+      } else {
+        ""
+      }
+    }, bad=fn() { true })
+    card_keys(q, fn(k : view::View) {
+      let _ = mobile_ui::Button(k, label=fn() { comma_app::msg(if st().failed { "chat_question_retry" } else { "chat_question_send" }) }, size=mobile_ui::ButtonSize::S, on_press=fn() {
+        if signals::untracked(blocked) == "" {
+          m.act(comma_app_state::AppAction::CardSubmit(card))
+        } else {
+          tried.set(true)
+        }
+      })
+      let _ = mobile_ui::Button(k, label=said(if meta.dismiss { "chat_question_dismiss" } else { "chat_question_skip" }), kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, on_press=fn() { m.act(comma_app_state::AppAction::CardSkip(id)) })
+    })
+  }, fn(r : view::View) -> Unit {
+    let left = match signals::untracked(st).answer {
+      comma_app_state::CardAnswer::Skipped | comma_app_state::CardAnswer::Replaced | comma_app_state::CardAnswer::Replied => true
+      _ => false
+    }
+    receipt(r, fn() { prompt }, fn() {
+      match st().answer {
+        comma_app_state::CardAnswer::Skipped => comma_app::msg(if meta.dismiss { "chat_question_dismissed" } else { "chat_question_skipped" })
+        comma_app_state::CardAnswer::Replaced => comma_app::msg("chat_question_replaced")
+        comma_app_state::CardAnswer::Replied => comma_app::msg("chat_question_replied")
+        _ => comma_app_state::question_answer_words(card, st(), comma_app::msg("chat_question_choice_separator"))
+      }
+    }, icon=if left { "x-circle" } else { "check-circle" })
+  })
+}
+
+fn options_card(v : view::View, m : comma_app_state::AppModel, card : comma_app_state::Card, id : String, prompt : String, options : Array[comma_app_state::CardOption]) -> Unit {
+  let st = fn() { m.card_state(card) }
+  if options.length() == 0 {
+    card_head(v, fn() { prompt }, fn() { "" })
+    return
+  }
+  let chosen = fn() -> comma_app_state::CardOption {
+    let pick = match st().answer { comma_app_state::CardAnswer::Picked(p) => p; _ => st().pick }
+    for o in options {
+      if o.id == pick {
+        return o
+      }
+    }
+    options[0]
+  }
+  while_open(v, fn() { is_open(m, card) }, fn(q : view::View) -> Unit {
+    card_head(q, fn() { prompt }, fn() { chosen().reason })
+    let _ = mobile_ui::WellGroup(q, label=fn() { prompt }, children=fn(w) {
+      for o in options {
+        let opt = o
+        let _ = mobile_ui::RadioRow(w, title=fn() { opt.primary }, subtitle=fn() {
+          let said_of : Array[String] = []
+          if opt.meta != "" { said_of.push(opt.meta) }
+          for t in opt.tags { said_of.push(t) }
+          said_of.join("\n")
+        }, selected=fn() { chosen().id == opt.id }, on_select=fn() { m.act(comma_app_state::AppAction::CardPick(id, opt.id)) }, trailing_mark=fn(e) { let _ = mobile_ui::Footnote(e, text=fn() { opt.price }, tabular=true, lines=mobile_ui::Lines::One) })
+      }
+    })
+    card_keys(q, fn(k : view::View) {
+      let _ = mobile_ui::Button(k, label=said("chat_ui_card_choose"), size=mobile_ui::ButtonSize::S, on_press=fn() { m.act(comma_app_state::AppAction::CardSubmit(card)) })
+    })
+  }, fn(r : view::View) -> Unit {
+    receipt(r, fn() { prompt }, fn() {
+      match st().answer {
+        comma_app_state::CardAnswer::Skipped => comma_app::msg("chat_question_skipped")
+        _ => comma_app::msg("chat_ui_card_chosen", args=[("choice", chosen().primary)])
+      }
+    })
+  })
+}
+
+fn stages_card(v : view::View, title : String, stages : Array[comma_app_state::Stage], note : String) -> Unit {
+  card_head(v, fn() { title }, fn() { note })
+  let _ = mobile_ui::PageInset(v, children=fn(p : view::View) -> Unit {
+    let _ = mobile_ui::Timeline(p, label=fn() { title }, steps=fn() {
+      let out : Array[mobile_ui::TimelineItem] = []
+      for i, s in stages {
+        out.push(mobile_ui::TimelineItem::new("\{i}", s.label, match s.state {
+          comma_app_state::StageState::StageDone => mobile_ui::StepState::Complete
+          comma_app_state::StageState::StageCurrent => mobile_ui::StepState::Active
+          comma_app_state::StageState::StageUpcoming => mobile_ui::StepState::Upcoming
+        }, time=s.detail))
+      }
+      out
+    })
+  })
+}
+
+///| The fields a request asks for: a secret's words are never drawn, and stay in the field till they are sent.
+struct AskFields {
+  typed : Array[(String, ui::Field)]
+}
+
+fn AskFields::new(fields : Array[comma_app_state::RequestField], kept : Array[(String, String)]) -> AskFields {
+  let typed : Array[(String, ui::Field)] = []
+  for f in fields {
+    let field = ui::Field::new()
+    for k in kept {
+      if k.0 == f.name {
+        field.set(k.1)
+      }
+    }
+    typed.push((f.name, field))
+  }
+  AskFields::{ typed }
+}
+
+///| What is typed now (followed).
+fn AskFields::values(self : AskFields) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for t in self.typed {
+    out.push((t.0, t.1.text()))
+  }
+  out
+}
+
+fn AskFields::clear(self : AskFields) -> Unit {
+  for t in self.typed {
+    t.1.set("")
+  }
+}
+
+fn AskFields::draw(self : AskFields, v : view::View, fields : Array[comma_app_state::RequestField], hint : (comma_app_state::RequestField) -> String, submit : () -> Unit, off~ : () -> Bool = fn() { false }) -> Unit {
+  for i, f in fields {
+    let spec = f
+    let field = self.typed[i].1
+    let _ = mobile_ui::PageInset(v, side=mobile_ui::InsetSide::Chrome, below=if i + 1 < fields.length() { mobile_tokens::sp_12 } else { 0.0 }, children=fn(p : view::View) -> Unit {
+      let _ = mobile_ui::FieldGroup(p, label=fn() { spec.label }, children=fn(g : view::View) -> Unit {
+        let placeholder = fn() { if spec.optional { comma_app::msg("agent_request_optional") } else { hint(spec) } }
+        if spec.secret {
+          let _ = mobile_ui::PasswordField(g, field~, placeholder~, label=fn() { spec.label }, on_submit=submit, disabled=off)
+        } else {
+          let _ = mobile_ui::TextField(g, field~, placeholder~, label=fn() { spec.label }, on_submit=submit, disabled=off)
+        }
+      })
+    })
+  }
+}
+
+fn request_card(v : view::View, m : comma_app_state::AppModel, card : comma_app_state::Card, id : String, title : String, reason : String, fields : Array[comma_app_state::RequestField]) -> Unit {
+  while_open(v, fn() { is_open(m, card) }, fn(q : view::View) -> Unit {
+    card_head(q, fn() { title }, fn() { reason })
+    let typed = AskFields::new(fields, [])
+    let ready = fn() { comma_app_state::request_ready(fields, comma_app_state::CardState::{ ..comma_app_state::card_state_blank(), values: typed.values() }) }
+    let submit = fn() {
+      if signals::untracked(ready) {
+        for x in signals::untracked(fn() { typed.values() }) {
+          m.act(comma_app_state::AppAction::CardType(id, x.0, x.1))
+        }
+        typed.clear()
+        m.act(comma_app_state::AppAction::CardSubmit(card))
+      }
+    }
+    typed.draw(q, fields, fn(_f) { "" }, submit)
+    card_keys(q, fn(k : view::View) {
+      let _ = mobile_ui::Button(k, label=said("chat_question_send"), size=mobile_ui::ButtonSize::S, disabled=fn() { !ready() }, on_press=submit)
+      let _ = mobile_ui::Button(k, label=said("agent_request_decline"), kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, on_press=fn() {
+        typed.clear()
+        m.act(comma_app_state::AppAction::CardSkip(id))
+      })
+    })
+  }, fn(r : view::View) -> Unit {
+    let sent = signals::untracked(fn() { m.card_state(card).answer }) == comma_app_state::CardAnswer::Sent
+    receipt(r, fn() { title }, said(if sent { "quick_chat_sent" } else { "agent_request_phone_denied" }), icon=if sent { "check-circle" } else { "x-circle" })
+  })
+}
+
+///| An Agent's request: what it asks while it waits, then how it ended, as the server last said it.
+fn agent_card(v : view::View, phone : Phone, a : comma_app_state::AgentAsk) -> Unit {
+  let m = phone.model
+  let left = comma_app::ask_seconds(v, m, a)
+  let end = fn() { if a.status == "pending" && left.get() == 0 { comma_app_state::AskEnd::AskExpired } else { a.end(0L) } }
+  while_open(v, fn() { end() == comma_app_state::AskEnd::AskOpen }, fn(q : view::View) -> Unit {
+    let ask = fn(act : comma_app_state::AskAct) { m.act(comma_app_state::AppAction::Ask(act)) }
+    let local = q.memo(fn() { m.ask_local(a.id) })
+    let refused = a.failure != ""
+    let title = fn() { a.title }
+    let countdown = fn() { if left.get() > 0 { comma_app::msg("phone_ask_expires_in", args=[("time", comma_app_state::ask_clock(left.get()))]) } else { "" } }
+    let decline = fn(k : view::View, off : () -> Bool) {
+      let _ = mobile_ui::Button(k, label=said("agent_request_decline"), kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, disabled=fn() { a.busy || off() }, on_press=fn() { ask(comma_app_state::AskAct::AskDecline(a)) })
+    }
+    let key = fn(k : view::View, words : () -> String, off : () -> Bool, act : comma_app_state::AskAct) {
+      let _ = mobile_ui::Button(k, label=words, size=mobile_ui::ButtonSize::S, disabled=fn() { a.busy || off() }, on_press=fn() { ask(act) })
+    }
+    let never = fn() { false }
+    match a.kind {
+      comma_app_state::AskKind::AskFill(fields, how) => {
+        let paste = how == comma_app_state::AskFill::FillPaste
+        let app = how == comma_app_state::AskFill::FillApp
+        let checking = fn() { paste && local().sent && !refused && !a.busy }
+        card_head(q, title, fn() { a.reason })
+        let typed = AskFields::new(fields, signals::untracked(fn() { m.ask_local(a.id) }).kept)
+        let ready = fn() { comma_app_state::ask_ready(a, typed.values()) && !a.busy && !checking() }
+        let submit = fn() {
+          if signals::untracked(ready) {
+            let values = signals::untracked(fn() { typed.values() })
+            ask(comma_app_state::AskAct::AskSend(a, values))
+          }
+        }
+        typed.draw(q, fields, fn(f) {
+          if paste { comma_app::msg("agent_request_login_code_placeholder") } else if !app && fields.length() == 1 { comma_app::msg("agent_request_paste", args=[("name", f.label)]) } else { "" }
+        }, submit, off=fn() { a.busy || checking() })
+        if app && a.redirect != "" {
+          let _ = mobile_ui::ValueRow(q, title=said("agent_request_redirect_url"), value=fn() { a.redirect })
+        }
+        if paste && a.page != "" {
+          let _ = mobile_ui::LinkRow(q, title=said("agent_request_login_open"), on_open=fn() { open_link(phone, a.page) })
+        }
+        if a.help != "" {
+          let _ = mobile_ui::LinkRow(q, title=fn() { if app { comma_app::msg("agent_request_app_help", args=[("name", a.name)]) } else { comma_app::msg("agent_request_value_help") } }, on_open=fn() { open_link(phone, a.help) })
+        }
+        card_note(q, fn() {
+          if checking() {
+            comma_app::msg("agent_request_login_checking")
+          } else if refused && a.failure == "forbidden" && local().last != "decline" {
+            comma_app::msg(if app { "agent_request_owner_only" } else { "agent_request_not_yours" })
+          } else if refused {
+            comma_app::msg("agent_request_fill_failed")
+          } else {
+            comma_app::msg(if paste { "agent_request_browser_hint" } else { "agent_request_fill_hint" })
+          }
+        }, bad=fn() { refused })
+        card_keys(q, fn(k : view::View) {
+          let _ = mobile_ui::Button(k, label=said(if paste { "agent_request_login_submit" } else if app { "agent_request_next" } else { "agent_request_save" }), size=mobile_ui::ButtonSize::S, loading=fn() { a.busy }, disabled=fn() { !ready() }, on_press=submit)
+          decline(k, never)
+        })
+      }
+      comma_app_state::AskKind::AskPage(form, code) => {
+        card_head(q, title, fn() { a.reason })
+        let _ = mobile_ui::WellGroup(q, label=title, children=fn(w) {
+          if code != "" { let _ = mobile_ui::ValueRow(w, title=said("settings_voice_code_label"), value=fn() { code }) }
+          if a.alias != "" { let _ = mobile_ui::ValueRow(w, title=said("agent_request_account"), value=fn() { a.alias }) }
+          if a.scopes.length() > 0 { let _ = mobile_ui::ListRow(w, title=said("agent_request_access"), subtitle=fn() { a.scopes.join("\n") }) }
+        })
+        card_note(q, fn() {
+          if refused && local().last == "decline" {
+            comma_app::msg("agent_request_decline_failed")
+          } else if local().opened {
+            comma_app::msg(if form { "agent_request_waiting_form" } else { "agent_request_waiting_browser" })
+          } else {
+            comma_app::msg(if form { "agent_request_form_hint" } else { "agent_request_browser_hint" })
+          }
+        }, bad=fn() { refused })
+        card_note(q, countdown)
+        card_keys(q, fn(k : view::View) {
+          key(k, fn() { comma_app::msg(if local().opened { "agent_request_reopen" } else if code != "" { "agent_request_login_copy_open" } else if form { "agent_request_open_form" } else { "agent_request_authorize" }) }, fn() { a.page == "" }, comma_app_state::AskAct::AskOpenPage(a))
+          decline(k, never)
+        })
+      }
+      comma_app_state::AskKind::AskLocation => {
+        let locating = fn() { local().locating }
+        card_head(q, title, fn() { a.reason })
+        card_note(q, fn() {
+          let l = local()
+          if l.locating {
+            comma_app::msg("agent_request_location_locating")
+          } else if l.note == "denied" {
+            comma_app::msg("agent_request_location_denied")
+          } else if l.note == "unavailable" {
+            comma_app::msg("agent_request_location_unavailable")
+          } else if refused {
+            comma_app::msg(if l.last == "decline" { "agent_request_decline_failed" } else { "agent_request_location_failed" })
+          } else {
+            countdown()
+          }
+        }, bad=fn() { refused || local().note != "" })
+        card_keys(q, fn(k : view::View) {
+          key(k, said("agent_request_location_share_once"), locating, comma_app_state::AskAct::AskShare(a, false))
+          let _ = mobile_ui::Button(k, label=said("agent_request_location_share_always"), kind=mobile_ui::ButtonKind::Tinted, size=mobile_ui::ButtonSize::S, disabled=fn() { a.busy || locating() }, on_press=fn() { ask(comma_app_state::AskAct::AskShare(a, true)) })
+          decline(k, locating)
+        })
+      }
+      comma_app_state::AskKind::AskPhone(simulator) => {
+        card_head(q, title, said(if simulator { "agent_request_simulator_body" } else { "agent_request_phone_body" }))
+        card_note(q, fn() {
+          comma_app::msg(if a.failure == "forbidden" {
+            if simulator { "agent_request_simulator_owner_only" } else { "agent_request_phone_owner_only" }
+          } else if refused {
+            "agent_request_phone_failed"
+          } else if simulator {
+            "agent_request_simulator_hint"
+          } else {
+            "agent_request_phone_hint"
+          })
+        }, bad=fn() { refused })
+        card_note(q, countdown)
+        card_keys(q, fn(k : view::View) {
+          key(k, said("agent_request_phone_allow"), never, comma_app_state::AskAct::AskDecide(a, true))
+          let _ = mobile_ui::Button(k, label=said("agent_request_phone_deny"), kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, disabled=fn() { a.busy }, on_press=fn() { ask(comma_app_state::AskAct::AskDecide(a, false)) })
+        })
+      }
+      comma_app_state::AskKind::AskPlugin(_, _) => {
+        let browser = a.activity == "authorizing"
+        card_head(q, title, fn() { a.reason })
+        match a.scan {
+          Some((_, url)) => { let _ = mobile_ui::LinkRow(q, title=fn() { comma_app::msg("plugins_scan_open", args=[("name", a.name)]) }, on_open=fn() { open_link(phone, url) }) }
+          None => ()
+        }
+        card_note(q, fn() {
+          if refused && local().last == "decline" {
+            comma_app::msg("agent_request_decline_failed")
+          } else if browser || a.activity == "verifying" {
+            comma_app::msg("agent_request_waiting_browser")
+          } else if a.activity == "installing" || a.activity == "scanning" {
+            comma_app::msg("agent_request_plugin_installing")
+          } else {
+            countdown()
+          }
+        }, bad=fn() { refused })
+        card_keys(q, fn(k : view::View) {
+          key(k, said(if browser { "agent_request_reopen" } else { "plugins_add_to_comma" }), fn() { a.activity != "idle" && !browser }, comma_app_state::AskAct::AskInstall(a))
+          decline(k, never)
+        })
+      }
+      comma_app_state::AskKind::AskTaskCreate(_, _, _) => task_create_card(q, phone, a)
+      comma_app_state::AskKind::AskBrowserControl(_, _, _) => ()
+    }
+  }, fn(r : view::View) -> Unit {
+    let (words, note, icon, _) = comma_app::ask_receipt_words(a, signals::untracked(end))
+    r.reacts(fn() { m.new_task_for.get() == a.id }, fn(held : Bool) { if held { m.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskTaskRelease(a.id))) } })
+    receipt(r, fn() { if note == "" { a.title } else { a.title + "\n" + note } }, fn() { words }, icon=match icon { "" => "check-circle"; "ClockIcon" => "clock"; _ => "x-circle" })
+  })
+}
+
+///| A New task an agent proposes: where it runs and on what, made or cancelled from the chat.
+fn task_create_card(q : view::View, phone : Phone, a : comma_app_state::AgentAsk) -> Unit {
+  let m = phone.model
+  // (the one New task being written is this card's while no other is)
+  q.reacts(fn() { m.new_task.get() is None && !a.busy }, fn(free : Bool) {
+    if free && !m.new_task_asked(a.id) {
+      m.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskTaskBind(a)))
+    }
+  })
+  let bound = fn() { m.new_task_for.get() == a.id && m.new_task.get() != None }
+  let remember = signals::signal(signals::untracked(fn() { m.pref_on(comma_app_state::slash_new_task_remember_pref, false) }))
+  card_head(q, fn() { if a.reason != "" { a.reason } else { comma_app::msg("agent_request_task_create_title") } }, fn() { if bound() { match m.new_task.get() { Some(d) => d.text; None => "" } } else { "" } })
+  q.show(bound, fn(b : view::View) -> Unit {
+    run_choices(b, phone)
+    let _ = mobile_ui::ToggleRow(b, title=said("agent_request_task_create_remember"), on=fn() { remember.get() }, on_change=fn(on) { remember.set(on) })
+  }, at_once=true)
+  card_note(q, fn() { if bound() { draft_problem(m) } else { "" } }, bad=fn() { true })
+  card_keys(q, fn(k : view::View) {
+    let _ = mobile_ui::Button(k, label=said("station_task_create"), size=mobile_ui::ButtonSize::S, loading=fn() { bound() && draft_starting(m) }, disabled=fn() { !bound() || !draft_ready(m) }, on_press=fn() {
+      let (place, model) = signals::untracked(fn() { (comma_phone::mobile_env_label(m), comma_phone::mobile_model_label(m)) })
+      m.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskTaskCreate(a, place, model, remember.untracked())))
+    })
+    let _ = mobile_ui::Button(k, label=said("agent_request_task_create_cancel"), kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, disabled=fn() { a.busy }, on_press=fn() { m.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskDecline(a))) })
+  })
+}
+
+fn mini_app_card(v : view::View, m : comma_app_state::AppModel, app : comma_app_state::MiniAppCard) -> Unit {
+  let name = if app.name != "" { app.name } else { app.app_id }
+  let _ = v.when_active(fn() {
+    m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::ProbeMiniAppCard(app.app_id, app.version, app.collab_group, app.collab_task)))
+    fn() { () }
+  })
+  let gone = v.memo(fn() { m.mini_app_gone_kind(app.app_id, app.version, app.gone) })
+  let _ = mobile_ui::WellGroup(v, label=fn() { name }, children=fn(w) {
+    let _ = mobile_ui::ListRow(w, title=fn() { name }, icon="layout-grid", disabled=fn() { gone() != "" }, subtitle=fn() {
+      match gone() {
+        "" => comma_app::msg("mini_app_cover_version", args=[("version", app.version.to_string())])
+        "disabled" => comma_app::msg("mini_app_gone_disabled", args=[("name", name)])
+        _ => comma_app::msg("mini_app_gone_unavailable", args=[("name", name)])
+      }
+    }, on_press=fn() {
+      m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMiniAppCard(app.app_id, app.version, app.conversation_id, app.collab_group, app.collab_task)))
+    })
+  })
+}
+
+///| An event, a reminder, a contact, a place or a note of the person's.
+fn item_card(v : view::View, item : comma_app_state::MacAppItemCard) -> Unit {
+  let icon = match item.app {
+    "calendar" => "calendar"
+    "reminders" => "check-circle"
+    "contacts" => "user"
+    "maps" => "map-pin"
+    _ => "file-text"
+  }
+  let _ = mobile_ui::WellGroup(v, label=fn() { comma_app::mac_app_display_name(item.app) }, children=fn(w) {
+    let _ = mobile_ui::ListRow(w, title=fn() { item.title }, icon~, subtitle=fn() {
+      let lines : Array[String] = []
+      for x in match item.app {
+        "calendar" => [comma_app::mac_time_summary(item), item.calendar, item.location]
+        "reminders" => [comma_app::mac_format_datetime(item.due), item.list]
+        "contacts" => [item.detail]
+        "maps" => [item.address]
+        _ => [item.folder]
+      } {
+        if x != "" { lines.push(x) }
+      }
+      lines.join("\n")
+    })
+  })
+}

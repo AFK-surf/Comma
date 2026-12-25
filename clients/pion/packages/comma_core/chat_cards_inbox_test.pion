@@ -108,7 +108,7 @@ test "cards: multi-select deduplicates choices, enforces allow_other, and dismis
   debug_assert(cc_count(h, "POST", "/v1/comma/groups/g_1/conversations/t_run/messages") == 0, "allow_other=false refused")
 
   // Empty picks and empty other without skip is rejected.
-  h.cmd(CoreCmd::AnswerCard("t_run", "m_multi", [].to_imm(), None, false))
+  h.cmd(CoreCmd::AnswerCard("t_run", "m_multi", ImmArray::new(), None, false))
   debug_assert(cc_count(h, "POST", "/v1/comma/groups/g_1/conversations/t_run/messages") == 0, "empty answer refused")
 
   // Duplicate picks ["a", "a", "b"] are deduplicated to ["a", "b"]!
@@ -148,7 +148,7 @@ test "cards: multi-select deduplicates choices, enforces allow_other, and dismis
   let _ = h_zh.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, TASKS)
   h_zh.cmd(CoreCmd::OpenChat("g_1", "t_run"))
   debug_assert(h_zh.answer_detail("g_1", "t_run", "{\"data\":[" + single_q + "]}"), "read")
-  h_zh.cmd(CoreCmd::AnswerCard("t_run", "m_single", [].to_imm(), None, true))
+  h_zh.cmd(CoreCmd::AnswerCard("t_run", "m_single", ImmArray::new(), None, true))
   debug_assert(lv_body(h_zh, "POST", "/v1/comma/groups/g_1/conversations/t_run/messages").contains("已忽略。"), "zh-CN profile uses zh dismiss text")
 }
 

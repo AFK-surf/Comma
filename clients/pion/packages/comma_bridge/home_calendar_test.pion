@@ -63,4 +63,5 @@ test "Home calendar e2e: Google Calendar picked on Home, Plugins never opened, p
   settle()
   debug_assert(opened == ["https://accounts.google.example/auth"], "its sign-in page opened: " + opened.join(","))
   t.dispose()
+  b.assert_current()
 }

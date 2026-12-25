@@ -1,0 +1,509 @@
+// What the Electron app's core kept on this device alone for an account (`clients/packages/core/src/account.ts`: a
+// database an account), taken once into what this core keeps for the same account. The host reads those databases
+// (comma_desktop legacy_core_take.pion; never changed) and hands their rows as a start entry (`LEGACY_CORE_ENTRY`,
+// never stored). An account's rows are taken as the account opens, before anything of it is read, by the name Electron
+// gives its database (`accountDbName`: the API's host and the user): no other account's rows are ever looked at. All of
+// it goes in one batch with the record that it was done (`LEGACY_CORE_DONE_PREFIX` + the name, outside the account's
+// own keys, so a sign-out and a sign-in do not take it again); a batch not kept is done again at the next start.
+//
+// What this core keeps already is never written over. Taken, each only where this core keeps a place for it:
+// - `chatDraft:<group>/<conv>` (an older `chat:…`'s `draft`): the composer's words, where it holds none here; Home's
+//   Router chat's under its workspace's Home;
+// - `chatPending:<group>/<conv>` (an older `chat:…`'s `pending`): the messages not sent, added after this app's own
+//   under their own request ids. Each comes as failed (`EARLIER_APP`) and goes only when the person sends it again:
+//   how long ago it was written is not known, so none goes by itself. An answer to a question card is not taken (this
+//   core keeps none: it is given again from its card);
+// - `stations.outbox.<station>.<thread>`: the same for a chat on a station; one the station took already is left;
+// - `stations.draft.<station>.<thread>`: its words (the files beside them have no place here);
+// - `miniAppDevice:…`, `dynamicUiState:…`: what a Mini App or a generated UI saved on this device, whole, where this
+//   app has none for it, as the oldest of those kept (what is over the limit here is not taken);
+// - the reader's Inbox marks, the workspace shown, sharing a location and the screen's quality, where this app has none.
+
+import "comma_protocol"
+import "json"
+
+///|
+/// The start entry a host adds with the rows: `{"accounts": [{"db", "docs": {name: value}, "metas": {key: value},
+/// "stations": {station: workspace}}]}`.
+pub let LEGACY_CORE_ENTRY : String = "comma.legacy-core-import"
+
+///|
+/// The store key (this, then the database's name) of the record that an account's rows were taken.
+pub let LEGACY_CORE_DONE_PREFIX : String = "comma.legacy-core-done:"
+
+///|
+/// Why a message taken from the Electron app stands failed: it was never sent from there, and waits for the person.
+pub let EARLIER_APP : String = "earlier_app"
+
+///|
+/// The Electron core's name for the database of `user_id` at the API `audience` (account.ts `accountDbName`).
+pub fn legacy_core_db(audience : String, user_id : String) -> String {
+  let safe = fn(text : String) -> String {
+    let sb = StringBuilder::new()
+    let end = if text.length() < 96 { text.length() } else { 96 }
+    for i in 0..<end {
+      let c = text.code_unit_at(i)
+      let keep = (c >= 0x61 && c <= 0x7A) || (c >= 0x41 && c <= 0x5A) || (c >= 0x30 && c <= 0x39) || c == 0x5F || c == 0x2E || c == 0x2D
+      sb.write_string(if keep { text.slice(i, i + 1).to_string() } else { "_" })
+    }
+    sb.to_string()
+  }
+  // (`new URL(audience).host`: lower case, the scheme's own port not said)
+  let at = audience.index_of("://")
+  let host = if at < 0 {
+    audience
+  } else {
+    let rest = audience.slice(at + 3, audience.length()).to_string()
+    let mut end = rest.length()
+    for i in 0..<rest.length() {
+      let c = rest.code_unit_at(i)
+      if i < end && (c == 0x2F || c == 0x3F || c == 0x23) {
+        end = i
+      }
+    }
+    let h = comma_protocol::ascii_lower(rest.slice(0, end).to_string())
+    let own = if audience.starts_with("http://") { ":80" } else { ":443" }
+    if h.ends_with(own) { h.slice(0, h.length() - own.length()).to_string() } else { h }
+  }
+  "account-" + safe(host) + "-" + safe(user_id)
+}
+
+struct LegacyCore {
+  // Each account's rows not taken yet, by its database's name.
+  rows : Map[String, json::Json]
+  // The databases whose record this core started with.
+  done : Array[String]
+  // The batches out: (batch, database).
+  mut keeping : Array[(Int, String)]
+  // The databases settled and not told the host yet.
+  mut settled : Array[String]
+}
+
+fn new_legacy_core() -> LegacyCore {
+  LegacyCore::{ rows: Map::new(), done: [], keeping: [], settled: [] }
+}
+
+// (at start: the rows the host handed, but those recorded as taken)
+fn Core::legacy_core_start(self : Core, entries : Array[(String, String)]) -> Unit {
+  let l = self.legacy_core
+  for e in entries {
+    if e.0.starts_with(LEGACY_CORE_DONE_PREFIX) {
+      l.done.push(e.0.slice(LEGACY_CORE_DONE_PREFIX.length(), e.0.length()).to_string())
+    }
+  }
+  for e in entries {
+    if e.0 != LEGACY_CORE_ENTRY {
+      continue
+    }
+    match json::parse(e.1) {
+      Ok(v) =>
+        match v.get("accounts") {
+          Some(json::Json::Array(xs)) => {
+            for x in xs {
+              match x.get_str("db") {
+                Some(db) => if l.done.contains(db) { l.settled.push(db) } else { l.rows.set(db, x) }
+                None => ()
+              }
+            }
+          }
+          _ => ()
+        }
+      Err(_) => ()
+    }
+  }
+}
+
+///|
+/// The databases taken (their record kept on the device) since last asked: the host reads them no more.
+pub fn Core::take_legacy_core_settled(self : Core) -> Array[String] {
+  let out = self.legacy_core.settled
+  self.legacy_core.settled = []
+  out
+}
+
+///|
+/// The rows handed over and not taken yet let go: an account signed in from now on takes none (the app reset).
+pub fn Core::let_legacy_core_go(self : Core) -> Unit {
+  self.legacy_core.rows.clear()
+}
+
+// (after each step: a batch answered kept, its database is settled; not kept, the next start does it again)
+fn Core::legacy_core_settle(self : Core) -> Unit {
+  let l = self.legacy_core
+  if l.keeping.length() == 0 {
+    return
+  }
+  let rest : Array[(Int, String)] = []
+  for k in l.keeping {
+    match self.take_kept(k.0) {
+      Some(true) => l.settled.push(k.1)
+      Some(false) => ()
+      None => rest.push(k)
+    }
+  }
+  l.keeping = rest
+}
+
+fn legacy_fields(v : json::Json, k : String) -> Array[(String, json::Json)] {
+  match v.get(k) {
+    Some(json::Json::Object(o)) => o.entries()
+    _ => []
+  }
+}
+
+// (a doc's name after `prefix`)
+fn legacy_rest(name : String, prefix : String) -> Option[String] {
+  if name.starts_with(prefix) { Some(name.slice(prefix.length(), name.length()).to_string()) } else { None }
+}
+
+// (`<group>/<conversation>`'s conversation)
+fn legacy_conv(rest : String) -> Option[String] {
+  let at = rest.index_of("/")
+  if at > 0 && at + 1 < rest.length() { Some(rest.slice(at + 1, rest.length()).to_string()) } else { None }
+}
+
+// (`<station>.<thread>`, the thread a number, as this core names the chat)
+fn legacy_station_chat(rest : String) -> Option[(String, String)] {
+  let mut at = -1
+  for i in 0..<rest.length() {
+    if rest.code_unit_at(i) == 46 {
+      at = i
+    }
+  }
+  if at <= 0 || at + 1 >= rest.length() {
+    return None
+  }
+  let station = rest.slice(0, at).to_string()
+  let thread = rest.slice(at + 1, rest.length()).to_string()
+  for i in 0..<thread.length() {
+    if thread.code_unit_at(i) < 0x30 || thread.code_unit_at(i) > 0x39 {
+      return None
+    }
+  }
+  Some((station, comma_protocol::station_hosted_id(station, thread)))
+}
+
+fn legacy_num(v : json::Json, k : String) -> Int64 {
+  match v.get(k) {
+    Some(json::Json::Int(n)) => n
+    Some(json::Json::Float(d)) => d.to_int64()
+    _ => 0L
+  }
+}
+
+fn legacy_text(v : json::Json, k : String) -> String {
+  v.get_str(k).unwrap_or("")
+}
+
+// The signed-in account's rows, taken as it opens (`on_lease_changed`), before its kept state is read. Nothing where
+// this core cannot tell all it keeps (`store_whole`): then nothing is recorded either.
+fn Core::legacy_core_take(self : Core) -> Unit {
+  let l = self.legacy_core
+  if l.rows.length() == 0 || self.account_key == "" || !self.store_whole {
+    return
+  }
+  let db = legacy_core_db(self.config.api_base_url, self.account_key)
+  let v = match l.rows.get(db) {
+    Some(v) => v
+    None => return
+  }
+  l.rows.remove(db)
+  let ops : Array[StoreOp] = []
+  let put = fn(what : String, text : String) {
+    let k = self.acct_key(what)
+    self.kept.set(k, text)
+    ops.push(StoreOp::Put(k, text))
+  }
+  let held = fn(what : String) -> Bool { self.kept.get(self.acct_key(what)) is Some(_) }
+  let docs = legacy_fields(v, "docs")
+  let metas = legacy_fields(v, "metas")
+  // (Home's Router chats, as each app knew them: conversation → workspace)
+  let homes : Map[String, String] = Map::new()
+  let home_prefix = self.acct_key("home_chat:")
+  for k in self.kept.keys() {
+    if k.starts_with(home_prefix) {
+      match self.kept.get(k) {
+        Some(c) => homes.set(c, k.slice(home_prefix.length(), k.length()).to_string())
+        None => ()
+      }
+    }
+  }
+  for m in metas {
+    if m.0 == "workspaceChat" || m.0.starts_with("workspaceChat:") {
+      let (c, w) = (legacy_text(m.1, "conversationId"), legacy_text(m.1, "workspaceId"))
+      if c != "" && w != "" {
+        homes.set(c, w)
+      }
+    }
+  }
+  let named : Map[String, Bool] = Map::new()
+  for d in docs {
+    named.set(d.0, true)
+  }
+  let draft = fn(conv : String, words : String) {
+    let at = "draft:" + (match homes.get(conv) { Some(w) => "home:" + w; None => conv })
+    if words.trim() != "" && self.kept.get(self.acct_key(at)).unwrap_or("") == "" {
+      put(at, words)
+    }
+  }
+  for d in docs {
+    let (name, value) = d
+    match legacy_rest(name, "chatDraft:") {
+      Some(rest) =>
+        match (legacy_conv(rest), value) {
+          (Some(c), json::Json::Str(s)) => draft(c, s)
+          _ => ()
+        }
+      None => ()
+    }
+    match legacy_rest(name, "chatPending:") {
+      Some(rest) =>
+        match legacy_conv(rest) {
+          Some(c) => self.legacy_sends(c, value, put)
+          None => ()
+        }
+      None => ()
+    }
+    // (an earlier core's: its own draft and unsent messages, unless they moved to their own docs since: `seed`)
+    match legacy_rest(name, "chat:") {
+      Some(rest) =>
+        match legacy_conv(rest) {
+          Some(c) => {
+            if !named.contains("chatDraft:" + rest) {
+              draft(c, legacy_text(value, "draft"))
+            }
+            if !named.contains("chatPending:" + rest) {
+              self.legacy_sends(c, value.get("pending").unwrap_or(json::Json::Null), put)
+            }
+          }
+          None => ()
+        }
+      None => ()
+    }
+    match legacy_rest(name, "stations.draft.") {
+      Some(rest) =>
+        match legacy_station_chat(rest) {
+          Some(at) => draft(at.1, legacy_text(value, "text"))
+          None => ()
+        }
+      None => ()
+    }
+    match legacy_rest(name, "stations.outbox.") {
+      Some(rest) =>
+        match legacy_station_chat(rest) {
+          Some(at) => self.legacy_outbox(at.1, legacy_text(v.get("stations").unwrap_or(json::Json::Null), at.0), value, put)
+          None => ()
+        }
+      None => ()
+    }
+  }
+  self.legacy_saved(docs, DEVICE_INDEX, comma_protocol::MINI_APP_DEVICE_MAX_APPS, legacy_device_store, put)
+  self.legacy_saved(docs, UI_STATE_INDEX, UI_STATE_MAX_KEPT, legacy_ui_state, put)
+  for m in metas {
+    let (key, value) = m
+    if key == SEEN_KEY || key == UNREAD_KEY || key == DELETED_KEY {
+      let marks = comma_protocol::revision_marks_from(value)
+      if marks.ids.length() > 0 && !held(key) {
+        put(key, comma_protocol::encode(marks.to_json()))
+      }
+    } else if key == "activeWorkspace" {
+      match value {
+        json::Json::Str(ws) if ws != "" && !held("current_ws") => put("current_ws", ws)
+        _ => ()
+      }
+    } else if key == "screens:quality" {
+      match value {
+        json::Json::Str(q) if ["smooth", "hd", "original"].contains(q) && !held(key) => put(key, comma_protocol::encode(value))
+        _ => ()
+      }
+    } else {
+      match (legacy_rest(key, "location:share:"), value) {
+        (Some(ws), json::Json::Bool(on)) if ws != "" && !held("location_share:" + ws) => put("location_share:" + ws, if on { "1" } else { "0" })
+        _ => ()
+      }
+    }
+  }
+  ops.push(StoreOp::Put(LEGACY_CORE_DONE_PREFIX + db, "1"))
+  l.keeping.push((self.keep_batch(ops), db))
+}
+
+// (this app's rows under `what`, to add to: None where they do not read, and then nothing is added)
+fn Core::legacy_rows(self : Core, what : String) -> Option[Array[json::Json]] {
+  match self.kept.get(self.acct_key(what)) {
+    None => Some([])
+    Some(t) =>
+      match json::parse(t) {
+        Ok(json::Json::Array(xs)) => Some(xs)
+        _ => None
+      }
+  }
+}
+
+fn Core::legacy_sends(self : Core, conv : String, pending : json::Json, put : (String, String) -> Unit) -> Unit {
+  let what = "sends:" + conv
+  let rows = match self.legacy_rows(what) {
+    Some(r) => r
+    None => return
+  }
+  let ids : Array[String] = []
+  for r in rows {
+    ids.push(kept_row_crid(r))
+  }
+  let had = rows.length()
+  match pending {
+    json::Json::Array(xs) => {
+      for x in xs {
+        let (id, text) = (legacy_text(x, "clientRequestId"), legacy_text(x, "text"))
+        if id == "" || text.trim() == "" || ids.contains(id) || x.get("questionAnswer") is Some(json::Json::Object(_)) {
+          continue
+        }
+        ids.push(id)
+        rows.push(encode_send_row(id, text, legacy_num(x, "createdAt"), x.get_str("replyToMessageId"), None, intent=EARLIER_APP))
+      }
+    }
+    _ => ()
+  }
+  if rows.length() > had {
+    put(what, comma_protocol::encode(json::Json::Array(rows)))
+  }
+}
+
+fn Core::legacy_outbox(self : Core, conv : String, workspace : String, outbox : json::Json, put : (String, String) -> Unit) -> Unit {
+  let what = "station-outbox:" + conv
+  let rows = match self.legacy_rows(what) {
+    Some(r) => r
+    None => return
+  }
+  let keys : Array[String] = []
+  for r in rows {
+    keys.push(legacy_text(r, "key"))
+  }
+  let had = rows.length()
+  match outbox {
+    json::Json::Array(xs) => {
+      for x in xs {
+        let key = legacy_text(x, "key")
+        // (`seq`: the station took it)
+        if key == "" || keys.contains(key) || legacy_num(x, "seq") > 0L {
+          continue
+        }
+        keys.push(key)
+        let list = fn(k : String) -> json::Json {
+          match x.get(k) {
+            Some(json::Json::Array(ys)) => json::Json::Array(ys)
+            _ => json::Json::Array([])
+          }
+        }
+        let error = legacy_text(x, "error")
+        // (the write's key as its id too: Electron's own ids start again in each chat)
+        let fields : Array[(String, json::Json)] = [
+          ("id", json::Json::Str(key)), ("workspace", json::Json::Str(workspace)), ("key", json::Json::Str(key)),
+          ("text", json::Json::Str(legacy_text(x, "text"))), ("at", json::Json::Int(self.now)), ("quotes", list("quotes")),
+          ("attachments", list("attachments")), ("after", json::Json::Int(legacy_num(x, "after"))), ("state", json::Json::Str("failed")),
+          ("error", json::Json::Str(if error != "" { error } else { EARLIER_APP })), ("seq", json::Json::Int(0L)),
+        ]
+        match x.get_str("forModel") {
+          Some(t) if t != "" => fields.push(("forModel", json::Json::Str(t)))
+          _ => ()
+        }
+        rows.push(json::Json::obj(fields))
+      }
+    }
+    _ => ()
+  }
+  if rows.length() > had {
+    put(what, comma_protocol::encode(json::Json::Array(rows)))
+  }
+}
+
+// (a Mini App's store, as `device_put` bounds it)
+fn legacy_device_store(v : json::Json) -> Bool {
+  match (v.get("entries"), v.get("bytes")) {
+    (Some(json::Json::Object(_)), Some(json::Json::Int(n))) => n >= 0L && n <= comma_protocol::MINI_APP_DEVICE_MAX_BYTES.to_int64()
+    _ => false
+  }
+}
+
+// (a generated UI's saves, as `save_dynamic_ui_state` takes them)
+fn legacy_ui_state(v : json::Json) -> Bool {
+  let mut some = false
+  for k in ["state", "cards"] {
+    match v.get(k) {
+      Some(json::Json::Str(t)) => {
+        if t.to_bytes().length() > DYNAMIC_UI_STATE_MAX_BYTES || json::parse(t) is Err(_) {
+          return false
+        }
+        some = true
+      }
+      Some(json::Json::Null) | None => ()
+      _ => return false
+    }
+  }
+  some
+}
+
+// The documents `<index>:<key>` this app has none of, with their place in the index: before this app's own, the newest
+// of them as many as there is room for. `index` lists the documents by name for Mini Apps, by key for generated UI, in
+// both apps alike.
+fn Core::legacy_saved(self : Core, docs : Array[(String, json::Json)], index : String, limit : Int, valid : (json::Json) -> Bool, put : (String, String) -> Unit) -> Unit {
+  let list = fn(v : json::Json) -> Option[Array[String]] {
+    match v {
+      json::Json::Array(xs) => {
+        let out : Array[String] = []
+        for x in xs {
+          match x {
+            json::Json::Str(s) => if !out.contains(s) { out.push(s) }
+            _ => return None
+          }
+        }
+        Some(out)
+      }
+      _ => None
+    }
+  }
+  let mut theirs : Array[String] = []
+  let values : Map[String, json::Json] = Map::new()
+  for d in docs {
+    if d.0 == index {
+      theirs = list(d.1).unwrap_or([])
+    } else {
+      values.set(d.0, d.1)
+    }
+  }
+  // (an index of this app's that does not read: nothing is added to it)
+  let own = match self.legacy_rows(index) {
+    Some(xs) =>
+      match list(json::Json::Array(xs)) {
+        Some(o) => o
+        None => return
+      }
+    None => return
+  }
+  let taken : Array[String] = []
+  let mut i = theirs.length() - 1
+  while i >= 0 && taken.length() + own.length() < limit {
+    let entry = theirs[i]
+    i = i - 1
+    let name = if entry.starts_with(index + ":") { entry } else { index + ":" + entry }
+    match values.get(name) {
+      Some(v) if valid(v) && !own.contains(entry) && self.kept.get(self.acct_key(name)).is_none() => {
+        put(name, comma_protocol::encode(v))
+        taken.push(entry)
+      }
+      _ => ()
+    }
+  }
+  if taken.length() == 0 {
+    return
+  }
+  let order : Array[json::Json] = []
+  let mut j = taken.length() - 1
+  while j >= 0 {
+    order.push(comma_protocol::jstr(taken[j]))
+    j = j - 1
+  }
+  for o in own {
+    order.push(comma_protocol::jstr(o))
+  }
+  put(index, comma_protocol::encode(json::Json::Array(order)))
+}

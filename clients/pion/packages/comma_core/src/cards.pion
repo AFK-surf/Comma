@@ -568,6 +568,12 @@ fn Core::answer_card(self : Core, conv : String, answer : comma_protocol::Questi
   } else {
     c.sends.push(PendingSend::{ client_request_id: crid, text, status: SendStatus::Sending, created_at: self.now, message_type: None })
   }
+  // (`submitQuestionAnswer`: an answer is new input too)
+  self.clear_activity(c)
+  match c.participant_status {
+    Some(ps) if ps.state != "active" => c.participant_status = None
+    _ => ()
+  }
   // (a reply is awaited unless skipping dismisses the card or it is decided outside the conversation:
   // conversationChannel.ts:1273-1275)
   if !card.dismiss_on_skip && !card.independent {

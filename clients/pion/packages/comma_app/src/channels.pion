@@ -16,6 +16,24 @@ import "view"
 // --- The QR code ---------------------------------------------------------------------------------------------------------
 
 ///|
+/// `value`'s QR code as its modules (how many across, each dark or not, by rows); none where it is too long for one.
+pub fn qr_modules(value : String, ec~ : qrcode::EcLevel = qrcode::EcLevel::M) -> (Int, Array[Bool]) {
+  match qrcode::encode(value, ec) {
+    Ok(qr) => {
+      let n = qr.width()
+      let out : Array[Bool] = []
+      for y in 0..<n {
+        for x in 0..<n {
+          out.push(qr.get(x, y))
+        }
+      }
+      (n, out)
+    }
+    Err(_) => (0, [])
+  }
+}
+
+///|
 /// `value`'s QR code as rectangles `size` wide with `margin` light modules around it, None where it is too long for one.
 /// Its dark modules lie in runs along the rows and again along the columns, so no light line shows where two meet.
 pub fn qr_rects(value : String, size : Double, margin : Int, ec : qrcode::EcLevel) -> Option[Array[paint::Rect]] {
@@ -133,7 +151,7 @@ pub fn imessage_handle_ok(h : String) -> Bool {
 }
 
 // (a refused iMessage start, in words the person can act on: useIMessageIntegration.tsx startErrorMessage)
-fn imessage_refusal(code : String) -> String {
+pub fn imessage_refusal(code : String) -> String {
   match code {
     // (a shared line asks for the account first: the form, not a failure)
     "" | "imessage_handle_required" => ""
@@ -284,7 +302,7 @@ pub fn channel_control(r : comma_app_state::ChannelRow, expired : Bool) -> Chann
 // --- The page ------------------------------------------------------------------------------------------------------------
 
 // (a channel as the core read it; not read yet, loading)
-fn channel_row_of(m : comma_app_state::AppModel, id : String) -> comma_app_state::ChannelRow {
+pub fn channel_row_of(m : comma_app_state::AppModel, id : String) -> comma_app_state::ChannelRow {
   m.channel(id).unwrap_or(comma_app_state::channel_row_new(id))
 }
 
@@ -317,6 +335,63 @@ fn channels_category(c : view::View, f : Frame) -> Unit {
     }
   })
   channel_card(c, f, "linear")
+}
+
+// (the channels the page shows: a Team Workspace's Linear alone; iMessage and LINE only where the server has them)
+fn channel_ids(m : comma_app_state::AppModel) -> Array[String] {
+  if m.settings_feed.get().team {
+    return ["linear"]
+  }
+  let out = ["telegram", "wechat", "signal"]
+  for id in ["imessage", "line"] {
+    if m.channel(id) is Some(_) {
+      out.push(id)
+    }
+  }
+  out.push("linear")
+  out
+}
+
+// (a channel's mark and name)
+fn channel_look(id : String) -> (String, String) {
+  match id {
+    "telegram" => ("TelegramProviderLogo", msg("settings_telegram"))
+    "wechat" => ("WeChatProviderLogo", msg("settings_wechat"))
+    "signal" => ("SignalProviderLogo", msg("settings_signal"))
+    "imessage" => ("IMessageProviderLogo", msg("settings_imessage"))
+    "line" => ("LineProviderLogo", msg("settings_line"))
+    _ => ("LinearProviderLogo", msg("settings_linear"))
+  }
+}
+
+// (who and what a channel is linked to, each a label and its value)
+fn channel_details(r : comma_app_state::ChannelRow) -> Array[(String, String)] {
+  let or_none = fn(s : String) { if s == "" { msg("settings_telegram_disconnected") } else { s } }
+  match r.id {
+    "telegram" => [(msg("settings_telegram_account"), or_none(r.who)), (msg("settings_telegram_bot"), if r.detail == "" { "—" } else { "@" + r.detail })]
+    "linear" => [(msg("settings_linear_organization"), or_none(r.org)), (msg("settings_linear_account"), or_none(r.who))]
+    "wechat" => if r.who == "" { [] } else { [(msg("settings_wechat_account"), r.who)] }
+    "imessage" => if r.linked { [(msg("settings_imessage_account"), r.who)] } else { [] }
+    "line" => if r.linked { [(msg("settings_line_account"), r.who)] } else { [] }
+    _ => []
+  }
+}
+
+// (Comma is in the Linear organization and may work there)
+fn linear_live(r : comma_app_state::ChannelRow) -> Bool {
+  r.linked && r.org != "" && r.issue != "revoked"
+}
+
+// (a channel's note: what linking it does, or, a code of iMessage's or LINE's under way, none: its panel says what to do)
+fn channel_note(r : comma_app_state::ChannelRow, expired : Bool) -> String {
+  match r.id {
+    "telegram" => msg(if r.linked { "settings_telegram_private_chat_note" } else { "settings_telegram_setup_note" })
+    "wechat" => msg("settings_wechat_scope")
+    "signal" => msg("settings_signal_scope")
+    "imessage" => if r.attempt && !expired { "" } else { msg("settings_imessage_photon_scope") }
+    "line" => if r.attempt && !expired { "" } else { msg("settings_line_scope") }
+    _ => msg(if linear_live(r) { "settings_linear_installed_note" } else { "settings_linear_setup_note" })
+  }
 }
 
 fn channel_card(parent : view::View, f : Frame, id : String) -> Unit {
@@ -361,14 +436,7 @@ fn channel_card(parent : view::View, f : Frame, id : String) -> Unit {
       "line" => comma_app_state::MoreCmd::CancelLine
       _ => comma_app_state::MoreCmd::CancelLinear
     }
-    let (logo, title) = match id {
-      "telegram" => ("TelegramProviderLogo", msg("settings_telegram"))
-      "wechat" => ("WeChatProviderLogo", msg("settings_wechat"))
-      "signal" => ("SignalProviderLogo", msg("settings_signal"))
-      "imessage" => ("IMessageProviderLogo", msg("settings_imessage"))
-      "line" => ("LineProviderLogo", msg("settings_line"))
-      _ => ("LinearProviderLogo", msg("settings_linear"))
-    }
+    let (logo, title) = channel_look(id)
     // (who may take Comma out of the Linear organization: its installer, and in a Team Workspace its owner or an admin)
     let may_uninstall = fn() { row().installer && (!m.settings_feed.get().team || ["owner", "admin"].contains(m.more.team.get().role)) }
     let replacing = signals::signal(false)
@@ -404,33 +472,17 @@ fn channel_card(parent : view::View, f : Frame, id : String) -> Unit {
         }
       }
     }
+    // (Telegram's bot opens its chat)
     let details = fn() -> Array[(String, String, Option[() -> Unit])] {
       let r = row()
-      let or_none = fn(s : String) { if s == "" { msg("settings_telegram_disconnected") } else { s } }
-      match id {
-        "telegram" => [
-          (msg("settings_telegram_account"), or_none(r.who), None),
-          (msg("settings_telegram_bot"), if r.detail == "" { "—" } else { "@" + r.detail }, if r.url == "" { None } else { Some(fn() { channels_open(m, r.url) }) }),
-        ]
-        "linear" => [(msg("settings_linear_organization"), or_none(r.org), None), (msg("settings_linear_account"), or_none(r.who), None)]
-        "wechat" => if r.who == "" { [] } else { [(msg("settings_wechat_account"), r.who, None)] }
-        "imessage" => if r.linked { [(msg("settings_imessage_account"), r.who, None)] } else { [] }
-        "line" => if r.linked { [(msg("settings_line_account"), r.who, None)] } else { [] }
-        _ => []
+      let out : Array[(String, String, Option[() -> Unit])] = []
+      for i, d in channel_details(r) {
+        out.push((d.0, d.1, if id == "telegram" && i == 1 && r.url != "" { Some(fn() { channels_open(m, r.url) }) } else { None }))
       }
+      out
     }
-    let live_linear = fn() { row().linked && row().org != "" && row().issue != "revoked" }
-    let note = fn() {
-      match id {
-        "telegram" => msg(if row().linked { "settings_telegram_private_chat_note" } else { "settings_telegram_setup_note" })
-        "wechat" => msg("settings_wechat_scope")
-        "signal" => msg("settings_signal_scope")
-        // (a code's panel already says what to do; the scope is for deciding to connect)
-        "imessage" => if row().attempt && !expired() { "" } else { msg("settings_imessage_photon_scope") }
-        "line" => if row().attempt && !expired() { "" } else { msg("settings_line_scope") }
-        _ => msg(if live_linear() { "settings_linear_installed_note" } else { "settings_linear_setup_note" })
-      }
-    }
+    let live_linear = fn() { linear_live(row()) }
+    let note = fn() { channel_note(row(), expired()) }
     section(c, "", fn(card : view::View) {
       integration_row(card, logo, title, fn() { channel_status(row(), expired()) }, fn() { channel_subtitle(row(), expired(), form()) }, fn(x : view::View) {
         x.switch_by(fn() { channel_control(row(), expired()) }, fn(b : view::View, k : ChannelControl) -> Unit {
@@ -653,7 +705,7 @@ fn wechat_content(body : view::View, m : comma_app_state::AppModel, row : () -> 
     code_sides(p, fn(r : view::View) {
       r.show(fn() { row().url != "" }, fn(fig : view::View) -> Unit {
         // (`rounded-lg border-[0.5px] border-primary overflow-hidden`: the code's quiet zone is the tile)
-        let _ = fig.shrink(view::Live::Is(0.0)).clips(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5)))
+        let _ = fig.shrink(view::Live::Is(0.0)).clips(view::Live::Is(true)).padding(view::Live::By(fn() { let w = comma_ui::line_width(fig, comma_tokens::border_width_0_5); (w, w, w, w) }))
         comma_ui::face(fig, fn() { comma_tokens::radius_lg }, fn() { 0xFFFFFFFFL }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
         qr_code_node(fig, fn() { row().url }, 192.0, fn() { msg("settings_wechat_qr_label") }, margin=4, ec=qrcode::EcLevel::M)
       })
@@ -721,7 +773,7 @@ fn signal_line(parent : view::View, title : () -> String, about : () -> String, 
 }
 
 // (a chat's name, or what it is)
-fn signal_name(x : comma_app_state::SignalChat) -> String {
+pub fn signal_name(x : comma_app_state::SignalChat) -> String {
   if x.name != "" { x.name } else { msg(if x.group { "settings_signal_chat_group" } else { "settings_signal_chat_person" }) }
 }
 
@@ -818,14 +870,18 @@ fn signal_content(body : view::View, f : Frame, row : () -> comma_app_state::Cha
 fn linear_content(body : view::View, f : Frame, row : () -> comma_app_state::ChannelRow, busy : () -> Bool, live : () -> Bool, may_uninstall : () -> Bool, removing : signals::Signal[Bool]) -> Unit {
   body.show(live, fn(p : view::View) -> Unit {
     let _ = p.gap(view::Live::Is(comma_ui::tw(1.5))).lines_up(view::Live::Is(Some(view::Along::Start)))
-    let _ = words_node(p, fn() { msg("settings_linear_completion") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
-    let _ = choice(p, f.layer, msg("settings_linear_completion"), fn() {
-      [("unchanged", msg("settings_linear_completion_unchanged")), ("in_review", msg("settings_linear_completion_in_review")), ("done", msg("settings_linear_completion_done"))]
+    // (`<Dropdown label className="w-80">`)
+    let _ = comma_ui::select_node(p, f.layer, fn() {
+      [
+        comma_ui::select_item("unchanged", msg("settings_linear_completion_unchanged")),
+        comma_ui::select_item("in_review", msg("settings_linear_completion_in_review")),
+        comma_ui::select_item("done", msg("settings_linear_completion_done")),
+      ]
     }, fn() { let d = row().detail; if d == "" { "unchanged" } else { d } }, fn(id : String) {
       if id != signals::untracked(row).detail {
         channels_more(f.model, comma_app_state::MoreCmd::SetLinearPolicy(id))
       }
-    }, width=comma_ui::tw(80.0), disabled=busy)
+    }, label=fn() { msg("settings_linear_completion") }, label_shown=true, width=comma_ui::tw(80.0), disabled=busy)
   })
   body.show(fn() { let r = row(); r.installer && !r.linked && !r.attempt && r.org != "" }, fn(p : view::View) -> Unit {
     let _ = p.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle)))

@@ -129,12 +129,80 @@ test "live e2e: Home shows the kept chat at once on a cold start; unread replies
   debug_assert(h2.has_request("GET", "/v1/comma/groups/g_1/router-notifications"), "unread asked")
   debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/router-notifications", 200, "{\"conversation_id\":\"r_1\",\"unread_count\":2,\"latest_message_id\":\"m_9\",\"latest_seq\":9}"), "unread")
   debug_assert(h2.core.home_chat().unread_count == 2L, "two unread")
-  h2.cmd(CoreCmd::MarkHomeRead)
+  h2.cmd(CoreCmd::MarkHomeRead("m_9"))
   debug_assert(lv_body(h2, "POST", "/v1/comma/groups/g_1/router-notifications/read") == "{\"message_id\":\"m_9\"}", "read up to the newest")
   debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/router-notifications/read", 200, "{\"conversation_id\":\"r_1\",\"unread_count\":0,\"latest_message_id\":null,\"latest_seq\":0}"), "read")
   debug_assert(h2.core.home_chat().unread_count == 0L, "read")
   debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "confirmed")
   debug_assert(!h2.core.home_chat().kept, "confirmed by the server")
+}
+
+let LV_CHAT_ASK : String = "/v1/comma/groups/g_1/assistant-chat"
+
+// A cold start with Home's chat kept on the device, shown and being confirmed.
+fn lv_kept_home() -> FakeHost {
+  let h = lv_host()
+  let h2 = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    h2.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  h2.store.set("acct:u_1:home_chat:ws_1", "r_1")
+  h2.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  h2.start()
+  h2.cmd(CoreCmd::OpenHomeChat)
+  let v = h2.core.home_chat()
+  debug_assert(v.status == "ready" && v.kept && v.error is None, "the kept chat shown")
+  h2
+}
+
+test "P-523: a kept Home chat whose workspace is being made says so, waits, and shows the chat once it is there" {
+  let h = lv_kept_home()
+  debug_assert(h.respond("POST", LV_CHAT_ASK, 202, "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":3}"), "202")
+  let v = h.core.home_chat()
+  debug_assert(v.status == "provisioning" && v.conversation_id is None && v.chat is None && !v.kept, "preparing, no chat: \{v.status}")
+  // (Retry asks now and leaves "preparing" until the answer: the kept chat does not come back on its own)
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.has_request("POST", LV_CHAT_ASK) && !h.core.home_chat().kept && h.core.home_chat().conversation_id is None, "asked, not shown")
+  debug_assert(h.respond("POST", LV_CHAT_ASK, 202, "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":3}"), "202 again")
+  h.advance(3000L)
+  debug_assert(h.respond("POST", LV_CHAT_ASK, 200, LV_ROUTER), "asked again by itself")
+  let r = h.core.home_chat()
+  debug_assert(r.status == "ready" && r.conversation_id == Some("r_1") && !r.kept && r.chat is Some(_), "ready: \{r.status}")
+}
+
+test "P-523: a kept Home chat the server cannot confirm stays shown with why; asked again it is confirmed" {
+  let h = lv_kept_home()
+  debug_assert(h.respond("POST", LV_CHAT_ASK, 500, "{\"error\":{\"code\":\"internal\"}}"), "500")
+  let v = h.core.home_chat()
+  debug_assert(v.status == "ready" && v.kept && v.conversation_id == Some("r_1") && v.error == Some("internal"), "shown, its failure said")
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", LV_CHAT_ASK, 200, "[]"), "not a chat")
+  debug_assert(h.core.home_chat().kept && h.core.home_chat().error == Some("bad_response"), "an answer not read is a failure too")
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", LV_CHAT_ASK, 200, LV_ROUTER), "confirmed")
+  debug_assert(!h.core.home_chat().kept && h.core.home_chat().error is None, "nothing left to say")
+}
+
+test "P-523: a kept Home chat this account may not have is shown no more: 403 and 404 say no workspace, whatever their code" {
+  for refusal in [(403, "forbidden"), (404, "not_found"), (404, "group_gone")] {
+    let h = lv_kept_home()
+    debug_assert(h.respond("POST", LV_CHAT_ASK, refusal.0, "{\"error\":{\"code\":\"" + refusal.1 + "\"}}"), refusal.1)
+    let v = h.core.home_chat()
+    debug_assert(v.status == "failed" && v.error == Some("no_workspace") && v.conversation_id is None && !v.kept, "\{refusal.1}: \{v.status} \{v.error.unwrap_or("-")}")
+    h.cmd(CoreCmd::OpenHomeChat)
+    debug_assert(h.respond("POST", LV_CHAT_ASK, 200, LV_ROUTER) && h.core.home_chat().status == "ready", "Retry resolves it")
+  }
+}
+
+test "P-523: a chat the server confirmed stays through a later answer that cannot" {
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", LV_CHAT_ASK, 200, LV_ROUTER), "confirmed")
+  for answer in [(202, "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":9}"), (404, "{\"error\":{\"code\":\"not_found\"}}")] {
+    h.cmd(CoreCmd::OpenHomeChat)
+    debug_assert(h.respond("POST", LV_CHAT_ASK, answer.0, answer.1), "asked again")
+    debug_assert(h.core.home_chat().status == "ready" && h.core.home_chat().conversation_id == Some("r_1"), "still shown after \{answer.0}")
+  }
 }
 
 // --- Inbox -----------------------------------------------------------------------------------------------------------
@@ -432,6 +500,16 @@ test "live e2e: a new Task is made once under its key, listed again and opened b
   debug_assert(lv_count(h, "POST", "/v1/comma/workspaces/ws_1/tasks") == 4 && lv_body(h, "POST", "/v1/comma/workspaces/ws_1/tasks") == refused_body, "a refused key asks again under its request id")
 }
 
+test "live e2e: a Team Workspace short of credits says what of it ran out" {
+  let h = lv_host()
+  h.cmd(CoreCmd::StartTask("new-task-4", "deploy"))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/tasks", 402, "{\"error\":\"billing_unavailable\",\"reason\":\"insufficient_credits\",\"exhaustion_scope\":\"team_member_cap\"}"), "billing of a team")
+  match h.core.started_task("new-task-4") {
+    Some(StartState::StartFailed(code, why)) => debug_assert(start_billing_said(code, why) == ("insufficient_credits", "team_member_cap"), "the reason and what ran out: \{why}")
+    _ => debug_assert(false, "billing of a team")
+  }
+}
+
 // --- Drive -----------------------------------------------------------------------------------------------------------
 
 test "live e2e: Drive lists the hosted Drive and the Task files over pages, and reads a file" {
@@ -549,7 +627,7 @@ test "A GET sent before the Router read cannot restore acknowledged replies" {
   h.cmd(CoreCmd::OpenHomeChat)
   debug_assert(h.respond("GET", path, 200, old), "loaded")
   h.cmd(CoreCmd::RefreshRouterUnread)
-  h.cmd(CoreCmd::MarkHomeRead)
+  h.cmd(CoreCmd::MarkHomeRead("m9"))
   debug_assert(h.respond("POST", path + "/read", 200, clear), "acknowledged")
   debug_assert(h.respond("GET", path, 200, old), "stale reply arrived")
   debug_assert(h.core.home_chat().unread_count == 0L && h.core.home_chat().latest_message_id is None, "still clear")

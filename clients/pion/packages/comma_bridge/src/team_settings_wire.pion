@@ -341,6 +341,9 @@ fn Bridge::team_admin_from_model(self : Bridge, tab : Option[comma_app_state::Se
     x.perms_open = want_models
     if want_models && ws != "" {
       (self.ports.dispatch)(extra(comma_core::ExtraCmd::Open("models")))
+    } else if !want_models && !(tab is Some(comma_app_state::SettingsTab::Models)) {
+      // (left, and not for the page that shows them too: its own reads go on)
+      (self.ports.dispatch)(extra(comma_core::ExtraCmd::Close("models")))
     }
   }
 }

@@ -1,0 +1,242 @@
+// A TCP connection to an origin by the ways proxy.pion names, for every connection the app opens (transport.pion,
+// ws.pion, voice_ws.pion): the first that answers, and through a proxy the tunnel to the origin (HTTP CONNECT, or
+// SOCKS5), all under one deadline. A proxy that does not answer leaves the next way, and after the last the direct
+// one, as the station's connection to Salix does (systems/station/src/connector/sockets.ts): a proxy that went away
+// never keeps the app offline. A proxy that answers and refuses (407, 403, 502; a SOCKS5 status) fails the connection
+// with its status.
+
+import "comma_tls"
+
+// How long a proxy is given to answer while a list has another way after it.
+let PROXY_TRY_MS : Int = 10000
+
+// How long a proxy is given to open its tunnel when the caller sets no deadline.
+let PROXY_TUNNEL_MS : Int64 = 30000L
+
+enum DialFail {
+  Cancelled
+  TimedOut
+  // (the proxy took the connection and did not open the tunnel in time)
+  TunnelTimedOut
+  Failed(String)
+}
+
+// Milliseconds until `deadline_us`: 0 for no deadline, -1 once it is past.
+fn deadline_left_ms(deadline_us : Int64) -> Int {
+  if deadline_us <= 0L {
+    return 0
+  }
+  let left = deadline_us - clock_monotonic_us()
+  if left <= 0L {
+    return -1
+  }
+  let ms = (left + 999L) / 1000L
+  if ms > 86400000L { 86400000 } else { ms.to_int() }
+}
+
+// The socket to speak to `o` on, attached to `intr`; and the HTTP proxy it ends at when `o` is plain http, which takes
+// the request in absolute form (else the socket speaks to `o` itself).
+fn dial_route(
+  w : World,
+  o : Origin,
+  route : ImmArray[ProxyChoice],
+  deadline_us : Int64,
+  intr : comma_tls::Interrupt,
+) -> Result[(Int, Option[ProxyServer]), DialFail] {
+  let hops : Array[Option[ProxyServer]] = []
+  let mut direct = false
+  for c in route {
+    match c {
+      ProxyChoice::Direct => {
+        direct = true
+        hops.push(None)
+      }
+      ProxyChoice::Via(p) => hops.push(Some(p))
+      ProxyChoice::Secure(_) => ()
+    }
+  }
+  let listed = hops.length()
+  if !direct {
+    hops.push(None)
+  }
+  let mut why = ""
+  for i, hop in hops {
+    if intr.fired() {
+      return Err(DialFail::Cancelled)
+    }
+    let left = deadline_left_ms(deadline_us)
+    if left < 0 {
+      return Err(DialFail::TimedOut)
+    }
+    // (a list's proxies share the time, so one that swallows packets leaves some for the next; the last has the rest)
+    let more = listed - i
+    let share = if more <= 1 {
+      left
+    } else if left == 0 || left / more > PROXY_TRY_MS {
+      PROXY_TRY_MS
+    } else if left / more > 0 {
+      left / more
+    } else {
+      1
+    }
+    let (host, port) = match hop {
+      Some(p) => (p.host, p.port)
+      None => (o.host, o.port)
+    }
+    match comma_tls::plain_connect_timeout(w, host, port, share, intr) {
+      Ok(fd) =>
+      return match hop {
+        None => Ok((fd, None))
+        Some(p) if o.scheme != "https" && p.kind is ProxyKind::Http => Ok((fd, Some(p)))
+        Some(p) => {
+          let until = if deadline_us > 0L { deadline_us } else { clock_monotonic_us() + PROXY_TUNNEL_MS * 1000L }
+          match tunnel_through_deadline(w, fd, p, o, until, intr) {
+            Ok(_) => Ok((fd, None))
+            Err(e) => {
+              comma_tls::plain_close(w, fd, intr)
+              Err(if intr.fired() { DialFail::Cancelled } else if e == "handshake_timeout" { DialFail::TunnelTimedOut } else { DialFail::Failed(e) })
+            }
+          }
+        }
+      }
+      Err(e) => {
+        if intr.fired() {
+          return Err(DialFail::Cancelled)
+        }
+        why = e
+        match hop {
+          Some(p) if more > 1 => proxy_note_down(p)
+          _ => ()
+        }
+      }
+    }
+  }
+  Err(if deadline_left_ms(deadline_us) < 0 { DialFail::TimedOut } else { DialFail::Failed(why) })
+}
+
+// `host:port` as a request target or Host header names it (an IPv6 address in brackets).
+fn authority(host : String, port : Int) -> String {
+  (if host.contains(":") && !host.starts_with("[") { "[" + host + "]" } else { host }) + ":" + port.to_string()
+}
+
+// The CONNECT request that asks `proxy` for a tunnel to `o`.
+pub fn connect_request(proxy : ProxyServer, o : Origin) -> String {
+  let target = authority(o.host, o.port)
+  let auth = match proxy.authorization {
+    Some(a) => "proxy-authorization: " + a + "\r\n"
+    None => ""
+  }
+  "CONNECT " + target + " HTTP/1.1\r\nhost: " + target + "\r\n" + auth + "\r\n"
+}
+
+// Asks the proxy on `fd` for a tunnel to `o`: Ok once it is open (the bytes after are the server's), else why not.
+pub fn tunnel_through(w : World, fd : Int, proxy : ProxyServer, o : Origin) -> Result[Unit, String] {
+  tunnel_through_deadline(w, fd, proxy, o, clock_monotonic_us() + PROXY_TUNNEL_MS * 1000L, comma_tls::Interrupt::new())
+}
+
+// Same as `tunnel_through`, enforcing an absolute monotonic deadline (`deadline_us`) across every write and read, so a
+// stalled proxy can never exceed the caller's budget ("handshake_timeout"); `intr` ends it ("cancelled").
+pub fn tunnel_through_deadline(
+  w : World,
+  fd : Int,
+  proxy : ProxyServer,
+  o : Origin,
+  deadline_us : Int64,
+  intr : comma_tls::Interrupt,
+) -> Result[Unit, String] {
+  let talk = ProxyTalk::{ w, fd, deadline_us, intr }
+  let opened = match proxy.kind {
+    ProxyKind::Http => talk.http_connect(proxy, o)
+    ProxyKind::Socks5(user, pass) => talk.socks5(user, pass, o)
+  }
+  comma_tls::sock_set_timeout(fd, 0)
+  opened
+}
+
+// A proxy's handshake under its deadline.
+struct ProxyTalk {
+  w : World
+  fd : Int
+  deadline_us : Int64
+  intr : comma_tls::Interrupt
+}
+
+// Bounds the next write or read by what is left.
+fn ProxyTalk::bound(self : ProxyTalk) -> Result[Unit, String] {
+  if self.intr.fired() {
+    return Err("cancelled")
+  }
+  let left = deadline_left_ms(self.deadline_us)
+  if left <= 0 {
+    return Err("handshake_timeout")
+  }
+  // Pad SO_SNDTIMEO/SO_RCVTIMEO by 15 ms to cover coarse OS jiffy timers (e.g. Linux HZ=250 = 4 ms) so a
+  // timeout wakeup never fires slightly before `deadline_us` and gets misclassified as peer EOF.
+  comma_tls::sock_set_timeout(self.fd, left + 15)
+  Ok(())
+}
+
+fn ProxyTalk::ended(self : ProxyTalk, why : String) -> String {
+  if self.intr.fired() {
+    "cancelled"
+  } else if clock_monotonic_us() >= self.deadline_us {
+    "handshake_timeout"
+  } else {
+    why
+  }
+}
+
+fn ProxyTalk::send(self : ProxyTalk, data : String) -> Result[Unit, String] {
+  self.bound()?
+  if tcp_write(self.w, self.fd, data) < 0 { Err(self.ended("the proxy closed the connection")) } else { Ok(()) }
+}
+
+// Exactly `n` bytes: what follows them is the server's.
+fn ProxyTalk::recv(self : ProxyTalk, n : Int) -> Result[Bytes, String] {
+  let mut got = Bytes::new(0)
+  while got.length() < n {
+    self.bound()?
+    let part = tcp_read(self.w, self.fd, n - got.length()).to_bytes()
+    if part.length() == 0 {
+      return Err(self.ended("the proxy closed the connection before it opened the tunnel"))
+    }
+    got = got.concat(part)
+  }
+  Ok(got)
+}
+
+fn ProxyTalk::http_connect(self : ProxyTalk, proxy : ProxyServer, o : Origin) -> Result[Unit, String] {
+  self.send(connect_request(proxy, o))?
+  let head = StringBuilder::new()
+  let mut seen = ""
+  while !seen.ends_with("\r\n\r\n") {
+    if seen.length() > 16384 {
+      return Err("the proxy's answer to CONNECT is too large")
+    }
+    head.write_string(self.recv(1)?.to_string())
+    seen = head.to_string()
+  }
+  let line_end = seen.index_of("\r\n")
+  let parts = seen.slice(0, line_end).split(" ")
+  let status = if parts.length() >= 2 { parts[1].to_int().unwrap_or(0) } else { 0 }
+  if status >= 200 && status < 300 {
+    Ok(())
+  } else if status == 407 {
+    Err("the proxy asks for credentials (407)")
+  } else {
+    Err("the proxy refused the tunnel to " + o.host + " (" + status.to_string() + ")")
+  }
+}
+
+fn ProxyTalk::socks5(self : ProxyTalk, user : String, pass : String, o : Origin) -> Result[Unit, String] {
+  let connect = socks5_connect(o.host, o.port)?
+  self.send(socks5_greeting(user).to_string())?
+  if socks5_method(self.recv(2)?, user)? {
+    self.send(socks5_sign_in(user, pass)?.to_string())?
+    socks5_signed_in(self.recv(2)?)?
+  }
+  self.send(connect.to_string())?
+  let rest = socks5_answer(self.recv(5)?, o.host)?
+  let _ = self.recv(rest)?
+  Ok(())
+}

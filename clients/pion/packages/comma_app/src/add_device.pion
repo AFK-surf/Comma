@@ -98,8 +98,9 @@ fn linux_compute_command(parent : view::View, m : comma_app_state::AppModel, cop
 }
 
 ///|
-/// A one-time install command (AddComputerCommand.tsx DeviceInstallCommand): single-line monospace well with a compact
-/// borderless icon Copy button (switches to CheckIcon when copied), then a quiet device + expiry status row beneath.
+/// A one-time install command (AddComputerCommand.tsx DeviceInstallCommand): single-line monospace well that scrolls
+/// sideways, a press on it picking the whole command (`select-all`), with a compact borderless icon Copy button
+/// (switches to CheckIcon when copied), then a quiet device + expiry status row beneath.
 fn device_install_command(v : view::View, info : comma_app_state::DeviceEnrollmentView, copied : signals::Signal[String], kind : String) -> Unit {
   let cmd_text = info.command
   let mine = kind + "\n" + cmd_text
@@ -109,7 +110,19 @@ fn device_install_command(v : view::View, info : comma_app_state::DeviceEnrollme
     let _ = well.box(fn(cw : view::View) -> Unit {
       // (`min-w-0 flex-1`: single-line monospace command, never wraps awkwardly across lines)
       let _ = cw.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-      let _ = cw.words_runs(view::Live::Is([text::Run::{ ..text::plain(cmd_text), mono: true }]), look=comma_ui::words_in(comma_tokens::type_mini, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_primary })).says(view::Live::Is(Some(view::said(view::Role::Text, label=cmd_text))))
+      let shown = ui::Field::new(text=cmd_text)
+      let _ = ui::field(cw, shown, label_by=fn() { msg("settings_devices_install_command") }, min_lines=1, max_lines=1, mono=true, read_only=true, size_by=fn() { comma_tokens::type_mini.size }, line=comma_tokens::type_mini.line, colors_by=fn() {
+        // (no caret: nothing is written in it; its colour is what the picked words' wash is mixed from)
+        let c = comma_ui::colors()
+        (c.text_primary, c.text_placeholder, comma_ui::alpha(c.border_brand, 0.0))
+      }, edit=fn(e : ui::FieldEdit) {
+        let n = cmd_text.length()
+        let (a, b) = e.selection
+        if !((a == 0 && b == n) || (a == n && b == 0)) {
+          // (picked from its end: its start stays in sight)
+          shown.set_selection(n, 0)
+        }
+      })
     })
     let side = comma_tokens::space_3xl + comma_tokens::space_xs
     let _ = plain_button(well, fn() { if copied.get() == mine { msg("common_copied") } else { msg("common_copy") } }, fn() {

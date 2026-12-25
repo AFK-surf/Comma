@@ -1,0 +1,836 @@
+// The addresses the document editor finds in words (linkifyjs 4.4, as @tiptap/extension-link asks it), and the links it
+// makes of them as a person types and pastes (extension-link's `autolink` and `unlinkTrailingWhitespace`). A scanner
+// tells words from marks, a second machine the runs of those that are an address; both are built as linkifyjs builds
+// them, state by state, the first time words are looked at.
+//
+// linkifyjs: Copyright (c) 2021 Nick Frasser, MIT license. Tiptap: Copyright (c) 2025, Tiptap GmbH, MIT license.
+
+import "utf16"
+
+// (what a token is: a mark is its own character, these are the rest)
+let lk_word : Int = -1
+let lk_word_abroad : Int = -2
+let lk_ascii_numbered : Int = -3
+let lk_numbered : Int = -4
+let lk_localhost : Int = -5
+let lk_name : Int = -6
+let lk_name_abroad : Int = -7
+let lk_scheme : Int = -8
+let lk_slash_scheme : Int = -9
+let lk_number : Int = -10
+let lk_space : Int = -11
+let lk_line : Int = -12
+let lk_emoji : Int = -13
+let lk_other : Int = -14
+
+// (the classes of characters)
+let lk_in_digit : Int = 1
+let lk_in_ascii : Int = 2
+let lk_in_letter : Int = 3
+let lk_in_space : Int = 4
+let lk_in_emoji : Int = 5
+
+// (what a run of tokens is)
+let lk_url : Int = 1
+let lk_mail : Int = 2
+let lk_break : Int = 3
+
+let lk_marks : String = "'{}[]()<>（）「」『』＜＞&*@`^:,$.=!-%|+#?\"/;~_\\・"
+let lk_domain : Array[Int] = [-1, -2, -3, -4, -5, -6, -7, -8, -9, -10, -13]
+let lk_pairs : Array[(Int, Int)] = [(0x7B, 0x7D), (0x5B, 0x5D), (0x28, 0x29), (0x3C, 0x3E), (0xFF08, 0xFF09), (0x300C, 0x300D), (0x300E, 0x300F), (0xFF1C, 0xFF1E)]
+
+struct LkState {
+  next : Map[Int, Int]
+  // (a class of characters and the state it leads to; -1 leads nowhere, and the classes after it are asked)
+  mut classes : Array[(Int, Int)]
+  mut other : Int
+  mut word : Int
+}
+
+struct LkMachine {
+  states : Array[LkState]
+}
+
+struct LkReader {
+  scan : LkMachine
+  parse : LkMachine
+  letters : Array[(Int, Int)]
+  emoji : Array[(Int, Int)]
+}
+
+struct LkToken {
+  word : Int
+  from : Int
+  to : Int
+}
+
+///|
+/// A run of words: whether it is an address, what it leads to, and where it is.
+pub struct FoundLink {
+  is_link : Bool
+  value : String
+  href : String
+  from : Int
+  to : Int
+}
+
+fn link_points(s : String) -> Array[Int] {
+  let units = utf16::utf16_units(s)
+  let out : Array[Int] = []
+  let mut i = 0
+  while i < units.length() {
+    let u = units[i]
+    if u >= 0xD800 && u < 0xDC00 && i + 1 < units.length() {
+      let v = units[i + 1]
+      if v >= 0xDC00 && v < 0xE000 {
+        out.push(0x10000 + (u - 0xD800) * 1024 + (v - 0xDC00))
+        i += 2
+        continue
+      }
+    }
+    out.push(u)
+    i += 1
+  }
+  out
+}
+
+// --- The machines -------------------------------------------------------------------------------------------------
+
+fn LkMachine::state(self : LkMachine, word : Int) -> Int {
+  self.states.push(LkState::{ next: Map::new(), classes: [], other: -1, word })
+  self.states.length() - 1
+}
+
+fn LkMachine::to(self : LkMachine, from : Int, on : Int, to : Int) -> Unit {
+  self.states[from].next.set(on, to)
+}
+
+fn LkMachine::each(self : LkMachine, from : Int, on : Array[Int], to : Int) -> Unit {
+  for o in on {
+    self.to(from, o, to)
+  }
+}
+
+fn LkMachine::class(self : LkMachine, from : Int, of : Int, to : Int) -> Unit {
+  self.states[from].classes.push((of, to))
+}
+
+fn copied_map(m : Map[Int, Int]) -> Map[Int, Int] {
+  let out : Map[Int, Int] = Map::new()
+  for k in m.keys() {
+    match m.get(k) {
+      Some(v) => out.set(k, v)
+      None => ()
+    }
+  }
+  out
+}
+
+// (a new state for `on`, one that goes where the old one for it went (`tt`); `was`: that one, -1 for none)
+fn LkMachine::fresh(self : LkMachine, from : Int, on : Int, was : Int, word~ : Int = 0) -> Int {
+  let n = if was < 0 {
+    self.state(word)
+  } else {
+    let old = self.states[was]
+    self.states.push(LkState::{ next: copied_map(old.next), classes: old.classes.copy(), other: old.other, word: if word != 0 { word } else { old.word } })
+    self.states.length() - 1
+  }
+  self.to(from, on, n)
+  n
+}
+
+fn unpacked_names(parts : Array[String]) -> Array[Array[Int]] {
+  let all : Array[Int] = []
+  for p in parts {
+    all.extend(link_points(p))
+  }
+  let out : Array[Array[Int]] = []
+  let stack : Array[Int] = []
+  let mut i = 0
+  while i < all.length() {
+    let mut up = 0
+    let start = i
+    while i < all.length() && all[i] >= 0x30 && all[i] <= 0x39 {
+      up = up * 10 + all[i] - 0x30
+      i += 1
+    }
+    if i > start {
+      out.push(stack.copy())
+      for _k in 0..<up {
+        let _ = stack.pop()
+      }
+    } else {
+      stack.push(all[i])
+      i += 1
+    }
+  }
+  out
+}
+
+fn unpacked_ranges(parts : Array[String]) -> Array[(Int, Int)] {
+  let out : Array[(Int, Int)] = []
+  let mut last = 0
+  let mut from = 0
+  let mut n = 0
+  let end = fn() {
+    out.push((from, from + n))
+    last = from + n
+    n = 0
+  }
+  for p in parts {
+    for i in 0..<p.length() {
+      let c = p[i].to_int()
+      if c == 0x2E {
+        from = last + n
+        n = 0
+      } else if c == 0x20 {
+        end()
+      } else {
+        n = n * 36 + (if c <= 0x39 { c - 0x30 } else { c - 0x61 + 10 })
+      }
+    }
+  }
+  end()
+  out
+}
+
+fn in_ranges(ranges : Array[(Int, Int)], cp : Int) -> Bool {
+  let mut a = 0
+  let mut b = ranges.length()
+  while a < b {
+    let m = (a + b) / 2
+    if cp > ranges[m].1 {
+      a = m + 1
+    } else if cp < ranges[m].0 {
+      b = m
+    } else {
+      return true
+    }
+  }
+  false
+}
+
+// (what `\s` is)
+fn is_js_space(c : Int) -> Bool {
+  (c >= 9 && c <= 13) || c == 0x20 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+fn LkReader::is_in(self : LkReader, class : Int, cp : Int) -> Bool {
+  if class == lk_in_digit {
+    cp >= 0x30 && cp <= 0x39
+  } else if class == lk_in_ascii {
+    cp >= 0x61 && cp <= 0x7A
+  } else if class == lk_in_letter {
+    (cp >= 0x61 && cp <= 0x7A) || (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x80 && in_ranges(self.letters, cp))
+  } else if class == lk_in_space {
+    is_js_space(cp)
+  } else {
+    cp == 0x23 || cp == 0x2A || (cp >= 0x30 && cp <= 0x39) || (cp >= 0x80 && in_ranges(self.emoji, cp))
+  }
+}
+
+fn LkReader::go(self : LkReader, state : Int, cp : Int) -> Int {
+  let s = self.scan.states[state]
+  match s.next.get(cp) {
+    Some(n) => return n
+    None => ()
+  }
+  for c in s.classes {
+    if c.1 >= 0 && self.is_in(c.0, cp) {
+      return c.1
+    }
+  }
+  s.other
+}
+
+fn LkReader::name(self : LkReader, letters : Array[Int], word : Int, partly : Int, classes : Array[(Int, Int)]) -> Unit {
+  let m = self.scan
+  let mut at = 0
+  for i in 0..<(letters.length() - 1) {
+    at = match m.states[at].next.get(letters[i]) {
+      Some(n) => n
+      None => {
+        let n = m.state(partly)
+        m.states[n].classes = classes.copy()
+        m.to(at, letters[i], n)
+        n
+      }
+    }
+  }
+  let n = m.state(word)
+  m.states[n].classes = classes.copy()
+  m.to(at, letters[letters.length() - 1], n)
+}
+
+fn LkReader::build_scan(self : LkReader) -> Unit {
+  let m = self.scan
+  let start = m.state(0)
+  for c in link_points(lk_marks) {
+    m.to(start, c, m.state(c))
+  }
+  let num = m.state(lk_number)
+  m.class(start, lk_in_digit, num)
+  m.class(num, lk_in_digit, num)
+  let ascii_numbered = m.state(lk_ascii_numbered)
+  m.class(num, lk_in_ascii, ascii_numbered)
+  let numbered = m.state(lk_numbered)
+  m.class(num, lk_in_letter, numbered)
+  let word = m.state(lk_word)
+  m.class(start, lk_in_ascii, word)
+  m.class(word, lk_in_digit, ascii_numbered)
+  m.class(word, lk_in_ascii, word)
+  m.class(ascii_numbered, lk_in_digit, ascii_numbered)
+  m.class(ascii_numbered, lk_in_ascii, ascii_numbered)
+  let abroad = m.state(lk_word_abroad)
+  m.class(start, lk_in_letter, abroad)
+  m.class(abroad, lk_in_ascii, m.state(0))
+  m.class(abroad, lk_in_digit, numbered)
+  m.class(abroad, lk_in_letter, abroad)
+  m.class(numbered, lk_in_digit, numbered)
+  m.class(numbered, lk_in_ascii, m.state(0))
+  m.class(numbered, lk_in_letter, numbered)
+  let line = m.state(lk_line)
+  m.to(start, 0x0A, line)
+  let back = m.state(lk_space)
+  m.to(start, 0x0D, back)
+  let space = m.state(lk_space)
+  m.class(start, lk_in_space, space)
+  m.to(start, 0xFFFC, space)
+  m.to(back, 0x0A, line)
+  m.to(back, 0xFFFC, space)
+  m.class(back, lk_in_space, space)
+  m.to(space, 0x0D, m.state(0))
+  m.to(space, 0x0A, m.state(0))
+  m.class(space, lk_in_space, space)
+  m.to(space, 0xFFFC, space)
+  let emoji = m.state(lk_emoji)
+  m.class(start, lk_in_emoji, emoji)
+  m.to(emoji, 0x23, m.state(0))
+  m.class(emoji, lk_in_emoji, emoji)
+  m.to(emoji, 0xFE0F, emoji)
+  let joiner = m.state(0)
+  m.to(emoji, 0x200D, joiner)
+  m.to(joiner, 0x23, m.state(0))
+  m.class(joiner, lk_in_emoji, emoji)
+  let here = [(lk_in_ascii, word), (lk_in_digit, ascii_numbered)]
+  for n in unpacked_names(link_names) {
+    self.name(n, lk_name, lk_word, here)
+  }
+  for n in unpacked_names(link_names_abroad) {
+    self.name(n, lk_name_abroad, lk_word_abroad, [(lk_in_ascii, -1), (lk_in_letter, abroad), (lk_in_digit, numbered)])
+  }
+  for s in ["file", "mailto"] {
+    self.name(link_points(s), lk_scheme, lk_word, here)
+  }
+  for s in ["http", "https", "ftp", "ftps"] {
+    self.name(link_points(s), lk_slash_scheme, lk_word, here)
+  }
+  let mut at = start
+  let host = link_points("localhost")
+  for i, c in host {
+    at = m.fresh(at, c, self.go(at, c), word=if i == host.length() - 1 { lk_localhost } else { 0 })
+  }
+  m.states[start].other = m.state(lk_other)
+}
+
+fn LkReader::build_parse(self : LkReader) -> Unit {
+  let m = self.parse
+  let was = fn(from : Int, on : Int) -> Int { match m.states[from].next.get(on) { Some(n) => n; None => -1 } }
+  let fresh = fn(from : Int, on : Int) -> Int { m.fresh(from, on, was(from, on)) }
+  let ends = lk_domain.copy()
+  ends.extend(link_points("&*@\\`^$=-%|+#/~_"))
+  ends.push(lk_other)
+  let within = link_points("':,.!%?\";<>{}][()（）「」『』＜＞")
+  let local = link_points("&'*\\`^$=-{}%|+#?/~_")
+  local.push(lk_other)
+  let start = m.state(0)
+  let part = fresh(start, 0x7E)
+  m.each(part, local, part)
+  m.each(part, lk_domain, part)
+  let domain = m.state(0)
+  let scheme = m.state(0)
+  let slash_scheme = m.state(0)
+  m.each(start, lk_domain, domain)
+  m.to(start, lk_scheme, scheme)
+  m.to(start, lk_slash_scheme, slash_scheme)
+  m.each(domain, local, part)
+  m.each(domain, lk_domain, domain)
+  let part_at = fresh(domain, 0x40)
+  m.to(part, 0x40, part_at)
+  m.to(scheme, 0x40, part_at)
+  m.to(slash_scheme, 0x40, part_at)
+  let part_dot = fresh(part, 0x2E)
+  m.each(part_dot, local, part)
+  m.each(part_dot, lk_domain, part)
+  let mail_domain = m.state(0)
+  m.each(part_at, lk_domain, mail_domain)
+  m.each(mail_domain, lk_domain, mail_domain)
+  let mail_dot = fresh(mail_domain, 0x2E)
+  m.each(mail_dot, lk_domain, mail_domain)
+  let mail = m.state(lk_mail)
+  m.to(mail_dot, lk_name, mail)
+  m.to(mail_dot, lk_name_abroad, mail)
+  m.to(part_at, lk_localhost, mail)
+  let mail_hyphen = fresh(mail_domain, 0x2D)
+  m.to(mail_hyphen, 0x2D, mail_hyphen)
+  m.each(mail_hyphen, lk_domain, mail_domain)
+  m.each(mail, lk_domain, mail_domain)
+  m.to(mail, 0x2E, mail_dot)
+  m.to(mail, 0x2D, mail_hyphen)
+  let hyphen = fresh(domain, 0x2D)
+  let dot = fresh(domain, 0x2E)
+  m.to(hyphen, 0x2D, hyphen)
+  m.each(hyphen, lk_domain, domain)
+  m.each(dot, local, part)
+  m.each(dot, lk_domain, domain)
+  let named = m.state(lk_url)
+  m.to(dot, lk_name, named)
+  m.to(dot, lk_name_abroad, named)
+  m.each(named, lk_domain, domain)
+  m.each(named, local, part)
+  m.to(named, 0x2E, dot)
+  m.to(named, 0x2D, hyphen)
+  m.to(named, 0x40, part_at)
+  let colon = fresh(named, 0x3A)
+  let port = m.state(lk_url)
+  m.to(colon, lk_number, port)
+  let url = m.state(lk_url)
+  let url_on = m.state(0)
+  m.each(url, ends, url)
+  m.each(url, within, url_on)
+  m.each(url_on, ends, url)
+  m.each(url_on, within, url_on)
+  m.to(named, 0x2F, url)
+  m.to(port, 0x2F, url)
+  m.to(named, 0x3F, url_on)
+  m.to(named, 0x23, url)
+  m.to(port, 0x3F, url_on)
+  m.to(port, 0x23, url)
+  let scheme_colon = fresh(scheme, 0x3A)
+  let slash_colon = fresh(slash_scheme, 0x3A)
+  let slash_one = fresh(slash_colon, 0x2F)
+  let prefix = fresh(slash_one, 0x2F)
+  m.each(scheme, lk_domain, domain)
+  m.to(scheme, 0x2E, dot)
+  m.to(scheme, 0x2D, hyphen)
+  m.each(slash_scheme, lk_domain, domain)
+  m.to(slash_scheme, 0x2E, dot)
+  m.to(slash_scheme, 0x2D, hyphen)
+  m.each(scheme_colon, lk_domain, url)
+  m.to(scheme_colon, 0x2F, url)
+  m.to(scheme_colon, 0x3F, url)
+  m.each(prefix, lk_domain, url)
+  m.each(prefix, ends, url)
+  m.to(prefix, 0x2F, url)
+  for pair in lk_pairs {
+    let open = fresh(url, pair.0)
+    m.to(url_on, pair.0, open)
+    let open_ends = m.state(lk_url)
+    m.each(open, ends, open_ends)
+    let open_on = m.state(0)
+    m.each(open, within, open_on)
+    m.to(open, pair.1, url)
+    m.each(open_ends, ends, open_ends)
+    m.each(open_ends, within, open_on)
+    m.each(open_on, ends, open_ends)
+    m.each(open_on, within, open_on)
+    m.to(open_ends, pair.1, url)
+    m.to(open_on, pair.1, url)
+  }
+  m.to(start, lk_localhost, named)
+  m.to(start, lk_line, m.state(lk_break))
+}
+
+#thread_local
+let link_reader : LkReader = new_link_reader()
+
+fn new_link_reader() -> LkReader {
+  let r = LkReader::{ scan: LkMachine::{ states: [] }, parse: LkMachine::{ states: [] }, letters: unpacked_ranges(link_letters), emoji: unpacked_ranges(link_emoji) }
+  r.build_scan()
+  r.build_parse()
+  r
+}
+
+// --- Reading ------------------------------------------------------------------------------------------------------
+
+fn LkReader::tokens(self : LkReader, words : String) -> Array[LkToken] {
+  let cps = link_points(words)
+  for i, c in cps {
+    if c >= 0x41 && c <= 0x5A {
+      cps[i] = c + 32
+    }
+  }
+  let width = fn(c : Int) -> Int { if c >= 0x10000 { 2 } else { 1 } }
+  let out : Array[LkToken] = []
+  let mut i = 0
+  let mut at = 0
+  while i < cps.length() {
+    let from = at
+    let mut state = 0
+    let mut word = 0
+    let mut done = i
+    let mut done_at = at
+    while i < cps.length() {
+      let n = self.go(state, cps[i])
+      if n < 0 {
+        break
+      }
+      state = n
+      at += width(cps[i])
+      i += 1
+      if self.scan.states[state].word != 0 {
+        word = self.scan.states[state].word
+        done = i
+        done_at = at
+      }
+    }
+    i = done
+    at = done_at
+    out.push(LkToken::{ word, from, to: at })
+  }
+  out
+}
+
+fn found(words : String, toks : Array[LkToken], from : Int, to : Int, what : Int) -> FoundLink {
+  let a = toks[from].from
+  let b = toks[to - 1].to
+  let value = utf16::slice(words, a, b)
+  let href = if what == lk_mail {
+    "mailto:" + value
+  } else if what == lk_url && !(to - from >= 2 && toks[from].word != lk_localhost && toks[from + 1].word == 0x3A) {
+    "http://" + value
+  } else {
+    value
+  }
+  FoundLink::{ is_link: what == lk_url || what == lk_mail, value, href, from: a, to: b }
+}
+
+///|
+/// `words` as the addresses in them and what is between (`tokenize`).
+pub fn link_runs(words : String) -> Array[FoundLink] {
+  let r = link_reader
+  let toks = r.tokens(words)
+  let m = r.parse
+  let out : Array[FoundLink] = []
+  let mut plain = 0
+  let mut i = 0
+  while i < toks.length() {
+    let from = i
+    let mut state = 0
+    let mut what = 0
+    let mut done = i
+    let mut k = i
+    while k < toks.length() {
+      match m.states[state].next.get(toks[k].word) {
+        Some(n) => state = n
+        None => break
+      }
+      k += 1
+      if m.states[state].word != 0 {
+        what = m.states[state].word
+        done = k
+      }
+    }
+    if what == 0 {
+      i += 1
+    } else {
+      if from > plain {
+        out.push(found(words, toks, plain, from, 0))
+      }
+      out.push(found(words, toks, from, done, what))
+      i = done
+      plain = done
+    }
+  }
+  if toks.length() > plain {
+    out.push(found(words, toks, plain, toks.length(), 0))
+  }
+  out
+}
+
+// (whether an address may be a link's (`isAllowedUri`): of a scheme known to be harmless, or of none)
+fn is_allowed_address(address : String) -> Bool {
+  let c : Array[Int] = []
+  for u in link_points(address) {
+    if !is_link_space(u) {
+      c.push(if u >= 0x41 && u <= 0x5A { u + 32 } else { u })
+    }
+  }
+  let is_letter = fn(u : Int) -> Bool { u >= 0x61 && u <= 0x7A }
+  if c.length() == 0 || !is_letter(c[0]) {
+    return true
+  }
+  for s in ["http:", "https:", "ftp:", "ftps:", "mailto:", "tel:", "callto:", "sms:", "cid:", "xmpp:"] {
+    let want = link_points(s)
+    let mut same = c.length() >= want.length()
+    for i, w in want {
+      same = same && c[i] == w
+    }
+    if same {
+      return true
+    }
+  }
+  let mut i = 0
+  while i < c.length() && (is_letter(c[i]) || (c[i] >= 0x30 && c[i] <= 0x39) || c[i] == 0x2B || c[i] == 0x2E || c[i] == 0x2D) {
+    i += 1
+    if i == c.length() || !(is_letter(c[i]) || c[i] == 0x2B || c[i] == 0x2E || c[i] == 0x2D || c[i] == 0x3A) {
+      return true
+    }
+  }
+  false
+}
+
+// (whether an address found becomes a link by itself (`shouldAutoLink`): no bare number of a machine, no bare name)
+fn links_itself(address : String) -> Bool {
+  let c = link_points(address)
+  let is_letter = fn(u : Int) -> Bool { (u >= 0x61 && u <= 0x7A) || (u >= 0x41 && u <= 0x5A) }
+  let is_digit = fn(u : Int) -> Bool { u >= 0x30 && u <= 0x39 }
+  let mut at_sign = -1
+  for i, u in c {
+    if u == 0x40 {
+      at_sign = i
+    }
+  }
+  if c.length() > 0 && is_letter(c[0]) {
+    let mut i = 1
+    while i < c.length() && (is_letter(c[i]) || is_digit(c[i]) || c[i] == 0x2B || c[i] == 0x2E || c[i] == 0x2D) {
+      i += 1
+    }
+    if i < c.length() && c[i] == 0x3A && (at_sign < 0 || (i + 2 < c.length() && c[i + 1] == 0x2F && c[i + 2] == 0x2F)) {
+      return true
+    }
+  }
+  let mut dots = 0
+  let mut run = 0
+  let mut machine = true
+  let mut i = at_sign + 1
+  while i < c.length() && c[i] != 0x2F && c[i] != 0x3F && c[i] != 0x23 && c[i] != 0x3A {
+    if c[i] == 0x2E {
+      machine = machine && run > 0
+      dots += 1
+      run = 0
+    } else {
+      run += 1
+      machine = machine && is_digit(c[i]) && run <= 3
+    }
+    i += 1
+  }
+  dots > 0 && !(machine && dots == 3 && run > 0)
+}
+
+// (the spaces a link never ends in)
+fn is_link_space(c : Int) -> Bool {
+  c <= 0x20 || c == 0xA0 || c == 0x1680 || c == 0x180E || (c >= 0x2000 && c <= 0x2029) || c == 0x205F || c == 0x3000
+}
+
+///|
+/// The addresses in `words` that become links by themselves.
+pub fn plain_links(words : String) -> Array[FoundLink] {
+  let out : Array[FoundLink] = []
+  for l in link_runs(words) {
+    if l.is_link && is_allowed_address(l.value) && links_itself(l.value) {
+      out.push(l)
+    }
+  }
+  out
+}
+
+// --- Links as a person types --------------------------------------------------------------------------------------
+
+fn has_mark(doc : PmNode, from : Int, to : Int, kind : PmMarkKind) -> Bool {
+  let mut found = false
+  if to > from {
+    doc.between(from, to, fn(n, _pos, _parent, _index) {
+      if pm_mark_in(n.marks, kind) is Some(_) {
+        found = true
+      }
+      !found
+    })
+  }
+  found
+}
+
+// (spaces typed at a link's end are no part of it)
+fn unlink_spaces(tr : PmTr, from : Int, to : Int) -> Unit {
+  let end = tr.doc.resolve(to)
+  match end.node_before() {
+    Some(n) if n.kind == PmKind::PmText => ()
+    _ => return
+  }
+  let words = utf16::utf16_units(tr.doc.text_between(from, to, gap="\u{FFFC}", leaf="\u{FFFC}"))
+  let mut n = 0
+  while n < words.length() && is_link_space(words[words.length() - 1 - n]) {
+    n += 1
+  }
+  if n == 0 {
+    return
+  }
+  let start = to - n
+  let links : Array[PmMark] = []
+  tr.doc.between(start, to, fn(k, _pos, _parent, _index) {
+    match pm_mark_in(k.marks, PmMarkKind::PmLink) {
+      Some(m) => links.push(m)
+      None => ()
+    }
+    true
+  })
+  if links.length() == 0 {
+    return
+  }
+  match end.node_after() {
+    Some(after) => {
+      for l in links {
+        if after.marks.contains(l) {
+          return
+        }
+      }
+    }
+    None => ()
+  }
+  let stored = tr.stored
+  tr.remove_mark(start, to, PmMarkKind::PmLink)
+  tr.stored = stored
+  let sel = tr.selection()
+  if sel.empty() && sel.from() == to {
+    tr.unstore_mark(PmMarkKind::PmLink)
+  }
+}
+
+struct ChangedRange {
+  old_from : Int
+  old_to : Int
+  from : Int
+  to : Int
+}
+
+// (what a run of steps changed, where it was before them and where it is after (`getChangedRanges`))
+fn changed_ranges(steps : Array[PmStep], maps : Array[Array[(Int, Int, Int)]]) -> Array[ChangedRange] {
+  let back : Array[Array[(Int, Int, Int)]] = []
+  let mut i = maps.length() - 1
+  while i >= 0 {
+    let one : Array[(Int, Int, Int)] = []
+    let mut diff = 0
+    for r in maps[i] {
+      one.push((r.0 + diff, r.2, r.1))
+      diff += r.2 - r.1
+    }
+    back.push(one)
+    i -= 1
+  }
+  let all : Array[ChangedRange] = []
+  for k, map in maps {
+    let ranges : Array[(Int, Int)] = []
+    if map.length() == 0 && steps[k].op != PmOp::PmMarks {
+      ranges.push((steps[k].from, steps[k].to))
+    }
+    for r in map {
+      ranges.push((r.0, r.0 + r.1))
+    }
+    for r in ranges {
+      let from = pm_moved(maps, r.0, side=-1, from=k)
+      let to = pm_moved(maps, r.1, side=1, from=k)
+      let c = ChangedRange::{ old_from: pm_moved(back, from, side=-1), old_to: pm_moved(back, to, side=1), from, to }
+      let mut seen = false
+      for a in all {
+        seen = seen || (a.old_from == c.old_from && a.old_to == c.old_to && a.from == c.from && a.to == c.to)
+      }
+      if !seen {
+        all.push(c)
+      }
+    }
+  }
+  let out : Array[ChangedRange] = []
+  for k, c in all {
+    let mut within = false
+    for j, a in all {
+      within = within || (j != k && c.old_from >= a.old_from && c.old_to <= a.old_to && c.from >= a.from && c.to <= a.to)
+    }
+    if !within {
+      out.push(c)
+    }
+  }
+  out
+}
+
+// (the address right before a space or a line's end just made becomes a link; `tr` a change to add it to, `trs` those
+// that were made)
+fn add_links(tr : PmTr, trs : Array[PmTr]) -> Unit {
+  let doc = tr.doc
+  let steps : Array[PmStep] = []
+  let maps : Array[Array[(Int, Int, Int)]] = []
+  let mut back = false
+  for t in trs {
+    steps.extend(t.steps)
+    maps.extend(t.maps)
+    back = back || t.way != 0
+  }
+  if !back {
+    let put : Array[(Int, Int)] = []
+    for i, s in steps {
+      if s.op == PmOp::PmPut && s.slice.size() > 0 {
+        let from = pm_moved(maps, s.from, side=1, from=i + 1)
+        let to = pm_moved(maps, s.from + s.slice.size(), side=-1, from=i + 1)
+        if from < to {
+          let mut at = put.length()
+          while at > 0 && put[at - 1].1 < to {
+            at -= 1
+          }
+          put.insert(at, (from, to))
+        }
+      }
+    }
+    for r in put {
+      unlink_spaces(tr, r.0, r.1)
+    }
+  }
+  for c in changed_ranges(steps, maps) {
+    let blocks : Array[(PmNode, Int)] = []
+    doc.between(c.from, c.to, fn(n, pos, _parent, _index) {
+      if n.kind.is_textblock() {
+        blocks.push((n, pos))
+      }
+      true
+    })
+    if blocks.length() == 0 {
+      continue
+    }
+    let (block, pos) = blocks[0]
+    let words = if blocks.length() > 1 {
+      doc.text_between(pos, pos + block.node_size(), leaf=" ")
+    } else {
+      let end = utf16::utf16_units(doc.text_between(c.from, c.to, gap=" ", leaf=" "))
+      if end.length() == 0 || !is_link_space(end[end.length() - 1]) {
+        continue
+      }
+      doc.text_between(pos, c.to, leaf=" ")
+    }
+    let units = utf16::utf16_units(words)
+    let mut to = units.length()
+    while to > 0 && is_link_space(units[to - 1]) {
+      to -= 1
+    }
+    let mut from = to
+    while from > 0 && !is_link_space(units[from - 1]) {
+      from -= 1
+    }
+    if from == to {
+      continue
+    }
+    let runs = link_runs(utf16::slice(words, from, to))
+    let whole = if runs.length() == 1 {
+      runs[0].is_link
+    } else {
+      runs.length() == 3 && runs[1].is_link && ((runs[0].value == "(" && runs[2].value == ")") || (runs[0].value == "[" && runs[2].value == "]"))
+    }
+    if !whole {
+      continue
+    }
+    for l in runs {
+      let a = pos + from + l.from + 1
+      let b = pos + from + l.to + 1
+      if l.is_link && !has_mark(doc, a, b, PmMarkKind::PmCodeWords) && is_allowed_address(l.value) && links_itself(l.value) && !has_mark(doc, a, b, PmMarkKind::PmLink) {
+        tr.add_mark(a, b, pm_mark(PmMarkKind::PmLink, value=l.href))
+      }
+    }
+  }
+}

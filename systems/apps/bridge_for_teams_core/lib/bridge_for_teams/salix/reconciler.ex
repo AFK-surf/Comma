@@ -36,9 +36,8 @@ defmodule BridgeForTeams.Salix.Reconciler do
       source Swarm's Router the outcome once, as the ask's state owes), with
       the same backoff. Each drain also expires the pending asks whose time
       ran out (`BridgeForTeams.CrossSwarmAsks.expire_due/0`).
-    * `"bootstrap_operator"` — `%{"project_id" =>, "mode" =>}` →
-      `BridgeForTeams.Operators.retire_from_outbox/1` (retires an AI
-      colleague's fixed schedules), with the same backoff.
+    * `"bootstrap_operator"` — retired; skipped (`{:ok, :skipped}`) so any row
+      written by an earlier node during a rolling upgrade does not fail.
     * `"deliver_dreaming_skill"` — `%{"proposal_id" =>}` →
       `BridgeForTeams.DreamingSkillProposals.deliver_from_outbox/1` (each
       target of an approved proposal, then its cards), with the same backoff
@@ -78,6 +77,7 @@ defmodule BridgeForTeams.Salix.Reconciler do
     "sync_cxo_global_read",
     "cross_swarm_ask_progress",
     "deliver_dreaming_skill",
+    # Retired op (applied as `{:ok, :skipped}` during rolling upgrades).
     "bootstrap_operator"
   ]
 
@@ -516,9 +516,8 @@ defmodule BridgeForTeams.Salix.Reconciler do
     BridgeForTeams.DreamingSkillProposals.deliver_from_outbox(fetch(payload, "proposal_id"))
   end
 
-  defp apply_op("bootstrap_operator", payload) do
-    BridgeForTeams.Operators.retire_from_outbox(payload)
-  end
+  # Retired: skipped so rows written during a rolling upgrade do not fail.
+  defp apply_op("bootstrap_operator", _payload), do: {:ok, :skipped}
 
   defp apply_op(_unknown, _payload), do: :unknown_op
 

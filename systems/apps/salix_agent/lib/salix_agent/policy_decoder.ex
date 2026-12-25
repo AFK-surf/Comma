@@ -39,9 +39,11 @@ defmodule SalixAgent.PolicyDecoder do
 
   Reads the Group record once via `SalixAgent.GroupContext.get/2` unless the
   caller supplies `:group` (`{:ok, group | nil}` or `{:error, reason}`):
-    * `{:error, :not_found}` is treated as `nil` (no group record);
-    * any other `{:error, reason}` fails `collaboration_policy` and
-      `privacy_cft_policy` closed to `:unresolved`.
+    * its own read takes a missing Group record as `nil` (no Group). A supplied
+      `{:error, :not_found}` is not `nil`: it fails closed as below, and
+      `SalixAgent.Loops.Capabilities` relies on that;
+    * any other failed read, and any supplied `{:error, reason}`, fails
+      `collaboration_policy` and `privacy_cft_policy` closed to `:unresolved`;
     * a `nil` / non-map `agent_info` fails all six policies closed to `:unresolved`.
 
   Returns `{policies_map, privacy_cft_scope}`.

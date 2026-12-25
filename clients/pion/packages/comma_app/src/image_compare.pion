@@ -779,6 +779,30 @@ pub fn image_comparisons_node(parent : view::View, m : comma_app_state::AppModel
   })
 }
 
+// The picture of `c` drawn at (`x`, `y`) of its frame, `fw` × `fh`, as `layers` lie, the topmost first: which picture, from
+// and to where of the frame's width (percent) it shows. None beside them, where a smaller one leaves its frame empty.
+fn compared_media(m : comma_app_state::AppModel, c : ImageComparison, layers : Array[(Int, Double, Double)], x : Double, y : Double, fw : Double, fh : Double) -> Option[ChatMedia] {
+  signals::untracked(fn() {
+    let natural = compare_union(natural_of(m, c.before.key), natural_of(m, c.after.key))
+    for l in layers {
+      let im = if l.0 == 0 { c.before } else { c.after }
+      let (sw, sh) = share_of(natural_of(m, im.key), natural)
+      if x >= fw * l.1 / 100.0 && x < fw * l.2 / 100.0 && x >= 0.0 && x < fw * sw && y >= 0.0 && y < fh * sh {
+        return Some(picture_media(m, im.key, im.alt))
+      }
+    }
+    None
+  })
+}
+
+// (`secondaryActionFrame` (toast/styles.ts): the frame of a card's action, lit under the pointer while `live`)
+fn secondary_action_look(x : view::View, live : () -> Bool) -> Unit {
+  let lit = comma_ui::eased_by(x, fn() { comma_ui::lit(x, live) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+  let _ = x.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).cursor(view::Live::By(fn() { if live() { comma_ui::interactive_cursor() } else { None } }))
+  comma_ui::face(x, fn() { comma_tokens::radius_md }, fn() { let k = comma_ui::colors(); comma_ui::mix(k.bg_secondary, lit.shown(x), k.button_secondary_bg) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().button_secondary_border) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+  comma_ui::ring_node(x, ink=comma_ui::focus_ink_gray())
+}
+
 // (a card (ChatPanelPreviewCard): its header (the title, the pair's facts, Compare), then its picture: before on the
 // left half, after on the right, their labels and the line where they meet)
 fn compare_card(parent : view::View, m : comma_app_state::AppModel, st : CompareState, c : ImageComparison) -> Unit {
@@ -819,22 +843,30 @@ fn compare_card(parent : view::View, m : comma_app_state::AppModel, st : Compare
       })
       // (Compare, the frame of a file row's Open: `secondaryActionTreatment px-lg`)
       let _ = headless::button(head, fn() { name }, fn(_v : view::View) { open() }, fn(x : view::View, _b : headless::Button) -> Unit {
-        let edge = comma_tokens::border_width_default
-        let lit = comma_ui::eased_by(x, fn() { comma_ui::lit(x, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+        secondary_action_look(x, fn() { true })
         let _ = x
-        .row(view::Live::Is(true))
-        .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .margin_auto(view::Live::Is((true, false, false, false)))
         .max_width(view::Live::Is(None), within=true)
         .min_width(view::Live::Is(Some(0.0)))
         .shrink(view::Live::Is(1.0))
-        .padding(view::Live::Is((comma_tokens::space_lg + edge, comma_tokens::space_xs + edge, comma_tokens::space_lg + edge, comma_tokens::space_xs + edge)))
-        .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
-        comma_ui::face(x, fn() { comma_tokens::radius_md }, fn() { let k = comma_ui::colors(); comma_ui::mix(k.bg_secondary, lit.shown(x), k.button_secondary_bg) }, edge=fn() { (edge, comma_ui::colors().button_secondary_border) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+        .padding(view::Live::By(fn() { let edge = comma_ui::default_border_width(x); (comma_tokens::space_lg + edge, comma_tokens::space_xs + edge, comma_tokens::space_lg + edge, comma_tokens::space_xs + edge) }))
         let _ = words_node(x, fn() { msg("chat_image_compare_action") }, comma_tokens::type_small, fn() { comma_ui::colors().button_secondary_fg }, weight=comma_tokens::weight_medium, max_lines=1).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        comma_ui::ring_node(x, ink=comma_ui::focus_ink_gray())
       })
     })
+    let shown : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    match chat_menus.untracked(card) {
+      // (its pictures alone: its header and what is beside them open none, as `.comma-chat-block-extras`)
+      Some(menus) => {
+        let _ = card.on_menu(fn(ev : view::Menu) {
+          let (fx, fy, fw, fh) = match shown.v { Some(frame) => frame.rect(); None => (0.0, 0.0, 0.0, 0.0) }
+          match if ev.by == view::MenuBy::Keys { None } else { compared_media(m, c, [(0, 0.0, cover_split), (1, cover_split, 100.0)], ev.wx - fx, ev.wy - fy, fw, fh) } {
+            Some(x) => menus.picture_menu(menus.at, ev, x)
+            None => ui::leave_menu_to_host()
+          }
+        })
+      }
+      None => ()
+    }
     // (the picture: its top edge `border-0.5 border-primary` on bg-secondary, as tall as the compared area at the card's
     // width within ratios 1…3; the frame in its middle fitted to it, at most twice the pictures' size)
     let _ = card.by_room(fn(pic : view::View, room : view::Room) -> Unit {
@@ -850,6 +882,7 @@ fn compare_card(parent : view::View, m : comma_app_state::AppModel, st : Compare
         let _ = top.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
       })
       let _ = pic.box(fn(frame : view::View) -> Unit {
+        shown.v = Some(frame)
         let fit = fn() -> (Double, Double) {
           let r = ratio_of(natural())
           let cw = room.width()
@@ -1103,6 +1136,8 @@ fn let_go_difference(id : String, gen : Int) -> Unit {
 // closes it)
 fn compare_viewer(layer : comma_ui::Layer, owner : view::View, m : comma_app_state::AppModel, st : CompareState, comparisons : Array[ImageComparison]) -> Unit {
   let count = comparisons.length()
+  // (the conversation's menus, read where the message is: the viewer is held in the layer, outside it)
+  let menus = chat_menus.untracked(owner)
   // (the comparison shown: the one that left the message gives its place to the first)
   let shown_at = fn() -> Int {
     let id = st.shown.get()
@@ -1208,7 +1243,7 @@ fn compare_viewer(layer : comma_ui::Layer, owner : view::View, m : comma_app_sta
             let toolbar = comma_ui::tw(7.0) + comma_tokens::space_xxs * 2.0
             (ww - inset, wh - inset - comma_tokens::space_5xl - toolbar - comma_tokens::space_xl * 2.0)
           }
-          compare_stage(sv, m, st, signals::untracked(shown), mode_at(key.1), area)
+          compare_stage(sv, m, st, signals::untracked(shown), mode_at(key.1), area, menus)
         })
       })
       // (the toolbar: the ways and the zooms, `gap-lg`, each group on an alpha-white-10 ring and shadow-sm)
@@ -1264,7 +1299,7 @@ fn compare_caption(parent : view::View, m : comma_app_state::AppModel, im : Comp
 
 // (the stage of `c` in `mode`: one view, or two as large as each other side by side (one above the other in a viewer
 // narrower than 600))
-fn compare_stage(sv : view::View, m : comma_app_state::AppModel, st : CompareState, c : ImageComparison, mode : CompareMode, area : () -> (Double, Double)) -> Unit {
+fn compare_stage(sv : view::View, m : comma_app_state::AppModel, st : CompareState, c : ImageComparison, mode : CompareMode, area : () -> (Double, Double), menus : Option[ChatMenus]) -> Unit {
   let natural = fn() { compare_union(natural_of(m, c.before.key), natural_of(m, c.after.key)) }
   let _ = sv.box(fn(room_box : view::View) -> Unit {
     let room_w = fn() { area().0 }
@@ -1300,6 +1335,31 @@ fn compare_stage(sv : view::View, m : comma_app_state::AppModel, st : CompareSta
           .clips(view::Live::Is(true))
           .radius(view::Live::Is(comma_tokens::radius_md))
           .ground(view::Live::By(fn() { if mode == CompareMode::Difference { comma_tokens::palette_base_white } else { 0L } }))
+          match menus {
+            // (`<img onContextMenu>`: the picture drawn over the other, or on its side of the divider)
+            Some(menus) => {
+              let place = MenuPlace::new(pane)
+              let _ = pane.on_menu(fn(ev : view::Menu) {
+                let (fw, fh) = signals::untracked(fsize)
+                let (pw, ph) = signals::untracked(pane_size)
+                let (sx, sy) = signals::untracked(fn() { st.scroll.get() })
+                let layers = match mode {
+                  CompareMode::SideBySide => [(roles[0], 0.0, 100.0)]
+                  CompareMode::Swipe => { let at = signals::untracked(fn() { st.swipe.get() }); [(0, 0.0, at), (1, at, 100.0)] }
+                  CompareMode::OnionSkin => [(1, 0.0, 100.0), (0, 0.0, 100.0)]
+                  CompareMode::Difference => [(1, 0.0, 100.0)]
+                }
+                let x = ev.x - (if fw <= pw { (pw - fw) / 2.0 } else { -sx })
+                let y = ev.y - (if fh <= ph { (ph - fh) / 2.0 } else { -sy })
+                match if ev.by == view::MenuBy::Keys { None } else { compared_media(m, c, layers, x, y, fw, fh) } {
+                  Some(x) => menus.picture_menu(place, ev, x)
+                  None => ui::leave_menu_to_host()
+                }
+              })
+            }
+            None => ()
+          }
+          let _ = pane
           .on_wheel(fn(w : view::Wheel) {
             let (fw, fh) = signals::untracked(fsize)
             let (pw, ph) = signals::untracked(pane_size)
@@ -1429,15 +1489,16 @@ fn compare_frame(frame : view::View, fsz : () -> (Double, Double), m : comma_app
               let (x, y, w, h) = r
               // (`.chat-panel-image-compare-region`: `rounded-xs`, a dashed border-brand outline `xs` out)
               let _ = o.box(fn(b : view::View) -> Unit {
-                let out = comma_tokens::space_xs + comma_tokens::border_width_default
+                let line = b.memo(fn() { comma_ui::default_border_width(b) })
+                let out = fn() { comma_tokens::space_xs + line() }
                 let _ = b
                 .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
                 .points(view::Live::Is(false))
-                .offset(view::Live::By(fn() { let (fw, fh) = fsz(); (fw * x.to_double() / d.width.to_double() - out, fh * y.to_double() / d.height.to_double() - out) }))
-                .width(view::Live::By(fn() { let (fw, _) = fsz(); Some(fw * w.to_double() / d.width.to_double() + out * 2.0) }))
-                .height(view::Live::By(fn() { let (_, fh) = fsz(); Some(fh * h.to_double() / d.height.to_double() + out * 2.0) }))
+                .offset(view::Live::By(fn() { let (fw, fh) = fsz(); (fw * x.to_double() / d.width.to_double() - out(), fh * y.to_double() / d.height.to_double() - out()) }))
+                .width(view::Live::By(fn() { let (fw, _) = fsz(); Some(fw * w.to_double() / d.width.to_double() + out() * 2.0) }))
+                .height(view::Live::By(fn() { let (_, fh) = fsz(); Some(fh * h.to_double() / d.height.to_double() + out() * 2.0) }))
                 .radius(view::Live::Is(comma_tokens::radius_xs + comma_tokens::space_xs))
-                .edge(view::Live::By(fn() { (comma_tokens::border_width_default, comma_ui::dark_colors().border_brand) }))
+                .edge(view::Live::By(fn() { (line(), comma_ui::dark_colors().border_brand) }))
                 .edge_dashed(view::Live::Is(true))
               })
             }

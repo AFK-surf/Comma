@@ -1,0 +1,233 @@
+///| Where the person is on the phone: the tab chosen (Home, Inbox, People, More), the pages pushed over the tabs, the
+///| sheets, and what covers the window (menu, confirmation, toast). Pages are named by a word and an id (`task:<id>`,
+///| `router:`, `category:<id>`); the model's route follows them, so the core reads and sends for what is on the screen.
+
+import "comma_app_state"
+import "comma_phone"
+import "comma_ui"
+import "mobile_ui"
+import "nav"
+import "signals"
+import "ui"
+import "view"
+
+///| The tabs, in the bar's order.
+pub let tab_home : Int = 0
+pub let tab_inbox : Int = 1
+pub let tab_people : Int = 2
+pub let tab_more : Int = 3
+
+///| The phone's state.
+pub struct Phone {
+  model : comma_app_state::AppModel
+  platforms : Array[comma_phone::Platform]
+  tab : signals::Signal[Int]
+  nav : nav::NavController[String]
+  bucket : signals::Signal[comma_app_state::TaskState]
+  presence : mobile_ui::SheetPresence
+  new_task : mobile_ui::SheetHost
+  filters : mobile_ui::SheetHost
+  menu : mobile_ui::MenuHost
+  dialog : mobile_ui::DialogHost
+  toast : mobile_ui::ToastHost
+  // The scroll of each tab's page, kept while the app is open.
+  scrolls : Array[TabScroll]
+  // What is typed and not yet sent, by workspace and conversation.
+  drafts : Map[String, ui::Field]
+  // A task was asked for from the New task sheet: it opens once it is made.
+  requested : signals::Signal[Bool]
+  pushes : signals::Ref[Int]
+  // Done once, when the first sign-in has landed.
+  after_landing : signals::Ref[Option[() -> Unit]]
+}
+
+///| The app as it opens: Home, In progress chosen.
+pub fn Phone::new(model : comma_app_state::AppModel, platforms~ : Array[comma_phone::Platform] = []) -> Phone {
+  Phone::{
+    model,
+    platforms,
+    tab: signals::signal(tab_home),
+    nav: nav::NavController::new("root", ""),
+    bucket: signals::signal(comma_app_state::TaskState::InProgress),
+    presence: mobile_ui::SheetPresence::new(),
+    new_task: mobile_ui::SheetHost::new(),
+    filters: mobile_ui::SheetHost::new(),
+    menu: mobile_ui::MenuHost::new(),
+    dialog: mobile_ui::DialogHost::new(),
+    toast: mobile_ui::ToastHost::new(),
+    scrolls: [TabScroll::new(), TabScroll::new(), TabScroll::new(), TabScroll::new()],
+    drafts: Map::new(),
+    requested: signals::signal(false),
+    pushes: ui::ref_new(0),
+    after_landing: ui::ref_new(None),
+  }
+}
+
+///| Opens the page `route` over what is on the screen; the page already on top stays.
+pub fn Phone::push(self : Phone, route : String) -> Unit {
+  if self.top() == route {
+    return
+  }
+  self.pushes.v = self.pushes.v + 1
+  comma_ui::cause(fn() { self.nav.push("p\{self.pushes.v}", route) })
+}
+
+///| Back one page. Whether there was one to leave.
+pub fn Phone::back(self : Phone) -> Bool {
+  let mut went = false
+  comma_ui::cause(fn() { went = self.nav.pop() })
+  went
+}
+
+///| The page on top, `""` for the tabs.
+pub fn Phone::top(self : Phone) -> String {
+  signals::untracked(fn() { self.top_now() })
+}
+
+///| The page on top (followed).
+pub fn Phone::top_now(self : Phone) -> String {
+  match self.nav.current() {
+    Some(e) => e.route
+    None => ""
+  }
+}
+
+///| A tab chosen.
+pub fn Phone::select(self : Phone, tab : Int) -> Unit {
+  if self.tab.untracked() != tab {
+    self.tab.set(tab)
+  }
+}
+
+///| A task's page.
+pub fn Phone::open_task(self : Phone, id : String) -> Unit {
+  self.push("task:" + id)
+}
+
+///| The chat with Comma.
+pub fn Phone::open_router(self : Phone) -> Unit {
+  self.push("router:")
+}
+
+///| A category of Settings.
+pub fn Phone::open_category(self : Phone, t : comma_app_state::SettingsTab) -> Unit {
+  self.push("category:" + t.id())
+}
+
+///| The New task sheet over what is on the screen.
+pub fn Phone::open_new_task(self : Phone) -> Unit {
+  self.model.act(comma_app_state::AppAction::OpenNewTask)
+}
+
+///| What is typed in the conversation `key` of the workspace now.
+pub fn Phone::draft(self : Phone, key : String) -> ui::Field {
+  match self.drafts.get(key) {
+    Some(f) => f
+    None => {
+      let f = ui::Field::new()
+      self.drafts.set(key, f)
+      f
+    }
+  }
+}
+
+///| Back to how the app opens (signed out: the next sign-in starts on Home).
+pub fn Phone::reset(self : Phone) -> Unit {
+  self.nav.pop_to_root()
+  self.new_task.close()
+  self.filters.close()
+  self.menu.close()
+  self.dialog.close()
+  self.drafts.clear()
+  self.requested.set(false)
+  self.select(tab_home)
+}
+
+///| A page's word and its id: `task:t-1` is `("task", "t-1")`.
+pub fn route_parts(route : String) -> (String, String) {
+  let i = route.index_of(":")
+  if i < 0 {
+    return (route, "")
+  }
+  (route.slice(0, i).to_string(), route.slice(i + 1, route.length()).to_string())
+}
+
+///| The model's route for where the phone is (followed), None where the model keeps its own: a task's page is that task's
+///| chat, its Inbox row when opened from the Inbox; the chat with Comma and Home are Home; Settings has none.
+pub fn Phone::route_wanted(self : Phone) -> Option[comma_app_state::Route] {
+  let tab = self.tab.get()
+  let (word, id) = route_parts(self.top_now())
+  match word {
+    "task" => Some(if tab == tab_inbox { comma_app_state::Route::InboxOpen(id) } else { comma_app_state::Route::Chat(id) })
+    "router" => Some(comma_app_state::Route::Home)
+    "apps" | "app" => Some(comma_app_state::Route::Place(comma_app_state::Nav::Apps))
+    "drive" => Some(comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+    "plugins" => Some(comma_app_state::Route::Place(comma_app_state::Nav::Plugins))
+    "" | "search" =>
+      match tab {
+        0 => Some(comma_app_state::Route::Home)
+        1 => Some(comma_app_state::Route::Place(comma_app_state::Nav::Inbox))
+        2 => Some(comma_app_state::Route::Place(comma_app_state::Nav::People))
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///| Goes where the model's route `r` is (a link opened, where a sign-in lands).
+pub fn Phone::adopt(self : Phone, r : comma_app_state::Route) -> Unit {
+  match r {
+    comma_app_state::Route::Home | comma_app_state::Route::Tasks(_, _, _) => self.select(tab_home)
+    comma_app_state::Route::Place(place) =>
+      match place {
+        comma_app_state::Nav::Home | comma_app_state::Nav::Tasks => self.select(tab_home)
+        comma_app_state::Nav::Inbox => self.select(tab_inbox)
+        comma_app_state::Nav::People => self.select(tab_people)
+        comma_app_state::Nav::Apps => { self.select(tab_more); self.push("apps:") }
+        comma_app_state::Nav::Drive => { self.select(tab_more); self.push("drive:") }
+        comma_app_state::Nav::Plugins => { self.select(tab_more); self.push("plugins:") }
+        _ => ()
+      }
+    _ => ()
+  }
+}
+
+///| The scroll a tab's page sits on, once it is laid out (the shell keeps it to itself; the page's bar folds by it).
+pub struct TabScroll {
+  at : signals::Ref[Option[view::Scroll]]
+  found : signals::Signal[Bool]
+}
+
+pub fn TabScroll::new() -> TabScroll {
+  TabScroll::{ at: ui::ref_new(None), found: signals::signal(false) }
+}
+
+///| Finds the scroll `col` sits on, as `col` is first laid out.
+pub fn TabScroll::find(self : TabScroll, col : view::View) -> Unit {
+  let _ = col.on_layout(fn(_x, _y, _w, _h) {
+    if self.at.v is None {
+      self.at.v = col.scroll_holding()
+      if self.at.v is Some(_) {
+        self.found.set(true)
+      }
+    }
+  })
+  // (made again at the next sign-in: the page's scroll goes with it)
+  let _ = col.owns(fn() {
+    self.at.v = None
+    self.found.set(false)
+  })
+}
+
+///| The scroll (followed), None before it is found.
+pub fn TabScroll::scroll(self : TabScroll) -> Option[view::Scroll] {
+  if self.found.get() { self.at.v } else { None }
+}
+
+///| How far it is drawn scrolled (followed).
+pub fn TabScroll::scrolled(self : TabScroll) -> Double {
+  match self.scroll() {
+    Some(s) => s.drawn_now()
+    None => 0.0
+  }
+}

@@ -77,6 +77,7 @@ test "router onboarding bridge: shown → tasks read in the locale and told to t
   b.act(comma_app_state::AppAction::RouterOnboarding(comma_app_state::RouterOnboardingAct::RouterShown(true)))
   ob_step(host, b)
   debug_assert(host.has_request("GET", OB_TASKS), "shown again: read again")
+  b.assert_current()
 }
 
 test "router onboarding bridge: the desktop's computer context put for the workspace; the tasks read again once taken" {
@@ -85,13 +86,12 @@ test "router onboarding bridge: the desktop's computer context put for the works
   ob_step(host, b)
   debug_assert(host.respond("GET", OB_TASKS, 200, "{\"source\":\"starter\",\"tasks\":[{\"id\":\"plan\",\"title\":\"Plan my week\",\"reason\":null,\"prompt\":\"Plan my week\",\"brand\":\"comma\",\"required_plugins\":[]}]}"), "starter")
   ob_step(host, b)
-  debug_assert(b.workspace_open() == "ws_o", "the workspace open")
-  b.report_computer_context(b.workspace_open(), comma_protocol::ComputerContext::{
+  b.report_computer_context("ws_o", comma_protocol::ComputerContext::{
     device_name: Some("Lin-Mac"),
     platform: Some("linux"),
-    installed_apps: [].to_imm(),
+    installed_apps: ImmArray::new(),
     active_repos: [comma_protocol::ComputerRepo::{ name: "comma", branch: Some("main"), remote_host: Some("github.com"), updated_at: Some(1796000000L) }].to_imm(),
-    recent_docs: [].to_imm(),
+    recent_docs: ImmArray::new(),
   })
   debug_assert(host.respond("PUT", "/v1/comma/workspaces/ws_o/onboarding/computer-context", 200, "{\"ok\":true,\"observed_at\":1796000000}"), "taken")
   ob_step(host, b)
@@ -101,4 +101,5 @@ test "router onboarding bridge: the desktop's computer context put for the works
     Some(t) => debug_assert(t.source == "computer" && t.tasks[0].id == "repo", "the computer's tasks told")
     None => debug_assert(false, "none told")
   }
+  b.assert_current()
 }

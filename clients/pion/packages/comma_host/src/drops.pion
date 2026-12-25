@@ -182,7 +182,7 @@ pub fn DropHost::take_paths_into_drive(self : DropHost, paths : Array[ui::Droppe
   self.bridge.act(comma_app_state::AppAction::FilesHeld(None))
   let srcs : Array[String] = []
   for p in paths {
-    if !p.dir && p.path != "" {
+    if p.path != "" {
       srcs.push(p.path)
     }
   }
@@ -193,6 +193,7 @@ pub fn DropHost::take_paths_into_drive(self : DropHost, paths : Array[ui::Droppe
     self.attached = self.attached + 1
   } else {
     self.refused = self.refused + 1
+    self.bridge.drive_upload_failed()
   }
 }
 

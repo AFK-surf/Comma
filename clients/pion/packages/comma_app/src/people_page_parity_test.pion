@@ -1,0 +1,305 @@
+// People as PeopleRoute.tsx, PersonTasks.tsx, PeoplePicker.tsx and AvatarStack.tsx do it: what a change came to said
+// once, whatever shows then; a Task row's faces and its `⋯` over the row's end; the rail's three states in its middle;
+// a person gone from People; whom a Task together is with, chosen in one opening of the menu, never no one; what is
+// typed kept while People changes under it.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn pg_result(id : Int, origin : String, failed : String) -> comma_app_state::RequestResultRow {
+  comma_app_state::RequestResultRow::{ id, place: "ws_a", key: "x", failed, origins: [origin], invite: None }
+}
+
+// (the origin People's last change went out with)
+fn pg_origin(fx : Array[comma_app_state::Effect]) -> String {
+  let mut out = ""
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::RequestFrom(o, _)) => out = o
+      _ => ()
+    }
+  }
+  out
+}
+
+fn pg_task(id : String, title : String) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title, state: comma_app_state::TaskState::InProgress, assignee: "", priority: 0, updated_ms: comma_app_state::fixture_now_ms - 120000L, report: "" }
+}
+
+fn pg_meta(id : String, together : Array[String]) -> comma_app_state::TaskMeta {
+  comma_app_state::TaskMeta::{ requested_by_avatar: "", host: None, id, activity: "running", labels: [], origin: "", pull: None, repeats: None, together, together_count: together.length(), runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }
+}
+
+// (how strong `words` show within `r`, 0 where they do not)
+fn pg_seen(t : ui::Tester, words : String, r : (Double, Double, Double, Double)) -> Double {
+  let mut best = 0.0
+  for d in t.drawn() {
+    if d.words == words && d.x >= r.0 - 0.5 && d.x + d.w <= r.0 + r.2 + 0.5 && d.y >= r.1 - 0.5 && d.y + d.h <= r.1 + r.3 + 0.5 && d.alpha > best {
+      best = d.alpha
+    }
+  }
+  best
+}
+
+fn pg_middle(r : (Double, Double, Double, Double)) -> (Double, Double) {
+  (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+}
+
+test "people results: a block said done by name, a refusal in its words, one no longer waiting read again; each once, none of another view's" {
+  let m = pp_model()
+  let fx = effects_of(m)
+  // (Block is a Team workspace's)
+  let feed = comma_app_state::SettingsFeed::{ ..pp_feed([pp_person("u_a", "Ann Lee", sends=Some(("g_a", false)))]), team: true }
+  pp_load(m, feed)
+  m.act(comma_app_state::AppAction::OpenPerson(Some("u_a")))
+  let t = page(m)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("people_actions", args=[("name", "Ann Lee")]))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("people_block", args=[("name", "Ann Lee")]))
+  t.run_for(300.0)
+  debug_assert(pp_settings(fx).contains(comma_app_state::SettingsCmd::Block("u_a")), "blocked")
+  let done = msg("people_blocked", args=[("name", "Ann Lee")])
+  debug_assert(!shows(t, done), "nothing said before its answer")
+  let from = pg_origin(fx)
+  let said = fn(rs : Array[comma_app_state::RequestResultRow]) {
+    pp_load(m, comma_app_state::SettingsFeed::{ ..feed, request_results: rs })
+    t.run_for(300.0)
+  }
+  // (told on another page too)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Tasks)))
+  said([pg_result(1, from, "")])
+  debug_assert(shows(t, done), "said, by name")
+  t.run_for(comma_ui::toast_stays + 1000.0)
+  said([pg_result(1, from, ""), pg_result(2, "settings", "conflict"), pg_result(3, "settings", "")])
+  debug_assert(!shows(t, done) && !shows(t, msg("task_requests_failed")), "not again; Settings' are Settings'")
+  said([pg_result(4, from, "conflict")])
+  debug_assert(shows(t, msg("task_requests_failed")) && !shows(t, done), "refused")
+  t.run_for(comma_ui::toast_stays + 1000.0)
+  let read = pp_settings(fx).length()
+  said([pg_result(5, from, "task_request_closed")])
+  let after = pp_settings(fx)
+  debug_assert(shows(t, msg("task_requests_no_longer_waiting")) && after.length() > read && after[after.length() - 1] == comma_app_state::SettingsCmd::OpenArea("incoming_requests"), "no longer waiting: said, and read again")
+  t.dispose()
+}
+
+test "people results: the Inbox leaves a failure People asked to People" {
+  let m = pp_model()
+  let feed = pp_feed([pp_person("u_a", "Ann Lee")])
+  pp_load(m, feed)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  let t = page(m)
+  t.run_for(300.0)
+  let r = comma_app_state::RequestResultRow::{ ..pg_result(1, people_origin + ":", "conflict"), key: "task_request:rq1" }
+  let mut told = 0
+  pp_load(m, comma_app_state::SettingsFeed::{ ..feed, request_results: [r] })
+  t.run_for(300.0)
+  for d in t.drawn() {
+    if d.words == msg("task_requests_failed") && d.alpha > 0.5 { told = told + 1 }
+  }
+  debug_assert(told == 1, "said once: \{told}")
+  t.dispose()
+}
+
+test "people tasks: a row's faces are who its Task is with: the account first and all it was started with, a request its person alone" {
+  let m = pp_model()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Me("u_me")))))
+  let people = [pp_person("p1", "Pat Lee"), pp_person("p2", "Quinn Ma"), pp_person("p3", "Rui Sun")]
+  pp_load(m, pp_feed(people))
+  m.act(comma_app_state::AppAction::TasksLoaded([pg_task("t_1", "Plan the offsite")]))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([pg_meta("t_1", ["p1", "p2", "new@example.com"])]))))
+  let row = comma_app_state::PersonTaskRow::{ key: "host:t_1", together: true, title: "Plan the offsite", bucket: None, waiting: false, asked: false, at_ms: 0L, word: "", action: "", actions: [], task_id: "t_1", request: "", open: comma_app_state::PersonOpen::PersonTask("t_1") }
+  let ids = fn(r : comma_app_state::PersonTaskRow) {
+    let (fs, n) = signals::untracked(fn() { person_row_faces(m, people[0], r) })
+    let out : Array[String] = []
+    for f in fs { out.push(f.id + "=" + f.name) }
+    (out.join(","), n)
+  }
+  let (host, n) = ids(row)
+  debug_assert(host.starts_with("u_me=") && host.ends_with(",p1=Pat Lee,p2=Quinn Ma,new@example.com=@") && n == 3, "its own first, then everyone: \{host} \{n}")
+  let collab = comma_app_state::CollabRow::{ id: "c1", invited: false, title: "Build", task: "cnv", group: "g", workspace: "w", host: "p1", host_name: "Pat", host_avatar: "", members: ["p3"], member_people: [("p2", "Quinn", ""), ("p3", "Rui", "")], at_ms: 0L, task_status: "" }
+  pp_load(m, comma_app_state::SettingsFeed::{ ..pp_feed(people), collabs: Some([collab]) })
+  debug_assert(ids({ ..row, key: "member:c1", request: "c1", task_id: "cnv" }).0 == "p1=Pat Lee,p3=Rui Sun", "its host and the active ones")
+  debug_assert(ids({ ..row, key: "incoming:rq", request: "rq", task_id: "" }).0 == "p1=Pat Lee", "a request: the person")
+}
+
+test "people tasks: a row's menu button stands over its end only while the row is pointed at or its menu open, the time gone meanwhile" {
+  let m = pp_model()
+  pp_load(m, pp_feed([pp_person("p1", "Pat Lee")]))
+  m.act(comma_app_state::AppAction::TasksLoaded([pg_task("t_1", "Plan the offsite")]))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([pg_meta("t_1", ["p1"])]))))
+  m.act(comma_app_state::AppAction::OpenPerson(Some("p1")))
+  let t = page(m)
+  t.move_to(2.0, 2.0)
+  t.run_for(400.0)
+  let row = t.get(view::Role::Button, label="Plan the offsite").rect
+  let time = relative_words(comma_app_state::fixture_now_ms - 120000L, signals::untracked(fn() { m.clock.get() }))
+  debug_assert(pg_seen(t, time, row) > 0.9 && marks_in(t, (row.0 + row.2 - 44.0, row.1, 44.0, row.3)) == 0, "at rest: its time, no button")
+  let (x, y) = pg_middle(row)
+  t.move_to(x, y)
+  t.run_for(400.0)
+  let more = t.get(view::Role::Button, label=msg("inbox_item_actions")).rect
+  debug_assert(pg_seen(t, time, row) < 0.1 && more.0 + more.2 <= row.0 + row.2 && more.0 > row.0 + row.2 - 44.0, "pointed at: the button in the time's place")
+  t.click(view::Role::Button, label=msg("inbox_item_actions"))
+  t.move_to(2.0, 2.0)
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("people_collab_close")) && pg_seen(t, time, row) < 0.1, "its menu open: still there")
+  t.key(ui::key_escape)
+  t.run_for(500.0)
+  debug_assert(!shows(t, msg("people_collab_close")), "closed")
+  t.dispose()
+}
+
+test "people rail: reading, failed and no one yet each stand in the rail's middle" {
+  let m = pp_model()
+  pp_load(m, comma_app_state::settings_feed_empty)
+  let t = page(m)
+  t.run_for(400.0)
+  let rail_mid = fn(r : (Double, Double, Double, Double)) { let (_, y) = pg_middle(r); y > 300.0 && y < 600.0 }
+  let loading = t.get(view::Role::Status, label=msg("people_loading")).rect
+  debug_assert(rail_mid(loading), "reading: \{loading.1}")
+  pp_load(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, people_failed: "server_error" })
+  t.run_for(400.0)
+  let retry = t.get(view::Role::Button, label=msg("common_retry")).rect
+  debug_assert(rail_mid(retry) && (pg_middle(retry).0 - pg_middle(loading).0).abs() < 2.0, "failed: \{retry.0} \{retry.1}")
+  pp_load(m, pp_feed([]))
+  t.run_for(400.0)
+  let mut ys : Array[Double] = []
+  for d in t.drawn() {
+    if d.words == msg("people_empty_title") { ys.push(d.y + d.h / 2.0) }
+  }
+  debug_assert(ys.length() == 1 && ys[0] > 300.0 && ys[0] < 600.0, "no one yet: \{ys.length()}")
+  t.dispose()
+}
+
+test "people add: Add and the pane's two buttons say on hover what they do" {
+  let m = pp_model()
+  pp_load(m, pp_feed([]))
+  let t = page(m)
+  t.run_for(300.0)
+  for b in [("people_add_link", "people_add_link_tooltip"), ("people_add_enter", "people_add_enter_tooltip")] {
+    t.move_to(2.0, 2.0)
+    t.run_for(600.0)
+    debug_assert(!shows(t, msg(b.1)), "not before")
+    let (x, y) = pg_middle(t.get(view::Role::Button, label=msg(b.0)).rect)
+    t.move_to(x, y)
+    t.run_for(1500.0)
+    debug_assert(shows(t, msg(b.1)), "said on hover: \{b.0}")
+  }
+  t.dispose()
+}
+
+test "people detail: a person gone from People leaves the pane to pick another; one said anew keeps the page" {
+  let m = pp_model()
+  let ann = pp_person("u_a", "Ann Lee", sends=Some(("g_a", false)))
+  pp_load(m, pp_feed([ann, pp_person("u_b", "Bo Chen")]))
+  m.act(comma_app_state::AppAction::OpenPerson(Some("u_a")))
+  let t = page(m)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("people_task_together")) is Some(_), "Ann's page")
+  pp_load(m, pp_feed([{ ..ann, name: "Ann Li" }, pp_person("u_b", "Bo Chen")]))
+  t.run_for(300.0)
+  debug_assert(shows(t, "Ann Li") && !shows(t, "Ann Lee"), "her new name")
+  pp_load(m, pp_feed([pp_person("u_b", "Bo Chen")]))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("people_task_together")) is None && shows(t, msg("people_pick")), "gone: pick another")
+  t.dispose()
+}
+
+test "people picker: stays open for more, tells who is in, and never lets the last one go" {
+  let m = pp_model()
+  pp_load(m, pp_feed([pp_person("u_a", "Ann Lee", sends=Some(("g_a", false))), pp_person("u_b", "Bo Chen"), pp_person("u_c", "Cai Wu")]))
+  m.act(comma_app_state::AppAction::OpenPerson(Some("u_a")))
+  let t = page(m)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("people_task_together"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("people_add_people"))
+  t.run_for(300.0)
+  let with = fn() { signals::untracked(fn() { match m.together.get() { Some(d) => d.with; None => [] } }) }
+  t.click(view::Role::MenuItemCheckbox, label="Ann Lee")
+  t.run_for(300.0)
+  debug_assert(with() == ["u_a"], "the last one stays")
+  t.click(view::Role::MenuItemCheckbox, label="Bo Chen")
+  t.run_for(300.0)
+  t.click(view::Role::MenuItemCheckbox, label="Cai Wu")
+  t.run_for(300.0)
+  debug_assert(with() == ["u_a", "u_b", "u_c"], "two more in one opening")
+  t.click(view::Role::MenuItemCheckbox, label="Ann Lee")
+  t.run_for(300.0)
+  debug_assert(with() == ["u_b", "u_c"], "with others, she can go")
+  t.dispose()
+}
+
+test "people faces: one added grows in and one taken out shrinks away, the others sliding; those there first are just there" {
+  let m = pp_model()
+  pp_load(m, pp_feed([pp_person("u_a", "Ann Lee", sends=Some(("g_a", false))), pp_person("u_b", "Bo Chen")]))
+  let who : signals::Signal[Array[StackFace]] = signals::signal([StackFace::{ id: "a", name: "Ann", picture: "" }])
+  let t = ui::Tester::tree(fn(r : view::View) {
+    let _ = r.box(fn(holder : view::View) -> Unit {
+      let _ = holder.row(view::Live::Is(true))
+      let _ = face_stack_live(holder, m, fn() { who.get() })
+      let _ = words_node(holder, fn() { "after" }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+    })
+  }, w=400.0, h=200.0, theme=comma_ui::ui_theme, platform=0, loc="people_faces")
+  // (how much room it takes: where what follows it stands)
+  let wide = fn() {
+    let mut x = 0.0
+    for d in t.drawn() {
+      if d.words == "after" { x = d.x }
+    }
+    x
+  }
+  t.run_for(16.0)
+  let one = wide()
+  debug_assert(one > 20.0, "there at once: \{one}")
+  comma_ui::cause(fn() { who.set([StackFace::{ id: "a", name: "Ann", picture: "" }, StackFace::{ id: "b", name: "Bo", picture: "" }]) })
+  t.run_for(60.0)
+  let part = wide()
+  t.run_for(800.0)
+  let two = wide()
+  debug_assert(part > one && part < two, "growing: \{one}, \{part}, \{two}")
+  comma_ui::cause(fn() { who.set([StackFace::{ id: "b", name: "Bo", picture: "" }]) })
+  t.run_for(100.0)
+  let less = wide()
+  t.run_for(800.0)
+  debug_assert(less < two && less > one && (wide() - one).abs() < 1.0, "shrinking: \{two}, \{less}, \{wide()}")
+  t.dispose()
+}
+
+test "people together: what is typed and the keyboard stay while People changes; one gone leaves the Task" {
+  let m = pp_model()
+  let fx = effects_of(m)
+  let ann = pp_person("u_a", "Ann Lee", sends=Some(("g_a", false)))
+  let bo = pp_person("u_b", "Bo Chen")
+  pp_load(m, pp_feed([ann, bo]))
+  m.act(comma_app_state::AppAction::OpenPerson(Some("u_a")))
+  let t = page(m)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("people_task_together"))
+  t.run_for(400.0)
+  t.type_text("Plan it")
+  m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherWith(["u_a", "u_b"], [])))
+  t.run_for(300.0)
+  t.type_text(" now")
+  debug_assert(t.field_words() == "Plan it now", "with one more: \{t.field_words()}")
+  pp_load(m, pp_feed([bo, pp_person("u_c", "Cai Wu")]))
+  t.run_for(300.0)
+  t.type_text("!")
+  debug_assert(t.field_words() == "Plan it now!" && shows(t, msg("people_together_with", args=[("names", "Bo Chen")])), "Ann gone: with Bo: \{t.field_words()}")
+  t.click(view::Role::Button, label=msg("station_task_together_start"))
+  t.run_for(100.0)
+  let mut asked = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::StartTogether(_, ws, with, _, words) => asked = ws == "ws_a" && with == ["u_b"] && words == "Plan it now!"
+      _ => ()
+    }
+  }
+  debug_assert(asked, "started with Bo alone")
+  t.dispose()
+}

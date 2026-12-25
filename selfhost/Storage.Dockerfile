@@ -20,15 +20,20 @@ RUN MC_RELEASE=RELEASE go run buildscripts/gen-ldflags.go 2025-08-13T08:35:41Z >
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 10001 --create-home storage
 
 FROM runtime AS minio
 COPY --from=minio-build /out/minio /usr/bin/minio
 COPY --from=minio-build /src/LICENSE /licenses/LICENSE
+# A new volume takes the owner of this directory.
+RUN install -d -o 10001 -g 10001 /data
+USER 10001:10001
 ENTRYPOINT ["minio"]
 CMD ["server", "/data"]
 
 FROM runtime AS mc
 COPY --from=mc-build /out/mc /usr/bin/mc
 COPY --from=mc-build /src/LICENSE /src/CREDITS /licenses/
+USER 10001:10001
 ENTRYPOINT ["mc"]

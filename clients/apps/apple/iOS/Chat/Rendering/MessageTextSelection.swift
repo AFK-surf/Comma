@@ -265,10 +265,11 @@ private extension UIView {
 
     /// The bubbles' measures (`MarkdownBlockView`, `MarkdownListView`, `MarkdownTableView`), so a bubble keeps its
     /// shape when its text becomes selectable.
-    private static let lineSpacing: CGFloat = 3
-    private static let blockSpacing: CGFloat = 12
-    private static let headingSpacing: CGFloat = 20
-    private static let itemSpacing: CGFloat = 8
+    private static let lineSpacing = CommaTheme.replyLineSpacing
+    private static let blockSpacing: CGFloat = 14
+    private static let headingSpacing: CGFloat = 22
+    private static let headingFollowSpacing: CGFloat = 8
+    private static let itemSpacing: CGFloat = 10
     private static let markerGap: CGFloat = 6
     private static let quoteIndent: CGFloat = 16
     private static let cellPadding: CGFloat = 24
@@ -279,22 +280,33 @@ private extension UIView {
     private static var codeFont: UIFont {
         .monospacedSystemFont(ofSize: UIFont.preferredFont(forTextStyle: .subheadline).pointSize, weight: .regular)
     }
-    private static var tableFont: UIFont { .preferredFont(forTextStyle: .subheadline) }
+    private static var tableFont: UIFont { .preferredFont(forTextStyle: .subheadline).withTabularDigits }
+    private static var tableCodeFont: UIFont {
+        .monospacedSystemFont(ofSize: UIFont.preferredFont(forTextStyle: .footnote).pointSize, weight: .regular)
+    }
 
     /// A person's message as its bubble draws it (`MessageBubbles.inline`), in `color`.
     static func person(_ value: AttributedString, color: UIColor) -> NSAttributedString {
         let palette = Palette(text: color, link: color, colorsCode: false)
         let out = NSMutableAttributedString()
         append(styled(value, font: bodyFont, palette: palette, mentions: true), to: out, font: bodyFont, spacing: 0, indent: 0,
-               lineSpacing: 0)
+               lineSpacing: CommaTheme.personLineSpacing)
         return out
     }
 
     /// The blocks of one prose bubble.
     static func prose(_ blocks: [MarkdownBlock]) -> NSAttributedString {
         let out = NSMutableAttributedString()
-        blocks.forEach { append($0, to: out, leading: 0, depth: 0) }
+        for (position, block) in blocks.enumerated() {
+            append(block, to: out, leading: 0, depth: 0, spacing: position == 0 ? nil : spacing(before: block, after: blocks[position - 1]))
+        }
         return out
+    }
+
+    private static func spacing(before block: MarkdownBlock, after previous: MarkdownBlock, nested: Bool = false) -> CGFloat {
+        if case .heading = previous { return headingFollowSpacing }
+        if case .heading = block { return headingSpacing }
+        return nested ? itemSpacing : blockSpacing
     }
 
     static func code(_ text: String) -> NSAttributedString {
@@ -313,7 +325,7 @@ private extension UIView {
     private static func cells(_ table: MarkdownTable) -> [[NSAttributedString]] {
         let palette = Palette()
         return ([table.head] + table.rows).enumerated().map { index, row in
-            row.map { styled($0, font: index == 0 ? tableFont.with(.traitBold) : tableFont, palette: palette) }
+            row.map { styled($0, font: index == 0 ? tableFont.with(.traitBold) : tableFont, code: tableCodeFont, palette: palette) }
         }
     }
 
@@ -391,13 +403,15 @@ private extension UIView {
                 let first = index == 0 ? above : itemSpacing
                 let blocks = item.blocks.isEmpty ? [MarkdownBlock.paragraph(AttributedString(" "))] : item.blocks
                 for (position, child) in blocks.enumerated() {
-                    append(child, to: out, leading: content, depth: depth + 1, spacing: position == 0 ? first : itemSpacing,
+                    append(child, to: out, leading: content, depth: depth + 1,
+                           spacing: position == 0 ? first : self.spacing(before: child, after: blocks[position - 1], nested: true),
                            marker: position == 0 ? (mark, x) : nil)
                 }
             }
         case .quote(let blocks):
             for (position, child) in blocks.enumerated() {
-                append(child, to: out, leading: leading + quoteIndent, depth: depth, spacing: position == 0 ? above : itemSpacing)
+                append(child, to: out, leading: leading + quoteIndent, depth: depth,
+                       spacing: position == 0 ? above : self.spacing(before: child, after: blocks[position - 1], nested: true))
             }
         case .code(_, let text):
             line(NSAttributedString(string: text, attributes: [.font: codeFont, .foregroundColor: palette.text]), font: codeFont,
@@ -426,7 +440,7 @@ private extension UIView {
         style.headIndent = indent
         if let tabs { style.tabStops = tabs }
         let range = NSRange(location: start, length: out.length - start)
-        out.addAttribute(.swiftUILineSpacing, value: lineSpacing, range: range)
+        out.addAttribute(.spaceAfterLine, value: max(lineSpacing, leading(font)), range: range)
         // A nested text (a table's rows) keeps the paragraph styles it came with.
         out.enumerateAttribute(.paragraphStyle, in: range) { value, part, _ in
             if value == nil { out.addAttribute(.paragraphStyle, value: style, range: part) }
@@ -435,9 +449,10 @@ private extension UIView {
         let end = (out.string as NSString).paragraphRange(for: NSRange(location: start, length: 0))
         let current = out.attribute(.paragraphStyle, at: start, effectiveRange: nil) as? NSParagraphStyle ?? style
         let first = current.mutableCopy() as! NSMutableParagraphStyle
-        // The line above ends with its line spacing, which SwiftUI leaves out after a text's last line.
+        // The line above ends with its line spacing, or its font's leading, which SwiftUI leaves out after a text's
+        // last line.
         if start > 0 {
-            let before = out.attribute(.swiftUILineSpacing, at: start - 1, effectiveRange: nil) as? CGFloat
+            let before = out.attribute(.spaceAfterLine, at: start - 1, effectiveRange: nil) as? CGFloat
             first.paragraphSpacingBefore = max(0, spacing - (before ?? 0))
         }
         if let hanging { first.firstLineHeadIndent = hanging }
@@ -466,7 +481,8 @@ private extension UIView {
     /// Inline text in UIKit's attributes: emphasis as the font's traits, code and formulas in the code face, a link
     /// in the link colour. A link opens nothing here, so a touch on it starts a selection. The one font the text
     /// sets itself is the code face in an agent's message and, with `mentions`, a mention's weight in a person's.
-    private static func styled(_ value: AttributedString, font: UIFont, palette: Palette, mentions: Bool = false) -> NSAttributedString {
+    private static func styled(_ value: AttributedString, font: UIFont, code: UIFont? = nil, palette: Palette,
+                               mentions: Bool = false) -> NSAttributedString {
         let out = NSMutableAttributedString()
         for run in value.runs {
             let intent = run.inlinePresentationIntent ?? []
@@ -474,7 +490,7 @@ private extension UIView {
             var attributes: [NSAttributedString.Key: Any] = [.foregroundColor: palette.text]
             if intent.contains(.code) || (run.swiftUI.font != nil && !mentions) {
                 // An agent's inline code, and a formula's source, which has no fill.
-                runFont = codeFont
+                runFont = code ?? codeFont
                 if palette.colorsCode, intent.contains(.code) || run.swiftUI.backgroundColor != nil {
                     attributes[.backgroundColor] = UIColor(CommaTheme.markdownInlineCodeBackground)
                     attributes[.foregroundColor] = UIColor(CommaTheme.markdownInlineCode)
@@ -499,11 +515,19 @@ private extension UIView {
 }
 
 private extension NSAttributedString.Key {
-    /// The line spacing SwiftUI gives the paragraph, which the paragraph after it reads.
-    static let swiftUILineSpacing = NSAttributedString.Key("surf.comma.swiftUILineSpacing")
+    /// What the text view keeps under each of the paragraph's lines, which the paragraph after it takes off its spacing.
+    static let spaceAfterLine = NSAttributedString.Key("surf.comma.spaceAfterLine")
 }
 
 private extension UIFont {
+    /// The font with digits of one width, as `Font.monospacedDigit()` gives it.
+    var withTabularDigits: UIFont {
+        UIFont(descriptor: fontDescriptor.addingAttributes([.featureSettings: [[
+            UIFontDescriptor.FeatureKey.type: kNumberSpacingType,
+            UIFontDescriptor.FeatureKey.selector: kMonospacedNumbersSelector,
+        ]]]), size: 0)
+    }
+
     func with(_ trait: UIFontDescriptor.SymbolicTraits) -> UIFont {
         fontDescriptor.withSymbolicTraits(fontDescriptor.symbolicTraits.union(trait)).map { UIFont(descriptor: $0, size: 0) } ?? self
     }

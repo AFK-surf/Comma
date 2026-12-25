@@ -27,11 +27,8 @@ defmodule SalixIM.GroupTriageDbErrorTest do
       do: {:ok, SystemsRuntime.fetch_env!(:salix_im, :db_error_test_voice).()}
   end
 
-  # The model: wakes an AI colleague's Router, and replies for a Swarm.
   defmodule Evaluator do
     @moduledoc false
-    def evaluate(%{"mode" => "operator_wake"}, _identity), do: {:ok, %{"kind" => "wake"}}
-
     def evaluate(_request, _identity),
       do: {:ok, %{"kind" => "reply", "text" => "Retry the pull."}}
   end
@@ -339,32 +336,18 @@ defmodule SalixIM.GroupTriageDbErrorTest do
     refute_received :handed_off
   end
 
-  for {name, voice, fork?} <- [
-        {"a Swarm's reply", :triage, false},
-        {"an AI colleague's wake-up", :operator, false},
-        {"an AI colleague's own reply", :operator, true},
-        {"a hand-off to a CMFT Router", :router, false}
+  for {name, voice} <- [
+        {"a Swarm's reply", :triage},
+        {"a hand-off to a CMFT Router", :router}
       ] do
     @voice voice
-    @fork fork?
 
     test "#{name}: an unreadable send authority is no lost lease and writes nothing", ctx do
       :ok = store_ambient(ctx.connects["lark"], "grant")
       {batch, now} = claim()
       lose_db_at_voice(@voice, 2, ctx.down)
 
-      fork =
-        if @fork,
-          do: [
-            fork_evaluator: fn request, identity, _opts ->
-              Evaluator.evaluate(request |> Map.delete("mode"), identity)
-            end,
-            fork_providers: ["lark"],
-            fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}]
-          ],
-          else: []
-
-      {outcome, log} = process(batch, opts(now, fork), ctx.live)
+      {outcome, log} = process(batch, opts(now, []), ctx.live)
       assert %{state: "retry", reason_code: "send_authority_check_failed"} = outcome
       assert log =~ "stage=send_authority_check_failed reason=queue_timeout"
       refute_received :wrote

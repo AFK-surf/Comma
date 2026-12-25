@@ -1,0 +1,109 @@
+// The marks before a list's items in a reply, as the browser draws MarkdownStream's (`packages/ui/src/styles.css`
+// `.markdown-stream-list`): a number ending a space before its item; a disc, a circle or a square, a shape and not a
+// letter; a task's box, where its item starts.
+
+import "comma_tokens"
+import "comma_ui"
+import "view"
+
+///|
+/// An unordered list's mark: a disc; a circle within an unordered list; a square from the third list on.
+enum ListShape {
+  Disc
+  Circle
+  Square
+}
+
+fn list_shape(lists : Int, under_bullets : Bool) -> ListShape {
+  if lists >= 2 { ListShape::Square } else if under_bullets { ListShape::Circle } else { ListShape::Disc }
+}
+
+///|
+/// The mark of the item `li`, a row, before its words: `inset` wide, the list's own (`padding-inline-start`), and a task's
+/// box after it. `number` is an ordered item's; `said` what a task's box is read out as.
+fn list_mark_node(li : view::View, checked : Option[Bool], number : Option[Int], shape : ListShape, inset : Double, role : comma_tokens::TypeRole, said : () -> String) -> Unit {
+  let ink = fn() { comma_ui::colors().markdown_text_primary }
+  let half = role.line / 2.0
+  let _ = li.box(fn(m : view::View) -> Unit {
+    // (an item with no words yet is a line tall too)
+    let _ = m.shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).min_height(view::Live::Is(Some(role.line)))
+    match (checked, number) {
+      (Some(done), _) => {
+        // (`size-xl mr-md align-[-2px]`, then the space before the item's words; the words' own `xxs` is no task's)
+        let _ = m.width(view::Live::Is(Some(inset + comma_tokens::space_xl + comma_tokens::space_md + mark_space(role) - comma_tokens::space_xxs)))
+        .padding(view::Live::Is((inset, half - 9.0, 0.0, 0.0)))
+        task_box_node(m, done, said, false)
+      }
+      (None, Some(n)) => {
+        // (a number wider than its list's inset reaches out before it: its line has `3xl` more there)
+        let _ = m.width(view::Live::Is(Some(inset)))
+        number_node(m, fn() { "\{n}." }, inset - mark_space(role), role, ink)
+      }
+      (None, None) => {
+        // (Chromium's: 4 across and 11 before the item at the size of a reply's words; a circle's line 1
+        // thick, not Comma's hairline)
+        let round = shape is ListShape::Circle
+        let size = if round { 5.0 } else { 4.0 }
+        let _ = m.width(view::Live::Is(Some(inset))).lies_along(view::Live::Is(view::Lies::End)).padding(view::Live::Is((0.0, half + 1.0 - size / 2.0, 13.0 - size / 2.0, 0.0)))
+        let _ = m.box(fn(d : view::View) -> Unit {
+          let _ = d.width(view::Live::Is(Some(size))).height(view::Live::Is(Some(size))).shrink(view::Live::Is(0.0))
+          comma_ui::face(d, fn() { if shape is ListShape::Square { 0.0 } else { comma_tokens::radius_full } }, fn() { if round { 0L } else { ink() } })
+          let _ = d.edge(view::Live::By(fn() { if round { (1.0, ink()) } else { (0.0, 0L) } }))
+        })
+      }
+    }
+  })
+}
+
+// (a list item's number, `number`, ending `room` from where `parent` starts; one wider than that reaches out before it,
+// `3xl` at most)
+fn number_node(parent : view::View, number : () -> String, room : Double, role : comma_tokens::TypeRole, ink : () -> Int64) -> Unit {
+  let _ = parent.box(fn(line : view::View) -> Unit {
+    let _ = line.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).shrink(view::Live::Is(0.0))
+    .width(view::Live::Is(Some(room + comma_tokens::space_3xl))).margin(view::Live::Is((-comma_tokens::space_3xl, 0.0, 0.0, 0.0)))
+    let _ = line.box(fn(w : view::View) -> Unit {
+      let _ = w.shrink(view::Live::Is(0.0)).words(view::Live::By(number), look=comma_ui::words_in(role, tabular=true)).ink(view::Live::By(ink))
+    })
+  })
+}
+
+// (a space in Inter, what stands between a mark and its item)
+fn mark_space(role : comma_tokens::TypeRole) -> Double {
+  0.28 * role.size
+}
+
+// (a task's box's edge (its ground too once done), its ground while open and its tick: `<input type="checkbox" disabled>`,
+// drawn by the browser in see-through greys of its own, which no token of Comma's names. As Chromium shows them over what
+// is under them: a reply's bubble (light #F0F1F2, dark #333538) or a document's `page` (light #FFFFFF, dark #0E0F11))
+fn task_box_inks(page : Bool) -> (Int64, Int64, Int64) {
+  match (page, comma_ui::is_dark()) {
+    (false, false) => (0xCDCDCDFFL, 0xF3F3F3FFL, 0xEDEDEDFFL)
+    (false, true) => (0xA3A3A3FFL, 0xB7B7B7FFL, 0xDADADAFFL)
+    (true, false) => (0xD2D2D2FFL, 0xF8F8F8FFL, 0xEDEDEDFFL)
+    (true, true) => (0x9B9B9BFFL, 0xAAAAABFFL, 0xD7D7D7FFL)
+  }
+}
+
+// (a task's box, read out as `said`; as its mark while it says nothing)
+fn task_box_node(parent : view::View, done : Bool, said : () -> String, page : Bool) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b
+    .width(view::Live::Is(Some(comma_tokens::space_xl)))
+    .height(view::Live::Is(Some(comma_tokens::space_xl)))
+    .shrink(view::Live::Is(0.0))
+    .says(view::Live::By(fn() {
+      let words = said()
+      Some(view::said(view::Role::Checkbox, label=if words != "" { words } else if done { "☑" } else { "☐" }, check=if done { view::Check::On } else { view::Check::Off }, disabled=true))
+    }))
+    comma_ui::face(b, fn() { 2.0 }, fn() { let inks = task_box_inks(page); if done { inks.0 } else { inks.1 } })
+    let _ = b.edge(view::Live::By(fn() { (1.0, task_box_inks(page).0) }))
+    if done {
+      // (Chromium's tick is 10.5 across; the glyph is 7 of its 16, so it is drawn at 24 about the box's middle)
+      let out = -comma_tokens::space_xs
+      let _ = b.box(fn(g : view::View) -> Unit {
+        let _ = g.over(view::Live::Is(true), edges=(Some(out), Some(out), None, None))
+        let _ = comma_ui::icon_node(g, ic("CheckIcon"), comma_tokens::space_3xl, fn() { task_box_inks(page).2 })
+      })
+    }
+  })
+}

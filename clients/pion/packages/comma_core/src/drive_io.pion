@@ -4,7 +4,9 @@
 // - Larger files (> 10,000,000 bytes up to 512 MiB), arbitrary binary types (`.dmg`, `.tar.gz`, `.7z`, etc.), and
 //   local-path files (`CoreCmd::UploadGroupFilePath`) stream in chunks through `/v1/comma/groups/{group}/uploads`:
 //   `POST .../uploads` `{size}` -> `PUT .../uploads/{id}/parts/{n}` (for local paths, via `Effect::HttpFile` so the
-//   core never holds file bytes in memory) -> `POST .../uploads/{id}/complete` `{name, etags}`.
+//   core never holds file bytes in memory) -> `POST .../uploads/{id}/complete` `{name, etags}`;
+// - A Task together's file goes whole into the Task's own folder (`CoreCmd::UploadTaskFile`,
+//   `POST /v1/comma/collaborations/{group}/{task}/files?name=`), its bytes the body; the server holds its bound (25 MB).
 //
 // Bounds: at most `GROUP_STREAM_UPLOAD_MAX` (512 MiB) per file; at most `GROUP_UPLOAD_CONCURRENCY` (4) uploads in
 // flight at once (the rest queued FIFO); one upload in flight per key; cancellable mid-flight via `CancelGroupUpload`
@@ -92,6 +94,8 @@ struct GroupUploadJob {
   key : String
   seq : Int
   group_id : String
+  // The Task together whose folder takes it ("" the Group's files).
+  task : String
   name : String
   size : Int64
   source : GroupUploadSource
@@ -186,6 +190,12 @@ fn Core::upload_group_file_path(self : Core, key : String, workspace_id : String
   self.enqueue_group_upload(key, workspace_id, name, size, GroupUploadSource::ChunkedPath(path))
 }
 
+fn Core::upload_task_file(self : Core, key : String, group : String, task : String, name : String, path : String, size : Int64, data : ImmArray[Byte]) -> Unit {
+  let source = if path != "" { GroupUploadSource::ChunkedPath(path) } else { GroupUploadSource::Simple(data) }
+  let size = if path != "" { size } else { data.length().to_int64() }
+  self.enqueue_group_upload(key, "", name, size, source, together=Some((group, task)))
+}
+
 fn Core::enqueue_group_upload(
   self : Core,
   key : String,
@@ -193,6 +203,7 @@ fn Core::enqueue_group_upload(
   name : String,
   size : Int64,
   source : GroupUploadSource,
+  together~ : Option[(String, String)] = None,
 ) -> Unit {
   if name != "" {
     self.rename_held_upload(key, name)
@@ -214,21 +225,27 @@ fn Core::enqueue_group_upload(
   if size > GROUP_STREAM_UPLOAD_MAX {
     return fail("too_large")
   }
-  let target_ws = if workspace_id != "" { self.workspace(workspace_id) } else { self.current_ws() }
-  let w = match target_ws {
-    Some(w) => w
-    None => return fail("no_workspace")
+  let (group_id, task) = match together {
+    Some(t) => t
+    None => {
+      let target_ws = if workspace_id != "" { self.workspace(workspace_id) } else { self.current_ws() }
+      match target_ws {
+        Some(w) => (w.group_id, "")
+        None => return fail("no_workspace")
+      }
+    }
   }
   if self.lease().is_none() {
     return fail("signed_out")
   }
   d.upload_seq = d.upload_seq + 1
   let seq = d.upload_seq
-  let chunked = !(source is GroupUploadSource::Simple(_))
+  let chunked = task == "" && !(source is GroupUploadSource::Simple(_))
   let job = GroupUploadJob::{
     key,
     seq,
-    group_id: w.group_id,
+    group_id,
+    task,
     name,
     size,
     source,
@@ -281,6 +298,9 @@ fn Core::start_group_upload_job(self : Core, job : GroupUploadJob) -> Unit {
     Some(l) => l
     None => return self.finish_group_upload_job(job, Err("signed_out"))
   }
+  if job.task != "" {
+    return self.send_task_file(job, lease)
+  }
   match job.source {
     GroupUploadSource::Simple(data) => {
       job.stage = GroupUploadStage::StageSimple
@@ -308,6 +328,40 @@ fn Core::start_group_upload_job(self : Core, job : GroupUploadJob) -> Unit {
         Some(id) => job.req_id = id
         None => self.finish_group_upload_job(job, Err("signed_out"))
       }
+    }
+  }
+}
+
+// `uploadTaskFile`: the whole file's bytes, named in the query; a second more for every 32 KiB.
+fn Core::send_task_file(self : Core, job : GroupUploadJob, lease : comma_protocol::SessionLease) -> Unit {
+  job.stage = GroupUploadStage::StageSimple
+  let timeout = comma_protocol::REQUEST_TIMEOUT_MS + (job.size + 32767L) / 32768L * 1000L
+  let id = self.fresh_id()
+  let headers = self.base_headers()
+  headers.push(("content-type", "application/octet-stream"))
+  let path = comma_protocol::collaboration_task_path(job.group_id, job.task) + "/files?name=" + comma_protocol::enc(job.name)
+  self.pending.set(id, Pending::Live(self.lease_gen(), LiveReq::GroupUpload(job.key, job.seq)))
+  let t = self.set_timer(Timer::RequestTimeout(id), timeout)
+  self.timeouts.set(id, t)
+  job.req_id = id
+  match job.source {
+    GroupUploadSource::ChunkedPath(file_path) =>
+      self.emit(Effect::HttpFile(
+        id,
+        HttpRequest::{ method: "POST", path, headers, body: None, lease: Some(lease), credential: None },
+        FileSlice::{ path: file_path, offset: 0L, length: job.size.to_int(), size: job.size },
+        timeout,
+      ))
+    GroupUploadSource::Simple(data) | GroupUploadSource::ChunkedBytes(data) => {
+      let body = Bytes::new(data.length())
+      for i in 0..<data.length() {
+        body[i] = data[i]
+      }
+      self.emit(Effect::Http(
+        id,
+        HttpRequest::{ method: "POST", path, headers, body: Some(body.to_string()), lease: Some(lease), credential: None },
+        timeout,
+      ))
     }
   }
 }
@@ -484,7 +538,7 @@ fn Core::finish_group_upload_job(self : Core, job : GroupUploadJob, r : Result[S
         total_bytes: job.size,
         uploaded_parts: if job.total_parts > 0 { job.total_parts } else { 1 },
         total_parts: if job.total_parts > 0 { job.total_parts } else { 1 },
-        chunked: !(job.source is GroupUploadSource::Simple(_)),
+        chunked: job.task == "" && !(job.source is GroupUploadSource::Simple(_)),
       })
     }
     Err(code) => {
@@ -495,6 +549,7 @@ fn Core::finish_group_upload_job(self : Core, job : GroupUploadJob, r : Result[S
           key: job.key,
           seq: 0,
           group_id: job.group_id,
+          task: job.task,
           name: job.name,
           size: job.size,
           source: job.source,
@@ -737,6 +792,7 @@ fn Core::retry_failed_group_upload(self : Core, key : String, group_id : String)
     key: saved.key,
     seq: d.upload_seq,
     group_id: saved.group_id,
+    task: saved.task,
     name: saved.name,
     size: saved.size,
     source: saved.source,
@@ -754,7 +810,7 @@ fn Core::retry_failed_group_upload(self : Core, key : String, group_id : String)
     total_bytes: job.size,
     uploaded_parts: 0,
     total_parts: 0,
-    chunked: !(job.source is GroupUploadSource::Simple(_)),
+    chunked: job.task == "" && !(job.source is GroupUploadSource::Simple(_)),
   })
   d.upload_jobs.set(key, job)
   d.upload_queue.push(key)

@@ -120,6 +120,15 @@ void comma_keychain_free(void *p, int64_t n) { (void)p; (void)n; }
 // (environment, `scutil --proxy`, GNOME's gsettings, KDE's kioslaverc): none here.
 void *comma_system_proxy(int64_t *out_len) { *out_len = -1; return NULL; }
 
+// The system's own run of a proxy script: Windows (secret_win.c) and Apple's (secret_apple.c) have one. None here.
+#if !defined(__APPLE__)
+void *comma_pac_proxies(const char *target, const char *script, int32_t timeout_ms, int64_t *out_len) {
+    (void)target; (void)script; (void)timeout_ms;
+    *out_len = -1;
+    return NULL;
+}
+#endif
+
 // The freedesktop Secret Service (org.freedesktop.secrets: GNOME Keyring, KWallet, KeePassXC) through libsecret,
 // loaded when it is there (dlopen: a desktop without it still runs, its secrets kept in memory only). One item per
 // (profile, account): profile is the app's data directory, so channels and profiles never share a bearer.

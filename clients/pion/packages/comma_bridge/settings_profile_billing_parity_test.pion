@@ -41,6 +41,7 @@ test "billing bridge: the window back reads the summary again on Usage & billing
   r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Refocused))
   r.b.sync()
   debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/billing/summary") == now, "elsewhere nothing is read")
+  r.b.assert_current()
 }
 
 test "billing bridge: the allowance, a plan change quoted then confirmed, the renewal cancelled (P1-270, P2-064)" {
@@ -73,6 +74,7 @@ test "billing bridge: the allowance, a plan change quoted then confirmed, the re
   debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_demo/billing/summary") > reads, "read again")
   r.b.sync()
   debug_assert(m.settings_feed.get().billing.unwrap_or(comma_app_state::billing_view_none).cancelled, "shown cancelled")
+  r.b.assert_current()
 }
 
 test "profile bridge: the email change and the deletion start over when their dialog opens again (P2-125, P2-126)" {
@@ -92,6 +94,7 @@ test "profile bridge: the email change and the deletion start over when their di
   pb_dialog(r, comma_app_state::SettingsDialog::NoDialog)
   pb_dialog(r, comma_app_state::SettingsDialog::DeleteAccount)
   debug_assert(!m.settings_feed.get().deletion_sent, "the first step again")
+  r.b.assert_current()
 }
 
 test "profile bridge: a picture picked opens the crop; another file is refused; a picture sent becomes the avatar (P1-153)" {
@@ -105,6 +108,7 @@ test "profile bridge: a picture picked opens the crop; another file is refused; 
   pb_do(r, comma_app_state::SettingsCmd::UploadAvatar(pb_bytes([0xFF, 0xD8, 0xFF, 0xE0, 0x6A]), "image/jpeg", "me.jpg"))
   debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "the crop closes")
   debug_assert(asked(r, "PUT", "/v1/comma/me/avatar") == 1 && m.settings_feed.get().avatar_id != "" && m.settings_feed.get().avatar_pending is None, "sent; the avatar the server answered")
+  r.b.assert_current()
 }
 
 test "profile bridge: an account added is signed out for the next; the same account again is not kept twice; a failed switch is said (P1-154)" {
@@ -120,4 +124,5 @@ test "profile bridge: an account added is signed out for the next; the same acco
   debug_assert(m.login.get() == comma_app_state::LoginStage::SignedIn && m.settings_feed.get().other_accounts.length() == 0, "signed in, nobody else kept")
   pb_do(r, comma_app_state::SettingsCmd::SwitchAccount("u_nobody"))
   debug_assert(match m.ui.notice.get() { Some(n) => n.title == comma_app::msg("settings_switch_account_failed"); None => false }, "the failed switch said")
+  r.b.assert_current()
 }

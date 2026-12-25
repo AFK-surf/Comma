@@ -1,0 +1,92 @@
+// SOCKS5's words (RFC 1928, and RFC 1929's user and password), without IO: what a client sends and what the proxy's
+// answers mean. proxy_dial.pion carries them. The target's name is given to the proxy to resolve (ATYP 3), so a host
+// only the proxy's network knows is reached and this one's DNS never hears of it; an address is sent as an address.
+
+fn octets(vals : Array[Int]) -> Bytes {
+  let b = Bytes::new(vals.length())
+  for i, v in vals {
+    b[i] = v.to_byte()
+  }
+  b
+}
+
+// The first words: the ways to sign in offered (none, and a user and password when there are).
+pub fn socks5_greeting(user : String) -> Bytes {
+  octets(if user == "" { [5, 1, 0] } else { [5, 2, 0, 2] })
+}
+
+// The proxy's pick (2 bytes): whether it wants the user and password.
+pub fn socks5_method(answer : Bytes, user : String) -> Result[Bool, String] {
+  if answer.length() != 2 || answer[0].to_int() != 5 {
+    return Err("the proxy does not speak SOCKS5")
+  }
+  match answer[1].to_int() {
+    0 => Ok(false)
+    2 if user != "" => Ok(true)
+    _ => Err(if user == "" { "the SOCKS5 proxy asks for credentials" } else { "the SOCKS5 proxy takes no user and password" })
+  }
+}
+
+pub fn socks5_sign_in(user : String, pass : String) -> Result[Bytes, String] {
+  let u = user.to_bytes()
+  let p = pass.to_bytes()
+  if u.length() > 255 || p.length() > 255 {
+    return Err("the SOCKS5 proxy's user or password is too long")
+  }
+  Ok(octets([1, u.length()]).concat(u).concat(octets([p.length()])).concat(p))
+}
+
+pub fn socks5_signed_in(answer : Bytes) -> Result[Unit, String] {
+  if answer.length() == 2 && answer[1].to_int() == 0 {
+    Ok(())
+  } else {
+    Err("the SOCKS5 proxy refused the credentials")
+  }
+}
+
+// CONNECT to `host`:`port`.
+pub fn socks5_connect(host : String, port : Int) -> Result[Bytes, String] {
+  let h = strip_brackets(host)
+  let address = match (ipv4_bytes(h), ipv6_bytes(h)) {
+    (Some(b), _) => octets([1]).concat(octets(b))
+    (_, Some(b)) => octets([4]).concat(octets(b))
+    _ => {
+      let name = h.to_bytes()
+      if name.length() == 0 || name.length() > 255 {
+        return Err("a host name SOCKS5 cannot carry")
+      }
+      octets([3, name.length()]).concat(name)
+    }
+  }
+  Ok(octets([5, 1, 0]).concat(address).concat(octets([port / 256, port % 256])))
+}
+
+// The head of the answer to CONNECT (5 bytes: version, status, reserved, address kind, the address's first byte): how
+// many bytes are left of it, or why the proxy refused.
+pub fn socks5_answer(head : Bytes, host : String) -> Result[Int, String] {
+  if head.length() != 5 || head[0].to_int() != 5 {
+    return Err("the proxy does not speak SOCKS5")
+  }
+  let status = head[1].to_int()
+  if status != 0 {
+    let why = match status {
+      1 => "general failure"
+      2 => "not allowed by its rules"
+      3 => "network unreachable"
+      4 => "host unreachable"
+      5 => "connection refused"
+      6 => "TTL expired"
+      7 => "command not supported"
+      8 => "address type not supported"
+      _ => "unknown"
+    }
+    return Err("the SOCKS5 proxy refused the tunnel to " + host + " (" + status.to_string() + ": " + why + ")")
+  }
+  // (its bound address, of which one byte is read, and its port)
+  match head[3].to_int() {
+    1 => Ok(3 + 2)
+    4 => Ok(15 + 2)
+    3 => Ok(head[4].to_int() + 2)
+    _ => Err("the proxy does not speak SOCKS5")
+  }
+}

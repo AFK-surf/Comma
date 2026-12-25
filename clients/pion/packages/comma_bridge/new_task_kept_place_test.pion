@@ -33,6 +33,7 @@ test "New task kept place: a computer kept that is not reached gives way to the 
   debug_assert(r.b.model.new_task_roster.get() == Some([("st_lab", true)]), "known: Lab Mac reached")
   debug_assert(nt_target(r.b.model) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_lab")), "the first reached")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "New task kept place: on a host that reaches no station, a computer kept gives way to the cloud as it opens" {
@@ -40,6 +41,7 @@ test "New task kept place: on a host that reaches no station, a computer kept gi
   debug_assert(r.b.model.new_task_roster.get() is Some(_), "known at once")
   debug_assert(nt_target(r.b.model) == Some(comma_app_state::NewTaskTarget::TargetCloud), "the cloud")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "New task kept place: on the desktop, the machines read late (the network up after a while), the computer kept stays until they come, then stays where it is reached" {
@@ -66,6 +68,7 @@ test "New task kept place: on the desktop, the machines read late (the network u
   debug_assert(nt_target(r.b.model) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_lab")) && r.b.model.new_task_kept.get() is None, "reached: settled on it")
   debug_assert(r.app.host.core.station_profiles_here("st_lab") is Some(_), "its runs asked once settled")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "New task kept place: replacing a card draft with OpenNewTask in the same frame triggers NewTaskRestore for the new draft key" {
@@ -90,4 +93,5 @@ test "New task kept place: replacing a card draft with OpenNewTask in the same f
   r.b.sync()
   debug_assert(r.b.model.new_task_remembered_place_holds_for.get() == key2, "Bridge triggered NewTaskRestore for the new draft key")
   t.dispose()
+  r.b.assert_current()
 }

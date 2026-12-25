@@ -65,13 +65,15 @@ pub struct ExtraBridge {
   // language each).
   mut voice_sample_want : String
   mut voice_sample_seq : Int
+  // (played as it comes; one stopped while it was still asked for is only kept)
+  mut voice_sample_plays : Bool
   voice_samples : Map[String, (String, String)]
 }
 
 let voice_samples_most : Int = 16
 
 pub fn ExtraBridge::new() -> ExtraBridge {
-  ExtraBridge::{ tab_seen: None, channels_shown: [], channels_ws: "", people_seen: false, inbox_seen: false, requests_watched: false, ver: -1, tasks_ver: -1, page_seen: 0, accepted_seen: 0, request_seen: "", prefs_given: false, prefs_read_told: false, prefs_import_awaited: false, router_named: None, archiving: [], origin: "", account_note_seen: 0, name_failures_seen: 0, net: NetBridge::new(), team_admin: TeamSettingsBridge::new(), devices: DevicesBridge::new(), compute_seen: -1, compute_open: false, compute_asks: false, local_models: LocalModelsBridge::new(), voice_sample_want: "", voice_sample_seq: 0, voice_samples: Map::new() }
+  ExtraBridge::{ tab_seen: None, channels_shown: [], channels_ws: "", people_seen: false, inbox_seen: false, requests_watched: false, ver: -1, tasks_ver: -1, page_seen: 0, accepted_seen: 0, request_seen: "", prefs_given: false, prefs_read_told: false, prefs_import_awaited: false, router_named: None, archiving: [], origin: "", account_note_seen: 0, name_failures_seen: 0, net: NetBridge::new(), team_admin: TeamSettingsBridge::new(), devices: DevicesBridge::new(), compute_seen: -1, compute_open: false, compute_asks: false, local_models: LocalModelsBridge::new(), voice_sample_want: "", voice_sample_seq: 0, voice_sample_plays: false, voice_samples: Map::new() }
 }
 
 // The account changed or signed out: what is shown is read again for the next one.
@@ -193,19 +195,25 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
         Some((ct, audio)) => (self.shell)(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::VoiceSamplePlay(ct, audio)))
         None => {
           self.extra.voice_sample_want = key
+          self.extra.voice_sample_plays = true
           self.extra.voice_sample_seq = self.ports.core.extra().voice_preview_seq
           send(extra(comma_core::ExtraCmd::VoicePreview(k, n, l)))
         }
       }
     }
+    // (useVoicePreview.ts `generation`: a sample that comes after a stop is not played)
+    comma_app_state::SettingsCmd::VoiceSampleStop => {
+      self.extra.voice_sample_plays = false
+      (self.shell)(comma_app_state::Effect::Settings(c))
+    }
     comma_app_state::SettingsCmd::VoiceSamplePlay(_, _)
-    | comma_app_state::SettingsCmd::VoiceSampleStop
     | comma_app_state::SettingsCmd::SkydiveLogin
     | comma_app_state::SettingsCmd::SkydiveCancelLogin
     | comma_app_state::SettingsCmd::SkydiveImportAuth
     | comma_app_state::SettingsCmd::SkydiveLogout => (self.shell)(comma_app_state::Effect::Settings(c))
     comma_app_state::SettingsCmd::VoiceCreateKey(n) => send(extra(comma_core::ExtraCmd::VoiceCreateKey(n)))
     comma_app_state::SettingsCmd::VoiceSetKeyActive(k, on) => send(extra(comma_core::ExtraCmd::VoiceSetKeyActive(k, on)))
+    comma_app_state::SettingsCmd::VoiceRenameKey(k, n) => send(extra(comma_core::ExtraCmd::VoiceRenameKey(k, n)))
     comma_app_state::SettingsCmd::ClearVoiceCreatedKey => send(extra(comma_core::ExtraCmd::ClearVoiceCreatedKey))
     comma_app_state::SettingsCmd::DeleteVoiceKey(k) => send(extra(comma_core::ExtraCmd::DeleteVoiceKey(k)))
     comma_app_state::SettingsCmd::SetModel(w, model, p, e, paid) => send(extra(comma_core::ExtraCmd::SetModel(w, model, p, e, paid)))
@@ -250,6 +258,7 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
       comma_app_state::RequestPlace::RequestCloud(model, effort) => comma_protocol::AcceptPlace::PlaceCloud(model, effort)
     })))
     comma_app_state::SettingsCmd::MoreTaskRequests => send(extra(comma_core::ExtraCmd::MoreTaskRequests))
+    comma_app_state::SettingsCmd::LookupTaskRequest(id) => send(extra(comma_core::ExtraCmd::LookupTaskRequest(id)))
     comma_app_state::SettingsCmd::ReplyCftRequest(id, answer) =>
     send(extra(comma_core::ExtraCmd::ReplyCftRequest(id, match answer {
       comma_app_state::CftAnswer::CftPublish(content) => comma_protocol::CftReplyAction::Publish(content)
@@ -911,6 +920,7 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
     deletion_sent: v.deletion.is_some(),
     deletion_block: match v.deletion_block { Some((k, _)) => k; None => "" },
     deletion_orgs: match v.deletion_block { Some((_, orgs)) => orgs; None => [] },
+    billing_pages: match v.page { Some((n, _)) => n; None => 0 },
     email_step: v.email_step,
     email_pending_ms: comma_app_state::iso_ms(v.email_pending_at),
     profile_name: v.profile_name,
@@ -1002,6 +1012,7 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
       None => None
     },
     archived_more: v.archived_more,
+    archived_loading: v.archived_loading,
     archived_failed: v.archived_error.unwrap_or(""),
     shared: match v.shared {
       Some(ts) => {
@@ -1014,16 +1025,18 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
       None => None
     },
     shared_more: v.shared_more,
+    shared_loading: v.shared_loading,
     shared_failed: v.shared_error.unwrap_or(""),
+    // (AppSettingsRoute.tsx `recommendations`: none while its sources are still being found)
     briefing: match v.briefing {
-      Some(b) => {
-        let sources : Array[(String, String, Bool)] = []
+      Some(b) if !v.briefing_discovering => {
+        let sources : Array[comma_app_state::BriefingSourceRow] = []
         for s in b.sources {
-          sources.push((s.connection_id, s.app_name, s.enabled))
+          sources.push(comma_app_state::BriefingSourceRow::{ id: s.connection_id, app_id: s.app_id, name: s.app_name, icon_url: s.icon_url, on: s.enabled })
         }
         Some(comma_app_state::BriefingView::{ member: b.member_mode, auto_sources: b.auto_sources, schedule_on: b.schedule_on, hour: b.hour, minute: b.minute, timezone: b.timezone, sources })
       }
-      None => None
+      _ => None
     },
     briefing_sources_checked: match v.briefing { Some(b) => b.sources_checked; None => false },
     briefing_failed: v.briefing_error.unwrap_or(""),
@@ -1035,9 +1048,9 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
       (None, None) => ""
     },
     voice: match (v.voice_line, v.voice_keys) {
-      (None, None) => None
+      (None, None) if !v.voice_line_error && !v.voice_keys_error => None
       (line, keys) => {
-        let numbers : Array[(String, Bool, Bool)] = []
+        let numbers : Array[comma_app_state::VoiceNumberRow] = []
         let lines : Array[String] = []
         let mut ready = false
         let mut call_ready = false
@@ -1046,6 +1059,7 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
         let mut voice_name = ""
         let mut custom_voice_name = ""
         let mut custom_voice_desc = ""
+        let mut custom_sample_key = ""
         let mut router_calls = true
         let mut voices : Array[String] = []
         match line {
@@ -1054,7 +1068,7 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
               lines.push(x)
             }
             for n in l.numbers {
-              numbers.push((n.e164, n.verified, n.pin_set))
+              numbers.push(comma_app_state::VoiceNumberRow::{ e164: n.e164, pin_set: n.pin_set, verified_ms: ms_of_time(n.verified_at), locked_until_ms: if n.verified { 0L } else { ms_of_time(n.pin_locked_until) } })
             }
             ready = l.ready
             call_ready = l.call_ready
@@ -1063,19 +1077,25 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
             voice_name = l.voice_name
             custom_voice_name = l.custom_voice_name
             custom_voice_desc = l.custom_voice_desc
+            custom_sample_key = l.custom_sample_key
             router_calls = l.router_calls
             voices = l.voices
           }
           None => ()
         }
-        let ks : Array[(String, String, String, Bool)] = []
+        let ks : Array[comma_app_state::VoiceKeyRow] = []
         for k in keys.unwrap_or([]) {
-          ks.push((k.key_id, k.name, k.prefix, k.active))
+          // (a key's times are the server's seconds)
+          ks.push(comma_app_state::VoiceKeyRow::{ id: k.key_id, name: k.name, prefix: k.prefix, active: k.active, created_ms: ms_of_time(k.created_at.unwrap_or(0.0) * 1000.0), used_ms: ms_of_time(k.last_used_at.unwrap_or(0.0) * 1000.0) })
         }
         Some(comma_app_state::VoiceView::{
           lines,
           numbers,
           keys: ks,
+          line_read: line is Some(_),
+          line_failed: v.voice_line_error,
+          keys_read: keys is Some(_),
+          keys_failed: v.voice_keys_error,
           ready,
           call_ready,
           readiness_reason,
@@ -1083,9 +1103,11 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
           voice_name,
           custom_voice_name,
           custom_voice_desc,
+          custom_sample_key,
           router_calls,
           voices,
           verify_sent_e164: v.voice_verify_sent,
+          created_key_name: match v.voice_created_key { Some(ck) => ck.name; None => "" },
           created_key_secret: match v.voice_created_key { Some(ck) => ck.key; None => "" },
           created_key_readiness_url: match v.voice_created_key { Some(ck) => ck.readiness_url; None => "" },
           preview_ready: v.voice_preview.is_some(),
@@ -1093,7 +1115,6 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
       }
     },
     browser_clear: v.browser_clear,
-    voice_failed: v.voice_error,
     people: people_rows_of(v.contacts),
     requests_pages: {
       let out : Array[(String, comma_app_state::RequestsPageView)] = []
@@ -1318,10 +1339,10 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
 
 ///|
 /// A call voice's sample by what it says (useVoiceSettingsCategory.tsx's `key` and the language): a preset by its name,
-/// the default as the default, a custom voice by its description (a new voice, a new key).
+/// the default as the default, a custom voice by its own key (a new voice, a new key).
 pub fn voice_sample_key(kind : String, name : String, lang : String, feed : comma_app_state::SettingsFeed) -> String {
   let custom = match feed.voice {
-    Some(v) => v.custom_voice_desc
+    Some(v) => v.custom_sample_key
     None => ""
   }
   let who = if kind == "custom" { "custom:" + custom } else if kind == "preset" { "preset:" + name } else { "default" }
@@ -1340,7 +1361,9 @@ fn Bridge::voice_sample_from_core(self : Bridge, v : comma_core::ExtraView) -> U
         }
         x.voice_samples.set(x.voice_sample_want, (p.content_type, p.audio))
         x.voice_sample_want = ""
-        (self.shell)(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::VoiceSamplePlay(p.content_type, p.audio)))
+        if x.voice_sample_plays {
+          (self.shell)(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::VoiceSamplePlay(p.content_type, p.audio)))
+        }
       }
   }
 }
@@ -1426,6 +1449,9 @@ fn Bridge::extra_from_core(self : Bridge) -> Unit {
           (self.ports.dispatch)(comma_core::CoreCmd::RefreshTasks)
           self.model_do(comma_app_state::AppAction::InboxRequestAccepted(request, task))
         }
+        // (accepted, and no Task that opens: its pane closes, as React's `onClose`)
+        None if r.failed is None && r.key.starts_with("task_request:") =>
+          self.model_do(comma_app_state::AppAction::InboxRequestAccepted(r.key.slice("task_request:".length(), r.key.length()).to_string(), ""))
         None => ()
       }
     }
@@ -1471,6 +1497,10 @@ fn Bridge::meeting_bot_failed_told(self : Bridge, v : comma_core::ExtraView) -> 
     Some((k, code)) if k.starts_with("meeting_bot:") || k.starts_with("meeting_bot_enable:") || k.starts_with("meeting_bot_leave:") =>
       if f.bot_fail_seen != Some((k, code)) {
         f.bot_fail_seen = Some((k, code))
+        // (Settings' own dialog, still open, says why itself: PersonalMeetingJoinDialog.tsx)
+        if !k.starts_with("meeting_bot_leave:") && signals::untracked(fn() { self.model.settings_dialog.get() }) == comma_app_state::SettingsDialog::MeetingBotJoin {
+          return
+        }
         let msg_key = if k.starts_with("meeting_bot_leave:") {
           "personal_meeting_bot_leave_failed"
         } else if code == "personal_meeting_concurrency_limit" {
@@ -1865,6 +1895,14 @@ pub fn DemoExtra::settle(self : DemoExtra, h : comma_core::FakeHost, g : String,
     None => ()
   }
   answer("GET", g + "/proactive", "{\"enabled\":" + self.proactive.to_string() + "}")
+  // Condensed Workspace: two facts every Task shares (a change of them answers as they were).
+  let facts = fn(on : Bool) -> String { "{\"enabled\":" + on.to_string() + ",\"revision\":1,\"statements\":[{\"id\":\"cf-1\",\"text\":\"The release goes out on Thursdays.\"},{\"id\":\"cf-2\",\"text\":\"Mia reviews every change to billing.\"}],\"bytes\":412,\"recommended_max_bytes\":4096,\"max_bytes\":8192}" }
+  match h.find("PUT", g + "/condensed-workspace/settings") {
+    Some(r) => answer("PUT", r.req.path, facts(r.req.body.unwrap_or("").contains("\"enabled\":true")))
+    None => ()
+  }
+  answer("POST", g + "/condensed-workspace/operations", facts(true))
+  answer("GET", g + "/condensed-workspace", facts(true))
   // Voice: one line, a verified number, presets, and a key.
   answer("GET", ws + "/integrations/voice", "{\"lines\":[\"+1 415 555 0100\"],\"numbers\":[{\"e164\":\"+86 138 0000 0000\",\"verified_at\":1719900000,\"pin_set\":true,\"status\":\"verified\"}],\"readiness\":{\"ready\":true,\"reason\":null},\"preferences\":{\"voice\":null,\"custom_voice\":null,\"router_calls\":true},\"voices\":[\"alloy\",\"nova\"]}")
   answer("PUT", ws + "/integrations/voice/preferences", "{\"lines\":[\"+1 415 555 0100\"],\"numbers\":[{\"e164\":\"+86 138 0000 0000\",\"verified_at\":1719900000,\"pin_set\":true,\"status\":\"verified\"}],\"readiness\":{\"ready\":true,\"reason\":null},\"preferences\":{\"voice\":{\"kind\":\"preset\",\"name\":\"nova\"},\"custom_voice\":null,\"router_calls\":false},\"voices\":[\"alloy\",\"nova\"]}")

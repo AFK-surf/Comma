@@ -2694,9 +2694,10 @@ static void pw_stop_ctrl_locked(void) {
 }
 void comma_proactivity_watch_stop(void) { pthread_mutex_lock(&g_pw_ctrl_mu); pw_stop_ctrl_locked(); pthread_mutex_unlock(&g_pw_ctrl_mu); }
 int32_t comma_proactivity_watch_start(const char *dl_dir, const char *ss_dir) {
-  pthread_mutex_lock(&g_pw_ctrl_mu);
-  pw_stop_ctrl_locked();
+  comma_proactivity_watch_stop();
+  /* (resolved before the lock is taken: the quit's comma_proactivity_watch_shutdown never waits for a volume) */
   char dl[PATH_MAX], ss[PATH_MAX]; pw_norm_dir(dl_dir, dl); pw_norm_dir(ss_dir, ss);
+  pthread_mutex_lock(&g_pw_ctrl_mu);
   if ((!dl[0] && !ss[0]) || (!g_pw_q && !(g_pw_q = dispatch_queue_create("surf.comma.proactivity.fs", DISPATCH_QUEUE_SERIAL)))) { pthread_mutex_unlock(&g_pw_ctrl_mu); return 0; }
   pthread_mutex_lock(&g_pw_mu);
   if (g_pw_shutdown) { pthread_mutex_unlock(&g_pw_mu); pthread_mutex_unlock(&g_pw_ctrl_mu); return 0; }

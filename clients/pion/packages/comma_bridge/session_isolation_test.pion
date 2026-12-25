@@ -47,6 +47,7 @@ test "session isolation: sign-out clears model and bridge caches; re-sign-in rel
   debug_assert(m.files.get().length() > 0, "drive reloaded after re-sign-in")
   r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
   debug_assert(m.plugins.get().length() > 0, "plugins reloaded after re-sign-in")
+  r.b.assert_current()
 }
 
 test "workspace switch: resets workspace-scoped bridge caches and reloads Drive and Plugins for new workspace" {
@@ -141,6 +142,7 @@ test "workspace switch: resets workspace-scoped bridge caches and reloads Drive 
   debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_b/plugins", 200, "{\"data\":[" + demo_plugin("github", "GitHub", "PRs", "github", true, false) + "]}"), "ws_b plugins asked")
   settle()
   debug_assert(b.model.plugins.get().length() == 1 && b.model.plugins.get()[0].id == "github", "ws_b plugin replaced ws_a")
+  b.assert_current()
 }
 
 test "auth error key mapping, CAPTCHA in-view vs external browser, and cancel flow" {
@@ -253,6 +255,7 @@ test "host shell delegation vs fallback notices, Drive save success/error, and t
   let link = r.b.task_link("t-smoke")
   let scheme = r.app.host.core.config().url_scheme
   debug_assert(comma_app_state::parse_app_link(link, scheme) == Some(comma_app_state::AppLink::LinkTask("ws_demo", "g_demo", "t-smoke")), "task_link parses cleanly")
+  r.b.assert_current()
 }
 
 test "window key handler (P1-3): blocks signed-out shortcuts, consumes Cmd/Ctrl+K, Cmd/Ctrl+N and the palette's Escape" {
@@ -292,4 +295,5 @@ test "window key handler (P1-3): blocks signed-out shortcuts, consumes Cmd/Ctrl+
     }
   }
   t.dispose()
+  r.b.assert_current()
 }

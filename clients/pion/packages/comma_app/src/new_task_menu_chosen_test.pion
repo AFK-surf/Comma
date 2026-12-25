@@ -1,0 +1,79 @@
+// The New task window's model menu says what is chosen inside a row beside its arrow (NewStationTaskDialog.tsx
+// `selectedSummary`): an effort's or a runtime's model by its whole name, a family's model less the family's words.
+
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+// (the words drawn on the menu row called `label`, left to right)
+fn nmc_row(t : ui::Tester, label : String) -> Array[String] {
+  let (x, y, w, h) = t.get(view::Role::MenuItem, label=label).rect
+  let out : Array[String] = []
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.5 && d.x >= x - 0.5 && d.x + d.w <= x + w + 0.5 && d.y >= y - 0.5 && d.y + d.h <= y + h + 0.5 { out.push(d.words) }
+  }
+  out
+}
+
+test "new task: a model row that opens a submenu says what is chosen in it: the effort, or the model less its family's words and its effort" {
+  let of = fn(id : String, name : String, family : String, efforts : Array[String], default : Bool) { comma_app_state::NewTaskModel::{ id, name, vendor: "anthropic", family, efforts, explicit: false, default } }
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    of("s", "Solo 2", "", ["low", "high"], true),
+    of("o5", "Opus 5.5", "Opus", ["low", "high"], false),
+    of("o4", "Opus 4.6", "Opus", [], false),
+  ]))
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  let t = ui::Tester::tree(fn(r : view::View) { app_root(r, m) }, w=1280.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  let rows = fn() -> (Array[String], Array[String]) {
+    t.click(view::Role::Button, label=nmc_chip(m))
+    t.run_for(400.0)
+    let out = (nmc_row(t, "Solo 2"), nmc_row(t, "Opus"))
+    t.tap(4.0, 796.0)
+    t.run_for(400.0)
+    out
+  }
+  let pick = fn(id : String, effort : String) { m.act(comma_app_state::AppAction::NewTaskModelEffort(id, effort)); t.run_for(200.0) }
+  let default = msg("settings_providers_picker_default_effort")
+  let (solo, opus) = rows()
+  debug_assert(solo == ["Solo 2", msg("station_task_workspace_default"), default] && opus == ["Opus"], "the default: \{solo.join("|")} / \{opus.join("|")}")
+  pick("s", "high")
+  let (solo, _) = rows()
+  debug_assert(solo == ["Solo 2", msg("station_task_workspace_default"), "high"], "its effort: \{solo.join("|")}")
+  pick("o5", "low")
+  let (solo, opus) = rows()
+  debug_assert(solo == ["Solo 2", msg("station_task_workspace_default")] && opus == ["Opus", "5.5 · low"], "a family's model and its effort: \{solo.join("|")} / \{opus.join("|")}")
+  pick("o4", "")
+  let (_, opus) = rows()
+  debug_assert(opus == ["Opus", "4.6"], "a family's model: \{opus.join("|")}")
+  debug_assert(short_choice_words("GPT Sol", "GPT-6.1 Sol") == "6.1" && short_choice_words("Opus", "opus") == "opus", "the family's words left out, never all")
+  t.dispose()
+}
+
+test "new task: on a still.fail station the row of the runtime chosen says its model by its whole name, another none" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  m.act(comma_app_state::AppAction::NewTaskDevicesLoaded([
+    comma_app_state::NewTaskDevice::{ id: "dev-1", name: "Smoke Lab", own_station: "st-a", stations: [("st-a", "alpha")], task_models: [("codex", ["model-one", "model-two"]), ("claude", ["model-three", "model-four"])] },
+  ]))
+  m.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([]), true))
+  m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetStation("dev-1", "st-a")))
+  m.act(comma_app_state::AppAction::NewTaskStillfailModel("codex", "model-two"))
+  let t = ui::Tester::tree(fn(r : view::View) { app_root(r, m) }, w=1280.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  let (codex, claude) = (stillfail_runtime_label("codex"), stillfail_runtime_label("claude"))
+  let two = catalog_model_display_name(m, "model-two")
+  t.click(view::Role::Button, label=task_model_words(m))
+  t.run_for(400.0)
+  debug_assert(nmc_row(t, codex) == [codex, two], "the one chosen: \{nmc_row(t, codex).join("|")}")
+  debug_assert(nmc_row(t, claude) == [claude], "the other: \{nmc_row(t, claude).join("|")}")
+  t.dispose()
+}
+
+// (the model chip's words now: the model, then its effort)
+fn nmc_chip(m : comma_app_state::AppModel) -> String {
+  let effort = m.new_task_effort_now()
+  if effort == "" { task_model_words(m) } else { task_model_words(m) + " " + effort }
+}

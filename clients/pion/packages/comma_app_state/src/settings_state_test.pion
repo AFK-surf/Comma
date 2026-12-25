@@ -21,8 +21,8 @@ test "settings search: labels and keywords filter the categories; an empty searc
   debug_assert(n_cond == 25, "with Condensed Workspace visible: \{n_cond}")
   let team = settings_groups_for("", label, team=true)
   debug_assert(team.length() == 3 && team[1].0 == "settings_group_team_workspace" && team[1].1.length() == 7 && !team[2].1.contains(SettingsTab::UsageBilling), "a Team Workspace: its account's, the organization's seven, its own")
-  let billing = settings_groups_for("Invoice", label)
-  debug_assert(billing.length() == 1 && billing[0].1 == [SettingsTab::UsageBilling], "a keyword, any case")
+  let byok = settings_groups_for("byok", label)
+  debug_assert(byok.length() == 1 && byok[0].1 == [SettingsTab::Models], "a keyword, any case")
   let zh = settings_groups_for("标签", label)
   debug_assert(zh.length() == 1 && zh[0].1 == [SettingsTab::Labels], "a Chinese keyword")
   debug_assert(settings_groups_for("zzz-nothing", label).length() == 0, "nothing matches")
@@ -201,14 +201,36 @@ test "Quick Control Computer shortcut records, rejects clashes in either directi
   let m = AppModel::new(platform=.Windows)
   let _ = m.apply_settings(.Do(.SetPref(quick_cua_pref, "true")))
   let chord = key("KeyK", mods="alt+shift")
-  let _ = m.record_key("quick_cua", chord)
+  let record = fn(target : String, press : KeyPress) {
+    m.act(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::Recording(target))))
+    let _ = m.record_key(target, press)
+    m.act(AppAction::Settings(SettingsAction::ShortcutKeyUp(press.code)))
+  }
+  m.act(AppAction::OpenSettings(SettingsTab::KeyboardShortcuts))
+  record("quick_cua", chord)
   debug_assert(m.quick_cua_shortcut() == accel_of(chord), "saved chord")
   for target in ["open_comma", "quick_chat", "app:new-task"] {
-    let _ = m.record_key(target, chord)
+    record(target, chord)
     debug_assert(m.settings_dialog.get() == SettingsDialog::ShortcutError(target, "conflict"), "shortcut held by Quick Control Computer")
   }
-  let _ = m.record_key("quick_cua", key("Comma", mods="alt"))
+  record("quick_cua", key("Comma", mods="alt"))
   debug_assert(m.settings_dialog.get() == SettingsDialog::ShortcutError("quick_cua", "conflict"), "Open Comma already holds this chord")
   let _ = m.clear_shortcut("quick_cua")
   debug_assert(!m.shortcut_clearable("quick_cua") && m.quick_cua_shortcut() == "", "cleared without restoring default")
+}
+
+test "the core's preferences leave the host's own as they are, whichever came first; a host with none takes them whole" {
+  let set = fn(m : AppModel, k : String, v : String) { let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(k, v)))) }
+  let read = fn(m : AppModel, ps : Array[(String, String)]) { let _ = m.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded(ps))) }
+  let m = AppModel::new(route=Route::Home)
+  m.host_keeps_prefs(["airDropName", "showInNotch"])
+  read(m, [("airDropName", "Old"), ("fontSize", "large")])
+  debug_assert(m.pref("airDropName", "none") == "none" && m.pref("fontSize", "") == "large", "one the core kept of the host's is not taken")
+  set(m, "airDropName", "Drill computer")
+  read(m, [("showInNotch", "true")])
+  debug_assert(m.pref("airDropName", "none") == "Drill computer" && m.pref("showInNotch", "none") == "none" && m.pref("fontSize", "none") == "none", "the host's stays, the core's are as read")
+  let web = AppModel::new(route=Route::Home)
+  set(web, "airDropName", "Drill computer")
+  read(web, [("showInNotch", "true")])
+  debug_assert(web.pref("airDropName", "none") == "none" && web.pref("showInNotch", "none") == "true", "taken whole")
 }

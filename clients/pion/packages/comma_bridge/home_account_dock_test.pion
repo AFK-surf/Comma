@@ -61,6 +61,7 @@ test "greeting: the account's name is its profile's when the session names nobod
   settle()
   debug_assert(m.account.get().name == "Lin Park" && m.account.get().email == "lin@example.com", "the profile's name: \{m.account.get().name}")
   debug_assert(comma_app::greeting_title(comma_app::greeting_name(m.account.get()), comma_app_state::fixture_now_ms).contains("Lin Park"), "the greeting names Lin Park")
+  b.assert_current()
 }
 
 test "Home's daily reminders: the apps the briefing reads come with Home's briefing, Settings › Briefing never opened" {
@@ -80,6 +81,7 @@ test "Home's daily reminders: the apps the briefing reads come with Home's brief
   debug_assert(t.query(view::Role::Button, label=comma_app::msg("home_daily_sources_manage")) is Some(_), "Manage under the apps: " + ha_words(t).join(" | "))
   debug_assert(t.query(view::Role::Button, label=comma_app::msg("home_daily_sources_add")) is None, "never + Connect apps")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "Home's Router chat: its settled turn's follow-ups are asked for and shown under it, beside an open Task's own" {
@@ -113,6 +115,7 @@ test "Home's Router chat: its settled turn's follow-ups are asked for and shown 
   b.act(comma_app_state::AppAction::ChooseSuggestion("home", "sg-1"))
   debug_assert(m.suggestions_of("home").length() == 0 && m.suggestions_of("t-smoke").length() == 2, "only Home's turn hidden")
   t.dispose()
+  b.assert_current()
 }
 
 test "Router chat's question: a hidden context note or a platform's Agent message after it leaves it open in the dock" {
@@ -137,6 +140,7 @@ test "Router chat's question: a hidden context note or a platform's Agent messag
   debug_assert(cards.questions[0].state is comma_core::CardState::Open, "still open for the person")
   let open = comma_app::open_question_cards(m.chat.get(), fn(c) { m.card_state(c) })
   debug_assert(open.length() == 1 && open[0].title == "Draft the replies now?", "the dock's Question: \{open.length()}")
+  b.assert_current()
 }
 
 test "Inbox: an open Task that comes to wait for review loses its dot only once its conversation is read at that revision" {
@@ -187,6 +191,7 @@ test "Inbox: an open Task that comes to wait for review loses its dot only once 
   settle()
   debug_assert(!unread("t1") && !b.model.inbox_unread.get().contains("t1"), "conversation read at 200: no dot")
   debug_assert(unread("t2") && b.model.inbox_unread.get().contains("t2"), "the one nobody opened keeps its dot")
+  b.assert_current()
 }
 
 test "Home's Router chat: follow-ups are asked for the newest visible reply, past a hidden context note" {
@@ -202,6 +207,7 @@ test "Home's Router chat: follow-ups are asked for the newest visible reply, pas
   debug_assert(home_history(host, "g_p", "r_home", rows), "history")
   settle()
   debug_assert(host.has_request("POST", "/v1/comma/groups/g_p/conversations/r_home/suggestions?locale=en&message_id=reply"), "asked for the visible reply's follow-ups")
+  b.assert_current()
 }
 
 test "Home's Router chat: a reply relayed from a platform as the Agent's is a settled turn with follow-ups" {
@@ -217,6 +223,7 @@ test "Home's Router chat: a reply relayed from a platform as the Agent's is a se
   debug_assert(home_history(host, "g_p", "r_home", rows), "history")
   settle()
   debug_assert(host.has_request("POST", "/v1/comma/groups/g_p/conversations/r_home/suggestions?locale=en&message_id=forwarded"), "asked for the relayed reply's follow-ups")
+  b.assert_current()
 }
 
 test "Home's connected apps: one per app by its id (dedupeSourcesByApp), two apps of one name both shown" {
@@ -242,6 +249,72 @@ test "Home's connected apps: one per app by its id (dedupeSourcesByApp), two app
   let m = comma_app_state::AppModel::new(tasks=[])
   m.act(comma_app_state::AppAction::RecommendationsLoaded(feed))
   debug_assert(comma_app::daily_sources(m) == ["Mail", "Mail"], "Gmail and Outlook both, Gmail's second account once: " + comma_app::daily_sources(m).join(","))
+}
+
+test "Home's briefing: the page a row opens is read through the connection its own links to that page name, else the card's, never a guess" {
+  let page = "https://mail.example.com/m/2"
+  let link = fn(href : String, source : String) -> String {
+    "{\"kind\":\"inline-link\",\"link\":{\"href\":\"" + href + "\",\"label\":\"Mail\"" + (if source != "" { ",\"sourceId\":\"" + source + "\"" } else { "" }) + "}}"
+  }
+  let words = "{\"kind\":\"markdown\",\"text\":\"Read it\"}"
+  let other = "https://mail.example.com/m/1"
+  // (each row's parts, and the connection expected)
+  let rows : Array[(String, String)] = [
+    // the second link, to the page opened, names its own connection: that one, not the first link's
+    (link(other, "conn_a") + "," + link(page, "conn_b"), "conn_b"),
+    // two of them naming one connection
+    (link(page, "conn_b") + "," + link(page, "conn_b"), "conn_b"),
+    // two naming two: not known
+    (link(page, "conn_a") + "," + link(page, "conn_b"), ""),
+    // one that names none, or one the briefing does not know: the card's
+    (link(page, ""), "conn_card"),
+    (link(page, "conn_gone"), "conn_card"),
+    // links elsewhere only: not known
+    (link(other, "conn_a"), ""),
+    // no link at all: the card's
+    (words, "conn_card"),
+  ]
+  let items : Array[String] = []
+  for i, r in rows {
+    items.push("{\"id\":\"i\{i}\",\"parts\":[" + r.0 + "],\"action\":{\"type\":\"open_url\",\"label\":\"Open\",\"href\":\"" + page + "\",\"requiresConfirmation\":false}}")
+  }
+  let source = fn(id : String) -> String { "{\"appId\":\"gmail\",\"appName\":\"Gmail\",\"connectionId\":\"" + id + "\",\"enabled\":true,\"kind\":\"plugin\",\"label\":\"Gmail\"}" }
+  let raw = "{\"state\":\"fresh\",\"lastError\":null,\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"UTC\"},\"sourcesCheckedAt\":\"2026-12-10T01:00:00Z\",\"sourceRevision\":1,\"sources\":[" +
+    source("conn_a") + "," + source("conn_b") + "," + source("conn_card") + "]}," +
+    "\"snapshot\":{\"protocolVersion\":1,\"templateCatalogVersion\":1,\"generation\":1,\"generatedAt\":1700000000000,\"sourceRevision\":1,\"warnings\":[],\"prompts\":{},\"summary\":[{\"kind\":\"markdown\",\"text\":\"Mail.\"}],\"cards\":[{\"id\":\"c\",\"title\":\"Mail\",\"template\":\"text-list@1\",\"fallbackText\":\"Mail\",\"sourceIds\":[\"conn_card\"],\"items\":[" + items.join(",") + "]}]}}"
+  let env = match json::parse(raw) {
+    Ok(v) =>
+    match comma_protocol::decode_recommendation_envelope(v, "$") {
+      Ok(e) => e
+      Err(err) => abort("envelope: " + err.to_string())
+    }
+    Err(_) => abort("json")
+  }
+  let feed = routines_feed(comma_core::RecommendationsView::{ workspace: "ws_p", envelope: Some(env), failure: None, discovering: false, refreshing: false, dismiss_failed_seq: 0, dismiss_settled_seq: 0 })
+  debug_assert(feed.cards.length() == 1 && feed.cards[0].items.length() == rows.length(), "every row read")
+  for i, r in rows {
+    let got = comma_app_state::routine_review("Mail", feed.cards[0].items[i]).action_connection_id
+    debug_assert(got == r.1, "row \{i}: read through \"\{got}\", expected \"\{r.1}\"")
+  }
+}
+
+test "Home's briefing: the summary's links reach the model with the app of the source each names, and every source on or off" {
+  let raw = "{\"state\":\"fresh\",\"lastError\":null,\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"UTC\"},\"sourcesCheckedAt\":\"2026-12-10T01:00:00Z\",\"sourceRevision\":1,\"sources\":[" +
+    "{\"appId\":\"googlecalendar\",\"appName\":\"Google Calendar\",\"connectionId\":\"conn_cal\",\"enabled\":true,\"kind\":\"plugin\",\"label\":\"Calendar\"},{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"conn_im\",\"enabled\":false,\"kind\":\"im_connect\",\"label\":\"Slack\"}]}," +
+    "\"snapshot\":{\"protocolVersion\":1,\"templateCatalogVersion\":1,\"generation\":1,\"generatedAt\":1700000000000,\"sourceRevision\":1,\"warnings\":[],\"prompts\":{},\"cards\":[],\"summary\":[{\"kind\":\"markdown\",\"text\":\"Then \"},{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://calendar.google.com/calendar/event?eid=e1\",\"label\":\"Budget sync\",\"sourceId\":\"conn_cal\"}},{\"kind\":\"markdown\",\"text\":\" at 3pm.\"}]}}"
+  let env = match json::parse(raw) {
+    Ok(v) =>
+    match comma_protocol::decode_recommendation_envelope(v, "$") {
+      Ok(e) => e
+      Err(err) => abort("envelope: " + err.to_string())
+    }
+    Err(_) => abort("json")
+  }
+  let feed = routines_feed(comma_core::RecommendationsView::{ workspace: "ws_p", envelope: Some(env), failure: None, discovering: false, refreshing: false, dismiss_failed_seq: 0, dismiss_settled_seq: 0 })
+  debug_assert(feed.known_sources.length() == 2 && feed.sources.length() == 1, "every source known, one turned on")
+  debug_assert(feed.summary_links.length() == 1, "one link: \{feed.summary_links.length()}")
+  let l = feed.summary_links[0]
+  debug_assert(l.label == "Budget sync" && l.source_id == "conn_cal" && l.app_id == "googlecalendar" && l.app_name == "Google Calendar" && l.before == "Then " && l.after == " at 3pm.", "its app and the words around it")
 }
 
 test "Inbox: an open Task's read that comes back older than the list keeps the list's row and its dot, and is read again" {
@@ -293,6 +366,7 @@ test "Inbox: an open Task's read that comes back older than the list keeps the l
   settle()
   debug_assert(row_of("t1") == (200.0, false), "read at 200: no dot")
   debug_assert(row_of("t2") == (200.0, true), "t2 keeps its dot")
+  b.assert_current()
 }
 
 test "Inbox: a Task read again while a read of it is under way is read once more as that ends, and its dot goes only at the list's revision" {
@@ -350,6 +424,7 @@ test "Inbox: a Task read again while a read of it is under way is read once more
   settle()
   debug_assert(row_of("t1") == (200.0, false), "read at 200: no dot")
   debug_assert(row_of("t2") == (200.0, true), "t2 keeps its dot")
+  b.assert_current()
 }
 
 test "Inbox: a label change's answer is no read of the Task: its dot stays until its conversation is read at the new revision" {
@@ -406,6 +481,7 @@ test "Inbox: a label change's answer is no read of the Task: its dot stays until
   debug_assert(host.has_request("GET", g + "/conversations/t1?message_limit"), "detail request still in flight")
   debug_assert(row_of("t1") == (201.0, true), "unread until detail arrives; actual unread=" + row_of("t1").1.to_string())
   debug_assert(host.core.task_read_revision("t1") == Some(100.0), "last detail read at 100")
+  b.assert_current()
 }
 
 test "Inbox: reads asked in a burst while one fails are one more read, and its dot goes only at the list's revision" {
@@ -468,4 +544,5 @@ test "Inbox: reads asked in a burst while one fails are one more read, and its d
   debug_assert(row_of("t1") == (200.0, false), "read at 200: no dot")
   debug_assert(row_of("t2") == (200.0, true), "t2 keeps its dot")
   debug_assert(!host.has_request("GET", g + "/conversations/t1?message_limit"), "no third request")
+  b.assert_current()
 }

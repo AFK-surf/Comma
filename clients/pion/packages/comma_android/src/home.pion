@@ -1,0 +1,166 @@
+///| Home: a greeting for the time of day; the connected apps as cards across (or the way to connect the first); the
+///| person's tasks by state (a chip each), with New task on the group's head; search and the archive in the bar.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_phone"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn home_title(m : comma_app_state::AppModel) -> String {
+  comma_phone::greeting(comma_phone::local_hour(), home_first_name(m.account.get()))
+}
+
+// The first word of the person's name, or of the address before its `@`.
+fn home_first_name(a : comma_app_state::Account) -> String {
+  let name = a.name.trim(" ").to_string()
+  let from = if name != "" { name } else { a.email }
+  for i in 0..<from.length() {
+    let c = from.code_unit_at(i)
+    if c == 0x20 || c == 0x40 {
+      return from.slice(0, i).to_string()
+    }
+  }
+  from
+}
+
+///| Home's bar.
+fn home_bar(layer : view::View, phone : Phone) -> Unit {
+  let sc = phone.scrolls[tab_home]
+  let more = anchor()
+  let _ = mobile_ui::NavBar(layer, title=fn() { home_title(phone.model) }, mode=mobile_ui::TitleMode::Large, scrolled=fn() { sc.scrolled() }, scroll=fn() { sc.scroll() }, trailing=fn(tr) {
+    let _ = mobile_ui::IconGroup(tr, label=said("phone_task_tools"), children=fn(g) {
+      let _ = mobile_ui::IconButton(g, icon="search", label=said("chat_menu_tasks_search"), kind=mobile_ui::IconButtonKind::Plain, on_press=fn() { phone.push("search:") })
+      more.v = Some(mobile_ui::IconButton(g, icon="filter", label=said("phone_filters"), kind=mobile_ui::IconButtonKind::Plain, on_press=fn() {
+        menu_from(phone, more, fn() {
+          let items = home_state_items(phone)
+          items.push(mobile_ui::MenuItem::new(comma_app::msg("settings_archived_tasks"), icon="archive", section=true, on_press=fn() { phone.open_category(comma_app_state::SettingsTab::ArchivedTasks) }))
+          items
+        })
+      }))
+    })
+  })
+}
+
+fn home_state_items(phone : Phone) -> Array[mobile_ui::MenuItem] {
+  let out : Array[mobile_ui::MenuItem] = []
+  let now = phone.bucket.get()
+  for s in comma_phone::home_statuses() {
+    let st = s
+    out.push(mobile_ui::MenuItem::new(state_name(st), checked=now == st, on_press=fn() { phone.bucket.set(st) }))
+  }
+  out
+}
+
+///| Home's page down `col`.
+fn home_page(col : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  home_apps(col, phone)
+  let _ = mobile_ui::GroupHeader(col, title=said("nav_tasks"), on_add=fn() { phone.open_new_task() })
+  let _ = mobile_ui::ChipRow(col, label=said("tasks_filter_status"), children=fn(row) {
+    for s in comma_phone::home_statuses() {
+      let st = s
+      let _ = mobile_ui::Chip(row, label=fn() { state_name(st) }, selected=fn() { phone.bucket.get() == st }, on_press=fn() { phone.bucket.set(st) }, count=fn() {
+        let n = comma_phone::home_rows(m.tasks.get(), st).length()
+        if n > 0 { "\{n}" } else { "" }
+      })
+    }
+  })
+  gap(col, mobile_tokens::Spacing::Md)
+  let rows = fn() { comma_phone::home_rows(m.tasks.get(), phone.bucket.get()) }
+  // (each state a list of its own: its pages counted afresh)
+  col.switch_by(fn() { phone.bucket.get() }, fn(list : view::View, _s : comma_app_state::TaskState) -> Unit {
+    let paging = Paging::new()
+    paging.follow(list, fn() { phone.scrolls[tab_home].scroll() }, fn() { rows().length() })
+    task_rows(list, phone, fn() { paging.cut(rows()) })
+    list.show(fn() { rows().length() == 0 }, fn(e : view::View) -> Unit {
+      empty_page(e, "check-circle", said("phone_tasks_none"))
+    }, at_once=true)
+  })
+}
+
+///| The connected apps, a card each across the page; with none, the one way to connect them.
+fn home_apps(col : view::View, phone : Phone) -> Unit {
+  let apps = phone.platforms
+  if apps.length() == 0 {
+    let _ = mobile_ui::ListRow(col, title=said("web_intro_apps_title"), subtitle=said("phone_connect_apps_body"), icon="puzzle", on_press=fn() {
+      phone.push("plugins:")
+    })
+    gap(col, mobile_tokens::Spacing::Md)
+    return
+  }
+  let at = signals::signal(0)
+  let _ = mobile_ui::SnapCarousel(
+    col,
+    count=fn() { apps.length() },
+    key=fn(i) { apps[i].name },
+    selected=fn() { at.get() },
+    on_select=fn(i) { at.set(i) },
+    label=said("phone_connected_apps"),
+    page_label=fn(i) { apps[i].name },
+    align=mobile_ui::SnapAlign::SnapLeading,
+    min_card_w=mobile_tokens::Spacing::X11l.pt(),
+    max_card_w=mobile_tokens::Spacing::X11l.pt(),
+    height=fn() { mobile_tokens::Spacing::X10l.pt() },
+    dots=false,
+    item=fn(card : view::View, i : signals::Signal[Int]) -> Unit { AppCard(card, app=apps[signals::untracked(fn() { i.get() })], on_open=fn(app) { ask_about(phone, app) }) },
+  )
+  gap(col, mobile_tokens::Spacing::Md)
+}
+
+///| A connected app's card: its mark and its account over its name and how much there waits for the person; pressed, Comma
+///| is asked about it.
+#render_thread
+fn AppCard(card : view::View, app~ : comma_phone::Platform, on_open~ : (comma_phone::Platform) -> Unit) -> Unit {
+  let _ = mobile_ui::Pressable(card, label=fn() { app.name }, on_press=fn() { on_open(app) }, children=fn(hit : view::View) -> Unit {
+    let _ = hit.fill()
+    let _ = mobile_ui::Surface(hit, kind=mobile_ui::SurfaceKind::Well, children=fn(s : view::View) -> Unit {
+      let _ = s.fill()
+      let _ = mobile_ui::Padded(s, x=mobile_tokens::Spacing::Xl, y=mobile_tokens::Spacing::Xl, children=fn(p : view::View) -> Unit {
+        let _ = p.fill()
+        let _ = AppMark(p, name=app.icon, side=mobile_tokens::g_28)
+        gap(p, mobile_tokens::Spacing::Lg)
+        let _ = mobile_ui::Body(p, text=fn() { app.name }, lines=mobile_ui::Lines::One, weight=mobile_tokens::w_semibold)
+        let _ = mobile_ui::Footnote(p, lines=mobile_ui::Lines::One, text=fn() {
+          if app.count > 0 {
+            comma_app::msg("phone_app_waiting", args=[("count", "\{app.count}")])
+          } else {
+            comma_app::msg("phone_all_caught_up")
+          }
+        })
+      })
+    })
+  })
+}
+
+///| Asks Comma about an app: the chat opens with the question written, for the person to send.
+fn ask_about(phone : Phone, app : comma_phone::Platform) -> Unit {
+  let words = if app.count > 0 {
+    comma_app::msg("phone_app_ask_waiting", args=[("app", app.name)])
+  } else {
+    comma_app::msg("phone_app_ask_news", args=[("app", app.name)])
+  }
+  phone.open_router()
+  phone.model.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TryPluginInChat(words)))
+}
+
+///| Search over every task, pushed over the tabs with the keyboard up.
+fn search_page(v : view::View, phone : Phone) -> Unit {
+  let m = phone.model
+  let query = ui::Field::new()
+  let words = fn() { query.text().trim(" ").to_string() }
+  let found = fn() { comma_phone::search_rows(m.tasks.get(), words()) }
+  pushed_page(v, phone, said("chat_menu_tasks_search"), fn(col : view::View) {
+    let _ = mobile_ui::PageInset(col, side=mobile_ui::InsetSide::Chrome, below=mobile_tokens::sp_8, children=fn(f : view::View) -> Unit {
+      let _ = mobile_ui::SearchField(f, field=query, placeholder=said("phone_search_by_title"), label=said("phone_search_by_title"))
+    })
+    task_rows(col, phone, found)
+    col.show(fn() { words() != "" && found().length() == 0 }, fn(e : view::View) -> Unit {
+      empty_page(e, "search", said("search_palette_no_results"))
+    }, at_once=true)
+  })
+  focus_on(v, query)
+}

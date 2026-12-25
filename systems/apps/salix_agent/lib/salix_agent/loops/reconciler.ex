@@ -36,10 +36,6 @@ defmodule SalixAgent.Loops.Reconciler do
       undeliverable at once. A missing Agent gets the same pause only after
       this node has seen it missing for the whole grace: a read during a
       rollout or a data import can miss an Agent that exists.
-    * a paused AI colleague's Group (`SalixAgent.GroupContext.operator_pause/1`)
-      has no Loop adopted, and the stranded sweep starts no Agent for it;
-      an adoption whose pause cannot be read loads nothing either. Its rows
-      stay as they are until a pass after the resume adopts them.
     * each sweep also ends one page of active Loops past their `ends_at`,
       tells one page of Tasks that their Loop ended
       (`SalixAgent.Loops.TaskOwner`), and runs again one page of Task Loops
@@ -367,8 +363,7 @@ defmodule SalixAgent.Loops.Reconciler do
       with {:ok, _epoch} <- owned?(agent_id),
            true <- served?(agent_id),
            %{available: true, session_id: session} <- Host.status(),
-           {:ok, loops} <- Store.list_active_by_agent(agent_id),
-           :working <- operator_gate(loops) do
+           {:ok, loops} <- Store.list_active_by_agent(agent_id) do
         resident = resident_by_loop(agent_id)
         active_ids = MapSet.new(loops, & &1["id"])
 
@@ -394,9 +389,6 @@ defmodule SalixAgent.Loops.Reconciler do
         {:error, :not_owned} ->
           :skipped
 
-        :paused ->
-          :skipped
-
         %{available: false} ->
           case Store.list_active_by_agent(agent_id) do
             {:ok, loops} -> Enum.each(loops, &Loops.reconcile_events(&1["id"]))
@@ -415,14 +407,6 @@ defmodule SalixAgent.Loops.Reconciler do
     emit("loop_reconcile", reconcile_outcome(outcome), SystemsClock.monotonic_time() - started)
     outcome
   end
-
-  # A paused AI colleague's Group adopts no Loop: its rows stay as they are
-  # and the next pass after the resume adopts them. A pause that cannot be
-  # read adopts nothing either, and the next pass asks again.
-  defp operator_gate([%{"group_id" => group_id} | _loops]),
-    do: SalixAgent.GroupContext.operator_pause(group_id)
-
-  defp operator_gate(_loops), do: :working
 
   defp owned?(agent_id) do
     case OwnershipCell.fetch(agent_id) do
@@ -573,12 +557,7 @@ defmodule SalixAgent.Loops.Reconciler do
           |> Enum.group_by(& &1["agent_id"])
           |> Enum.reject(fn {agent_id, _} -> agent_id in local end)
           |> Enum.reduce(fresh_missing(state.missing_agents), fn {agent_id, loops}, missing ->
-            # A paused Group's Agent is not started for its Loops. Any
-            # other answer starts it as before: its adoption asks the gate
-            # again, and an Agent that is gone still ends as undeliverable.
-            if operator_gate(loops) == :paused,
-              do: missing,
-              else: restart_owner(agent_id, loops, missing)
+            restart_owner(agent_id, loops, missing)
           end)
 
         cursor =

@@ -10,7 +10,8 @@ fn attachment_fixture(i : Int, name : String) -> comma_app_state::ChatFile {
 }
 
 test "attachment cards wrap the action below a readable title only in narrow columns" {
-  let m = comma_app_state::AppModel::new(tasks=[])
+  let m = comma_app_state::AppModel::new(tasks=[], platform=comma_app_state::Platform::MacOS)
+  foi_apps([("app.words", "Words")])
   let file = "release-artifacts.png"
   let title = "checkout-changes.png"
   let old = comma_app_state::ChatFile::{ ..attachment_fixture(1, title), path: "/old.png" }
@@ -20,14 +21,22 @@ test "attachment cards wrap the action below a readable title only in narrow col
   more_fed(m, comma_app_state::MoreFeed::Media("att:reply:3", comma_app_state::MediaState::MediaRefused("unavailable")))
   for width in [480.0, 384.0, 220.0, 180.0, 110.0] {
     let t = ui::Tester::tree(fn(root : view::View) {
+      let layer = comma_ui::Layer::new()
+      comma_ui::layer_node(root, layer)
+      set_chat_layer(layer)
       message_files_node(root, m, "reply", md=fn() { ["![before](/old.png) ![after](/new.png)"] })
     }, w=width, h=900.0, theme=comma_ui::ui_theme, platform=0)
     t.set_a11y(true)
     t.run_for(300.0)
-    for item in [(zip.name, msg("drive_preview_download", args=[("fileName", zip.name)])), (file, msg("drive_preview_download", args=[("fileName", file)])), (title, msg("chat_image_compare_open", args=[("title", title)]))] {
-      let (text, label) = item
+    // (each file's Open in, down the page as their cards)
+    let opens = t.all(view::Role::Button, label=msg("ui_file_open_in"))
+    debug_assert(opens.length() == 2, "an Open in each at \{width}: \{opens.length()}")
+    let below = t.rect_of(zip.name).unwrap_or((0.0, 0.0, 0.0, 0.0)).1 > t.rect_of(file).unwrap_or((0.0, 0.0, 0.0, 0.0)).1
+    let (first, second) = if opens[0].rect.1 < opens[1].rect.1 { (opens[0].rect, opens[1].rect) } else { (opens[1].rect, opens[0].rect) }
+    for item in [(zip.name, if below { second } else { first }), (file, if below { first } else { second }), (title, t.get(view::Role::Button, label=msg("chat_image_compare_open", args=[("title", title)])).rect)] {
+      let (text, action) = item
       let (x, y, w, h) = t.rect_of(text).unwrap_or((0.0, 0.0, 0.0, 0.0))
-      let (ax, ay, aw, ah) = t.get(view::Role::Button, label~).rect
+      let (ax, ay, aw, ah) = action
       let detail = "\{text} at \{width}: title \{x},\{y} \{w}x\{h}, action \{ax},\{ay} \{aw}x\{ah}"
       debug_assert(w > 40.0 && h > 0.0 && x >= 0.0 && x + w <= width, detail)
       debug_assert(ax >= 0.0 && aw > 0.0 && ax + aw <= width && ax + aw >= width - comma_tokens::space_lg - 1.0, detail)
@@ -38,6 +47,7 @@ test "attachment cards wrap the action below a readable title only in narrow col
       }
     }
   }
+  set_open_with(None)
 }
 
 test "attachment cards replace invalid image responses and dissolve their comparison" {
@@ -125,7 +135,7 @@ test "an attachment with no name of its own reads as an image or a file on its c
   t.run_for(300.0)
   for name in [msg("chat_attachment_image"), msg("chat_attachment_file")] {
     debug_assert(name != "" && t.rect_of(name).unwrap_or((0.0, 0.0, 0.0, 0.0)).2 > 0.0, "the card names it: \{name}")
-    let _ = t.get(view::Role::Button, label=msg("drive_preview_download", args=[("fileName", name)]))
+    let _ = t.get(view::Role::Button, label=msg("ui_file_preview", args=[("fileName", name)]))
   }
 }
 

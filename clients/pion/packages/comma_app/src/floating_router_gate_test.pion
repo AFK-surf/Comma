@@ -215,7 +215,7 @@ test "home desk: two columns at 1440 (greeting + Router Chat); the day's meeting
   t.dispose()
   let m2 = comma_app_state::AppModel::new(tasks~, w=820.0 + comma_app_state::left_rail_width + 4.0, h=900.0)
   let t2 = fr_page(m2, w=820.0 + comma_app_state::left_rail_width + 4.0)
-  debug_assert(fr_shows(t2, msg("home_daily_meetings")) && fr_composer(t2) && !fr_shows(t2, "To decide"), "narrow route keeps greeting + Router Chat")
+  debug_assert(fr_shows(t2, msg("home_daily_meetings")) && fr_composer(t2) && hb_times(fr_words(t2), "To decide") == 1, "narrow route keeps greeting + Router Chat")
   t2.dispose()
 }
 
@@ -788,4 +788,44 @@ test "CH1 Router controls stay inside Drive after a completed close" {
     debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", "router-reopen")), "sent by pointer")
     t.dispose()
   }
+}
+
+test "floating Router: a press on its own blank room goes no further, to what lies under it" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None))
+  let t = fr_page(m, h=420.0)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  t.run_for(600.0)
+  let (wx, wy, ww, wh) = match t.query(view::Role::Group, label=msg("router_floating_title")) { Some(n) => n.rect; None => (0.0, 0.0, 0.0, 0.0) }
+  let own = fn(x : Double, y : Double) {
+    for role in [view::Role::Button, view::Role::TextField] {
+      for n in t.all(role) {
+        let (bx, by, bw, bh) = n.rect
+        if bx >= wx && bx + bw <= wx + ww && x >= bx - 6.0 && x <= bx + bw + 6.0 && y >= by - 6.0 && y <= by + bh + 6.0 { return true }
+      }
+    }
+    false
+  }
+  let blank : Array[(Double, Double)] = []
+  for i in 1..<8 {
+    for j in 1..<20 {
+      let (x, y) = (wx + ww * i.to_double() / 8.0, wy + wh * j.to_double() / 20.0)
+      if !own(x, y) { blank.push((x, y)) }
+    }
+  }
+  let at = m.route.untracked()
+  for p in blank {
+    t.tap(p.0, p.1)
+    debug_assert(m.route.untracked() == at, "stays: \{p.0} \{p.1}")
+  }
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(false)))
+  t.run_for(600.0)
+  let mut under = false
+  for p in blank {
+    if !under {
+      t.tap(p.0, p.1)
+      under = m.route.untracked() != at
+    }
+  }
+  debug_assert(under, "a Task lies there")
+  t.dispose()
 }

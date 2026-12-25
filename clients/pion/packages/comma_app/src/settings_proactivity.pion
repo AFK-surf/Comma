@@ -264,6 +264,20 @@ fn proactivity_local_empty(m : comma_app_state::AppModel) -> Bool {
   }
 }
 
+// (what the default tool's row says: that it is read or could not be, that the tool chosen is off, that none is)
+fn proactivity_local_words(l : comma_app_state::ProactivityLocalCli) -> String {
+  if !l.loaded {
+    return msg(if l.failed { "settings_proactivity_local_cli_load_failed" } else { "common_loading" })
+  }
+  if comma_app_state::proactivity_local_current(l) != "" {
+    return ""
+  }
+  match l.choice {
+    Some((runtime, _)) => msg("settings_proactivity_local_cli_default_off", args=[("runtime", comma_app_state::proactivity_local_tool_name(runtime))])
+    None => msg("settings_proactivity_local_cli_choice_none")
+  }
+}
+
 // Coding tools on this Mac: the default tool (a dropdown of the tools turned on, then "Ask on the next run") and the
 // folder it runs in while one is chosen.
 fn proactivity_local_cli(card : view::View, f : Frame) -> Unit {
@@ -272,50 +286,32 @@ fn proactivity_local_cli(card : view::View, f : Frame) -> Unit {
   card.switch_by(cli, fn(cc : view::View, l : comma_app_state::ProactivityLocalCli) -> Unit {
     let offered = comma_app_state::proactivity_local_offered(l)
     let current = comma_app_state::proactivity_local_current(l)
-    let description = if !l.loaded {
-      if l.failed { msg("settings_proactivity_local_cli_load_failed") } else { msg("common_loading") }
-    } else if current != "" {
-      ""
-    } else {
-      match l.choice {
-        Some((runtime, _)) => msg("settings_proactivity_local_cli_default_off", args=[("runtime", comma_app_state::proactivity_local_tool_name(runtime))])
-        None => msg("settings_proactivity_local_cli_choice_none")
-      }
-    }
     let has_folder = match l.choice { Some(_) => current != ""; None => false }
-    row(cc, msg("settings_proactivity_local_cli_default"), description, fn(x : view::View) {
+    row(cc, msg("settings_proactivity_local_cli_default"), proactivity_local_words(l), fn(x : view::View) {
       // (each tool turned on, then "Ask on the next run" after a separator: choosing it forgets the choice)
-      let words : Array[String] = []
-      for t in offered {
-        words.push(comma_app_state::proactivity_local_tool_name(t))
-      }
-      words.push(msg("settings_proactivity_local_cli_default_ask"))
-      let at = if !l.loaded { -1 } else {
-        let mut i = offered.length()
-        for j in 0..<offered.length() {
-          if offered[j] == current {
-            i = j
-          }
+      let ask = "__ask_next_run__"
+      let items : Array[comma_ui::SelectItem] = []
+      if l.loaded {
+        for t in offered {
+          let tool = t
+          items.push(comma_ui::select_item(tool, comma_app_state::proactivity_local_tool_name(tool), leading=fn(v : view::View) { device_local_cli_icon(v, tool, comma_ui::tw(4.0)) }))
         }
-        if current == "" { -1 } else { i }
+        items.push(comma_ui::select_item(ask, msg("settings_proactivity_local_cli_default_ask"), divided=offered.length() > 0, leading=fn(v : view::View) {
+          let _ = comma_ui::icon_node(v, ic("HelpCircleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_tertiary })
+        }))
       }
-      let chosen = signals::signal(at)
       let placeholder = if !l.loaded {
         if l.failed { msg("settings_proactivity_local_cli_default_unavailable") } else { msg("common_loading") }
       } else {
         msg("settings_proactivity_local_cli_default_ask")
       }
-      let _ = comma_ui::dropdown_node(x, f.layer, if l.loaded { words } else { [] }, chosen, label=msg("settings_proactivity_local_cli_default"), placeholder~, disabled=fn() { !l.loaded }, size=comma_ui::ControlSize::ControlSm)
-      x.reacts(fn() { chosen.get() }, fn(i : Int) {
-        if i < 0 || i == at {
-          return
-        }
-        if i >= offered.length() {
+      let _ = settings_select(x, f.layer, msg("settings_proactivity_local_cli_default"), fn() { items }, fn() { if l.loaded { current } else { "" } }, fn(id : String) {
+        if id == ask {
           proactivity_ask(m, comma_app_state::ProactivityCmd::ClearLocalChoice)
-        } else {
-          proactivity_ask(m, comma_app_state::ProactivityCmd::ChooseLocalTool(offered[i]))
+        } else if id != current {
+          proactivity_ask(m, comma_app_state::ProactivityCmd::ChooseLocalTool(id))
         }
-      }, at_start=false)
+      }, placeholder~, disabled=fn() { !l.loaded })
     }, last=!has_folder && !l.forget_failed, whole=true)
     if l.forget_failed {
       let _ = cc.box(fn(e : view::View) -> Unit {
@@ -341,12 +337,47 @@ fn proactivity_local_cli(card : view::View, f : Frame) -> Unit {
 
 // (a sample bubble: `px-12 py-6 rounded-14 text-13/16`, at most 78% of the thread)
 fn pfc_bubble(parent : view::View, words : () -> String, ground : () -> Int64, ink : () -> Int64, along : view::Along, top : Double) -> Unit {
+  let end = along == view::Along::End
   let _ = parent.box(fn(row : view::View) -> Unit {
-    let _ = row.row(view::Live::Is(true)).lies_along(view::Live::Is(if along == view::Along::End { view::Lies::End } else { view::Lies::Start })).padding(view::Live::Is((0.0, top, 0.0, 0.0)))
-    let _ = row.box(fn(b : view::View) -> Unit {
-      let _ = b.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((12.0, 6.0, 12.0, 6.0))).radius(view::Live::Is(14.0)).ground(view::Live::By(ground))
-      let _ = words_node(b, words, role_of(13.0, 16.0), ink, wrap=true)
+    let _ = row.row(view::Live::Is(true)).lies_along(view::Live::Is(if end { view::Lies::End } else { view::Lies::Start })).padding(view::Live::Is((0.0, top, 0.0, 0.0)))
+    let _ = row.box(fn(lane : view::View) -> Unit {
+      let _ = lane.row(view::Live::Is(true)).width_share(view::Live::Is(0.78)).lies_along(view::Live::Is(if end { view::Lies::End } else { view::Lies::Start }))
+      let _ = lane.box(fn(b : view::View) -> Unit {
+        let _ = b.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((12.0, 6.0, 12.0, 6.0))).radius(view::Live::Is(14.0)).ground(view::Live::By(ground))
+        let _ = words_node(b, words, role_of(13.0, 16.0), ink, wrap=true)
+      })
     })
+  })
+}
+
+// (how much one of the sample's two kinds shows at `share` (0 the document's, 1 the picture's): the one going is gone
+// before the one coming shows, never words over words)
+fn pfc_seen(share : Double, picture : Bool) -> Double {
+  let s = if picture { share } else { 1.0 - share }
+  if s <= 0.5 { 0.0 } else { s * 2.0 - 1.0 }
+}
+
+// (one line's two versions in the same place (`Swap`), `share` 0 the document's, 1 the picture's: one fades out, then
+// the other in, blurred by blur-reveal-item on its way, none under reduced motion. The place is as tall as the taller,
+// each on its floor)
+fn pfc_swap(parent : view::View, share : (view::View) -> Double, version : (view::View, Bool) -> Unit) -> Unit {
+  let _ = parent.box(fn(cell : view::View) -> Unit {
+    let _ = cell.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).lies_along(view::Live::Is(view::Lies::End))
+    let other : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    for picture in [false, true] {
+      let _ = cell.box(fn(v : view::View) -> Unit {
+        let seen = fn() { pfc_seen(share(v), picture) }
+        let _ = v.alpha(view::Live::By(seen)).blur(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { (1.0 - seen()) * comma_tokens::motion_blur_reveal_item } }))
+        if picture {
+          let _ = v.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
+          other.v = Some(v)
+        }
+        version(v, picture)
+      })
+    }
+    let _ = cell.min_height(view::Live::By(fn() {
+      match other.v { Some(v) => match v.laid_size_told() { Some((_, h)) => Some(h); None => None }; None => None }
+    }))
   })
 }
 
@@ -390,11 +421,11 @@ fn pfc_screenshot(parent : view::View) -> Unit {
 
 // (one suggestion as the desktop draws it: the file or the picture, its name and why, the action, the ×; 10pt above
 // the box, its right edge on the box's, 200-288pt wide)
-fn pfc_suggestion(stage : view::View, image : Bool, name : () -> String, reason : () -> String, attach : () -> String, shown : () -> Bool, inactive : () -> Bool) -> Unit {
+fn pfc_suggestion(stage : view::View, image : Bool, name : () -> String, reason : () -> String, attach : () -> String, shown : (view::View) -> Double, inactive : () -> Bool) -> Unit {
   let _ = stage.box(fn(s : view::View) -> Unit {
     let _ = s.over(view::Live::Is(true), edges=(None, None, Some(20.0), Some(20.0 + 44.0 + 10.0))).min_width(view::Live::Is(Some(200.0))).max_width(view::Live::Is(Some(288.0))).points(view::Live::Is(false))
     // (the swap: the kind not shown steps aside by fading)
-    let _ = s.alpha(view::Live::By(fn() { if shown() { 1.0 } else { 0.0 } }))
+    let _ = s.alpha(view::Live::By(fn() { shown(s) }))
     // (the plate: `inset: -4 -10`, `rounded-14`, bg-primary (dark: bg-secondary), a 1pt ring of fg-primary at 24% (28%))
     let _ = s.box(fn(plate : view::View) -> Unit {
       let _ = plate.over(view::Live::Is(true), edges=(Some(-10.0), Some(-4.0), Some(-10.0), Some(-4.0)))
@@ -447,6 +478,9 @@ pub fn proactive_file_card_preview(parent : view::View, inactive : () -> Bool, t
   let image = fn() { kind.get() == 1 }
   let _ = parent.box(fn(p : view::View) -> Unit {
     let _ = p.gap(view::Live::Is(comma_tokens::space_md))
+    // (the two kinds swap over state-swap-enter, smooth-out)
+    let turned = comma_ui::eased_by(p, image, comma_tokens::ms_state_swap_enter, comma_tokens::ease_smooth_out)
+    let share = fn(v : view::View) { turned.shown(v) }
     // (the stage: rounded-xl bg-primary, a 0.5px border-secondary ring, clipped)
     let _ = p.box(fn(stage : view::View) -> Unit {
       let _ = stage.clips(view::Live::Is(true)).points(view::Live::Is(false))
@@ -454,7 +488,9 @@ pub fn proactive_file_card_preview(parent : view::View, inactive : () -> Bool, t
       let _ = stage.box(fn(scene : view::View) -> Unit {
         let _ = scene.padding(view::Live::Is((20.0, 16.0, 20.0, 20.0)))
         let c = fn() { comma_ui::colors() }
-        pfc_bubble(scene, fn() { if image() { msg("settings_proactivity_preview_image_ask") } else { msg("settings_proactivity_preview_file_ask") } }, fn() { c().bg_tertiary }, fn() { c().text_primary }, view::Along::Start, 0.0)
+        pfc_swap(scene, share, fn(v : view::View, picture : Bool) {
+          pfc_bubble(v, fn() { if picture { msg("settings_proactivity_preview_image_ask") } else { msg("settings_proactivity_preview_file_ask") } }, fn() { c().bg_tertiary }, fn() { c().text_primary }, view::Along::Start, 0.0)
+        })
         pfc_bubble(scene, fn() { msg("settings_proactivity_preview_reply") }, fn() { c().bg_brand_solid }, fn() { c().text_white }, view::Along::End, 16.0)
         pfc_bubble(scene, fn() { msg("settings_proactivity_preview_follow_up") }, fn() { c().bg_tertiary }, fn() { c().text_primary }, view::Along::Start, 14.0)
         // (the message box, a draft in it: `h-44 mt-12 pl-14 pr-9 rounded-12 bg-secondary`, a 1px border-secondary ring)
@@ -462,23 +498,22 @@ pub fn proactive_file_card_preview(parent : view::View, inactive : () -> Bool, t
         let _ = scene.box(fn(box : view::View) -> Unit {
           let _ = box.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(44.0))).padding(view::Live::Is((14.0, 0.0, 9.0, 0.0)))
           comma_ui::face(box, fn() { 12.0 }, fn() { c().bg_secondary }, edge=fn() { (comma_tokens::border_width_default, c().border_secondary) })
-          let _ = box.box(fn(d : view::View) -> Unit {
-            let _ = d.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-            let _ = words_node(d, fn() { if image() { msg("settings_proactivity_preview_image_draft") } else { msg("settings_proactivity_preview_file_draft") } }, role_of(13.0, 18.0), fn() { c().text_primary }, max_lines=1)
+          pfc_swap(box, share, fn(d : view::View, picture : Bool) {
+            let _ = d.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = words_node(d, fn() { if picture { msg("settings_proactivity_preview_image_draft") } else { msg("settings_proactivity_preview_file_draft") } }, role_of(13.0, 18.0), fn() { c().text_primary }, max_lines=1)
             // (the caret after the words: 1.5 × 17, brand)
             let _ = d.box(fn(caret : view::View) -> Unit {
               let _ = caret.width(view::Live::Is(Some(1.5))).height(view::Live::Is(Some(17.0))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { c().bg_brand_solid }))
             })
           })
-          let _ = box.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
           let _ = box.box(fn(send : view::View) -> Unit {
             let _ = send.width(view::Live::Is(Some(26.0))).height(view::Live::Is(Some(26.0))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { c().bg_brand_solid }))
             let _ = comma_ui::icon_node(send, ic("ArrowUpIcon"), 14.0, fn() { c().fg_white })
           })
         })
       })
-      pfc_suggestion(stage, false, fn() { msg("settings_proactivity_preview_file_name") }, fn() { msg("settings_proactivity_preview_file_reason") }, fn() { msg("settings_proactivity_preview_attach") }, fn() { !image() }, inactive)
-      pfc_suggestion(stage, true, fn() { msg("settings_proactivity_preview_image_name") }, fn() { msg("settings_proactivity_preview_image_reason") }, fn() { msg("settings_proactivity_preview_attach") }, image, inactive)
+      pfc_suggestion(stage, false, fn() { msg("settings_proactivity_preview_file_name") }, fn() { msg("settings_proactivity_preview_file_reason") }, fn() { msg("settings_proactivity_preview_attach") }, fn(v : view::View) { pfc_seen(share(v), false) }, inactive)
+      pfc_suggestion(stage, true, fn() { msg("settings_proactivity_preview_image_name") }, fn() { msg("settings_proactivity_preview_image_reason") }, fn() { msg("settings_proactivity_preview_attach") }, fn(v : view::View) { pfc_seen(share(v), true) }, inactive)
     })
     // (the controls: the kind's segmented switch, then Try on desktop, `justify-between`, wrapping)
     let _ = p.box(fn(ctl : view::View) -> Unit {

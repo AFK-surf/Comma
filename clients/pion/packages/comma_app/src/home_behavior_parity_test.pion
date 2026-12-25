@@ -1,0 +1,399 @@
+// Home held to what HomeFirstPrinciples.tsx, HomeDailyReminders.tsx, ConversationView.tsx and homeDeckMotion.ts do: the
+// line under the greeting always opens the decisions; a card's source opens beside Home, the window out of its way; the
+// page a discussed card came from opens once the message goes; the window's Refresh, keys and drag; the day's meetings
+// from the summary; which collaborations can be closed.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+// (how many times `word` is among `words`)
+fn hb_times(words : Array[String], word : String) -> Int {
+  let mut n = 0
+  for w in words {
+    if w == word {
+      n += 1
+    }
+  }
+  n
+}
+
+fn hb_reel_open(t : ui::Tester) -> Bool {
+  t.query(view::Role::Dialog, label=msg("home_deck_decisions")) is Some(_)
+}
+
+fn hb_opened_outside(fx : Array[comma_app_state::Effect]) -> Bool {
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(_)) => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+// (a row that only opens a link)
+fn hb_link_row(id : String, title : String, url : String) -> comma_app_state::RoutineItem {
+  let row = hd_row(id, title, url)
+  comma_app_state::RoutineItem::{ ..row, action: Some(comma_app_state::RoutineAction::{ kind: "open_url", label: "", prompt: "", href: url }) }
+}
+
+fn hb_reel(items : Array[comma_app_state::RoutineItem]) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx = effects_of(m)
+  let t = hd_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c", "text-list@1", items)])))
+  t.run_shown(400.0)
+  hd_open_reel(t, m)
+  (m, fx, t)
+}
+
+test "Home greeting: with nothing to decide its line is still a button that opens the decisions, the left rail expanded or folded" {
+  for folded in [false, true] {
+    for made in [false, true] {
+      let m = comma_app_state::AppModel::new(tasks=[])
+      let t = hd_page(m)
+      if made {
+        m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([])))
+      }
+      if folded {
+        m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::home_greet_collapsed_pref, "true"))))
+      }
+      t.run_for(600.0)
+      if folded {
+        // (its column folded away: the pill over the chat)
+        t.run_for(600.0)
+        hd_press(t, msg("home_deck_title"))
+        t.run_for(400.0)
+        debug_assert(hb_reel_open(t), "the window opens from the pill, briefed \{made}")
+        t.dispose()
+        continue
+      }
+      let label = if made { msg("recommendations_status_cleared") } else { msg("home_deck_title") }
+      debug_assert(greeting_subtitle(m) == label, "its words: " + greeting_subtitle(m))
+      debug_assert(hd_shows(t, label), "drawn, briefed \{made}: " + hd_words(t).join(" | "))
+      hd_press(t, label)
+      t.run_for(400.0)
+      debug_assert(hb_reel_open(t), "the window opens, briefed \{made}")
+      t.dispose()
+    }
+  }
+}
+
+test "decision card: its surface and its source button open the source beside Home once the window has closed, never the system's browser" {
+  let url = "https://mail.google.com/mail/u/0/#inbox/m1"
+  for way in ["surface", "source"] {
+    let row = hd_row("r", "Contract for Dana", url)
+    let (m, fx, t) = hb_reel([comma_app_state::RoutineItem::{ ..row, detail: comma_app_state::RoutineDetail::{ ..row.detail, connection_id: "conn_2" } }])
+    if way == "surface" {
+      let (x, y) = td_at(t, "Dana: can you take a look?")
+      t.tap(x, y)
+    } else {
+      t.click(view::Role::Button, label=msg("mail_preview_open_in", args=[("provider", "Gmail")]))
+    }
+    t.run_for(500.0)
+    debug_assert(!hb_reel_open(t), "the window closed by the " + way)
+    debug_assert(m.right_sidebar_open.get() && m.sidebar.tabs.get().contains(comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: url, source: "conn_2", title: "" })), "the email in the sidebar by the " + way)
+    debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::ReadLink(url, "conn_2", false)))), "read through the card's own connection by the " + way)
+    debug_assert(!hb_opened_outside(fx) && m.route.get() == comma_app_state::Route::Home, "Home stays, nothing handed to the system by the " + way)
+    t.dispose()
+  }
+}
+
+test "decision card: Open link opens the page in Comma and settles the card, the window on the next one" {
+  let url = "https://linear.app/acme/issue/OPS-7"
+  let (m, fx, t) = hb_reel([hb_link_row("r-1", "Look at OPS-7", url), hd_row("r-2", "Second", "https://example.com/2")])
+  hd_press(t, msg("home_review_action_open_link"))
+  t.run_shown(600.0)
+  let pages = m.ui.browser_tabs.get()
+  debug_assert(pages.length() == 1 && pages[0].url == url && m.right_sidebar_open.get(), "a page in the sidebar")
+  debug_assert(!hb_opened_outside(fx), "never the system's browser")
+  debug_assert(hb_reel_open(t) && deck_count(m) == 1 && hd_shows(t, "Second"), "the window stays, on the card after it: " + hd_words(t).join(" | "))
+  t.dispose()
+}
+
+test "decision card: Open link reads its email through the connection of the page opened, not the one the card came from" {
+  let first = "https://mail.google.com/mail/u/0/#inbox/m1"
+  let page = "https://mail.google.com/mail/u/0/#inbox/m2"
+  for named in ["conn_b", ""] {
+    let row = hb_link_row("r", "Contract for Dana", page)
+    let (m, fx, t) = hb_reel([comma_app_state::RoutineItem::{ ..row, detail: comma_app_state::RoutineDetail::{ ..row.detail, link_href: first, connection_id: "conn_a", action_connection_id: named } }])
+    hd_press(t, msg("home_review_action_open_link"))
+    t.run_shown(600.0)
+    debug_assert(m.sidebar.tabs.get().contains(comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: page, source: named, title: "" })), "the email in the sidebar, through \"\{named}\"")
+    debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::ReadLink(page, named, false)))), "read through \"\{named}\"")
+    t.dispose()
+  }
+}
+
+test "decision card: a task handed to Comma is said handed over" {
+  let (m, _fx, t) = hb_reel([hd_row("r-1", "Book the venue", "https://linear.app/acme/issue/OPS-8")])
+  match m.ui.settled.get() { Some(_) => debug_assert(false, "nothing said yet"); None => () }
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SettleDeck("r-1", settle_kind(comma_app_state::ReviewPrimary::PrimaryStartTask("Book")), "Book the venue")))
+  t.run_shown(400.0)
+  debug_assert(hd_shows(t, msg("home_review_done_handed", args=[("title", "Book the venue")])), "said: " + hd_words(t).join(" | "))
+  t.dispose()
+}
+
+test "a card discussed in Router Chat: its page opens beside the chat once the message goes, as a tile or written into the words, never before" {
+  for written in [false, true] {
+    let url = "https://linear.app/acme/issue/OPS-9"
+    let text = "Look into the failing import\n\n" + url
+    let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")], tasks=[])
+    let fx = effects_of(m)
+    let t = page(m)
+    t.run_for(400.0)
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StageSnippet("home", text, "Linear", "linear", url))))
+    t.run_for(300.0)
+    if written {
+      t.click(view::Role::Button, label=msg("ui_ai_show_in_text_field_named", args=[("name", "Look into the failing import")]))
+      t.run_for(300.0)
+      debug_assert(m.snippets_for("home").length() == 0 && composer_value(t).contains(url), "in the words: " + composer_value(t))
+    }
+    debug_assert(m.ui.browser_tabs.get().length() == 0 && !m.right_sidebar_open.get(), "nothing opened by staging it, written \{written}")
+    t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+    t.key(ui::key_enter)
+    t.run_for(300.0)
+    let mut sent = 0
+    for e in fx {
+      match e {
+        comma_app_state::Effect::SendMessage("home", _) => sent += 1
+        _ => ()
+      }
+    }
+    debug_assert(sent == 1, "sent, written \{written}: \{sent}")
+    let pages = m.ui.browser_tabs.get()
+    debug_assert(pages.length() == 1 && pages[0].url == url && m.right_sidebar_open.get(), "its page beside the chat, written \{written}: \{pages.length()}")
+    // (the next message opens it no more)
+    t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+    t.type_text("thanks")
+    t.key(ui::key_enter)
+    t.run_for(300.0)
+    debug_assert(m.ui.browser_tabs.get().length() == 1, "once, written \{written}")
+    t.dispose()
+  }
+}
+
+test "decision window's Refresh: off with no source turned on, on again where the briefing could not be read; it says what it is and turns while it works" {
+  let refresh = msg("home_review_refresh_briefing")
+  let asked = fn(fx : Array[comma_app_state::Effect]) {
+    let mut n = 0
+    for e in fx {
+      if e == comma_app_state::Effect::RefreshRecommendations {
+        n += 1
+      }
+    }
+    n
+  }
+  for x in [("", false), ("unavailable", true)] {
+    let (failure, on) = x
+    let (m, fx, t) = hb_reel([hd_row("r-1", "First", "https://example.com/1")])
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..m.recommendations.get(), sources: [], failure }))
+    t.run_shown(300.0)
+    debug_assert((t.query(view::Role::Button, label=refresh, disabled=true) is None) == on, "no source, failure [" + failure + "]: on \{on}")
+    let (x0, y0, w, h) = t.all(view::Role::Button, label=refresh)[0].rect
+    t.tap(x0 + w / 2.0, y0 + h / 2.0)
+    t.run_shown(200.0)
+    debug_assert(asked(fx) == (if on { 1 } else { 0 }), "asked, failure [" + failure + "]: \{asked(fx)}")
+    t.dispose()
+  }
+  let (m, _fx, t) = hb_reel([hd_row("r-1", "First", "https://example.com/1")])
+  debug_assert(!hd_shows(t, refresh), "no tooltip yet")
+  let (x0, y0, w, h) = t.get(view::Role::Button, label=refresh).rect
+  t.move_to(x0 + w / 2.0, y0 + h / 2.0)
+  t.run_shown(1200.0)
+  debug_assert(hd_shows(t, refresh), "its tooltip under the pointer")
+  let turns = fn() {
+    for d in t.drawn() {
+      if d.turn != 0.0 && d.x >= x0 && d.x < x0 + w && d.y >= y0 && d.y < y0 + h {
+        return true
+      }
+    }
+    false
+  }
+  debug_assert(!turns(), "still while it is not refreshing")
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..m.recommendations.get(), refreshing: true }))
+  t.run_shown(300.0)
+  debug_assert(turns(), "its mark turns while it refreshes")
+  debug_assert(t.query(view::Role::Button, label=refresh, disabled=true) is Some(_), "and it is off")
+  t.dispose()
+}
+
+test "decision window's keys: Shift leaves them their act; Ctrl, Alt and Meta give them to their shortcuts" {
+  let (_m, _fx, t) = hb_reel([hd_row("r-1", "First", "https://example.com/1"), hd_row("r-2", "Second", "https://example.com/2")])
+  for mods in [ui::mod_ctrl, ui::mod_alt, ui::mod_cmd] {
+    t.key(ui::key_code_right, mods~)
+    t.run_shown(400.0)
+    debug_assert(t.query(view::Role::Status, label="1 / 2") is Some(_), "not the window's with mods \{mods}")
+  }
+  t.key(ui::key_code_right, mods=ui::mod_shift_key)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Status, label="2 / 2") is Some(_), "Shift and the arrow step")
+  t.dispose()
+}
+
+// (where the front card's title is drawn, and how far it is turned)
+fn hb_card_at(t : ui::Tester, title : String) -> (Double, Double) {
+  let mut best = 0.0
+  let mut at = 0.0
+  let mut turn = 0.0
+  for d in t.drawn() {
+    if d.words == title && d.alpha > 0.5 && d.h > best {
+      best = d.h
+      at = d.x + d.w / 2.0
+    }
+    if d.w > 300.0 && d.h > 300.0 && d.turn != 0.0 {
+      turn = d.turn
+    }
+  }
+  debug_assert(best > 0.0, "the card's title is drawn: " + title)
+  (at, turn)
+}
+
+test "decision window's drag: 8 before it moves, a quarter past an end, tilted, let go short of 140 it comes back, past it the next card; called off it is back at once" {
+  ui::set_reduced_motion(Some(false))
+  let (_m, _fx, t) = hb_reel([hd_row("r-1", "First card here", "https://example.com/1"), hd_row("r-2", "Second card here", "https://example.com/2")])
+  t.run_shown(1200.0)
+  let title = "First card here"
+  let (x, y) = td_at(t, title)
+  let (rest, flat) = hb_card_at(t, title)
+  debug_assert(flat == 0.0, "flat at rest: \{flat}")
+  let moved = fn() { hb_card_at(t, title).0 - rest }
+  let at = fn(kind : Int, dx : Double) {
+    t.touch(kind, x + dx, y)
+    t.run_shown(16.0)
+  }
+  // (under the slop: still)
+  at(0, 0.0)
+  at(1, -7.0)
+  debug_assert(moved().abs() < 0.5, "7 does not move it: \{moved()}")
+  // (a drag that may switch follows the pointer, tilted its way)
+  at(1, -100.0)
+  let turned = hb_card_at(t, title).1
+  debug_assert((moved() + 100.0).abs() < 3.0, "100 with the pointer: \{moved()}")
+  debug_assert((turned + 100.0 * 0.035 * 3.141592653589793 / 180.0).abs() < 0.001, "tilted 0.035 degrees a pixel: \{turned}")
+  // (called off: back at once, on the same card)
+  at(3, -100.0)
+  debug_assert(moved().abs() < 0.5 && t.query(view::Role::Status, label="1 / 2") is Some(_), "called off: \{moved()}")
+  // (past the end of the deck: a quarter of the pointer's way)
+  at(0, 0.0)
+  at(1, 200.0)
+  debug_assert((moved() - 50.0).abs() < 3.0, "a quarter past the end: \{moved()}")
+  at(2, 200.0)
+  t.run_shown(1200.0)
+  debug_assert(moved().abs() < 0.5 && t.query(view::Role::Status, label="1 / 2") is Some(_), "back from the end")
+  // (let go short of the switch: back; past it: the next card)
+  at(0, 0.0)
+  at(1, -60.0)
+  at(1, -130.0)
+  at(2, -130.0)
+  t.run_shown(1200.0)
+  debug_assert(moved().abs() < 0.5 && t.query(view::Role::Status, label="1 / 2") is Some(_), "130 comes back")
+  at(0, 0.0)
+  at(1, -60.0)
+  at(1, -145.0)
+  at(2, -145.0)
+  t.run_shown(1200.0)
+  debug_assert(t.query(view::Role::Status, label="2 / 2") is Some(_), "145 goes to the next card")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+fn hb_link(index : Int, label : String, href : String, before : String, after : String) -> comma_app_state::SummaryLink {
+  comma_app_state::SummaryLink::{ index, label, href, objective: "", source_id: "conn_cal", app_id: "googlecalendar", app_name: "Google Calendar", origin: comma_app_state::routine_origin_none, before, after }
+}
+
+test "Today's meetings: the calendar links in the briefing's summary, at the time said by them; one a row or the calendar already has is not said twice" {
+  let now = comma_app_state::fixture_now_ms
+  let url = "https://calendar.google.com/calendar/event?eid=sum1"
+  let links = [
+    hb_link(1, "Budget sync", url, "Then ", " at 3pm, and lunch at noon."),
+    hb_link(3, "Hiring review", "https://calendar.google.com/calendar/event?eid=sum2", "At 10:30 there is ", ""),
+    comma_app_state::SummaryLink::{ ..hb_link(5, "Launch thread", "https://acme.slack.com/archives/C1/p1", "", ""), app_id: "slack", app_name: "Slack" },
+  ]
+  let out = daily_meetings_with_upcoming([], [], now, links~)
+  debug_assert(out.length() == 2 && out[0].title == "Hiring review" && out[0].time == "10:30" && out[1].title == "Budget sync" && out[1].minute == 15 * 60, "both by their time, no thread among them: \{out.length()}")
+  debug_assert(out[1].href == url && out[1].source_id == "conn_cal", "its address and connection")
+  let row = comma_app_state::RoutineItem::{ ..hd_row("r-cal", "Budget sync", url), detail: comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, app_id: "googlecalendar", source_name: "Google Calendar", link_href: url } }
+  let once = daily_meetings_with_upcoming([("Today", row)], [], now, links=[links[0]])
+  debug_assert(once.length() == 1 && once[0].review_item_id == "r-cal", "the row's own, once: \{once.length()}")
+  let direct = comma_app_state::UpcomingMeetingItem::{ id: "ev", occurrence_key: "ev:a", title: "Budget sync", start_ms: now, end_ms: now + 600000L, meeting_url: "", meeting_platform: "", html_link: url, source_toolkit: "googlecalendar", bot_eligible: false, attendee_count: 0 }
+  let source = fn(conn : String) { comma_app_state::RoutineSource::{ connection_id: conn, app_id: "googlecalendar", app_name: "Google Calendar" } }
+  let calendar = daily_meetings_with_upcoming([], [direct], now, links=[links[0]], sources=[source("conn_a")])
+  debug_assert(calendar.length() == 1 && calendar[0].source_id == "conn_a", "the calendar's own, once, with its one connection: \{calendar.length()}")
+  debug_assert(daily_meetings_with_upcoming([], [direct], now, sources=[source("conn_a"), source("conn_b")])[0].source_id == "", "two accounts: neither guessed")
+}
+
+test "Today's meetings on Home: a summary's meeting is a row that opens beside Home; one dismissed from the deck leaves the day" {
+  let m = comma_app_state::AppModel::new(tasks=[], clock=comma_app_state::fixture_now_ms)
+  let fx = effects_of(m)
+  let t = hd_page(m)
+  let url = "https://calendar.google.com/calendar/event?eid=row"
+  let row = comma_app_state::RoutineItem::{ ..hd_row("r-cal", "Vendor call", url), detail: comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, app_id: "googlecalendar", source_name: "Google Calendar", link_href: url } }
+  let summary_url = "https://calendar.google.com/calendar/event?eid=sum"
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..hd_feed([hd_card("c", "text-list@1", [row])]), summary_links: [hb_link(1, "Budget sync", summary_url, "", " at 3pm")] }))
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::Button, label="Budget sync") is Some(_) && t.query(view::Role::Button, label="Vendor call") is Some(_), "both rows: " + hd_words(t).join(" | "))
+  t.click(view::Role::Button, label="Budget sync")
+  t.run_for(300.0)
+  let pages = m.ui.browser_tabs.get()
+  debug_assert(pages.length() == 1 && pages[0].url == summary_url && m.right_sidebar_open.get() && !hb_opened_outside(fx), "opened beside Home")
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DismissDeck("r-cal", "Vendor call")))
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::Button, label="Vendor call") is None && t.query(view::Role::Button, label="Budget sync") is Some(_), "the dismissed one gone: " + hd_words(t).join(" | "))
+  t.dispose()
+}
+
+test "Close collaboration: only for one hosted here whose version is known, on Home and in Tasks alike" {
+  let task = comma_app_state::TaskItem::{ id: "t-c", title: "Shared plan", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: 900L, report: "" }
+  let meta = comma_app_state::TaskMeta::{ ..tbp_meta("t-c"), together: ["u_me", "u_a"], together_count: 2 }
+  let offered = fn(t : comma_app_state::TaskItem, x : comma_app_state::TaskMeta) {
+    let m = comma_app_state::AppModel::new(tasks=[t])
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([x]))))
+    let home = daily_collabs([t], [x], [], [], "u_me")
+    debug_assert(home.length() == 1, "on Home: \{home.length()}")
+    (home[0].closeable, closeable(m, t))
+  }
+  debug_assert(offered(task, meta) == (true, true), "hosted here")
+  debug_assert(offered(task, comma_app_state::TaskMeta::{ ..meta, runs_on: Some("Ann") }) == (false, false), "another person's")
+  debug_assert(offered(task, comma_app_state::TaskMeta::{ ..meta, host: Some(comma_app_state::TaskHost::{ station: "a", model: "" }) }) == (false, false), "a station's")
+  debug_assert(offered(comma_app_state::TaskItem::{ ..task, updated_ms: 0L }, meta) == (false, false), "its version not known")
+}
+
+test "View › Routines and the palette's: Home and its decisions, from another page once Home shows, on Home at once; Home alone never opens them" {
+  let m = comma_app_state::AppModel::new(tasks=[], clock=comma_app_state::fixture_now_ms)
+  more_fed(m, comma_app_state::MoreFeed::Abilities([comma_app_state::app_menu]))
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c", "text-list@1", [hd_row("r-1", "Reply to Lin", "https://mail.example.com/1")])])))
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let t = hd_page(m)
+  let shown = fn() { t.query(view::Role::Dialog, label=msg("home_deck_decisions")) is Some(_) }
+  let shut = fn() {
+    t.key(ui::key_escape)
+    t.run_for(500.0)
+    debug_assert(!shown(), "closed")
+  }
+  debug_assert(!shown() && m.route.get() != comma_app_state::Route::Home, "on Drive")
+  m.act(comma_app_state::AppAction::AppMenu("go-routines"))
+  t.run_for(700.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Home && shown() && hd_shows(t, "Reply to Lin"), "from Drive: " + hd_words(t).join(" | "))
+  shut()
+  m.act(comma_app_state::AppAction::AppMenu("go-routines"))
+  t.run_for(700.0)
+  debug_assert(shown(), "on Home already")
+  shut()
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  t.run_for(700.0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_for(700.0)
+  debug_assert(!shown(), "Home by itself opens nothing")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  t.run_for(700.0)
+  m.act(comma_app_state::AppAction::OpenPalette)
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteMenu(comma_app_state::MenuCommand::GoRoutines)))
+  t.run_for(700.0)
+  debug_assert(shown() && m.palette.get() is None, "from the palette")
+  t.dispose()
+}

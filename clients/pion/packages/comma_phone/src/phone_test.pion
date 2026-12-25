@@ -1,0 +1,46 @@
+// What both phone apps say and pick: where a new task can run, the version, and the client header.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+test "mobile_env_choices: Cloud computer and Write code always present (including Team workspace); personal workspace adds Monoid stations" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let _ = m.dispatch(comma_app_state::AppAction::NewTaskDevicesLoaded([
+    comma_app_state::NewTaskDevice::{ id: "sf_1", name: "Monoid Lab", own_station: "st_a", stations: [("st_a", "tokyo"), ("st_b", "pvg")], task_models: [] },
+  ]))
+  let choices = mobile_env_choices(m)
+  debug_assert(choices.length() == 4, "Cloud + Write code + 2 Monoid stations: \{choices.length()}")
+  debug_assert(choices[0].0 == comma_app::msg("station_task_cloud"), "Cloud computer label")
+  debug_assert(choices[0].1 == comma_app_state::NewTaskTarget::TargetCloud, "Cloud target")
+  debug_assert(choices[1].0 == comma_app::en_zh("Write code", "写代码"), "Write code label")
+  debug_assert(choices[1].1 == comma_app_state::NewTaskTarget::TargetRepo("", "", ""), "Write code target")
+  debug_assert(choices[2].0 == "Monoid Lab · tokyo" && choices[3].0 == "Monoid Lab · pvg", "multi-station Monoid choices")
+
+  // Team workspace keeps Cloud computer + Write code, gating local machines & Monoid stations out.
+  m.workspace_team.set(true)
+  let team_choices = mobile_env_choices(m)
+  debug_assert(team_choices.length() == 2, "Team workspace offers Cloud computer + Write code: \{team_choices.length()}")
+  debug_assert(team_choices[0].1 == comma_app_state::NewTaskTarget::TargetCloud, "Team workspace first choice is Cloud")
+  debug_assert(team_choices[1].1 == comma_app_state::NewTaskTarget::TargetRepo("", "", ""), "Team workspace includes Write code")
+}
+
+test "version: the package's as the host reads it, 1.0 (1), the version alone without a build number, none without a package" {
+  debug_assert(bundle_version_of("1.0", 1) == "1.0 (1)" && bundle_version_of("2.4.0", 42) == "2.4.0 (42)", "the version and its build")
+  debug_assert(bundle_version_of("1.0", 0) == "1.0" && bundle_version_of("", 7) == "", "no number, no version")
+  // (no package here: the host says no version, so none is made up)
+  debug_assert(mobile_bundle_version() == "", "unpackaged: \{mobile_bundle_version()}")
+  let (_app, b) = mobile_demo()
+  debug_assert(b.model.version == mobile_bundle_version(), "the demo's is the host's: \{b.model.version}")
+}
+
+test "x-comma-client: the phone says its package's version, and none where it has none (never a made-up one)" {
+  let header = fn(info : comma_core::HostInfo) { comma_protocol::header_value(comma_protocol::client_headers(Some(info.client)), "x-comma-client").unwrap_or("") }
+  let ch = comma_protocol::CommaChannel::Staging
+  debug_assert(header(phone_info(ch, 7L, version="2.4.0")) == "ios/ios/2.4.0", "iOS with its version: " + header(phone_info(ch, 7L, version="2.4.0")))
+  debug_assert(header(phone_info(ch, 7L, android=true, version="2.4.0")) == "android/android/2.4.0", "Android with its version")
+  debug_assert(header(phone_info(ch, 7L, version="")) == "ios/ios" && header(phone_info(ch, 7L, android=true, version="")) == "android/android", "no version, none said")
+  // (no package here: the host reads no version, so the default says none)
+  debug_assert(header(phone_info(ch, 7L)) == "ios/ios", "unpackaged: " + header(phone_info(ch, 7L)))
+}

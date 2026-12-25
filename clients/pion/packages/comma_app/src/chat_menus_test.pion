@@ -1,0 +1,719 @@
+// P-553: what a right press, a long press and the menu key open in a conversation (ConversationView.tsx
+// `handleContextMenuCapture`): a web link's menu, a picture's or a video's, nothing on another control, else the
+// message's; each of what was under it as it opened.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "pixels"
+import "ui"
+import "view"
+
+// The entries of the menu open now, from its top ("" none).
+fn cmn_menu(t : ui::Tester) -> String {
+  let mut out = ""
+  for n in t.all(view::Role::MenuItem) {
+    out = if out == "" { n.label } else { out + " | " + n.label }
+  }
+  out
+}
+
+fn cmn_link_menu(whole~ : Bool = true) -> String {
+  let base = msg("chat_open_in_external_browser") + " | " + msg("chat_open_in_comma") + " | " + msg("chat_copy_link")
+  if whole { base + " | " + msg("chat_copy_message") } else { base }
+}
+
+fn cmn_picture_menu() -> String {
+  msg("image_context_add") + " | " + msg("drive_preview_copy_image") + " | " + msg("image_context_save")
+}
+
+fn cmn_video_menu() -> String {
+  msg("image_context_add") + " | " + msg("common_copy") + " | " + msg("video_context_copy_frame") + " | " + msg("video_context_save")
+}
+
+fn cmn_shut(t : ui::Tester) -> Unit {
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(cmn_menu(t) == "", "shut: \{cmn_menu(t)}")
+}
+
+fn cmn_at(t : ui::Tester, words : String) -> (Double, Double) {
+  let rs = t.run_rects(words)
+  if rs.length() > 0 {
+    return (rs[0].0 + rs[0].2 / 2.0, rs[0].1 + rs[0].3 / 2.0)
+  }
+  match t.shown_of(words) {
+    Some((x, y, w, h)) => (x + w / 2.0, y + h / 2.0)
+    None => { debug_assert(false, "\"\{words}\" drawn: \{joined(drawn_words(t))}"); (0.0, 0.0) }
+  }
+}
+
+fn cmn_right(t : ui::Tester, words : String) -> String {
+  let (x, y) = cmn_at(t, words)
+  t.right_click(x, y)
+  t.run_for(300.0)
+  cmn_menu(t)
+}
+
+fn cmn_right_in(t : ui::Tester, r : (Double, Double, Double, Double)) -> String {
+  t.right_click(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  t.run_for(300.0)
+  cmn_menu(t)
+}
+
+fn cmn_choose(t : ui::Tester, label : String) -> Unit {
+  t.click(view::Role::MenuItem, label~)
+  t.run_for(300.0)
+}
+
+fn cmn_notice(m : comma_app_state::AppModel) -> (Bool, String) {
+  match m.ui.notice.get() {
+    Some(n) => (n.tone == comma_app_state::NoticeTone::NoticeDone, if n.said != "" { msg(n.said) } else { n.title })
+    None => (false, "")
+  }
+}
+
+test "chat menus: a right press on a web link opens the link's menu, on the words beside it the message's" {
+  let _host = bg_host()
+  let whole = "See the [release notes](https://example.com/notes) for the build."
+  let (m, fx, t) = task_with([agent_msg("m1", whole)])
+  debug_assert(cmn_right(t, "release notes") == cmn_link_menu(), "the link's: \{cmn_menu(t)}")
+  cmn_choose(t, msg("chat_copy_link"))
+  debug_assert(t.clipboard() == "https://example.com/notes" && cmn_notice(m) == (true, msg("common_copied")), "Copy link: \{t.clipboard()}")
+  let _ = cmn_right(t, "release notes")
+  cmn_choose(t, msg("chat_copy_message"))
+  debug_assert(t.clipboard().contains("for the build.") && cmn_notice(m) == (true, msg("copy_message_title")), "Copy message, all of it: \{t.clipboard()}")
+  let _ = cmn_right(t, "release notes")
+  cmn_choose(t, msg("chat_open_in_external_browser"))
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("https://example.com/notes"))), "opened outside")
+  debug_assert(m.ui.browser_tabs.get().length() == 0, "in no tab of Comma's")
+  debug_assert(cmn_right(t, "for the build.") == msg("chat_reply") + " | " + msg("common_copy") + " | " + msg("chat_forward_collaboration"), "beside it the message's: \{cmn_menu(t)}")
+  cmn_shut(t)
+  let _ = cmn_right(t, "release notes")
+  cmn_choose(t, msg("chat_open_in_comma"))
+  let tabs = m.ui.browser_tabs.get()
+  debug_assert(tabs.length() == 1 && tabs[0].url == "https://example.com/notes", "a tab of Comma's")
+  set_browser_view(None)
+  t.dispose()
+}
+
+test "chat menus: a link of the person's own message, and one at Home" {
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "Look at https://example.com/plan today")], tasks=[])
+  let t = page(m)
+  t.run_for(400.0)
+  debug_assert(cmn_right(t, "https://example.com/plan") == cmn_link_menu(), "the link's: \{cmn_menu(t)}")
+  cmn_choose(t, msg("chat_copy_link"))
+  debug_assert(t.clipboard() == "https://example.com/plan", "its address: \{t.clipboard()}")
+  t.dispose()
+}
+
+test "chat menus: nothing on a link that is no web page's nor on a control; the menu key follows the focus" {
+  let (_m, _fx, t) = task_with([agent_msg("m1", "Write to [the desk](mailto:lin@example.com) or run it.\n\n```sh\nmake\n```")])
+  debug_assert(cmn_right(t, "the desk") == "", "no web link: none: \{cmn_menu(t)}")
+  let (x, y) = cmn_at(t, "or run it.")
+  t.move_to(x, y)
+  t.run_shown(300.0)
+  for label in [msg("markdown_copy_code"), msg("chat_copy_reply")] {
+    debug_assert(cmn_right_in(t, t.get(view::Role::Button, label~).rect) == "", "none on \{label}: \{cmn_menu(t)}")
+  }
+  t.click(view::Role::Button, label=msg("chat_copy_reply"))
+  t.run_for(100.0)
+  t.key(ui::key_code_context_menu)
+  t.run_for(300.0)
+  debug_assert(cmn_menu(t) == "", "none with the keys on Copy: \{cmn_menu(t)}")
+  debug_assert(cmn_right(t, "or run it.").contains(msg("common_copy")), "the message's on its words")
+  t.dispose()
+}
+
+test "chat menus: words picked are what the message's Copy takes; a link's Copy message still takes all of it" {
+  let (_m, _fx, t) = task_with([agent_msg("m1", "Alpha words here.\n\nThen [the plan](https://example.com/plan) follows.")])
+  let at = match t.shown_of("Alpha words here.") { Some(r) => r; None => { debug_assert(false, "words"); return } }
+  t.drag(at.0 + 0.5, at.1 + at.3 / 2.0, at.0 + at.2 - 0.5, at.1 + at.3 / 2.0)
+  t.run_for(100.0)
+  debug_assert(cmn_right(t, "the plan") == cmn_link_menu(), "the link's with words picked: \{cmn_menu(t)}")
+  cmn_choose(t, msg("chat_copy_message"))
+  debug_assert(t.clipboard().contains("follows."), "all of it: \{t.clipboard()}")
+  t.drag(at.0 + 0.5, at.1 + at.3 / 2.0, at.0 + at.2 - 0.5, at.1 + at.3 / 2.0)
+  t.run_for(100.0)
+  debug_assert(cmn_right(t, "Alpha words here.").contains(msg("chat_forward_share_image")), "picked words share as an image: \{cmn_menu(t)}")
+  cmn_choose(t, msg("common_copy"))
+  debug_assert(t.clipboard() == "Alpha words here.", "the picked words: \{t.clipboard()}")
+  t.dispose()
+}
+
+test "chat menus: words picked in a table are what Copy takes, though the message's plain words have none of it; picked in another message, this one's are all" {
+  let (_m, _fx, t) = task_with([agent_msg("m1", "Here they are.\n\n| Name | Score |\n| --- | --- |\n| Quartz lamp | 9 |"), agent_msg("m2", "Quartz lamp is mine too.")])
+  let pick = fn() {
+    let r = t.run_rects("Quartz lamp")[0]
+    t.drag(r.0 + 0.5, r.1 + r.3 / 2.0, r.0 + r.2 - 0.5, r.1 + r.3 / 2.0)
+    t.run_for(100.0)
+  }
+  pick()
+  let _ = cmn_right(t, "Quartz lamp")
+  cmn_choose(t, msg("common_copy"))
+  debug_assert(t.clipboard() == "Quartz lamp", "the cell's words: \{t.clipboard()}")
+  pick()
+  debug_assert(!cmn_right(t, "Quartz lamp is mine too.").contains(msg("chat_forward_share_image")), "not of this message: \{cmn_menu(t)}")
+  cmn_choose(t, msg("common_copy"))
+  debug_assert(t.clipboard() == "Quartz lamp is mine too.", "all of the other message: \{t.clipboard()}")
+  t.dispose()
+}
+
+test "chat menus: a menu open keeps the link and the words it opened on, whatever its row shows since" {
+  let (m, _fx, t) = task_with([agent_msg("m1", "Go to [the page](https://example.com/first) now.")])
+  debug_assert(cmn_right(t, "the page") == cmn_link_menu(), "open")
+  m.act(comma_app_state::AppAction::ChatLoaded("t-smoke", [agent_msg("m1", "Go to [the page](https://example.com/second) later.")]))
+  t.run_for(200.0)
+  cmn_choose(t, msg("chat_copy_link"))
+  debug_assert(t.clipboard() == "https://example.com/first", "the link pressed: \{t.clipboard()}")
+  let _ = cmn_right(t, "the page")
+  m.act(comma_app_state::AppAction::ChatLoaded("t-smoke", [agent_msg("m1", "Go to [the page](https://example.com/third) at last.")]))
+  t.run_for(200.0)
+  cmn_choose(t, msg("chat_copy_message"))
+  debug_assert(t.clipboard().contains("later."), "the words then: \{t.clipboard()}")
+  t.dispose()
+}
+
+test "chat menus: a row taken for another message as the list scrolls opens that one's link" {
+  let msgs : Array[comma_app_state::Message] = []
+  for i in 0..<200 {
+    msgs.push(if i % 2 == 0 { said_msg("u\{i}", "Question \{i}?") } else { agent_msg("a\{i}", "Answer [page \{i}.](https://example.com/p\{i}) is up.") })
+  }
+  let (_m, _fx, t) = task_with(msgs)
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  let mut seen = 0
+  for _step in 0..<6 {
+    for i in 0..<200 {
+      match t.shown_of("page \{i}.") {
+        Some((x, y, w, h)) if y > area.1 + 40.0 && y + h < area.1 + area.3 / 2.0 => {
+          t.right_click(x + w / 2.0, y + h / 2.0)
+          t.run_for(300.0)
+          debug_assert(cmn_menu(t) == cmn_link_menu(), "page \{i}: \{cmn_menu(t)}")
+          cmn_choose(t, msg("chat_copy_link"))
+          debug_assert(t.clipboard() == "https://example.com/p\{i}", "page \{i}'s own: \{t.clipboard()}")
+          seen += 1
+          break
+        }
+        _ => ()
+      }
+    }
+    t.wheel(area.0 + area.2 / 2.0, area.1 + area.3 / 3.0, -1500.0)
+    t.run_for(300.0)
+  }
+  debug_assert(seen >= 5, "pressed on the way up: \{seen}")
+  t.dispose()
+}
+
+test "chat menus: a finger held on a link opens its menu, on the words beside it a word is picked; a tap opens none" {
+  let (m, _fx, t) = task_with([agent_msg("m1", "See the [release notes](https://example.com/notes) for the build.")])
+  ui::set_pointing(Some(ui::Pointing::Finger))
+  t.run_for(100.0)
+  let held = fn(words : String, ms : Double) {
+    let (x, y) = cmn_at(t, words)
+    t.touch(0, x, y)
+    t.run_for(ms)
+    let open = cmn_menu(t)
+    t.touch(2, x, y)
+    t.run_for(300.0)
+    open
+  }
+  debug_assert(held("release notes", 900.0) == cmn_link_menu(), "held on the link: \{cmn_menu(t)}")
+  debug_assert(cmn_menu(t) == cmn_link_menu() && m.ui.browser_tabs.get().length() == 0, "let go, still open, not followed")
+  cmn_choose(t, msg("chat_copy_link"))
+  debug_assert(t.clipboard() == "https://example.com/notes", "its address: \{t.clipboard()}")
+  // (on the words beside it the finger picks one, as anywhere words are read)
+  debug_assert(held("for the build.", 900.0) == "" && t.text_menu().0, "a word picked, its Copy offered: \{cmn_menu(t)}")
+  debug_assert(held("release notes", 120.0) == "" && cmn_menu(t) == "", "a tap opens none")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "chat menus: a picture's menu attaches, copies and saves the picture pressed, in its row and in the preview" {
+  let m = cic_model(2)
+  let fx = effects_of(m)
+  let put : Array[Bytes] = []
+  let t = page(m)
+  let was = hostapi::host().clipboard_set_image_then
+  hostapi::host().clipboard_set_image_then = Some(fn(b : Bytes, done : (Bool) -> Unit) { put.push(b); done(true) })
+  t.run_shown(600.0)
+  let want = fn(i : Int) { match m.media_of("att:u-1:\{i}") { Some(comma_app_state::MediaState::MediaHere(b, _)) => b; _ => Bytes::new(0) } }
+  debug_assert(cmn_right_in(t, rect_of_button(t, "shot-1.png")) == cmn_picture_menu(), "the picture's: \{cmn_menu(t)}")
+  cmn_choose(t, msg("drive_preview_copy_image"))
+  debug_assert(put.length() == 1 && put[0] == want(1) && cmn_notice(m) == (true, msg("drive_preview_copied_title")), "the one pressed copied: \{put.length()}")
+  let _ = cmn_right_in(t, rect_of_button(t, "shot-0.png"))
+  cmn_choose(t, msg("image_context_save"))
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::DownloadChatFile("att:u-1:0", "shot-0.png")), "Save asks its download")
+  let _ = cmn_right_in(t, rect_of_button(t, "shot-0.png"))
+  cmn_choose(t, msg("image_context_add"))
+  let staged = m.attachments_for("home")
+  debug_assert(staged.length() == 1 && staged[0].name == "shot-0.png", "added to the message being written: \{staged.length()}")
+  // (the menu key with the picture focused)
+  let mut on = false
+  for _i in 0..<120 {
+    t.tab()
+    t.run_for(16.0)
+    if t.focused() is Some(n) && n.label == "shot-1.png" {
+      on = true
+      break
+    }
+  }
+  debug_assert(on, "the picture reached by Tab")
+  t.key(ui::key_code_context_menu)
+  t.run_for(300.0)
+  debug_assert(cmn_menu(t) == cmn_picture_menu(), "the menu key's: \{cmn_menu(t)}")
+  cmn_shut(t)
+  // (the preview: the one in front)
+  t.click(view::Role::Button, label="shot-1.png")
+  t.run_shown(700.0)
+  put.clear()
+  debug_assert(cmn_right_in(t, (0.0, 0.0, 1440.0, 900.0)) == cmn_picture_menu(), "the preview's: \{cmn_menu(t)}")
+  cmn_choose(t, msg("drive_preview_copy_image"))
+  debug_assert(put.length() == 1 && put[0] == want(1), "the one in front copied: \{put.length()}")
+  hostapi::host().clipboard_set_image_then = was
+  t.dispose()
+}
+
+test "chat menus: a picture copied where the clipboard refuses says so; one not here yet has none" {
+  let m = cic_model(2)
+  ctc_fed(m, comma_app_state::MoreFeed::Media("att:u-1:1", comma_app_state::MediaState::MediaAsked))
+  let t = page(m)
+  let was = hostapi::host().clipboard_set_image_then
+  hostapi::host().clipboard_set_image_then = Some(fn(_b : Bytes, done : (Bool) -> Unit) { done(false) })
+  t.run_shown(600.0)
+  let r = rect_of_button(t, "shot-0.png")
+  let _ = cmn_right_in(t, r)
+  cmn_choose(t, msg("drive_preview_copy_image"))
+  debug_assert(cmn_notice(m) == (false, msg("drive_preview_copy_failed_title")), "Couldn’t copy said")
+  debug_assert(!cmn_right_in(t, (r.0 + r.2 + 8.0, r.1, r.2, r.3)).contains(msg("image_context_save")), "none for one still coming: \{cmn_menu(t)}")
+  hostapi::host().clipboard_set_image_then = was
+  t.dispose()
+}
+
+test "chat menus: a picture still read or refused has no picture's menu, nor its message's; here it has" {
+  let (m, _fx, t) = task_with([agent_msg("m1", "Look at this.\n\n![Chart](/uploads/chart.png)")])
+  let states : Array[(comma_app_state::MediaState, String)] = [(comma_app_state::MediaState::MediaAsked, ""), (comma_app_state::MediaState::MediaRefused("gone"), ""), (comma_app_state::MediaState::MediaHere(png_of(5, 3, fn(_x : Int, _y : Int) { 0x3366CC }), "image/png"), cmn_picture_menu())]
+  for k, st in states {
+    ctc_fed(m, comma_app_state::MoreFeed::Media(comma_app_state::path_media_key("/uploads/chart.png"), st.0))
+    t.run_shown(300.0)
+    debug_assert(cmn_right_in(t, rect_of_button(t, "Chart")) == st.1, "state \{k}: \{cmn_menu(t)}")
+  }
+  t.dispose()
+}
+
+test "chat menus: a video's menu copies its file and the frame shown, and saves it" {
+  let (m, fx, t) = task_with([agent_msg("m1", "The recording.")])
+  ui::sizes_across_known([("", 8)])
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([pip_file("m1", 2, "clip.mp4")]))
+  t.run_for(400.0)
+  let id = w45_video(t)
+  t.set_player(id, duration=60000.0, natural=(1280.0, 720.0), playing=false)
+  t.run_for(200.0)
+  let r = t.get(view::Role::Group, label="clip.mp4").rect
+  let ask = fn() { cmn_right_in(t, (r.0, r.1, r.2, r.3 * 0.6)) }
+  t.clipboard_files_supported(false)
+  debug_assert(ask() == cmn_video_menu(), "the video's: \{cmn_menu(t)}")
+  debug_assert(t.get(view::Role::MenuItem, label=msg("common_copy")).disabled, "Copy off where no file goes on the clipboard")
+  cmn_shut(t)
+  t.clipboard_files_supported(true)
+  let _ = ask()
+  cmn_choose(t, msg("common_copy"))
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::CopyChatFile("att:m1:2", "clip.mp4")), "Copy takes the file")
+  let _ = ask()
+  cmn_choose(t, msg("video_context_copy_frame"))
+  debug_assert(w45_grabs(t).length() == 1, "the frame grabbed")
+  let _ = ask()
+  cmn_choose(t, msg("video_context_save"))
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::DownloadChatFile("att:m1:2", "clip.mp4")), "Save")
+  t.dispose()
+}
+
+test "chat menus: each half of a before and after is its own picture's" {
+  let (m, t) = compare_task()
+  let fx = effects_of(m)
+  ui::words_over_known([("", 4)])
+  // (the pictures are 160 wide, After's label at their right edge: 100 to its left is the before one)
+  let (after, y) = cmn_at(t, msg("chat_image_compare_after"))
+  let before = after - 100.0
+  let save = fn(at : Double) {
+    t.right_click(at, y)
+    t.run_for(300.0)
+    debug_assert(cmn_menu(t) == cmn_picture_menu(), "the picture's at \{at}, \{y}: \{cmn_menu(t)}")
+    cmn_choose(t, msg("image_context_save"))
+  }
+  debug_assert(cmn_right(t, msg("chat_image_compare_title")) == "", "none on the card's header: \{cmn_menu(t)}")
+  t.right_click(before - 50.0, y)
+  t.run_for(300.0)
+  debug_assert(cmn_menu(t) == "", "none beside the pictures: \{cmn_menu(t)}")
+  save(before)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::DownloadChatFile("att:m-cmp:0", "checkout-before.png")) && !asked_more(fx, comma_app_state::MoreCmd::DownloadChatFile("att:m-cmp:1", "checkout.png")), "before")
+  save(after)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::DownloadChatFile("att:m-cmp:1", "checkout.png")), "after")
+  t.dispose()
+}
+
+test "chat menus: a picture waiting in the composer has the menu, its Remove none" {
+  let (m, _fx, t) = cg_home()
+  cg_pasted(m, ["shot.png"])
+  t.run_for(500.0)
+  let r = t.get(view::Role::Button, label=msg("ui_ai_preview_attachment", args=[("name", "shot.png")])).rect
+  debug_assert(cmn_right_in(t, r) == cmn_picture_menu(), "its picture's: \{cmn_menu(t)}")
+  cmn_shut(t)
+  debug_assert(cmn_right_in(t, t.get(view::Role::Button, label=msg("ui_ai_remove_attachment", args=[("name", "shot.png")])).rect) == "", "none on Remove: \{cmn_menu(t)}")
+  t.dispose()
+}
+
+test "chat menus: a link in the reply thread gathered over the conversation" {
+  let msgs = rtg_short()
+  msgs[4] = rtg_agent("m5", "Echo links [the staging page](https://example.com/staging) here", 4)
+  let m = rtg_model(msgs, rtg_short_links())
+  let (t, _made) = rtg_page(m)
+  rtg_open(m, "m1")
+  t.run_for(900.0)
+  debug_assert(cmn_right(t, "the staging page") == cmn_link_menu(), "the link's: \{cmn_menu(t)}")
+  cmn_choose(t, msg("chat_copy_link"))
+  debug_assert(t.clipboard() == "https://example.com/staging", "its address: \{t.clipboard()}")
+  rtg_done(t)
+}
+
+test "chat menus: a link in a list and a bold one right after another link's menu; no preview card stands over them" {
+  let (_m, _fx, t) = task_with([agent_msg("m1", "# Read [the head](https://example.com/h)\n\n- see [the item](https://example.com/l) too\n- and **[the bold](https://example.com/b)** one")])
+  t.run_for(300.0)
+  for l in [("the head", "h"), ("the item", "l"), ("the bold", "b")] {
+    debug_assert(cmn_right(t, l.0) == cmn_link_menu(), "\{l.0}: \{cmn_menu(t)}")
+    t.run_for(600.0)
+    debug_assert(!shows(t, "example.com/" + l.1), "no card under the menu: \{joined(drawn_words(t))}")
+    cmn_shut(t)
+    t.run_for(600.0)
+    debug_assert(!shows(t, "example.com/" + l.1), "nor once it is closed, the pointer still there: \{joined(drawn_words(t))}")
+  }
+  // (the pointer gone and back: its card as ever; a right press puts it away)
+  let (x, y) = cmn_at(t, "the head")
+  t.move_to(5.0, 5.0)
+  t.run_shown(400.0)
+  t.move_to(x + 1.0, y)
+  t.run_shown(700.0)
+  debug_assert(shows(t, "example.com/h"), "its card: \{joined(drawn_words(t))}")
+  // (at once, not the 180 ms a pointer gone from both leaves it)
+  t.right_click(x + 1.0, y)
+  t.run_for(60.0)
+  debug_assert(!shows(t, "example.com/h") && cmn_menu(t) == cmn_link_menu(), "put away as the menu opens: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "chat menus: a link's address is copied and opened as a browser writes it" {
+  let (_m, fx, t) = task_with([agent_msg("m1", "Go to [the page](HTTPS://Example.COM:443/a/../plan?q=é) now.\n\nOr [the root](http://example.com).")])
+  let _ = cmn_right(t, "the page")
+  cmn_choose(t, msg("chat_copy_link"))
+  debug_assert(t.clipboard() == "https://example.com/plan?q=%C3%A9", "written out: \{t.clipboard()}")
+  let _ = cmn_right(t, "the root")
+  cmn_choose(t, msg("chat_open_in_external_browser"))
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("http://example.com/"))), "opened so too")
+  t.dispose()
+}
+
+test "chat menus: none on a link of the page's own origin" {
+  let (_m, _fx, t) = task_with([agent_msg("m1", "Go to [here](https://comma.example.com/tasks/1) or [there](https://comma.example.com.example.org/) now.")])
+  t.set_env("__origin", "https://comma.example.com")
+  debug_assert(cmn_right(t, "here") == "", "none: \{cmn_menu(t)}")
+  debug_assert(cmn_right(t, "there") == cmn_link_menu(), "another's has: \{cmn_menu(t)}")
+  t.set_env("__origin", "")
+  t.dispose()
+}
+
+test "chat menus: Open in Comma is off where the app has no browser" {
+  let (m, _fx, t) = task_with([agent_msg("m1", "See [the plan](https://example.com/plan) now.")])
+  set_browser_view(None)
+  let _ = cmn_right(t, "the plan")
+  debug_assert(t.get(view::Role::MenuItem, label=msg("chat_open_in_comma")).disabled && !t.get(view::Role::MenuItem, label=msg("chat_open_in_external_browser")).disabled, "off, it alone")
+  cmn_shut(t)
+  let _host = bg_host()
+  let _ = cmn_right(t, "the plan")
+  debug_assert(!t.get(view::Role::MenuItem, label=msg("chat_open_in_comma")).disabled, "on where it has one")
+  cmn_choose(t, msg("chat_open_in_comma"))
+  debug_assert(m.ui.browser_tabs.get().length() == 1, "its tab")
+  set_browser_view(None)
+  t.dispose()
+}
+
+test "chat menus: a proactive message's link opened from its menu is told of, copied it is not" {
+  let _host = bg_host()
+  for receipt in [true, false] {
+    let m = vct_model(vct_reply("Your [report](https://example.com/report) is ready.", [], receipt~))
+    let fx = effects_of(m)
+    let t = vct_page(m)
+    let mut told = 0
+    for x in [("chat_copy_link", 0), ("chat_copy_message", 0), ("chat_open_in_external_browser", 1), ("chat_open_in_comma", 1)] {
+      debug_assert(cmn_right(t, "report") == cmn_link_menu(), "open: \{cmn_menu(t)}")
+      cmn_choose(t, msg(x.0))
+      told += if receipt { x.1 } else { 0 }
+      debug_assert(vct_used(fx, "link_opened") == told, "\{x.0}: \{vct_used(fx, "link_opened")} told of \{told}")
+    }
+    t.dispose()
+  }
+  set_browser_view(None)
+}
+
+test "chat menus: a message with no words keeps Copy message, which does nothing, and its own Copy off" {
+  let quoteless = comma_app_state::Message::{ id: "m1", from: "Worker", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::CopyBody(""), comma_app_state::Part::Markdown("See [the plan](https://example.com/plan) now.")] }
+  let (m, _fx, t) = task_with([quoteless])
+  let writes = t.clipboard_writes()
+  debug_assert(cmn_right(t, "the plan") == cmn_link_menu(), "the whole menu: \{cmn_menu(t)}")
+  cmn_choose(t, msg("chat_copy_message"))
+  debug_assert(t.clipboard_writes() == writes && m.ui.notice.get() is None, "nothing copied nor said: \{t.clipboard()}")
+  debug_assert(cmn_right(t, "now.").contains(msg("common_copy")), "the message's: \{cmn_menu(t)}")
+  debug_assert(t.get(view::Role::MenuItem, label=msg("common_copy")).disabled && !t.get(view::Role::MenuItem, label=msg("chat_reply")).disabled, "Copy off, Reply on")
+  t.dispose()
+}
+
+test "chat menus: the menu key on a control of a message opens none, the link beside it having one" {
+  let (_m, _fx, t) = task_with([agent_msg("m1", "See [the plan](https://example.com/plan):\n\n```sh\nmake\n```")])
+  let (x, y) = cmn_at(t, "make")
+  t.move_to(x, y)
+  t.run_shown(300.0)
+  let mut on = false
+  for _i in 0..<120 {
+    t.tab()
+    t.run_for(16.0)
+    if t.focused() is Some(n) && n.label == msg("markdown_copy_code") {
+      on = true
+      break
+    }
+  }
+  debug_assert(on, "Copy code reached by Tab")
+  t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+  t.run_for(300.0)
+  debug_assert(cmn_menu(t) == "", "none: \{cmn_menu(t)}")
+  t.dispose()
+}
+
+test "chat menus: a right press elsewhere while a menu is open opens the one under the pointer, for what is there" {
+  let (_m, _fx, t) = task_with([agent_msg("m1", "First message [alpha page](https://example.com/alpha) stands."), agent_msg("m2", "Second message [beta page](https://example.com/beta) stands.")])
+  debug_assert(cmn_right(t, "alpha page") == cmn_link_menu(), "the first link's: \{cmn_menu(t)}")
+  debug_assert(cmn_right(t, "beta page") == cmn_link_menu(), "one menu, the second's: \{cmn_menu(t)}")
+  cmn_choose(t, msg("chat_copy_link"))
+  debug_assert(t.clipboard() == "https://example.com/beta", "the second's address: \{t.clipboard()}")
+  let _ = cmn_right(t, "alpha page")
+  let words = cmn_right(t, "Second message")
+  debug_assert(words.contains(msg("common_copy")) && !words.contains(msg("chat_copy_link")), "a message's in a link's place: \{words}")
+  cmn_choose(t, msg("common_copy"))
+  debug_assert(t.clipboard().contains("beta") && !t.clipboard().contains("alpha"), "the second message's words: \{t.clipboard()}")
+  t.dispose()
+}
+
+// (a conversation with a picture shown by its thumbnail, its original as `st` says; what is put on the clipboard)
+fn cmn_thumb(st : Option[comma_app_state::MediaState]) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], Array[Bytes], ui::Tester) {
+  let m = comma_app_state::AppModel::new(chat=[ctc_said("u-1", 0L, "Look"), ctc_reply("a-1", 5L, "Nice.")], tasks=[])
+  ctc_fed(m, comma_app_state::MoreFeed::ChatFiles([comma_app_state::ChatFile::{ message: "u-1", index: 0, name: "shot-0.png", mime: "image/png", kind: "image", path: "", size: 2048L, local: false, hosted: true }]))
+  ctc_fed(m, comma_app_state::MoreFeed::Media("thumb:att:u-1:0", comma_app_state::MediaState::MediaHere(png_of(4, 3, fn(_x : Int, _y : Int) { 0x3366CC }), "image/png")))
+  match st {
+    Some(s) => ctc_fed(m, comma_app_state::MoreFeed::Media("att:u-1:0", s))
+    None => ()
+  }
+  let fx = effects_of(m)
+  let put : Array[Bytes] = []
+  let t = page(m)
+  hostapi::host().clipboard_set_image_then = Some(fn(b : Bytes, done : (Bool) -> Unit) { put.push(b); done(true) })
+  t.run_shown(600.0)
+  (m, fx, put, t)
+}
+
+fn cmn_asks(fx : Array[comma_app_state::Effect]) -> Int {
+  let mut n = 0
+  for e in fx {
+    if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::ReadMediaAgain("att:u-1:0")) { n += 1 }
+  }
+  n
+}
+
+test "chat menus: a picture whose read failed is read again each time, each act told once" {
+  let refused = comma_app_state::MediaState::MediaRefused("network")
+  let (m, fx, put, t) = cmn_thumb(Some(refused))
+  let r = rect_of_button(t, "shot-0.png")
+  let copy = fn() {
+    debug_assert(cmn_right_in(t, r) == cmn_picture_menu(), "the picture's: \{cmn_menu(t)}")
+    cmn_choose(t, msg("drive_preview_copy_image"))
+  }
+  let fails = signals::ref_new(0)
+  let was = signals::ref_new(-1)
+  let heard = signals::effect(fn() {
+    match m.ui.notice.get() {
+      Some(n) if n.tone == comma_app_state::NoticeTone::NoticeFailed && n.serial != was.v => { was.v = n.serial; fails.v += 1 }
+      _ => ()
+    }
+  })
+  copy()
+  debug_assert(cmn_asks(fx) == 1 && fails.v == 0, "read again, nothing said meanwhile: \{cmn_asks(fx)} \{fails.v}")
+  ctc_fed(m, comma_app_state::MoreFeed::Media("att:u-1:0", refused))
+  t.run_for(300.0)
+  debug_assert(fails.v == 1 && cmn_notice(m) == (false, msg("drive_preview_copy_failed_title")) && put.length() == 0, "failed again, said once: \{fails.v}")
+  copy()
+  debug_assert(cmn_asks(fx) == 2 && fails.v == 1, "and again: \{cmn_asks(fx)}")
+  let whole = png_of(40, 30, fn(_x : Int, _y : Int) { 0x3366CC })
+  ctc_fed(m, comma_app_state::MoreFeed::Media("att:u-1:0", comma_app_state::MediaState::MediaHere(whole, "image/png")))
+  t.run_for(300.0)
+  debug_assert(put.length() == 1 && put[0] == whole && fails.v == 1 && cmn_notice(m) == (true, msg("drive_preview_copied_title")), "here, copied: \{put.length()}")
+  // (told: a later word of it says nothing more)
+  ctc_fed(m, comma_app_state::MoreFeed::Media("att:u-1:0", refused))
+  t.run_for(31000.0)
+  debug_assert(put.length() == 1 && fails.v == 1, "waited for no more: \{put.length()} \{fails.v}")
+  heard()
+  t.dispose()
+}
+
+test "chat menus: a picture asked for thrice while it is read is copied thrice, one told apart from a later one" {
+  let (m, fx, put, t) = cmn_thumb(None)
+  let r = rect_of_button(t, "shot-0.png")
+  for _i in 0..<3 {
+    let _ = cmn_right_in(t, r)
+    cmn_choose(t, msg("drive_preview_copy_image"))
+  }
+  debug_assert(cmn_asks(fx) == 1 && put.length() == 0, "one read for them: \{cmn_asks(fx)}")
+  ctc_fed(m, comma_app_state::MoreFeed::Media("att:u-1:0", comma_app_state::MediaState::MediaHere(png_of(40, 30, fn(_x : Int, _y : Int) { 0x3366CC }), "image/png")))
+  t.run_for(300.0)
+  debug_assert(put.length() == 3, "each act's own: \{put.length()}")
+  t.dispose()
+}
+
+test "chat menus: a picture not here within 30 seconds is said not copied; closed meanwhile, nothing" {
+  let (m, _fx, put, t) = cmn_thumb(None)
+  let _ = cmn_right_in(t, rect_of_button(t, "shot-0.png"))
+  cmn_choose(t, msg("drive_preview_copy_image"))
+  t.run_for(29000.0)
+  debug_assert(m.ui.notice.get() is None, "still waited for")
+  t.run_for(1500.0)
+  debug_assert(cmn_notice(m) == (false, msg("drive_preview_copy_failed_title")), "given up: \{cmn_notice(m).1}")
+  ctc_fed(m, comma_app_state::MoreFeed::Media("att:u-1:0", comma_app_state::MediaState::MediaHere(png_of(40, 30, fn(_x : Int, _y : Int) { 0x3366CC }), "image/png")))
+  t.run_for(300.0)
+  debug_assert(put.length() == 0, "come too late, not copied")
+  t.dispose()
+  let (m2, _fx2, put2, t2) = cmn_thumb(None)
+  let _ = cmn_right_in(t2, rect_of_button(t2, "shot-0.png"))
+  cmn_choose(t2, msg("drive_preview_copy_image"))
+  m2.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  t2.run_for(600.0)
+  ctc_fed(m2, comma_app_state::MoreFeed::Media("att:u-1:0", comma_app_state::MediaState::MediaHere(png_of(40, 30, fn(_x : Int, _y : Int) { 0x3366CC }), "image/png")))
+  t2.run_for(31000.0)
+  debug_assert(put2.length() == 0 && m2.ui.notice.get() is None, "the conversation closed: \{put2.length()} \{cmn_notice(m2).1}")
+  t2.dispose()
+}
+
+test "chat menus: a video that cannot be added says so of a video; its copy is let go of as the conversation closes" {
+  let (m, fx, t) = task_with([agent_msg("m1", "The recording.")])
+  ui::sizes_across_known([("", 8)])
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([pip_file("m1", 2, "clip.mp4")]))
+  t.run_for(400.0)
+  t.clipboard_files_supported(true)
+  let id = w45_video(t)
+  t.set_player(id, duration=60000.0, natural=(1280.0, 720.0), playing=false)
+  t.run_for(200.0)
+  let r = t.get(view::Role::Group, label="clip.mp4").rect
+  let ask = fn() { cmn_right_in(t, (r.0, r.1, r.2, r.3 * 0.6)) }
+  debug_assert(ask() == cmn_video_menu(), "the video's: \{cmn_menu(t)}")
+  cmn_choose(t, msg("image_context_add"))
+  let xs = m.ui.attachments.get()
+  debug_assert(xs.length() == 1, "its tile: \{xs.length()}")
+  more_fed(m, comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{ op: "store_file", task: "t-smoke", key: xs[0].id.to_string(), ok: false, code: "unavailable", status: 503, says: [], words: "" })))
+  t.run_for(300.0)
+  debug_assert(cmn_notice(m) == (false, msg("video_context_attach_failed")), "a video's words: \{cmn_notice(m).1}")
+  let _ = ask()
+  cmn_choose(t, msg("common_copy"))
+  debug_assert(!asked_more(fx, comma_app_state::MoreCmd::StopChatCopy("att:m1:2")), "going on")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  t.run_for(600.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::StopChatCopy("att:m1:2")), "let go of")
+  t.dispose()
+}
+
+test "chat menus: a picture of the web is named as its address reads" {
+  let name = fn(url : String, words : String) { picture_media(cic_model(1), web_picture_key(url), words).name }
+  debug_assert(name("https://example.com/a/launch%20chart%C3%A9.png?w=2", "") == "launch charté.png", name("https://example.com/a/launch%20chart%C3%A9.png?w=2", ""))
+  debug_assert(name("https://example.com/a/50%.png", "") == "50%.png", "one that does not read, as written")
+  debug_assert(name("https://example.com/a/42", "plan.png") == "plan.png" && name("https://example.com/a/42", "The plan") == "image", "else its words where they name a picture")
+}
+
+// (the chat's own pictures of a pane's size, there before the viewer opened over them)
+let cmn_beneath : signals::Ref[Array[(Double, Double)]] = signals::ref_new([])
+
+// (the viewer of a before `wide` wide and an after 80 wide, open)
+fn cmn_viewer(wide~ : Int = 40) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  ui::words_over_known([("", 4)])
+  let (m, t) = compare_task()
+  let fx = effects_of(m)
+  more_fed(m, comma_app_state::MoreFeed::Media("att:m-cmp:0", comma_app_state::MediaState::MediaHere(pixels::png(wide, 60, FixedArray::make(wide * 60 * 4, b'\x60')), "image/png")))
+  t.run_for(300.0)
+  t.set_a11y(true)
+  cmn_beneath.v = cmn_boxes(t, [])
+  t.click(view::Role::Button, label=msg("chat_image_compare_open", args=[("title", "checkout-before.png, checkout.png")]))
+  t.run_for(500.0)
+  (m, fx, t)
+}
+
+// (which picture's Save the menu at (`x`, `y`) asks: "before", "after", "" where there is no menu)
+fn cmn_saved_at(t : ui::Tester, fx : Array[comma_app_state::Effect], x : Double, y : Double) -> String {
+  t.right_click(x, y)
+  t.run_for(300.0)
+  if cmn_menu(t) == "" {
+    return ""
+  }
+  debug_assert(cmn_menu(t) == cmn_picture_menu(), "a picture's: \{cmn_menu(t)}")
+  fx.clear()
+  cmn_choose(t, msg("image_context_save"))
+  if asked_more(fx, comma_app_state::MoreCmd::DownloadChatFile("att:m-cmp:0", "checkout-before.png")) { "before" } else if asked_more(fx, comma_app_state::MoreCmd::DownloadChatFile("att:m-cmp:1", "checkout.png")) { "after" } else { "?" }
+}
+
+test "chat menus: the compare viewer's menu is of the picture pressed, none where a smaller one leaves its frame empty" {
+  let (_m, fx, t) = cmn_viewer()
+  // (side by side: each pane its own; the before one half as wide as its frame)
+  let ps = cmn_panes(t)
+  let mut said = ""
+  for p in ps {
+    said = said + " (\{p.0}, \{p.1})"
+  }
+  debug_assert(ps.length() == 2, "two panes:" + said)
+  let at = fn(p : (Double, Double), x : Double) { cmn_saved_at(t, fx, p.0 + x, p.1 + 90.0) }
+  let left = at(ps[0], 40.0)
+  debug_assert(left == "before", "the left one's: \{left} \{t.press_lands_at(ps[0].0 + 40.0, ps[0].1 + 90.0)} \{cmn_menu(t)}\{said}")
+  debug_assert(at(ps[0], 120.0) == "", "none beside it in its frame: \{cmn_menu(t)}")
+  debug_assert(at(ps[1], 120.0) == "after", "the right one's")
+  // (swiped: before to the divider's left, after to its right)
+  t.tap_text(msg("chat_image_compare_mode_swipe"))
+  t.run_for(300.0)
+  let p = cmn_panes(t)[0]
+  debug_assert(at(p, 30.0) == "before", "left of the divider")
+  debug_assert(at(p, 130.0) == "after", "right of it")
+  // (laid over: the after one on top; the difference drawn on the after one)
+  t.tap_text(msg("chat_image_compare_mode_onion_skin"))
+  t.run_for(300.0)
+  debug_assert(at(cmn_panes(t)[0], 30.0) == "after", "the one on top")
+  t.tap_text(msg("chat_image_compare_mode_difference"))
+  t.run_for(300.0)
+  debug_assert(at(cmn_panes(t)[0], 30.0) == "after", "the difference's")
+  t.dispose()
+}
+
+test "chat menus: swiped over a picture as wide, the menu right of the divider is the after one's" {
+  let (_m, fx, t) = cmn_viewer(wide=80)
+  t.tap_text(msg("chat_image_compare_mode_swipe"))
+  t.run_for(300.0)
+  let p = cmn_panes(t)[0]
+  debug_assert(cmn_saved_at(t, fx, p.0 + 30.0, p.1 + 90.0) == "before", "left of the divider")
+  debug_assert(cmn_saved_at(t, fx, p.0 + 130.0, p.1 + 90.0) == "after", "right of it")
+  t.dispose()
+}
+
+// (the viewer's panes, from the left: 160 × 120, twice the pictures' size)
+fn cmn_panes(t : ui::Tester) -> Array[(Double, Double)] {
+  cmn_boxes(t, cmn_beneath.v)
+}
+
+fn cmn_boxes(t : ui::Tester, beneath : Array[(Double, Double)]) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  for b in t.boxes_held() {
+    if (b.w - 160.0).abs() < 1.0 && (b.h - 120.0).abs() < 1.0 && !out.contains((b.x, b.y)) && !beneath.contains((b.x, b.y)) {
+      if out.length() == 1 && b.x < out[0].0 { out.insert(0, (b.x, b.y)) } else { out.push((b.x, b.y)) }
+    }
+  }
+  out
+}

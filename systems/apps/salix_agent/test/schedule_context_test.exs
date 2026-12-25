@@ -16,40 +16,17 @@ defmodule SalixAgent.ScheduleContextTest do
       do: SystemsRuntime.fetch_env!(:salix_agent, :schedule_context_test_answer)
   end
 
-  defmodule OperatorGroupContext do
-    @moduledoc false
-    @behaviour SalixAgent.GroupContext
-
-    @impl true
-    def list(_tenant_id), do: []
-
-    @impl true
-    def get(_group_id, _tenant_id),
-      do: SystemsRuntime.get_env(:salix_agent, :schedule_context_test_group, {:ok, %{}})
-
-    @impl true
-    def swarm_paused(_group_id),
-      do: SystemsRuntime.get_env(:salix_agent, :schedule_context_test_paused, {:ok, false})
-  end
-
   setup do
     previous = SystemsRuntime.get_env(:salix_agent, :schedules_mod)
-    previous_group_ctx = SystemsRuntime.get_env(:salix_agent, :group_context_mod)
     SystemsRuntime.put_env(:salix_agent, :schedules_mod, Store)
     answer([daily(), weekly()])
 
     on_exit(fn ->
       SystemsRuntime.delete_env(:salix_agent, :schedule_context_test_answer)
-      SystemsRuntime.delete_env(:salix_agent, :schedule_context_test_group)
-      SystemsRuntime.delete_env(:salix_agent, :schedule_context_test_paused)
 
       if previous,
         do: SystemsRuntime.put_env(:salix_agent, :schedules_mod, previous),
         else: SystemsRuntime.delete_env(:salix_agent, :schedules_mod)
-
-      if previous_group_ctx,
-        do: SystemsRuntime.put_env(:salix_agent, :group_context_mod, previous_group_ctx),
-        else: SystemsRuntime.delete_env(:salix_agent, :group_context_mod)
     end)
   end
 
@@ -123,80 +100,6 @@ defmodule SalixAgent.ScheduleContextTest do
 
     assert {:delta, delta} = ContextProviders.prepare_activation_delta(compacted, router_config())
     assert [_message] = schedule_messages(delta)
-  end
-
-  test "marks active schedules as paused when the AI colleague is paused, and updates on resume" do
-    tenant_id = SalixStore.Ids.new_tenant_id()
-    group_id = SalixStore.Ids.new_group_id(tenant_id)
-    agent_id = SalixStore.Ids.new_agent_id(group_id)
-
-    config = %{router_config() | agent_id: agent_id, tenant_id: tenant_id, group_id: group_id}
-    already_paused = Map.merge(weekly(), %{"status" => "paused"})
-    answer([daily(), already_paused])
-
-    SystemsRuntime.put_env(:salix_agent, :group_context_mod, OperatorGroupContext)
-
-    SystemsRuntime.put_env(
-      :salix_agent,
-      :schedule_context_test_group,
-      {:ok, %{"operator" => true}}
-    )
-
-    SystemsRuntime.put_env(:salix_agent, :schedule_context_test_paused, {:ok, true})
-
-    assert {:delta, delta} = ContextProviders.prepare_activation_delta(%{}, config)
-    assert [message] = schedule_messages(delta)
-
-    assert message.content =~
-             "- sch1_daily | cron `0 9 * * *` (Asia/Shanghai) [paused (AI colleague paused)] |"
-
-    assert message.content =~
-             "- sch1_weekly | cron `0 9 * * 0` (Asia/Shanghai) [paused] |"
-
-    session = adopt(%{}, delta)
-    assert :none = ContextProviders.prepare_activation_delta(session, config)
-
-    # Resuming the AI colleague changes the digest and clears the operator pause marker.
-    SystemsRuntime.put_env(:salix_agent, :schedule_context_test_paused, {:ok, false})
-    assert {:delta, resumed_delta} = ContextProviders.prepare_activation_delta(session, config)
-    assert [resumed_message] = schedule_messages(resumed_delta)
-    assert resumed_message.content =~ "- sch1_daily | cron `0 9 * * *` (Asia/Shanghai) |"
-    refute resumed_message.content =~ "AI colleague paused"
-
-    assert resumed_message.content =~
-             "- sch1_weekly | cron `0 9 * * 0` (Asia/Shanghai) [paused] |"
-  end
-
-  test "leaves schedules active for non-operator groups and when group context is unbound" do
-    tenant_id = SalixStore.Ids.new_tenant_id()
-    group_id = SalixStore.Ids.new_group_id(tenant_id)
-    agent_id = SalixStore.Ids.new_agent_id(group_id)
-
-    config = %{router_config() | agent_id: agent_id, tenant_id: tenant_id, group_id: group_id}
-    answer([daily()])
-
-    # Unbound group_context_mod returns {:error, :operator_pause_unbound} -> treated as not paused.
-    SystemsRuntime.delete_env(:salix_agent, :group_context_mod)
-    assert {:delta, delta} = ContextProviders.prepare_activation_delta(%{}, config)
-    assert [message] = schedule_messages(delta)
-    assert message.content =~ "- sch1_daily | cron `0 9 * * *` (Asia/Shanghai) |"
-    refute message.content =~ "paused"
-
-    # Non-operator group returns :working -> treated as not paused.
-    SystemsRuntime.put_env(:salix_agent, :group_context_mod, OperatorGroupContext)
-
-    SystemsRuntime.put_env(
-      :salix_agent,
-      :schedule_context_test_group,
-      {:ok, %{"operator" => false}}
-    )
-
-    SystemsRuntime.put_env(:salix_agent, :schedule_context_test_paused, {:ok, true})
-
-    assert {:delta, delta2} = ContextProviders.prepare_activation_delta(%{}, config)
-    assert [message2] = schedule_messages(delta2)
-    assert message2.content =~ "- sch1_daily | cron `0 9 * * *` (Asia/Shanghai) |"
-    refute message2.content =~ "paused"
   end
 
   defp daily,

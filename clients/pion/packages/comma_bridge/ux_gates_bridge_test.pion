@@ -129,6 +129,7 @@ test "UX Bridge Gate: Bridge unfreezes m.clock on startup, throttles sub-minute 
     }
   }
   debug_assert(seen_req_ids.length() == 2 && seen_req_ids[0] != "" && seen_req_ids[0] != seen_req_ids[1], "consecutive People SendRequest draws distinct client_request_id values (count=\{seen_req_ids.length()})")
+  run.b.assert_current()
 }
 
 test "UX Bridge Gate: Stations polling caps at 300 polls, stops on close, + Connect another posts /install, and TaskOrder discards stale GET/PUT" {

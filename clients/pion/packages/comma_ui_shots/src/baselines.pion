@@ -1,0 +1,96 @@
+// The pages the React app has a parity baseline for, and the palette and cards beside them.
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+
+fn baseline_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    ("02-home-1440x900", 1440.0, 900.0, 1),
+    ("02-home-1024x700", 1024.0, 700.0, 1),
+    ("03-chat-1440x900", 1440.0, 900.0, 2),
+    ("99-p368-unread", 1280.0, 800.0, 10368),
+    ("99-p369-machines", 1280.0, 600.0, 10369),
+    ("99-p370-group", 1280.0, 800.0, 10370),
+    ("99-p370-picker", 1280.0, 800.0, 10371),
+    ("04-tasks-list", 1440.0, 900.0, 3),
+    ("04-tasks-detail", 1440.0, 900.0, 4),
+    ("05-inbox", 1440.0, 900.0, 10),
+    ("05-inbox-conversation", 1440.0, 900.0, 11),
+    ("06-settings-general", 1440.0, 900.0, 5),
+    ("06-settings-appearance", 1440.0, 900.0, 6),
+    ("06-settings-models", 1440.0, 900.0, 7),
+    ("06-settings-appearance-studio", 1440.0, 900.0, 8),
+    ("08-palette", 1440.0, 900.0, 12),
+    ("08-palette-typed", 1440.0, 900.0, 13),
+    ("08-palette-found", 1440.0, 900.0, 40),
+    ("09-chat-cards", 1440.0, 900.0, 14),
+    ("09-chat-cards-answered", 1440.0, 900.0, 16),
+  ]
+}
+
+// (what the app holds in picture `which`, over the fixture: app_page.pion)
+fn baselines_state(m : comma_app_state::AppModel, which : Int) -> Unit {
+  match which {
+    5 => { let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General)) }
+    6 => { let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance)) }
+    7 => { let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models)) }
+    8 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
+      let _ = m.dispatch(comma_app_state::AppAction::SetStudio(comma_app_state::Studio::{ hue: 145.0, chroma: 0.08, lightness: 0.5, scheme: comma_app_state::Scheme::System }))
+    }
+    12 => { let _ = m.dispatch(comma_app_state::AppAction::OpenPalette) }
+    13 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenPalette)
+      let _ = m.dispatch(comma_app_state::AppAction::PaletteType("go"))
+      let _ = m.dispatch(comma_app_state::AppAction::PaletteMove(1, 9))
+    }
+    // (the words searched: a Message hit's excerpt under its Task, a file under its Task, the words marked)
+    40 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenPalette)
+      let _ = m.dispatch(comma_app_state::AppAction::PaletteType("brief"))
+      let hit = comma_app_state::TaskHit::{ id: "t-smoke", group: "", title: "冒烟任务", title_marks: [], excerpt: "…the smoke brief is ready for review", excerpt_marks: comma_app_state::find_text_highlights("…the smoke brief is ready for review", "brief"), message: "m2", updated_ms: comma_app_state::fixture_now_ms }
+      let file = comma_app_state::TaskFileHit::{ task: "t-q4", group: "", task_title: "整理 Q4 季度报告", message: "m1", index: 0, name: "q4-brief.xlsx", image: false, mime: "", size: 2048L, created_ms: comma_app_state::fixture_now_ms }
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "brief", group: "", status: "ready", hits: [hit], files: [file] })))))
+    }
+    16 => {
+      let _ = m.dispatch(comma_app_state::AppAction::CardPick("q-ship", "staged"))
+      let _ = m.dispatch(comma_app_state::AppAction::CardSubmit(comma_app_state::sample_question))
+      let _ = m.dispatch(comma_app_state::AppAction::CardType("r-linear", "key", "lin_api_x"))
+      let _ = m.dispatch(comma_app_state::AppAction::CardSubmit(comma_app_state::sample_request))
+      let _ = m.dispatch(comma_app_state::AppAction::CardPick("o-trip", "h2"))
+    }
+    10368 => { let _ = m.dispatch(comma_app_state::AppAction::RouterUnread(12L)) }
+    10369 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenNewTask)
+      let stations : Array[(String, String)] = []
+      for i in 10..<40 { stations.push(("st-\{i}", "Studio \{i}")) }
+      let _ = m.dispatch(comma_app_state::AppAction::NewTaskDevicesLoaded([
+        comma_app_state::NewTaskDevice::{ id: "lab", name: "Lab", own_station: "st-10", stations, task_models: [] },
+      ]))
+      let _ = m.dispatch(comma_app_state::AppAction::NewTaskPlacesKnown(Some([]), true))
+    }
+    10370 | 10371 => {
+      let people : Array[comma_app_state::PersonRow] = []
+      for name in ["Ada", "Bo", "Cam", "Devon", "Ellis"] {
+        people.push(comma_app_state::PersonRow::{ id: name, name, email: name + "@example.com", sends: None, receives: "", blocked: false, avatar: "" })
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true, people: Some(people) })))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenCollaborationTask("ws_a", "Ada", "Ada"))
+      let _ = m.dispatch(comma_app_state::AppAction::NewTaskPerson("Bo", "Bo"))
+      let _ = m.dispatch(comma_app_state::AppAction::NewTaskPerson("Cam", "Cam"))
+    }
+    _ => ()
+  }
+}
+
+// (what is done to picture `name` before it is taken, as a person would; "" nothing)
+fn baselines_script(name : String, which : Int) -> String {
+  if which == 10369 {
+    "wait 600\ntap " + comma_app::msg("station_task_machine") + "\nwait 600"
+  } else if which == 10371 {
+    "wait 600\ntap Ada +2\nwait 600"
+  } else {
+    ""
+  }
+}

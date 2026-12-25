@@ -34,6 +34,7 @@ test "bridge settings: each category reads its area once; Labels, Archived and S
   r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Labels))
   r.b.sync()
   debug_assert(asked(r, "GET", "/v1/comma/groups/g_demo/task-labels") == 2, "read again when opened again")
+  r.b.assert_current()
 }
 
 test "bridge settings: Privacy, Usage & billing, Briefing, Voice and Model & API over the demo; the portal opens once" {
@@ -49,6 +50,7 @@ test "bridge settings: Privacy, Usage & billing, Briefing, Voice and Model & API
   settle_do(r, comma_app_state::SettingsCmd::OpenBillingPortal)
   r.b.sync()
   debug_assert(r.opened == ["https://billing.example.com/portal"], "opened once")
+  debug_assert(m.settings_feed.get().billing_pages == 1, "and told to the page that asked")
   r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Briefing))
   debug_assert(m.settings_feed.get().briefing.unwrap_or(comma_app_state::BriefingView::{ member: true, auto_sources: false, schedule_on: false, hour: 0, minute: 0, timezone: "", sources: [] }).sources.length() == 2, "the briefing's sources")
   let upstream = r.app.host.core.extra()
@@ -60,15 +62,16 @@ test "bridge settings: Privacy, Usage & billing, Briefing, Voice and Model & API
   settle_do(r, comma_app_state::SettingsCmd::SetBriefing("member", "false"))
   debug_assert(!m.settings_feed.get().briefing.unwrap_or(comma_app_state::BriefingView::{ member: true, auto_sources: false, schedule_on: false, hour: 0, minute: 0, timezone: "", sources: [] }).member, "member mode off")
   r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Voice))
-  let v = m.settings_feed.get().voice.unwrap_or(comma_app_state::VoiceView::{ ..comma_app_state::voice_view_empty, keys: [("?", "?", "?", false)] })
+  let v = m.settings_feed.get().voice.unwrap_or(comma_app_state::VoiceView::{ ..comma_app_state::voice_view_empty, keys: [comma_app_state::VoiceKeyRow::{ id: "?", name: "?", prefix: "?", active: false, created_ms: 1719950000000L, used_ms: 0L }] })
   debug_assert(v.lines.length() == 1 && v.numbers.length() == 1 && v.keys.length() == 1, "voice")
   settle_do(r, comma_app_state::SettingsCmd::DeleteVoiceKey("vk_demo"))
-  debug_assert(m.settings_feed.get().voice.unwrap_or(comma_app_state::VoiceView::{ ..comma_app_state::voice_view_empty, keys: [("?", "?", "?", false)] }).keys.length() == 0, "key deleted")
+  debug_assert(m.settings_feed.get().voice.unwrap_or(comma_app_state::VoiceView::{ ..comma_app_state::voice_view_empty, keys: [comma_app_state::VoiceKeyRow::{ id: "?", name: "?", prefix: "?", active: false, created_ms: 1719950000000L, used_ms: 0L }] }).keys.length() == 0, "key deleted")
   r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
   debug_assert(m.settings_feed.get().models.unwrap_or(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, reply_style: "?" }).reply_style == "chat" && m.settings_feed.get().instructions == Some(""), "Router's style and instructions")
   settle_do(r, comma_app_state::SettingsCmd::SetReplyStyle("default"))
   settle_do(r, comma_app_state::SettingsCmd::SaveInstructions("Answer briefly."))
   debug_assert(m.settings_feed.get().models.unwrap_or(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, reply_style: "?" }).reply_style == "default" && m.settings_feed.get().instructions == Some("Answer briefly."), "saved")
+  r.b.assert_current()
 }
 
 test "bridge settings: the language is the core's and the profile's; a preference is kept by the core" {
@@ -86,6 +89,7 @@ test "bridge settings: the language is the core's and the profile's; a preferenc
     }
   }
   debug_assert(kept, "kept by the core")
+  r.b.assert_current()
 }
 
 test "bridge people: People reads grants and targets; the menu's mode and a request reach the server" {
@@ -119,6 +123,7 @@ test "bridge people: People reads grants and targets; the menu's mode and a requ
   }
   settle_do(r, comma_app_state::SettingsCmd::SendRequest("gt-mia", "k-1", "Review the deck"))
   debug_assert(asked(r, "POST", "/v1/comma/task-request-targets/gt-mia/requests") == 1, "the request sent")
+  r.b.assert_current()
 }
 
 test "bridge settings: Labels task counts recompute when tasks arrive or change labels after labels loaded, and unused labels report 0" {
@@ -161,6 +166,7 @@ test "bridge settings: Labels task counts recompute when tasks arrive or change 
     }
   }
   debug_assert(bug_count2 == Some(0), "label count drops back to 0 when label removed: \{bug_count2.unwrap_or(-1)}")
+  r.b.assert_current()
 }
 
 test "bridge task requests: opening Inbox loads incoming requests and invite grants without Settings-only GETs, and wires Accept/Decline" {
@@ -176,6 +182,7 @@ test "bridge task requests: opening Inbox loads incoming requests and invite gra
   debug_assert(asked(r, "POST", "/v1/comma/workspaces/ws_demo/task-requests/rq-demo-1/accept") == 1, "accept reached server")
   settle_do(r, comma_app_state::SettingsCmd::DeclineTaskRequest("rq-demo-1", "later"))
   debug_assert(asked(r, "POST", "/v1/comma/workspaces/ws_demo/task-requests/rq-demo-1/decline") == 1, "decline reached server")
+  r.b.assert_current()
 }
 
 test "bridge voice: preferences, custom voice, preview, 2-step verification, PIN and key creation wire through to server" {
@@ -208,6 +215,7 @@ test "bridge voice: preferences, custom voice, preview, 2-step verification, PIN
   debug_assert(m.settings_feed.get().voice.unwrap_or(comma_app_state::voice_view_empty).created_key_secret == "", "secret cleared")
   settle_do(r, comma_app_state::SettingsCmd::VoiceSetKeyActive("vk_demo", false))
   debug_assert(asked(r, "PATCH", "/v1/comma/workspaces/ws_demo/voice-api-keys/vk_demo") == 1, "key status patched")
+  r.b.assert_current()
 }
 
 test "bridge settings: Briefing's proactive switch is read while the page shows and let go when it is left" {
@@ -223,6 +231,7 @@ test "bridge settings: Briefing's proactive switch is read while the page shows 
   r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Briefing))
   r.b.sync()
   debug_assert(m.settings_feed.get().proactive == "on" && asked(r, "GET", "/v1/comma/groups/g_demo/proactive") == 2, "read again")
+  r.b.assert_current()
 }
 
 test "Swarm request refusals keep unknown messages and distinguish the whitelist" {
@@ -231,4 +240,16 @@ test "Swarm request refusals keep unknown messages and distinguish the whitelist
     debug_assert(swarm_failure(code, "no") == comma_app::msg("cft_swarm_request_forbidden"), "unavailable")
   }
   debug_assert(swarm_failure("other", "Busy") == "Busy", "server message")
+}
+
+test "bridge settings: a Briefing source carries its app's id and its connection's picture; none is shown while its sources are being found" {
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Briefing))
+  let upstream = r.app.host.core.extra()
+  guard upstream.briefing is Some(b) else { debug_assert(false, "missing briefing"); return }
+  let sources : Array[comma_protocol::BriefingSource] = [comma_protocol::BriefingSource::{ ..b.sources[0], icon_url: "https://example.com/i.png" }]
+  let feed = settings_feed_of({ ..upstream, briefing: Some({ ..b, sources }) })
+  guard feed.briefing is Some(v) else { debug_assert(false, "missing view"); return }
+  debug_assert(v.sources == [comma_app_state::BriefingSourceRow::{ id: "c-slack", app_id: "slack", name: "Slack", icon_url: "https://example.com/i.png", on: true }], "the source as the page draws it")
+  debug_assert(settings_feed_of({ ..upstream, briefing_discovering: true }).briefing is None, "none while they are being found")
 }

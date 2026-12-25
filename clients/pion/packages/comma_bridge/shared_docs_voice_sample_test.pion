@@ -27,6 +27,41 @@ test "bridge: Shared tasks reads the Group's document links as it opens; Stop sh
   let after = m.more.shared_docs.get()
   debug_assert(after.rows.unwrap_or([comma_app_state::SharedDocRow::{ conversation: "?", file_name: "?", task: "?", url: "", shared_ms: 0L }]).length() == 0, "gone from the list")
   debug_assert(after.stopping == "" && !after.stop_failed, "the stop settled")
+  r.b.assert_current()
+}
+
+test "bridge: Shared tasks says the Group's document links are being read till the server answers" {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let waits = [false]
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      if waits[0] {
+        app.host.cmd(c)
+        let _ = app.signals.apply(app.host.core)
+      } else {
+        app.dispatch(c)
+      }
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  waits[0] = true
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::SharedTasks))
+  b.sync()
+  debug_assert(b.model.more.shared_docs.get().loading, "being read")
+  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/document-shares", 200, "{\"data\":[],\"has_more\":false,\"next_cursor\":null}"), "answered")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  debug_assert(!b.model.more.shared_docs.get().loading, "read")
 }
 
 test "shared_docs_of: rows as the core has them, a failed read keeping what was shown, a stop settled by its change" {
@@ -81,12 +116,63 @@ test "bridge: a voice's sample read once and handed to the host; the same voice 
   // (Stop is the host's)
   sdv_do(r, comma_app_state::SettingsCmd::VoiceSampleStop)
   debug_assert(shell.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::VoiceSampleStop)), "Stop handed to the host")
+  r.b.assert_current()
 }
 
-test "voice_sample_key: a preset by its name, a custom voice by its description, the language apart" {
-  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, voice: Some(comma_app_state::VoiceView::{ ..comma_app_state::voice_view_empty, custom_voice_desc: "Calm warm voice" }) }
+test "bridge: a voice's sample stopped while it is still asked for is not played as it comes; the next Play has it without asking" {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  // (what is asked of the core while `held` waits, as an answer still on its way)
+  let held = [false]
+  let waiting : Array[comma_core::CoreCmd] = []
+  let b = Bridge::new(BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) { if held[0] { waiting.push(c) } else { app.dispatch(c) } },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Voice))
+  b.sync()
+  let plays = [0]
+  b.on_shell(fn(e : comma_app_state::Effect) {
+    if e == comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::VoiceSamplePlay("audio/mpeg", "SUQz")) {
+      plays[0] += 1
+    }
+  })
+  let cmd = fn(c : comma_app_state::SettingsCmd) { b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(c))) }
+  let asks = fn() {
+    let mut n = 0
+    for x in app.host.sent {
+      if x.req.method == "POST" && x.req.path.ends_with("/integrations/voice/preview") {
+        n += 1
+      }
+    }
+    n
+  }
+  held[0] = true
+  cmd(comma_app_state::SettingsCmd::VoicePreview("preset", "alloy", "en"))
+  cmd(comma_app_state::SettingsCmd::VoiceSampleStop)
+  held[0] = false
+  for c in waiting {
+    app.dispatch(c)
+  }
+  b.sync()
+  debug_assert(asks() == 1 && plays[0] == 0, "stopped, it is not played: \{asks()} asked, \{plays[0]} played")
+  cmd(comma_app_state::SettingsCmd::VoicePreview("preset", "alloy", "en"))
+  b.sync()
+  debug_assert(asks() == 1 && plays[0] == 1, "heard at the next Play without asking: \{asks()} asked, \{plays[0]} played")
+}
+
+test "voice_sample_key: a preset by its name, a custom voice by its own key, the language apart" {
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, voice: Some(comma_app_state::VoiceView::{ ..comma_app_state::voice_view_empty, custom_sample_key: "Calm warm voice" }) }
   debug_assert(voice_sample_key("preset", "nova", "en", feed) != voice_sample_key("preset", "alloy", "en", feed), "two presets")
   debug_assert(voice_sample_key("preset", "nova", "en", feed) != voice_sample_key("preset", "nova", "zh-CN", feed), "two languages")
-  let other = comma_app_state::SettingsFeed::{ ..feed, voice: Some(comma_app_state::VoiceView::{ ..comma_app_state::voice_view_empty, custom_voice_desc: "Bright" }) }
+  let other = comma_app_state::SettingsFeed::{ ..feed, voice: Some(comma_app_state::VoiceView::{ ..comma_app_state::voice_view_empty, custom_sample_key: "Bright" }) }
   debug_assert(voice_sample_key("custom", "", "en", feed) != voice_sample_key("custom", "", "en", other), "a new custom voice, a new key")
 }

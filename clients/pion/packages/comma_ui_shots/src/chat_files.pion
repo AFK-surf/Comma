@@ -1,0 +1,50 @@
+// A chat's file in the Chat Sidebar over Home, a window 1440 by 900, light and dark: a JSON file's tree, a table, text,
+// source and a picture.
+//
+//   chat-file-{json,csv,text,code,picture}-{light,dark}.png
+
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "film"
+import "view"
+
+fn chat_file_page(root : view::View, name : String, mime : String, bytes : Bytes) -> Unit {
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0)
+  shot_home_desk(m, 138)
+  if comma_ui::is_dark() {
+    let _ = m.dispatch(comma_app_state::AppAction::SetThemeChoice(comma_app_state::ThemeChoice::Dark))
+  }
+  comma_ui::set_theme(None)
+  comma_app::app_root(root, m)
+  let file = comma_app_state::ChatFile::{ message: "a1", index: 0, name, mime, kind: if mime.starts_with("image/") { "image" } else { "file" }, path: "", size: bytes.length().to_int64(), local: false, hosted: false }
+  let key = comma_app_state::chat_file_key(file)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([file]))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaHere(bytes, mime)))))
+  comma_app::preview_in_sidebar(m, key)
+}
+
+fn chat_file_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  let json = "{\"team\":\"acme\",\"channels\":[{\"name\":\"launch\",\"members\":4},{\"name\":\"support\",\"members\":9}],\"private\":false}"
+  let csv = "name,team,seats\nLin,desktop,4\nAna,web,9\n"
+  let text = "Release notes\n\nThe desktop build goes out on Friday.\n"
+  let code = "// Reads one report.\nfn read(path: &str) -> Option<u32> {\n  let text = std::fs::read_to_string(path).ok()?;\n  let total = 42;\n\n  if text.is_empty() { None } else { Some(total) }\n}\n"
+  for dark in [false, true] {
+    for s in [("json", "export.json", "application/json", json.to_bytes()), ("csv", "teams.csv", "text/csv", csv.to_bytes()), ("text", "notes.txt", "text/plain", text.to_bytes()), ("code", "report.rs", "text/plain", code.to_bytes()), ("picture", "checkout.png", "image/png", w45b_screen(720, 450, true))] {
+      let (what, file, mime, bytes) = s
+      let name = "chat-file-\{what}-\{if dark { "dark" } else { "light" }}"
+      if !wanted(name) {
+        continue
+      }
+      comma_ui::set_dark(Some(dark))
+      let at = "\{dir}/\{name}.png"
+      let ok = film::picture(fn(root : view::View) { chat_file_page(root, file, mime, bytes) }, path=at, w=1440.0, h=900.0, scale=2.0, dark~, script="", at=1500.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{at} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+  }
+  failed
+}

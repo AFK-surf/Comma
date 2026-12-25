@@ -13,7 +13,7 @@ fn sm_drive(team~ : Bool = false, local_drive~ : Bool = true) -> (comma_app_stat
   if team {
     m.act(comma_app_state::AppAction::WorkspaceKind(true, false))
   }
-  m.act(comma_app_state::AppAction::DriveLoaded([comma_app_state::DriveSpace::{ id: "comma-task-files", name: "Task Files", remote: true, synced: true, writable: false }], []))
+  m.act(comma_app_state::AppAction::DriveLoaded([comma_app_state::fixture_system_space(), comma_app_state::DriveSpace::{ id: "comma-task-files", name: "Task Files", remote: true, synced: true, writable: false }], []))
   m.act(comma_app_state::AppAction::DriveLocalSpacesLoaded([
     comma_app_state::DriveSpace::{ id: "s-smoke", name: "Comma Drive", remote: false, synced: true, writable: true },
     comma_app_state::DriveSpace::{ id: "s-docs", name: "Documents", remote: false, synced: false, writable: true },
@@ -52,7 +52,7 @@ test "drive rail: the spaces, then System Files, then Task Files, each a folder;
   // (the switch turns this device's sync of the space on and leaves the menu open)
   t.click(view::Role::Switch, label=msg("drive_space_menu_sync"))
   t.run_for(200.0)
-  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveSync([("s-docs", true)]))), "synced")
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveSync([("s-docs", true)], comma_app_state::DriveSyncSay::SaySpace))), "synced")
   debug_assert(t.query(view::Role::MenuItem, label=msg("drive_space_menu_delete")) is Some(_), "the menu stays")
   t.click(view::Role::MenuItem, label=msg("drive_space_menu_delete"))
   t.run_for(400.0)
@@ -64,6 +64,27 @@ test "drive rail: the spaces, then System Files, then Task Files, each a folder;
   t.click(view::Role::Button, label=msg("drive_delete_space_confirm"))
   t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveRemoveSpace("s-docs"))), "removed")
+  t.dispose()
+}
+
+test "drive rail: a right press on another space while one's menu is open opens that one's" {
+  let (_m, _fx, t) = sm_drive()
+  // (Documents' menu lies under its row, clear of Comma Drive's above it)
+  sm_more(t, "Documents")
+  let menus = fn() -> String {
+    let mut out = ""
+    for x in t.all(view::Role::Menu) {
+      out = out + x.label + ";"
+    }
+    out
+  }
+  let of_documents = msg("drive_space_more_actions", args=[("spaceName", "Documents")]) + ";"
+  debug_assert(menus() == of_documents, "Documents' menu: \{menus()}")
+  let r = t.get(view::Role::Button, label="Comma Drive").rect
+  t.right_click(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  t.run_for(400.0)
+  debug_assert(menus() == msg("drive_space_more_actions", args=[("spaceName", "Comma Drive")]) + ";", "one menu, Comma Drive's: \{menus()}")
+  debug_assert(t.query(view::Role::Switch, label=msg("drive_space_menu_sync")) is Some(_) && t.query(view::Role::MenuItem, label=msg("drive_space_menu_rename")) is None, "its own rows")
   t.dispose()
 }
 

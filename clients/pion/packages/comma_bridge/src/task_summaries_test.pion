@@ -66,6 +66,7 @@ test "Desktop surfaces: chat references fetch one group at a time, deduplicated 
   let rows = b.model.more.task_ref_snapshots.get()
   let get = fn(id : String) { comma_app_state::resolve_task_ref([], rows, id, "Unknown") }
   debug_assert(get("t0").title == "Budget" && get("t0").state == comma_app_state::TaskState::Done && get("t1").title == "Release" && get("t1").state == comma_app_state::TaskState::InProgress && get("t2").title == "Notes" && get("t2").state == comma_app_state::TaskState::Done && get("foreign").title == "Unknown","summary projection")
+  b.assert_current()
 }
 
 test "Desktop surfaces: a 500 is no answer: never said unavailable (Electron: unanswered stays pending)" {
@@ -76,6 +77,7 @@ test "Desktop surfaces: a 500 is no answer: never said unavailable (Electron: un
   b.record_task_ref_snapshots(Some(summary_fixture_chat("g_ws_p", "{\"type\":\"conversation_ref\",\"kind\":\"agent_task\",\"conversation_id\":\"t1\"}")))
   debug_assert(summary_fixture_asked(h) == "" && !h.core.task_summary_answered("g_ws_p", "t1"), "unanswered without immediate retry")
   debug_assert(!b.model.more.task_ref_misses.get().contains("t1"), "a 500 is said as unavailable; asked again now: [\{summary_fixture_asked(h)}]")
+  b.assert_current()
 }
 
 test "Desktop surfaces: known tab and thread titles survive a miss" {
@@ -87,6 +89,7 @@ test "Desktop surfaces: known tab and thread titles survive a miss" {
   ctw_sync(h,s,b)
   let now = comma_app::side_tab_name(b.model, tab)
   debug_assert(now == "Quarterly budget", "after: \{now}")
+  b.assert_current()
 }
 
 test "Desktop surfaces: a preview's reference is asked again after the list reloads" {
@@ -127,6 +130,7 @@ test "Desktop surfaces: a preview's reference is asked again after the list relo
   ctw_sync(h,s,b)
   let item = comma_app_state::resolve_task_ref([], b.model.more.task_ref_snapshots.get(), "t1", "Task")
   debug_assert(item.title == "Budget" && item.state == comma_app_state::TaskState::Done, "reloaded preview")
+  b.assert_current()
 }
 
 test "Desktop surfaces: a station task named in a message is not asked of the server" {
@@ -135,6 +139,7 @@ test "Desktop surfaces: a station task named in a message is not asked of the se
   let msgs = thread_of(Some(c))
   b.record_task_ref_snapshots(Some(c), messages=msgs)
   debug_assert(summary_fixture_asked(h) == "", "sent: \{summary_fixture_asked(h)}")
+  b.assert_current()
 }
 
 test "Desktop surfaces: a titled reference in another group is kept" {
@@ -154,10 +159,36 @@ test "Desktop surfaces: a titled reference past 1000 shows what it says" {
   b.record_task_ref_snapshots(Some(summary_fixture_chat("g_ws_p", refs.join(","))))
   let item = comma_app_state::resolve_task_ref([], b.model.more.task_ref_snapshots.get(), "t1000", "Task")
   debug_assert(item.title == "T1000" && item.state == comma_app_state::TaskState::Done && !h.core.task_summary_requested("g_ws_p", "t1000"), "shown \{item.title} in progress \{item.state == comma_app_state::TaskState::InProgress}")
+  b.assert_current()
 }
 
 test "Desktop surfaces: a reference with its own group is asked there" {
   let (h,s,b) = summary_fixture_boot()
   b.record_task_ref_snapshots(Some(summary_fixture_chat("g_ws_p", "{\"type\":\"conversation_ref\",\"kind\":\"agent_task\",\"conversation_id\":\"t1\",\"group_id\":\"g_collab\"}")))
   debug_assert(summary_fixture_asked(h) == "/v1/comma/groups/g_collab/task-summaries?ids=t1;", "asked [\{summary_fixture_asked(h)}]")
+  b.assert_current()
+}
+
+test "Desktop surfaces: a Task a message names is archived as its message says until the account's summary says otherwise" {
+  let (h,s,b) = summary_fixture_boot()
+  let named = fn(id : String, status : String) { "{\"type\":\"conversation_ref\",\"kind\":\"agent_task\",\"conversation_id\":\"\{id}\",\"title\":\"Budget\",\"status\":\"\{status}\",\"updated_at\":9}" }
+  let row = fn(id : String, status : String) { "{\"kind\":\"agent_task\",\"group_id\":\"g_ws_p\",\"id\":\"\{id}\",\"title\":\"Budget\",\"status\":\"\{status}\",\"updated_at\":42}" }
+  b.record_task_ref_snapshots(Some(summary_fixture_chat("g_ws_p", named("t1", "archived") + "," + named("t2", "completed") + "," + named("t3", "archived"))))
+  debug_assert(b.model.more.task_ref_archived.get() == ["t1", "t3"], "as the message says: \{b.model.more.task_ref_archived.get().join(",")}")
+  debug_assert(ctw_respond_exact(h,"GET",summary_fixture_path + comma_protocol::enc("t1,t2,t3"),200,ctw_page([row("t1", "in_progress"), row("t2", "archived"), row("t3", "archived")])), "the summaries")
+  ctw_sync(h,s,b)
+  debug_assert(b.model.more.task_ref_archived.get() == ["t2", "t3"], "as the summaries say: \{b.model.more.task_ref_archived.get().join(",")}")
+  b.assert_current()
+}
+
+test "Home's status line: the messaging channel its Router works in reaches the app" {
+  let status = fn(state : String) -> String {
+    let raw = "{\"type\":\"participant_status\",\"conversation_id\":\"c\",\"participant_id\":\"r\",\"state\":\"\{state}\",\"working_provider\":\"telegram\"}"
+    let v = match json::parse(raw) { Ok(j) => j; _ => abort("status") }
+    match comma_protocol::decode_conversation_event(v, "$") {
+      Ok(e) => match status_feed("home", e.participant_status) { Some(f) => f.working_provider; None => "none" }
+      _ => abort("decode")
+    }
+  }
+  debug_assert(status("active") == "telegram" && status("stopped") == "", "\{status("active")} \{status("stopped")}")
 }

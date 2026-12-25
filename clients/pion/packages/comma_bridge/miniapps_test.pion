@@ -52,6 +52,7 @@ test "mini apps: Apps lists the Workspace's apps; a run opens a session and read
   // Closed: the session ends.
   r.b.act(comma_app_state::AppAction::RunApp(None))
   debug_assert(r.b.mini_app_key("a-standup").is_none() && r.app.host.core.mini_app_session(key).is_none(), "closed")
+  r.b.assert_current()
 }
 
 test "mini apps: a frame's calls reach the broker; the Standup Board keeps its notes" {
@@ -83,6 +84,7 @@ test "mini apps: a frame's calls reach the broker; the Standup Board keeps its n
   r.b.mini_app_answer_prompt(false)
   let declined = r.b.mini_app_take(key)
   debug_assert(declined.length() == 1 && declined[0].1.get_str("status") == Some("done") && comma_protocol::encode(declined[0].1.get("value").unwrap_or(json::Json::Null)) == "{\"opened\":false}", "declined")
+  r.b.assert_current()
 }
 
 test "mini apps: the page's host — status, details, reload — and a link run through its token" {
@@ -96,6 +98,7 @@ test "mini apps: the page's host — status, details, reload — and a link run 
   debug_assert(again != "" && again != key && r.b.mini_app_reloaded("a-standup"), "a new session, the page loads again")
   r.b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkMiniApp("tok_unknown")))
   debug_assert(asked(r, "GET", "/v1/comma/apps/links/tok_unknown") == 1, "the link resolved")
+  r.b.assert_current()
 }
 
 test "mini apps P1-187: camera.capture asks no confirm of its own: the host's camera sheet is it, as MiniAppFrame's" {
@@ -111,4 +114,5 @@ test "mini apps P1-187: camera.capture asks no confirm of its own: the host's ca
   debug_assert(got.length() == 1 && got[0].0 == "c1" && got[0].1.get_str("status") == Some("host") && got[0].1.get_str("op") == Some("camera.capture"), "the host's to do: its sheet")
   debug_assert(r.b.mini.calls.length() == 0, "nothing left waiting")
   debug_assert(mini_call(r, key, "c2", "camera.capture", "{\"facing\":\"sideways\"}").get_str("code") == Some("invalid"), "bad args still refused by the core")
+  r.b.assert_current()
 }

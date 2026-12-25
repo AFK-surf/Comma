@@ -179,7 +179,7 @@ test "Task open: what grows after it opened (the newest replies' cards, the part
   }
   // (the participants' bar over the thread, come once its run is read: what shows of the thread made shorter)
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskParticipants([
-    comma_app_state::TaskParticipantRow::{ conversation: "t-grows", participant_id: "w-1", name: "Kai", actor_role: "worker", state: "active" },
+    comma_app_state::TaskParticipantRow::{ conversation: "t-grows", participant_id: "w-1", name: "Kai", actor_role: "worker", state: "active", vendor: "" },
   ]))))
   ton_foot_no_back("grown after it opened", t, made)
   debug_assert(t.query(view::Role::Button, label=msg("session_history_open", args=[("name", "Kai")])) is Some(_), "the participants' bar shown")

@@ -293,6 +293,18 @@ defmodule CommaWeb.CommaFilesTest do
     )
   end
 
+  test "takes a multipart file of the largest size and refuses one byte more" do
+    %{workspace: workspace, session: session} = create_fixture("files-limit@example.com")
+    source = :binary.copy("v", Comma.GroupFiles.max_upload_bytes())
+
+    upload = fn body ->
+      upload_conn(session["token"], workspace["id"], filename: "large.txt", body: body) |> call()
+    end
+
+    assert expect_json(upload.(source), 201)["size"] == byte_size(source)
+    assert expect_json(upload.(source <> "v"), 413)["error"] == "file_too_large"
+  end
+
   test "streams a raw-body upload of any type in several reads" do
     %{workspace: workspace, session: session} = create_fixture("files-stream@example.com")
     # Three 1 MiB reads and a remainder.

@@ -1304,7 +1304,6 @@ pub fn proactivity_preview_window_node(
                         } else {
                           msg("ui_proactive_draft_image_label")
                         }
-                        let img_inner_r = comma_tokens::radius_xl - comma_tokens::border_width_0_5
                         ui::add_image(img_key, draft.image_bytes)
                         let _ = img_wrap.box(fn(stage : view::View) -> Unit {
                           let _ = stage.grow(view::Live::Is(1.0))
@@ -1320,7 +1319,7 @@ pub fn proactivity_preview_window_node(
                             }))
                             .fills_across(view::Live::Is(true))
                             .clips(view::Live::Is(true))
-                            .padding(view::Live::Is((comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5)))
+                            .padding(view::Live::By(fn() { let w = comma_ui::line_width(stage, comma_tokens::border_width_0_5); (w, w, w, w) }))
                             .owns(fn() { ui::forget_image(img_key) })
                           comma_ui::face(
                             stage,
@@ -1330,7 +1329,7 @@ pub fn proactivity_preview_window_node(
                           )
                           let _ = stage.box(fn(img_view : view::View) -> Unit {
                             let _ = img_view.fill()
-                              .radius(view::Live::Is(img_inner_r))
+                              .radius(view::Live::By(fn() { comma_tokens::radius_xl - comma_ui::line_width(img_view, comma_tokens::border_width_0_5) }))
                               .clips(view::Live::Is(true))
                               .image(view::Live::Is(Some((img_key, "", 8192))))
                               .image_contains(view::Live::Is(true))
@@ -1419,7 +1418,8 @@ pub fn proactivity_preview_window_node(
                       let _ = demo_wrap.fill()
                         .padding(view::Live::Is((comma_tokens::space_2xl, 0.0, comma_tokens::space_2xl, comma_tokens::space_xl)))
                         .gap(view::Live::Is(comma_tokens::space_md))
-                      let demo_inner_r = comma_tokens::radius_xl - comma_tokens::border_width_0_5
+                      // (read once: the page is not mounted again for another screen's line)
+                      let demo_inner_r = comma_tokens::radius_xl - signals::untracked(fn() { comma_ui::line_width(demo_wrap, comma_tokens::border_width_0_5) })
                       let _ = demo_wrap.box(fn(stage : view::View) -> Unit {
                         let _ = stage.grow(view::Live::Is(1.0))
                           .shrink(view::Live::Is(1.0))
@@ -1434,7 +1434,7 @@ pub fn proactivity_preview_window_node(
                           }))
                           .fills_across(view::Live::Is(true))
                           .clips(view::Live::Is(true))
-                          .padding(view::Live::Is((comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5)))
+                          .padding(view::Live::By(fn() { let w = comma_ui::line_width(stage, comma_tokens::border_width_0_5); (w, w, w, w) }))
                         comma_ui::face(
                           stage,
                           fn() { comma_tokens::radius_xl },

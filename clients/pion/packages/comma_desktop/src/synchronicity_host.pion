@@ -25,13 +25,12 @@ pub enum SynchCmd {
   AdoptionDone(Int)
   UploadBytes(String, ImmArray[String], ImmArray[(Int, String, String)]) // (space, folder, [(tid, name, base64)])
   ImportPaths(String, ImmArray[String], ImmArray[String]) // (space, folder, source_paths)
-  NewFile(String, ImmArray[String], String, String)
-  NewFolder(String, ImmArray[String], String)
-  Rename(String, String)
-  Move(ImmArray[String], ImmArray[String])
-  Delete(ImmArray[String])
+  // Files deleted by the node, in order: the bridge's request id, their ids.
+  Delete(Int, ImmArray[String])
   KeepOffline(ImmArray[String], Bool)
-  SetSpacesSynced(ImmArray[(String, Bool)])
+  // Spaces' sync turned on or off: whether the space is named once it is done (one space's switch), the ids picked in the
+  // sync picker (None: not from it).
+  SetSpacesSynced(ImmArray[(String, Bool)], Bool, Option[ImmArray[String]])
   KeepVersion(String, String)
   LoadFileVersions(String)
   RetrySync
@@ -64,9 +63,14 @@ pub enum SynchEv {
   TransferResult(Int, Bool, String) // (transfer_id, ok, path_or_reason)
   Notice(Bool, String) // (ok, message)
   SpaceSynced(String, String, Bool, String, Int) // (space id, its name, synced now, its root here: "" one it replicates; the files it took in from the cluster)
+  SpacesPicked(ImmArray[String]) // (the folders picked for syncing are synced: where each is)
+  UploadUnread // (dropped files that could not be read: no upload begun)
   SpaceSyncFailed(String) // (why the node refused turning a space's sync on or off)
   SpaceRenamed(String, String) // (the name it had, the name it has)
   SpaceRemoved(String) // (its name)
+  SpaceAdded(String, String, String) // (a folder shared as a new space: its id, the folder's name, its path)
+  SpaceAddFailed(String) // (why the node refused it)
+  Deleted(Int, String) // (the request id; "" all of its files deleted, else why it stopped)
   KeptOffline(Bool, ImmArray[String], String) // (kept or let go, the names of the files that changed, why one could not)
   KeptVersion(String, String, String, String) // (the file, the version kept, the file's name, why it could not be: "" kept)
   FileReadForAttach(Int, Result[ImmBytes, String]) // (req_id, bytes or error reason)
@@ -216,6 +220,60 @@ pub fn adopt_from_cluster(space : String, entries : Array[SynchListEntry], origi
     }
   }
   Ok(adopted)
+}
+
+///|
+/// Where an upload named by its path under the folder it came with goes: those folders, and its own name.
+pub fn upload_place(name : String) -> (Array[String], String) {
+  let parts : Array[String] = []
+  for p in name.split("/") {
+    parts.push(p.to_string())
+  }
+  let own = parts.pop().unwrap_or("")
+  (parts, own)
+}
+
+///|
+/// The deepest folder a drop is walked into.
+pub let DROP_DEPTH_MAX : Int = 32
+
+///|
+/// The files a dropped path holds, added to `out` with the folders each is in (its own folder's name first; none: a file
+/// dropped by itself), in name order; a link in a folder is not followed. Whether something in it could not be read.
+pub fn dropped_files(w : World, src : String, out : Array[(String, Array[String])]) -> Bool {
+  if !fs_is_dir(w, src) {
+    out.push((src, []))
+    return false
+  }
+  let mut unread = false
+  let todo : Array[(String, Array[String])] = [(src, [path_basename(src)])]
+  while todo.length() > 0 {
+    let (dir, under) = match todo.pop() { Some(x) => x; None => break }
+    let subs : Array[(String, Array[String])] = []
+    for n in fs_list_dir(w, dir) {
+      if n == "" || n == "." || n == ".." {
+        continue
+      }
+      let path = dir + "/" + n
+      if is_symlink_path(w, path) {
+        ()
+      } else if fs_is_dir(w, path) {
+        if under.length() >= DROP_DEPTH_MAX {
+          unread = true
+        } else {
+          let deeper = under.copy()
+          deeper.push(n)
+          subs.push((path, deeper))
+        }
+      } else {
+        out.push((path, under))
+      }
+    }
+    while subs.length() > 0 {
+      match subs.pop() { Some(x) => todo.push(x); None => () }
+    }
+  }
+  unread
 }
 
 ///|
@@ -424,17 +482,19 @@ fn SynchWorkerState::record_history(
 /// Runs one authenticated control-plane command through the `synch` CLI boundary.
 /// Strictly fail-closed: verifies 32-byte `control.token` + local control endpoint and fails if
 /// `synch` is missing or the daemon returns a non-zero exit code.
-/// Given up when the app closes (`abort`), so a close never waits on it.
-fn SynchWorkerState::control_run(self : SynchWorkerState, w : World, cli_args : Array[String]) -> Result[String, String] {
+/// Given up when the app closes (`abort`), so a close never waits on it, and past `timeout_ms` where one is given.
+fn SynchWorkerState::control_run(self : SynchWorkerState, w : World, cli_args : Array[String], timeout_ms~ : Int64 = 0L) -> Result[String, String] {
   match verify_synch_control_transport(w, self.data_dir, desktop_os()) {
     Err(e) => return Err(e)
     Ok(_) => ()
   }
-  let r = synch_cli_bounded(w, self.synch_bin, self.data_dir, cli_args, 0L, Some(self.abort))
+  let r = synch_cli_bounded(w, self.synch_bin, self.data_dir, cli_args, timeout_ms, Some(self.abort))
   if r.code == 0 && !r.aborted {
     Ok(r.out)
   } else if r.aborted {
     Err("closed")
+  } else if r.timed_out {
+    Err("synch " + cli_args[0] + " timed out")
   } else {
     Err("exit \{r.code}: " + r.detail())
   }
@@ -1051,9 +1111,11 @@ fn synch_held_step(st : SynchWorkerState, w : World, cmd : SynchCmd, emit : (Syn
       emit(SynchEv::FileReadForAttach(req_id, Err(st.held)))
       return
     }
-    SynchCmd::ImportPaths(_, _, _) | SynchCmd::NewFile(_, _, _, _) | SynchCmd::NewFolder(_, _, _) | SynchCmd::Rename(_, _) |
-    SynchCmd::Move(_, _) | SynchCmd::Delete(_) | SynchCmd::KeepOffline(_, _) | SynchCmd::SetSpacesSynced(_) |
-    SynchCmd::KeepVersion(_, _) | SynchCmd::RetrySync | SynchCmd::AddSpace | SynchCmd::RenameSpace(_, _) |
+    SynchCmd::Delete(req, _) => emit(SynchEv::Deleted(req, st.held))
+    SynchCmd::AddSpace => emit(SynchEv::SpaceAddFailed(st.held))
+    SynchCmd::SetSpacesSynced(_, _, _) => emit(SynchEv::SpaceSyncFailed(st.held))
+    SynchCmd::ImportPaths(_, _, _) | SynchCmd::KeepOffline(_, _) |
+    SynchCmd::KeepVersion(_, _) | SynchCmd::RetrySync | SynchCmd::RenameSpace(_, _) |
     SynchCmd::RemoveSpace(_) | SynchCmd::Restart | SynchCmd::EnsureStarted => emit(SynchEv::Notice(false, st.held))
     // (said again below; nothing else to do: no settings read, no view kept, no daemon to start or stop)
     SynchCmd::Configure(_, _, _) | SynchCmd::Refresh | SynchCmd::LoadFileVersions(_) | SynchCmd::SetView(_, _) |
@@ -1166,6 +1228,78 @@ pub fn read_local_synch_file_for_attach(
 }
 
 ///|
+/// The node's files `ids` deleted, in order (packages/core/src/drive/index.ts `#delete`): the node removes each from its
+/// folder here and publishes that it is gone, no other path of the space touched (`synch delete`; the node refuses a
+/// folder and a path through a link). Only a file of its last listing, in a space published from this device. "" once
+/// all are, else why the first that was not was refused; those after it stay.
+fn SynchWorkerState::delete_files(self : SynchWorkerState, w : World, ids : Array[String]) -> String {
+  for id in ids {
+    let (space, rel) = match SynchWorkerState::parse_file_id(id) {
+      Some(p) => p
+      None => return "not_found"
+    }
+    if self.space_root(space) is None {
+      return "read_only"
+    }
+    let mut listed = false
+    for f in self.listed_files_for(space).unwrap_or([]) {
+      if f.id == id && !f.folder {
+        listed = true
+      }
+    }
+    if !listed {
+      return "not_found"
+    }
+    match self.control_run(w, ["delete", space + "/" + rel], timeout_ms=SYNCH_MCP_CALL_TIMEOUT_MS) {
+      Ok(_) => ()
+      Err(why) => return why
+    }
+  }
+  ""
+}
+
+///|
+/// The folder `dir` of this device shared as a new space (packages/core/src/drive/index.ts `drive.addSpace`): its id
+/// from the folder's name, one no space the node knows of has (another device's too: the same id would be one space),
+/// its files published. A space the node took but could not publish yet stays, as the node keeps it.
+fn SynchWorkerState::add_space(self : SynchWorkerState, w : World, dir : String, emit : (SynchEv) -> Unit) -> Unit {
+  let taken : Array[String] = []
+  for s in self.spaces {
+    taken.push(s.0)
+  }
+  match synch_mcp_spaces(w, self.synch_bin, self.data_dir, SYNCH_MCP_CALL_TIMEOUT_MS, self.abort) {
+    Ok(ids) => {
+      for id in ids {
+        taken.push(id)
+      }
+    }
+    Err(why) => {
+      emit(SynchEv::SpaceAddFailed(why))
+      return
+    }
+  }
+  let name = drive_folder_name(dir)
+  let id = drive_space_id_for(name, taken)
+  let _ = fs_mkdir_p(w, dir)
+  match self.control_run(w, ["source", "add", id, dir]) {
+    Ok(_) => ()
+    Err(why) => {
+      emit(SynchEv::SpaceAddFailed(why))
+      return
+    }
+  }
+  self.spaces.push((id, "", dir, true))
+  self.persist_settings(w)
+  let scanned = self.control_run(w, ["source", "scan", id])
+  let _ = self.refresh_from_daemon(w)
+  emit(SynchEv::Snapshot(self.encode_snapshot(w)))
+  match scanned {
+    Ok(_) => emit(SynchEv::SpaceAdded(id, name, dir))
+    Err(why) => emit(SynchEv::SpaceAddFailed(why))
+  }
+}
+
+///|
 /// Background worker step for all Synchronicity local Drive operations.
 pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit : (SynchEv) -> Unit) -> Unit {
   let os = desktop_os()
@@ -1178,8 +1312,8 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
   }
   match cmd {
     SynchCmd::Configure(_, _, _) | SynchCmd::Hold(_) | SynchCmd::Close | SynchCmd::Seen(false) |
-    SynchCmd::SetDomain(_) | SynchCmd::Restart | SynchCmd::SetSpacesSynced(_) | SynchCmd::RemoveSpace(_) |
-    SynchCmd::Delete(_) | SynchCmd::KeepVersion(_, _) => st.cancel_adoption()
+    SynchCmd::SetDomain(_) | SynchCmd::Restart | SynchCmd::SetSpacesSynced(_, _, _) | SynchCmd::RemoveSpace(_) |
+    SynchCmd::Delete(_, _) | SynchCmd::KeepVersion(_, _) => st.cancel_adoption()
     _ => ()
   }
   // (held this launch, electron_handoff.pion: every command stops here, the one place, before anything reads the
@@ -1308,12 +1442,18 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
       let folder_arr = folder.to_array()
       let mut uploaded = 0
       for it in items.to_array() {
-        let (tid, name, b64) = it
+        let (tid, said_name, b64) = it
+        // (a file of an uploaded folder is named by its path under it: written into the same folders here)
+        let (under, name) = upload_place(said_name)
+        let into = folder_arr.copy()
+        for p in under {
+          into.push(p)
+        }
         match base64::decode(b64) {
           Err(_) => emit(SynchEv::TransferResult(tid, false, "Invalid file payload"))
           Ok(raw) => {
             st.write_seq = st.write_seq + 1
-            match write_bytes_exclusive_unique(w, root, folder_arr, name, raw, os, st.write_seq) {
+            match write_bytes_exclusive_unique(w, root, into, name, raw, os, st.write_seq) {
               Err(reason) => {
                 st.record_history(w, name, false, false, true, "added", Some(raw.length().to_int64()), "synch:" + space + ":" + name, fail_stage="write_failed")
                 emit(SynchEv::TransferResult(tid, false, reason))
@@ -1360,18 +1500,28 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
       let folder_arr = folder.to_array()
       let refs : Array[String] = []
       let written : Array[(String, Int64, String)] = []
+      // (a dropped folder's files, each into the folders it is in (driveDropZone.ts `collectDroppedFiles`))
+      let mut unread = false
+      let drops : Array[(String, Array[String])] = []
       for src in paths.to_array() {
-        match st.staged.stage(w, src, os) {
-          None => emit(SynchEv::Notice(false, "Could not stage dropped file: " + src))
+        unread = dropped_files(w, src, drops) || unread
+      }
+      for drop in drops {
+        let into = folder_arr.copy()
+        for p in drop.1 {
+          into.push(p)
+        }
+        match st.staged.stage(w, drop.0, os) {
+          None => unread = true
           Some(staged) => {
             refs.push(staged.ref_id)
             match st.staged.path(staged.ref_id) {
               Some(abs_src) =>
                 match fs_read_bytes(w, abs_src) {
-                  Err(_) => emit(SynchEv::Notice(false, "Could not read dropped file " + staged.name))
+                  Err(_) => unread = true
                   Ok(raw) => {
                     st.write_seq = st.write_seq + 1
-                    match write_bytes_exclusive_unique(w, root, folder_arr, staged.name, raw, os, st.write_seq) {
+                    match write_bytes_exclusive_unique(w, root, into, staged.name, raw, os, st.write_seq) {
                       Err(reason) => {
                         st.record_history(w, staged.name, false, false, true, "added", Some(staged.size), "synch:" + space + ":" + staged.name, fail_stage="write_failed")
                         emit(SynchEv::Notice(false, reason))
@@ -1387,6 +1537,9 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
         }
       }
       st.staged.release(refs)
+      if unread {
+        emit(SynchEv::UploadUnread)
+      }
       if written.length() > 0 {
         // Only record SyncSuccess history AFTER daemon `source scan` confirms; record `scan_failed` on scan error for retry.
         match st.control_run(w, ["source", "scan", space]) {
@@ -1406,191 +1559,10 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
       }
       emit(SynchEv::Snapshot(st.encode_snapshot(w)))
     }
-    SynchCmd::NewFile(space, folder, name, content) => {
-      match st.daemon_status(w) {
-        Err(e) => {
-          emit(SynchEv::Notice(false, "Could not create file: daemon unavailable (" + e + ")"))
-          emit(SynchEv::Snapshot(st.encode_snapshot(w)))
-          return
-        }
-        Ok(_) => ()
-      }
-      match st.space_root(space) {
-        Some(root) =>
-          match resolve_safe_local_dest(w, root, folder.to_array(), name, os, avoid_overwrite=true) {
-            Ok((dest, rel, final_name)) =>
-              if fs_write(w, dest, content) is Ok(_) {
-                match st.control_run(w, ["source", "scan", space]) {
-                  Ok(_) => {
-                    st.record_history(w, final_name, false, true, true, "added", Some(content.to_bytes().length().to_int64()), "synch:" + space + ":" + rel)
-                    let _ = st.refresh_from_daemon(w)
-                  }
-                  Err(e) => {
-                    st.record_history(w, final_name, false, false, true, "added", Some(content.to_bytes().length().to_int64()), "synch:" + space + ":" + rel)
-                    emit(SynchEv::Notice(false, "Source scan failed: " + e))
-                  }
-                }
-              } else {
-                emit(SynchEv::Notice(false, "Could not create file " + name))
-              }
-            Err(reason) => emit(SynchEv::Notice(false, reason))
-          }
-        None => emit(SynchEv::Notice(false, "Local space is unavailable"))
-      }
-      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
-    }
-    SynchCmd::NewFolder(space, folder, name) => {
-      match st.daemon_status(w) {
-        Err(e) => {
-          emit(SynchEv::Notice(false, "Could not create folder: daemon unavailable (" + e + ")"))
-          emit(SynchEv::Snapshot(st.encode_snapshot(w)))
-          return
-        }
-        Ok(_) => ()
-      }
-      match st.space_root(space) {
-        Some(root) =>
-          match resolve_safe_local_dest(w, root, folder.to_array(), name, os, avoid_overwrite=false) {
-            Ok((dest, rel, final_name)) =>
-              if fs_mkdir_p(w, dest) {
-                match st.control_run(w, ["source", "scan", space]) {
-                  Ok(_) => {
-                    st.record_history(w, final_name, true, true, true, "added", None, "synch:" + space + ":" + rel)
-                    let _ = st.refresh_from_daemon(w)
-                  }
-                  Err(e) => emit(SynchEv::Notice(false, "Source scan failed: " + e))
-                }
-              } else {
-                emit(SynchEv::Notice(false, "Could not create folder " + name))
-              }
-            Err(reason) => emit(SynchEv::Notice(false, reason))
-          }
-        None => emit(SynchEv::Notice(false, "Local space is unavailable"))
-      }
-      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
-    }
-    SynchCmd::Rename(file_id, new_name) => {
-      match st.daemon_status(w) {
-        Err(e) => {
-          emit(SynchEv::Notice(false, "Rename failed: daemon unavailable (" + e + ")"))
-          emit(SynchEv::Snapshot(st.encode_snapshot(w)))
-          return
-        }
-        Ok(_) => ()
-      }
-      match SynchWorkerState::parse_file_id(file_id) {
-        Some((space, old_rel)) =>
-          match st.space_root(space) {
-            Some(root) =>
-              match verify_existing_local_path(w, root, old_rel, os) {
-                Err(reason) => emit(SynchEv::Notice(false, reason))
-                Ok(from_abs) => {
-                  let parts : Array[String] = []
-                  for p in old_rel.split("/") {
-                    parts.push(p)
-                  }
-                  let folder : Array[String] = []
-                  for i in 0..<(parts.length() - 1) {
-                    folder.push(parts[i])
-                  }
-                  match resolve_safe_local_dest(w, root, folder, new_name, os, avoid_overwrite=true) {
-                    Ok((to_abs, new_rel, final_name)) =>
-                      if fs_rename(w, from_abs, to_abs) {
-                        match st.control_run(w, ["source", "scan", space]) {
-                          Ok(_) => {
-                            st.record_history(w, final_name, fs_is_dir(w, to_abs), true, true, "updated", None, "synch:" + space + ":" + new_rel)
-                            let _ = st.refresh_from_daemon(w)
-                          }
-                          Err(e) => emit(SynchEv::Notice(false, "Source scan failed: " + e))
-                        }
-                      } else {
-                        emit(SynchEv::Notice(false, "Could not rename to " + final_name))
-                      }
-                    Err(reason) => emit(SynchEv::Notice(false, reason))
-                  }
-                }
-              }
-            None => ()
-          }
-        None => ()
-      }
-      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
-    }
-    SynchCmd::Move(file_ids, target_folder) => {
-      match st.daemon_status(w) {
-        Err(e) => {
-          emit(SynchEv::Notice(false, "Move failed: daemon unavailable (" + e + ")"))
-          emit(SynchEv::Snapshot(st.encode_snapshot(w)))
-          return
-        }
-        Ok(_) => ()
-      }
-      let dst_folder = target_folder.to_array()
-      for fid in file_ids.to_array() {
-        match SynchWorkerState::parse_file_id(fid) {
-          Some((space, old_rel)) =>
-            match st.space_root(space) {
-              Some(root) =>
-                match verify_existing_local_path(w, root, old_rel, os) {
-                  Err(reason) => emit(SynchEv::Notice(false, reason))
-                  Ok(from_abs) => {
-                    let name = path_basename(old_rel)
-                    match resolve_safe_local_dest(w, root, dst_folder, name, os, avoid_overwrite=true) {
-                      Ok((to_abs, new_rel, final_name)) if new_rel != old_rel =>
-                        if fs_rename(w, from_abs, to_abs) {
-                          match st.control_run(w, ["source", "scan", space]) {
-                            Ok(_) => st.record_history(w, final_name, fs_is_dir(w, to_abs), true, true, "updated", None, "synch:" + space + ":" + new_rel)
-                            Err(e) => emit(SynchEv::Notice(false, "Source scan failed: " + e))
-                          }
-                        }
-                      Ok(_) => ()
-                      Err(reason) => emit(SynchEv::Notice(false, reason))
-                    }
-                  }
-                }
-              None => ()
-            }
-          None => ()
-        }
-      }
-      let _ = st.refresh_from_daemon(w, ensure_default=true)
-      emit(SynchEv::Snapshot(st.encode_snapshot(w)))
-    }
-    SynchCmd::Delete(file_ids) => {
-      match st.daemon_status(w) {
-        Err(e) => {
-          emit(SynchEv::Notice(false, "Delete failed: daemon unavailable (" + e + ")"))
-          emit(SynchEv::Snapshot(st.encode_snapshot(w)))
-          return
-        }
-        Ok(_) => ()
-      }
-      for fid in file_ids.to_array() {
-        match SynchWorkerState::parse_file_id(fid) {
-          Some((space, rel)) =>
-            match st.space_root(space) {
-              Some(root) =>
-                match verify_existing_local_path(w, root, rel, os) {
-                  Err(reason) => emit(SynchEv::Notice(false, reason))
-                  Ok(abs) => {
-                    let was_dir = fs_is_dir(w, abs)
-                    let failed : Array[String] = []
-                    let removed = remove_tree(w, abs, failed)
-                    match st.control_run(w, ["source", "scan", space]) {
-                      Ok(_) =>
-                        if removed > 0 {
-                          st.record_history(w, path_basename(rel), was_dir, true, true, "removed", None, fid)
-                        }
-                      Err(e) => emit(SynchEv::Notice(false, "Delete sync failed: " + e))
-                    }
-                  }
-                }
-              None => ()
-            }
-          None => ()
-        }
-      }
-      let _ = st.refresh_from_daemon(w, ensure_default=true)
+    // (told as the node answers; the list read again after)
+    SynchCmd::Delete(req, file_ids) => {
+      emit(SynchEv::Deleted(req, st.delete_files(w, file_ids.to_array())))
+      let _ = st.refresh_from_daemon(w)
       emit(SynchEv::Snapshot(st.encode_snapshot(w)))
     }
     SynchCmd::KeepOffline(file_ids, keep) => {
@@ -1626,8 +1598,10 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
       emit(SynchEv::Snapshot(st.encode_snapshot(w)))
       emit(SynchEv::KeptOffline(keep, changed.to_imm(), refused))
     }
-    SynchCmd::SetSpacesSynced(changes) => {
+    SynchCmd::SetSpacesSynced(changes, named, picked) => {
       let mut any_changed = false
+      // (the first refusal: said once, whatever else went through)
+      let mut refused : Option[String] = None
       for ch in changes.to_array() {
         let (sid, on) = ch
         let cli = ["source", if on { "resume" } else { "pause" }, sid]
@@ -1660,8 +1634,8 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
                   Ok(0)
                 }
                 match adopted {
-                  Ok(n) => if changes.length() == 1 { emit(SynchEv::SpaceSynced(cur.0, local_space_name(cur.0, cur.1), on, cur.2, n)) }
-                  Err(e) => emit(SynchEv::SpaceSyncFailed(e))
+                  Ok(n) => if named { emit(SynchEv::SpaceSynced(cur.0, local_space_name(cur.0, cur.1), on, cur.2, n)) }
+                  Err(e) => if refused is None { refused = Some(e) }
                 }
               }
             }
@@ -1669,7 +1643,7 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
           Err(e) => {
             st.node_status = "error"
             st.node_reason = e
-            emit(SynchEv::SpaceSyncFailed(e))
+            if refused is None { refused = Some(e) }
           }
         }
       }
@@ -1677,6 +1651,23 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
         st.persist_settings(w)
       }
       emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+      match (refused, picked) {
+        (Some(e), _) => emit(SynchEv::SpaceSyncFailed(e))
+        (None, Some(ids)) => {
+          // (DriveRoute.tsx `onConfirm`: a space this device publishes where its folder is, one it replicates where its
+          // checkout goes)
+          let places : Array[String] = []
+          for id in ids.to_array() {
+            for sp in st.spaces {
+              if sp.0 == id {
+                places.push(if sp.2 != "" { sp.2 } else { drive_spaces_root(st.local_root) + "/" + id })
+              }
+            }
+          }
+          emit(SynchEv::SpacesPicked(places.to_imm()))
+        }
+        _ => ()
+      }
     }
     SynchCmd::KeepVersion(file_id, version_id) => {
       match SynchWorkerState::parse_file_id(file_id) {
@@ -1775,36 +1766,11 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
       }
       emit(SynchEv::Snapshot(st.encode_snapshot(w)))
     }
-    SynchCmd::AddSpace => {
+    SynchCmd::AddSpace =>
       match pick_native_folder(w) {
-        Some(dir) => {
-          if st.abort.load() != 0 {
-            return
-          }
-          if !fs_is_dir(w, dir) {
-            emit(SynchEv::Notice(false, "Could not add local folder: selected path is not a directory"))
-            emit(SynchEv::Snapshot(st.encode_snapshot(w)))
-            return
-          }
-          let label = path_basename(dir)
-          let id = "local-" + st.next_space_seq.to_string()
-          match st.control_run(w, ["source", "add", id, dir]) {
-            Ok(_) => {
-              st.next_space_seq = st.next_space_seq + 1
-              st.spaces.push((id, if label != "" { label } else { id }, dir, true))
-              st.persist_settings(w)
-              let _ = st.refresh_from_daemon(w)
-              emit(SynchEv::Snapshot(st.encode_snapshot(w)))
-            }
-            Err(e) => {
-              emit(SynchEv::Notice(false, "Could not add local folder: " + e))
-              emit(SynchEv::Snapshot(st.encode_snapshot(w)))
-            }
-          }
-        }
+        Some(dir) => if st.abort.load() == 0 { st.add_space(w, dir, emit) }
         None => ()
       }
-    }
     SynchCmd::RenameSpace(space_id, new_label) => {
       for i in 0..<st.spaces.length() {
         if st.spaces[i].0 == space_id {
@@ -1964,17 +1930,16 @@ pub fn install_synch_host(
   bridge.on_local_drive_seen(fn(on : Bool) { worker.send(SynchCmd::Seen(on)) })
   bridge.on_local_drive(fn(fx : comma_app_state::SurfaceFx) -> Bool {
     match fx {
-      comma_app_state::SurfaceFx::LocalDriveSync(changes) => {
-        worker.send(SynchCmd::SetSpacesSynced(changes.to_imm()))
+      comma_app_state::SurfaceFx::LocalDriveSync(changes, say) => {
+        let picked = match say { comma_app_state::DriveSyncSay::SayPicked(ids) => Some(ids.to_imm()); _ => None }
+        worker.send(SynchCmd::SetSpacesSynced(changes.to_imm(), say == comma_app_state::DriveSyncSay::SaySpace, picked))
         true
       }
       comma_app_state::SurfaceFx::LocalDriveOpenRoot => {
-        if host.local_root != "" {
-          let _ = hostapi::reveal_file(host.local_root)
-          true
-        } else {
-          false
+        if host.local_root == "" || !hostapi::reveal_file(host.local_root) {
+          node_rejected(bridge, "drive_open_local_failed_title", "")
         }
+        true
       }
       comma_app_state::SurfaceFx::LocalDriveRetrySync => {
         worker.send(SynchCmd::RetrySync)
@@ -1990,26 +1955,6 @@ pub fn install_synch_host(
       }
       comma_app_state::SurfaceFx::LocalDriveKeepOffline(fids, keep) => {
         worker.send(SynchCmd::KeepOffline(fids.to_imm(), keep))
-        true
-      }
-      comma_app_state::SurfaceFx::LocalDriveNewFile(sp, folder, name, content) => {
-        worker.send(SynchCmd::NewFile(sp, folder.to_imm(), name, content))
-        true
-      }
-      comma_app_state::SurfaceFx::LocalDriveNewFolder(sp, folder, name) => {
-        worker.send(SynchCmd::NewFolder(sp, folder.to_imm(), name))
-        true
-      }
-      comma_app_state::SurfaceFx::LocalDriveRename(fid, name) => {
-        worker.send(SynchCmd::Rename(fid, name))
-        true
-      }
-      comma_app_state::SurfaceFx::LocalDriveMove(fids, folder) => {
-        worker.send(SynchCmd::Move(fids.to_imm(), folder.to_imm()))
-        true
-      }
-      comma_app_state::SurfaceFx::LocalDriveDelete(fids) => {
-        worker.send(SynchCmd::Delete(fids.to_imm()))
         true
       }
       comma_app_state::SurfaceFx::LocalDriveAddSpace => {
@@ -2063,6 +2008,10 @@ pub fn install_synch_host(
     worker.send(SynchCmd::ReadFileForAttach(req_id, file_id, expected_origin, expected_root))
     true
   })
+  bridge.on_local_drive_delete(fn(req : Int, ids : Array[String]) -> Bool {
+    worker.send(SynchCmd::Delete(req, ids.to_imm()))
+    true
+  })
   // (held first: the configuring that follows then says why, and starts nothing)
   if held != "" {
     worker.send(SynchCmd::Hold(held))
@@ -2097,9 +2046,18 @@ fn SynchHost::on_event(self : SynchHost, ev : SynchEv) -> Unit {
     // checkout under `driveSpacesRoot`), turned off, that what is here stays)
     SynchEv::SpaceSynced(id, name, on, root, adopted) =>
       self.bridge.model.say("", said=if on { "drive_sync_space_on_title" } else { "drive_sync_space_off_title" }, said_args=[("name", name)], detail=space_synced_detail(id, on, root, adopted, self.local_root), key="comma-drive-space-sync-" + id)
-    // (DriveRoute.tsx `nodeRejected(drive_sync_failed_title, error)`)
-    SynchEv::SpaceSyncFailed(why) =>
-      self.bridge.model.say("", said="drive_sync_failed_title", detail=why, tone=comma_app_state::NoticeTone::NoticeFailed)
+    // (DriveRoute.tsx `nodeRejected(drive_sync_failed_title, error)`; the picker stays open for another try)
+    SynchEv::SpaceSyncFailed(why) => {
+      self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalSpacesPicked(false)))
+      node_rejected(self.bridge, "drive_sync_failed_title", why)
+    }
+    // (DriveRoute.tsx `DriveSyncFoldersDialog`'s `onConfirm`: the picker closed, how many folders are synced and where)
+    SynchEv::SpacesPicked(places) => {
+      self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalSpacesPicked(true)))
+      let at = places.to_array()
+      self.bridge.model.say("", said="drive_sync_started_title", detail=comma_app::msg("drive_sync_started_description", args=[("count", "\{at.length()}"), ("path", at.join(", "))]), tone=comma_app_state::NoticeTone::NoticeDone, key="comma-drive-sync-started")
+    }
+    SynchEv::UploadUnread => self.bridge.drive_upload_failed()
     // (DriveRoute.tsx `submitFolderName`)
     SynchEv::SpaceRenamed(from, to) =>
       self.bridge.model.say("", said="drive_folder_renamed_title", detail=comma_app::msg("drive_space_renamed_description", args=[("from", from), ("to", to)]), tone=comma_app_state::NoticeTone::NoticeDone, key="comma-drive-folder-renamed")
@@ -2128,6 +2086,15 @@ fn SynchHost::on_event(self : SynchHost, ev : SynchEv) -> Unit {
     // (DriveRoute.tsx `confirmStopSharing`)
     SynchEv::SpaceRemoved(name) =>
       self.bridge.model.say("", said="drive_stop_sharing_done_title", detail=comma_app::msg("drive_stop_sharing_done_description", args=[("name", name)]), tone=comma_app_state::NoticeTone::NoticeDone, key="comma-drive-stop-sharing")
+    // (DriveRoute.tsx `onRailAction`: the new space opened, then said)
+    SynchEv::SpaceAdded(id, name, path) => {
+      if signals::untracked(fn() { self.bridge.model.workspace_local_drive.get() }) {
+        self.bridge.act(comma_app_state::AppAction::OpenDriveSpace(id))
+      }
+      self.bridge.model.say("", said="drive_space_added_title", said_args=[("name", name)], detail=comma_app::msg("drive_space_added_description", args=[("path", path)]), tone=comma_app_state::NoticeTone::NoticeDone, key="comma-drive-space-added")
+    }
+    SynchEv::SpaceAddFailed(why) => node_rejected(self.bridge, "drive_space_add_failed_title", why)
+    SynchEv::Deleted(req, why) => self.bridge.deliver_local_drive_delete(req, why)
     SynchEv::FileReadForAttach(req_id, res) => {
       let out : Result[Bytes, String] = match res {
         Ok(b) => Ok(b.to_bytes())
@@ -2136,6 +2103,11 @@ fn SynchHost::on_event(self : SynchHost, ev : SynchEv) -> Unit {
       self.bridge.deliver_local_drive_read(req_id, out)
     }
   }
+}
+
+// (what the node refused, under `title` (DriveRoute.tsx `nodeRejected`): why, or that it did not say)
+fn node_rejected(bridge : comma_bridge::Bridge, title : String, why : String) -> Unit {
+  bridge.model.say("", said=title, detail=if why != "" { why } else { comma_app::msg("drive_node_rejected_description") }, tone=comma_app_state::NoticeTone::NoticeFailed, key="comma-drive-node-rejected")
 }
 
 ///|

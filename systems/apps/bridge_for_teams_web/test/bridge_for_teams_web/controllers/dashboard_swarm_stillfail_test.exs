@@ -571,27 +571,6 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfailTest do
                |> data()
     end
 
-    test "linking a Monoid workspace to an existing AI colleague succeeds cleanly",
-         %{conn: conn, org: org, project: target} do
-      {:ok, source} =
-        Projects.create_project(org.id, %{"name" => "Platform", "slug" => "platform"})
-
-      target
-      |> Ecto.Changeset.change(operator_role_template: "custom", operator_charter: "Help.")
-      |> BridgeForTeams.Repo.update!()
-
-      assert %{"station" => %{"shared" => true, "source_project" => %{"id" => source_id}}} =
-               conn
-               |> post(swarm_path(org, target, "/stillfail/reuse"), %{
-                 "source_project_id" => source.id,
-                 "device_id" => "dev_plat"
-               })
-               |> json_response(200)
-               |> data()
-
-      assert source_id == source.id
-    end
-
     test "GET /stillfail and GET /connections filter available_org_stations by permission and expose monoid summary",
          %{conn: conn, org: org, project: target} do
       {:ok, src_a} = Projects.create_project(org.id, %{"name" => "Alpha", "slug" => "alpha"})

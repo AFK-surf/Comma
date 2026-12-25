@@ -157,7 +157,8 @@ test "Wave 4.5A document editor: Edit opens the blocks, a block turned into a he
   t.run_for(300.0)
   t.click(view::Role::MenuItem, label=msg("file_preview_document_block_heading", args=[("level", "2")]))
   t.run_for(300.0)
-  // (the table's Add row)
+  // (the table's Add row, there with the caret in it)
+  match doc_editing("synch:comma-drive:plan.md") { Some(e) => de_tap(e, t, 4, 0); None => abort("not open") }
   t.click(view::Role::Button, label=msg("file_preview_document_table_add_row"))
   t.run_for(300.0)
   debug_assert(!t.get(view::Role::Button, label=msg("drive_editor_save")).disabled, "changed: Save on")
@@ -186,7 +187,8 @@ test "Wave 4.5A document editor: a newer version refuses the save, said, the edi
   t.run_for(300.0)
   t.click(view::Role::MenuItem, label=msg("file_preview_document_color_ground_item", args=[("color", msg("file_preview_document_color_yellow"))]))
   t.run_for(300.0)
-  // (the column's options: Insert column right)
+  // (the column's options, there with the caret in it: Insert column right)
+  match doc_editing("synch:comma-drive:plan.md") { Some(e) => de_tap(e, t, 1, 0); None => abort("not open") }
   t.click(view::Role::Button, label=msg("file_preview_document_table_column"))
   t.run_for(300.0)
   t.click(view::Role::MenuItem, label=msg("file_preview_document_table_insert_right"))
@@ -361,6 +363,30 @@ test "Wave 4.5A Copy Current Frame: the frame where the menu opened grabbed, put
   debug_assert(t.view_said("{\"view\":{\"view\":\{v3},\"what\":2,\"text\":\"-1\"}}"), "the host could not")
   t.run_for(50.0)
   debug_assert(notice() == (comma_app_state::NoticeTone::NoticeFailed, msg("video_context_copy_failed")), "failed, said: \{notice().1}")
+  set_file_reader(None)
+  t.dispose()
+}
+
+test "Drive document: a file read from its bytes that starts with a byte order mark is copied and edited without it" {
+  let bytes : Map[String, Bytes] = Map::new()
+  bytes.set("synch:comma-drive:plan.md", "\u{FEFF}---\ntitle: a\n---\n# \u{6807}\u{9898}\n\n\u{6BB5}\n".to_bytes())
+  w45_reader(bytes)
+  let (_m, _fx, t, saves) = w45_hosted("")
+  t.click(view::Role::Button, label=msg("file_preview_document_copy_markdown"))
+  t.run_for(200.0)
+  debug_assert(t.clipboard() == "# \u{6807}\u{9898}\n\n\u{6BB5}\n", "copied: \{t.clipboard()}")
+  t.click(view::Role::Button, label=msg("drive_editor_edit"))
+  t.run_for(400.0)
+  match doc_editing("synch:comma-drive:plan.md") {
+    Some(e) => de_say(e, 1, "\u{6539}")
+    None => debug_assert(false, "the file's editing")
+  }
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("drive_editor_save"))
+  t.run_for(200.0)
+  debug_assert(saves.length() == 1 && saves[0].text == "---\ntitle: a\n---\n# \u{6807}\u{9898}\n\n\u{6539}\n", "the front matter and the heading as they were")
+  doc_editing_close("synch:comma-drive:plan.md")
+  set_document_saver(None)
   set_file_reader(None)
   t.dispose()
 }

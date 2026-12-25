@@ -1,7 +1,7 @@
 // RFC 6455 WebSocket client for desktop voice calls (`comma.voice.v1`) and isolated per-call media bridge.
 //
 // nosem: javascript.lang.security.detect-insecure-websocket -- a comment naming the scheme, no connection
-// - Connects over `wss://` (verified system TLS + proxy CONNECT tunnel) or loopback `ws://`.
+// - Connects over `wss://` (verified system TLS, through the proxy proxy.pion picks) or loopback `ws://`.
 // nosem: javascript.lang.security.detect-insecure-websocket -- a comment naming the scheme, no connection
 //   Refuses any other scheme or non-loopback `ws://` (`bad_url`).
 // - Enforces a bounded 15 s handshake deadline across TCP connect, TLS handshake, and HTTP 101 upgrade.
@@ -698,45 +698,22 @@ fn open_voice_transport(
   intr : comma_tls::Interrupt,
   waker : comma_tls::DuplexWaker,
   insecure_test : Bool,
+  route~ : Option[ImmArray[ProxyChoice]] = None,
 ) -> Result[VoiceTransport, String] {
-  let proxy = if is_loopback_name(origin.host) {
-    None
-  } else {
-    current_proxy_settings(w).for_origin(origin)
-  }
   let rem0 = remaining_ms(deadline_us)
   if rem0 <= 0 {
     return Err("handshake_timeout")
   }
-  let via = match proxy {
-    Some(p) =>
-      match comma_tls::plain_connect_timeout(w, p.host, p.port, rem0, intr) {
-        Ok(fd) => Some((p, fd))
-        Err(_) => if intr.fired() { return Err("cancelled") } else { None }
-      }
-    None => None
+  let ways = match route {
+    Some(r) => r
+    None => proxy_route(w, origin, rem0)
   }
-  let fd = match via {
-    Some((p, pfd)) => {
-      if origin.scheme == "https" {
-        match tunnel_through_deadline(w, pfd, p, origin, deadline_us, intr) {
-          Ok(_) => pfd
-          Err(e) => {
-            comma_tls::plain_close(w, pfd, intr)
-            return Err(if intr.fired() { "cancelled" } else { e })
-          }
-        }
-      } else {
-        pfd
-      }
-    }
-    None => {
-      let rem1 = remaining_ms(deadline_us)
-      if rem1 <= 0 {
-        return Err("handshake_timeout")
-      }
-      comma_tls::plain_connect_timeout(w, origin.host, origin.port, rem1, intr)?
-    }
+  // (a call is `wss:`, or `ws:` to a loopback host, which no proxy carries: the socket speaks to the server itself)
+  let (fd, _) = match dial_route(w, origin, ways, deadline_us, intr) {
+    Ok(x) => x
+    Err(DialFail::Cancelled) => return Err("cancelled")
+    Err(DialFail::TimedOut) | Err(DialFail::TunnelTimedOut) => return Err("handshake_timeout")
+    Err(DialFail::Failed(e)) => return Err(e)
   }
   if origin.scheme != "https" {
     let d = comma_tls::duplex_wrap_plain(w, fd, intr, waker)?
@@ -2164,7 +2141,7 @@ pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
     match comma_tls::plain_connect_timeout(w, "127.0.0.1", px_port, 1000, intr) {
       Ok(fd) => {
         let dl = clock_monotonic_us() + 200000L
-        let p = ProxyServer::{ host: "127.0.0.1", port: px_port, authorization: None }
+        let p = ProxyServer::{ host: "127.0.0.1", port: px_port, authorization: None, kind: ProxyKind::Http }
         let o = Origin::{ scheme: "https", host: "voice.example.com", port: 443 }
         match tunnel_through_deadline(w, fd, p, o, dl, intr) {
           Err(why) =>

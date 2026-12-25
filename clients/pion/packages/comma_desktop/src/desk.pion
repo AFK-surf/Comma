@@ -13,7 +13,9 @@
 //   cancelled, every window beside the main one closed, the session signed out (its credential revoked at the server
 //   and the vault's entry let go: the core's sign-out), every cache entry let go (comma_host `NetApp::wipe_store`), the
 //   desktop's own files removed (`DESK_FILES`, the recordings), the preferences and site permissions back to their defaults, the
-//   computer let sleep. The main window stays, at sign-in.
+//   computer let sleep. The main window stays, at sign-in. What an inheriting build took from the Electron app it
+//   replaced goes with it and never comes back: before anything is let go, the import's record says that it ended
+//   (`legacy_import_end`, legacy_config_take.pion), and the core lets go of what it was handed and has not taken.
 
 import "comma_app"
 import "comma_app_state"
@@ -290,6 +292,10 @@ pub fn desk_step_with(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit, sleep_g
         }
       }
       n = n + remove_tree(w, dir + "/recording", failed)
+      // (written before the cache went (`DeskHost::reset`); where it was not, once more, with the room made here)
+      if !legacy_import_end(dir) {
+        failed.push(dir + "/" + LEGACY_CONFIG_RECORD)
+      }
       emit(DeskEv::ResetDone(n, failed.to_imm()))
     }
     DeskCmd::Probe(resources, arch, path, dir, inherit) => {
@@ -703,6 +709,8 @@ pub struct DeskHost {
   pub mut resets : Int
   pub mut reset_failed : Array[String]
   mut loaded : Bool
+  // (the changes of `prefs` made before the desktop's file was read: made again on what it holds, `change`)
+  early : Array[(DeskPrefs) -> DeskPrefs]
   // (who hears the helpers as each probe finds them: the Mac apps)
   probed : Array[(String) -> Unit]
   // (who hears that an app reset finished removing the desktop's files: the Mac apps)
@@ -768,6 +776,7 @@ pub fn DeskHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[DeskCmd,
     resets: 0,
     reset_failed: [],
     loaded: false,
+    early: [],
     probed: [],
     app_bundle_waits: [],
     pending_crashes: Map::new(),
@@ -796,6 +805,9 @@ pub fn DeskHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[DeskCmd,
     }
   }
   if dir != "" {
+    // (before anything follows the model: the core's preferences may come before the worker's answer or after it)
+    bridge.model.host_keeps_prefs(desk_pref_keys)
+    d.prefs_to_model(prefs)
     let _ = worker.send(DeskCmd::Load(dir))
   } else {
     d.loaded = true
@@ -907,12 +919,23 @@ pub fn DeskHost::release_crashes(self : DeskHost) -> Unit {
 fn DeskHost::heard(self : DeskHost, ev : DeskEv) -> Unit {
   match ev {
     DeskEv::CrashText(path, text, generation) => self.crash_found(path, text, generation)
+    // (read before a reset that has begun since: gone with it)
+    DeskEv::Loaded(_, _) if self.resetting => ()
     DeskEv::Loaded(prefs, sites) => {
       self.loaded = true
-      if prefs != "" {
-        let p = desk_prefs_of(prefs)
+      let mut p = if prefs != "" { desk_prefs_of(prefs) } else { signals::untracked(fn() { self.prefs.get() }) }
+      let changed = self.early.length() > 0
+      for f in self.early {
+        p = f(p)
+      }
+      self.early.clear()
+      if changed {
+        self.save("desktop-prefs.json", p.to_json())
+      }
+      if prefs != "" || changed {
         self.prefs.set(p)
-        self.sync_general_prefs_to_model(p)
+        self.prefs_to_model(p)
+        self.refresh_sleep_guard(at_launch=true)
         self.apply_airdrop_state()
         self.apply_notch_state()
       }
@@ -964,12 +987,7 @@ fn DeskHost::heard(self : DeskHost, ev : DeskEv) -> Unit {
     DeskEv::SleepGuardState(status, effective_on, failed) => {
       self.publish_sleep_guard_status(status)
       if failed || status == "unavailable" {
-        let cur = signals::untracked(fn() { self.prefs.get() })
-        if cur.keep_awake_when_lid_closed {
-          let p = DeskPrefs::{ ..cur, keep_awake_when_lid_closed: false }
-          self.prefs.set(p)
-          self.save("desktop-prefs.json", p.to_json())
-        }
+        self.change(fn(p : DeskPrefs) { DeskPrefs::{ ..p, keep_awake_when_lid_closed: false } })
         let m = self.bridge.model
         if signals::untracked(fn() { m.pref_on("keepAwakeWhenLidClosed", false) }) {
           let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("keepAwakeWhenLidClosed", "false"))))
@@ -996,12 +1014,7 @@ fn DeskHost::heard(self : DeskHost, ev : DeskEv) -> Unit {
       } else {
         // Fail-closed: NotchHost failed to launch — revert toggle honestly.
         self.notch_active_prog = ""
-        let cur = signals::untracked(fn() { self.prefs.get() })
-        if cur.show_in_notch {
-          let p = DeskPrefs::{ ..cur, show_in_notch: false }
-          self.prefs.set(p)
-          self.save("desktop-prefs.json", p.to_json())
-        }
+        self.change(fn(p : DeskPrefs) { DeskPrefs::{ ..p, show_in_notch: false } })
         let m = self.bridge.model
         if signals::untracked(fn() { m.pref_on("showInNotch", false) }) {
           let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInNotch", "false"))))
@@ -1011,15 +1024,33 @@ fn DeskHost::heard(self : DeskHost, ev : DeskEv) -> Unit {
   }
 }
 
+// (one choice of `prefs` changed, the others as they are, and kept. Before the desktop's file is read nothing is
+// written: the change waits and is made on what the file holds, never on the defaults)
+fn DeskHost::change(self : DeskHost, to : (DeskPrefs) -> DeskPrefs) -> Unit {
+  let cur = signals::untracked(fn() { self.prefs.get() })
+  let p = to(cur)
+  if p == cur {
+    return
+  }
+  self.prefs.set(p)
+  if self.loaded {
+    self.save("desktop-prefs.json", p.to_json())
+  } else {
+    self.early.push(to)
+  }
+}
+
 ///|
 /// The menu bar's (tray's) icon shown or not, kept.
 pub fn DeskHost::set_in_menu_bar(self : DeskHost, on : Bool) -> Unit {
-  let p = DeskPrefs::{ ..signals::untracked(fn() { self.prefs.get() }), in_menu_bar: on }
-  self.prefs.set(p)
-  self.save("desktop-prefs.json", p.to_json())
+  self.change(fn(p : DeskPrefs) { DeskPrefs::{ ..p, in_menu_bar: on } })
 }
 
-fn DeskHost::sync_general_prefs_to_model(self : DeskHost, p : DeskPrefs) -> Unit {
+// (the model's preferences this desk keeps in `desktop-prefs.json`, or says itself: never the core's to set. The last is
+// a press of Settings', told through the model: one kept by an earlier run opens nothing)
+let desk_pref_keys : Array[String] = ["keepAwakeWhenLidClosed", "keepAwakeWhenLidClosedStatus", "showInAirDrop", "airDropName", "showInNotch", "notchSideWidth", "openLoginItemsSettings"]
+
+fn DeskHost::prefs_to_model(self : DeskHost, p : DeskPrefs) -> Unit {
   let m = self.bridge.model
   let set_pref_str = fn(k : String, want : String) {
     if signals::untracked(fn() { m.pref(k, "") }) != want {
@@ -1034,7 +1065,6 @@ fn DeskHost::sync_general_prefs_to_model(self : DeskHost, p : DeskPrefs) -> Unit
   set_pref_str("airDropName", p.airdrop_name)
   set_pref("showInNotch", p.show_in_notch)
   set_pref_str("notchSideWidth", clamp_notch_side_width(p.notch_side_width).to_string())
-  self.refresh_sleep_guard(at_launch=true)
 }
 
 ///|
@@ -1085,12 +1115,7 @@ pub fn DeskHost::open_login_items_settings(self : DeskHost) -> Bool {
 /// macOS General › Keep awake when lid is closed (P1-148): backed strictly by the privileged SleepGuard daemon
 /// (`SMAppService` + XPC) on the background `desk` worker, NEVER by ordinary `hostapi::keep_awake` power assertions.
 pub fn DeskHost::set_keep_awake_when_lid_closed(self : DeskHost, on : Bool) -> Unit {
-  let cur = signals::untracked(fn() { self.prefs.get() })
-  if cur.keep_awake_when_lid_closed != on {
-    let p = DeskPrefs::{ ..cur, keep_awake_when_lid_closed: on }
-    self.prefs.set(p)
-    self.save("desktop-prefs.json", p.to_json())
-  }
+  self.change(fn(p : DeskPrefs) { DeskPrefs::{ ..p, keep_awake_when_lid_closed: on } })
   let _ = self.worker.send(DeskCmd::SleepGuardSet(on))
 }
 
@@ -1119,12 +1144,7 @@ fn DeskHost::notch_cmd(self : DeskHost, cmd : DeskCmd) -> Unit {
 /// macOS General › Notch width preference: persisted in `desktop-prefs.json` clamped to `[32, 240]`.
 pub fn DeskHost::set_notch_side_width(self : DeskHost, width : Int) -> Unit {
   let clamped = clamp_notch_side_width(width)
-  let cur = signals::untracked(fn() { self.prefs.get() })
-  if cur.notch_side_width != clamped {
-    let p = DeskPrefs::{ ..cur, notch_side_width: clamped }
-    self.prefs.set(p)
-    self.save("desktop-prefs.json", p.to_json())
-  }
+  self.change(fn(p : DeskPrefs) { DeskPrefs::{ ..p, notch_side_width: clamped } })
 }
 
 ///|
@@ -1158,12 +1178,7 @@ pub fn DeskHost::apply_notch_state(self : DeskHost) -> Unit {
 ///|
 /// macOS General › Show in Notch (P1-148): persists preference and reconciles NotchHost.
 pub fn DeskHost::set_show_in_notch(self : DeskHost, on : Bool) -> Unit {
-  let cur = signals::untracked(fn() { self.prefs.get() })
-  if cur.show_in_notch != on {
-    let p = DeskPrefs::{ ..cur, show_in_notch: on }
-    self.prefs.set(p)
-    self.save("desktop-prefs.json", p.to_json())
-  }
+  self.change(fn(p : DeskPrefs) { DeskPrefs::{ ..p, show_in_notch: on } })
   self.apply_notch_state()
 }
 
@@ -1243,12 +1258,7 @@ pub fn DeskHost::apply_airdrop_state(self : DeskHost) -> Unit {
 ///|
 /// macOS General › Show in AirDrop (P1-148): persists preference and starts/stops persistent `opendropkit receive`.
 pub fn DeskHost::set_show_in_airdrop(self : DeskHost, on : Bool) -> Unit {
-  let cur = signals::untracked(fn() { self.prefs.get() })
-  if cur.show_in_airdrop != on {
-    let p = DeskPrefs::{ ..cur, show_in_airdrop: on }
-    self.prefs.set(p)
-    self.save("desktop-prefs.json", p.to_json())
-  }
+  self.change(fn(p : DeskPrefs) { DeskPrefs::{ ..p, show_in_airdrop: on } })
   self.apply_airdrop_state()
 }
 
@@ -1256,14 +1266,16 @@ pub fn DeskHost::set_show_in_airdrop(self : DeskHost, on : Bool) -> Unit {
 /// macOS General › AirDrop device name (P1-148): persists custom device name ("" = default) and restarts `opendropkit`
 /// with the new `--name` when active.
 pub fn DeskHost::set_airdrop_name(self : DeskHost, name : String) -> Unit {
-  let trimmed = name.trim(" \t\r\n").to_string()
-  let clean = if trimmed.length() > 64 { trimmed.slice(0, 64) } else { trimmed }
-  let cur = signals::untracked(fn() { self.prefs.get() })
-  if cur.airdrop_name != clean {
-    let p = DeskPrefs::{ ..cur, airdrop_name: clean }
-    self.prefs.set(p)
-    self.save("desktop-prefs.json", p.to_json())
+  // (`airDropNameSchema`: one it refuses is not kept, the name in effect left as it is)
+  let clean = if comma_app_state::airdrop_name_typed(name) == "" {
+    ""
+  } else {
+    match comma_app_state::airdrop_name_checked(name) {
+      Some(n) => n
+      None => return
+    }
   }
+  self.change(fn(p : DeskPrefs) { DeskPrefs::{ ..p, airdrop_name: clean } })
   self.apply_airdrop_state()
 }
 
@@ -1361,6 +1373,12 @@ pub fn DeskHost::reset(self : DeskHost, done~ : () -> Unit = fn() { () }) -> Boo
   }
   self.resetting = true
   self.after_reset = done
+  // (first, as the cache holds the word that the Electron app's settings were taken: an app ended at any point after
+  // does not take them again)
+  if self.dir != "" {
+    let _ = legacy_import_end(self.dir)
+  }
+  self.bridge.ports.core.let_legacy_core_go()
   // (what runs: the recording, the windows beside the main one)
   match self.audio {
     Some(a) => a.cancel()
@@ -1383,7 +1401,9 @@ pub fn DeskHost::reset(self : DeskHost, done~ : () -> Unit = fn() { () }) -> Boo
   // (this device's choices, back to a fresh launch's)
   self.loaded = false
   self.sites.clear()
+  self.early.clear()
   self.prefs.set(default_desk_prefs())
+  self.prefs_to_model(default_desk_prefs())
   self.last_download.set("")
   self.helpers.set("")
   self.synch.set("")

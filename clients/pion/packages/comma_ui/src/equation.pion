@@ -1,0 +1,186 @@
+// An equation written in TeX, as MarkdownStream draws a `$$` block (its MemoMathBlockNode, KaTeX's stylesheet): laid out
+// by pion-packages' `texmath` with KaTeX's own faces, drawn from their outlines in the page's ink.
+
+import "comma_tokens"
+import "katex_fonts"
+import "signals"
+import "texmath_outline"
+import "ui"
+import "ui_svg"
+import "view"
+
+///|
+/// How big an equation is beside the words round it (katex.css `.katex { font-size: 1.21em }`).
+pub let equation_scale : Double = 1.21
+
+// The most an equation is drawn with: its letters' outlines, its longer side and its ground, in points. A line of TeX
+// asks for a rule or a matrix of any size (`\rule{99999999em}{1em}`), and it is drawn into one picture.
+let equation_most_paths : Int = 4096
+let equation_most_side : Double = 16384.0
+let equation_most_ground : Double = 1000000.0
+
+///|
+/// An equation laid out: its outlines, where they reach from its own corner (`x`, `y`, `w`, `h`), how wide it is and how
+/// far it goes above and under its baseline; `inked`: it has colours of its own.
+pub struct EquationDrawn {
+  pub svg : String
+  pub x : Double
+  pub y : Double
+  pub w : Double
+  pub h : Double
+  pub width : Double
+  pub above : Double
+  pub under : Double
+  pub inked : Bool
+}
+
+///|
+/// Why an equation is shown as it is written: it reads as no TeX (KaTeX's error colour), or it holds what is not drawn
+/// here (chemistry, a letter KaTeX's faces do not have, a tag, more than `equation_most_*`).
+#derive(Eq)
+pub enum EquationWritten {
+  NotTex
+  NotDrawn
+}
+
+let equation_faces : signals::Ref[Option[texmath_outline::FontRegistry]] = signals::ref_new(None)
+
+// (read once, as the first equation is drawn)
+fn faces_read() -> texmath_outline::FontRegistry {
+  match equation_faces.v {
+    Some(f) => return f
+    None => ()
+  }
+  let f = texmath_outline::FontRegistry::new()
+  // (each by its own name, so that the linker leaves out the faces no layout asks for)
+  let _ = f.register_bytes("Main-Regular", katex_fonts::main_regular().to_bytes())
+  let _ = f.register_bytes("Main-Bold", katex_fonts::main_bold().to_bytes())
+  let _ = f.register_bytes("Math-Italic", katex_fonts::math_italic().to_bytes())
+  let _ = f.register_bytes("Math-BoldItalic", katex_fonts::math_bold_italic().to_bytes())
+  let _ = f.register_bytes("AMS-Regular", katex_fonts::ams_regular().to_bytes())
+  let _ = f.register_bytes("Caligraphic-Regular", katex_fonts::caligraphic_regular().to_bytes())
+  let _ = f.register_bytes("Fraktur-Regular", katex_fonts::fraktur_regular().to_bytes())
+  let _ = f.register_bytes("SansSerif-Regular", katex_fonts::sans_serif_regular().to_bytes())
+  let _ = f.register_bytes("Typewriter-Regular", katex_fonts::typewriter_regular().to_bytes())
+  let _ = f.register_bytes("Size1-Regular", katex_fonts::size1_regular().to_bytes())
+  let _ = f.register_bytes("Size2-Regular", katex_fonts::size2_regular().to_bytes())
+  let _ = f.register_bytes("Size3-Regular", katex_fonts::size3_regular().to_bytes())
+  let _ = f.register_bytes("Size4-Regular", katex_fonts::size4_regular().to_bytes())
+  equation_faces.v = Some(f)
+  f
+}
+
+// (whether `tex` has the command `name`, its backslash and all)
+fn has_command(tex : String, name : String) -> Bool {
+  let n = name.length()
+  for i in 0..<tex.length() {
+    if i + n <= tex.length() && tex.view(i, i + n).to_string() == name {
+      let after = if i + n < tex.length() { tex.code_unit_at(i + n) } else { 0 }
+      if !((after >= 0x41 && after <= 0x5A) || (after >= 0x61 && after <= 0x7A)) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn hex_of(ink : Int64) -> String {
+  let digits = "0123456789ABCDEF"
+  let out = StringBuilder::new()
+  out.write_string("#")
+  for k in 0..<8 {
+    let d = ((ink >> (28 - 4 * k)) & 15L).to_int()
+    out.write_string(digits.view(d, d + 1).to_string())
+  }
+  out.to_string()
+}
+
+///|
+/// `tex` laid out on a line of its own (`display`) or in a line of words, its letters `size` big, in `ink`.
+pub fn equation_drawn(tex : String, size : Double, ink : Int64, display~ : Bool = true) -> Result[EquationDrawn, EquationWritten] {
+  for name in ["\\ce", "\\pu", "\\tag"] {
+    if has_command(tex, name) {
+      return Err(EquationWritten::NotDrawn)
+    }
+  }
+  let opts = texmath_outline::OutlineOptions::{ ..texmath_outline::OutlineOptions::default(), font_size: size, max_paths: equation_most_paths }
+  let d = match texmath_outline::tex_to_display_list(tex, display, faces_read(), opts~) {
+    Ok(d) => d
+    Err(texmath_outline::OutlineError::PathLimitExceeded(_)) | Err(texmath_outline::OutlineError::NestingLimitExceeded(_)) | Err(texmath_outline::OutlineError::NonFiniteGeometry(_)) => return Err(EquationWritten::NotDrawn)
+    Err(_) => return Err(EquationWritten::NotTex)
+  }
+  if d.missing_glyphs > 0 {
+    return Err(EquationWritten::NotDrawn)
+  }
+  let mut inked = false
+  for p in d.paths { if p.color != "" { inked = true } }
+  for r in d.rects { if r.color != "" { inked = true } }
+  // (the outlines reach past the layout's box where a letter leans out of it)
+  let (x0, y0, x1, y1) = match d.bounding_box() {
+    Some(b) => (if b.min_x < 0.0 { b.min_x } else { 0.0 }, if b.min_y < 0.0 { b.min_y } else { 0.0 }, b.max_x, b.max_y)
+    None => (0.0, 0.0, 0.0, 0.0)
+  }
+  let w = (if x1 > d.width { x1 } else { d.width }) - x0
+  let h = (if y1 > d.height + d.depth { y1 } else { d.height + d.depth }) - y0
+  if !(w <= equation_most_side && h <= equation_most_side && w * h <= equation_most_ground) {
+    return Err(EquationWritten::NotDrawn)
+  }
+  let svg_opts = texmath_outline::SvgOptions::{ ..texmath_outline::SvgOptions::default(), padding: 0.0, default_fill: if inked { hex_of(ink) } else { "currentColor" } }
+  Ok(EquationDrawn::{ svg: texmath_outline::render_svg(d, opts=svg_opts), x: x0, y: y0, w, h, width: d.width, above: d.height, under: d.depth, inked })
+}
+
+///|
+/// A `$$` block (`.math-block`, `.katex-display`): the equation in the middle of a bordered surface, drawn sideways where
+/// it is wider than the page; one that cannot be drawn as it is written. The node.
+pub fn equation_block_node(parent : view::View, tex : String, role~ : comma_tokens::TypeRole = comma_tokens::type_small) -> view::View {
+  parent.box(fn(s : view::View) -> Unit {
+    let pad = comma_tokens::space_md
+    let _ = s.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((pad, pad, pad, pad))).clips(view::Live::Is(true))
+    face(s, fn() { comma_tokens::radius_xl }, fn() { colors().markdown_bg_tool }, edge=fn() { (comma_tokens::border_width_0_5, colors().markdown_border_table) })
+    let ink = fn() { colors().markdown_text_primary }
+    let drawn = signals::untracked(fn() { equation_drawn(tex, role.size * equation_scale, ink()) })
+    // (`.math-block { padding: 0.5rem; min-height: 40px }`)
+    let _ = s.box(fn(port : view::View) -> Unit {
+      let _ = port.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).scrolls(view::Scroll::across(), fn(g : view::View) -> Unit {
+        let _ = g.box(fn(line : view::View) -> Unit {
+          let _ = line
+          .min_width(view::Live::By(fn() { match port.laid_size_told() { Some((w, _)) => Some(w); None => None } }))
+          .min_height(view::Live::Is(Some(tw(10.0))))
+          .padding(view::Live::Is((tw(2.0), tw(2.0), tw(2.0), tw(2.0))))
+          .row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle))
+          match drawn {
+            Ok(d) => equation_line(line, tex, d, role, ink)
+            Err(why) => {
+              let _ = line.box(fn(w : view::View) -> Unit {
+                // (`.katex-error`: KaTeX's own `errorColor`)
+                let _ = w.words(view::Live::Is(tex), look=words_in(role, wrap=true)).ink(view::Live::By(fn() { if why == EquationWritten::NotTex { 0xCC0000FFL } else { ink() } }))
+              })
+            }
+          }
+        })
+      }, slop=ui::touch_slop(), bar=scroll_bar(), fades=false)
+    })
+  })
+}
+
+// (`.katex-display { margin: 1em 0 }`, on a line of the page's own at least as tall as its words)
+fn equation_line(parent : view::View, tex : String, d : EquationDrawn, role : comma_tokens::TypeRole, ink : () -> Int64) -> Unit {
+  // (Inter's own reach above and under its baseline, in its line's middle)
+  let above = (role.line + role.size * (0.96875 - 0.2412)) / 2.0
+  let under = role.line - above
+  let up = if d.above > above { d.above } else { above }
+  let down = if d.under > under { d.under } else { under }
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.margin(view::Live::Is((0.0, role.size, 0.0, role.size))).width(view::Live::Is(Some(if d.width > 0.0 { d.width } else { 0.0 }))).height(view::Live::Is(Some(up + down))).shrink(view::Live::Is(0.0))
+    .says(view::Live::Is(Some(view::said(view::Role::Image, label=tex))))
+    let _ = b.box(fn(at : view::View) -> Unit {
+      let _ = at.over(view::Live::Is(true), edges=(Some(d.x), Some(up - d.above + d.y), None, None)).points(view::Live::Is(false))
+      let xml = if d.inked {
+        view::Live::By(fn() { match equation_drawn(tex, role.size * equation_scale, ink()) { Ok(n) => n.svg; Err(_) => d.svg } })
+      } else {
+        view::Live::Is(d.svg)
+      }
+      let _ = ui_svg::svg_node(at, xml, width=d.w, height=d.h, tint=view::Live::By(fn() { if d.inked { 0L } else { ink() } }), max_px=4096)
+    })
+  })
+}

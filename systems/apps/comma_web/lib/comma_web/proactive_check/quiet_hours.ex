@@ -68,18 +68,8 @@ defmodule CommaWeb.ProactiveCheck.QuietHours do
   """
   def junk_matter?(matter), do: ProactiveTrust.untrusted?(matter)
 
-  @doc """
-  Whether a judged item may reach the Router:
-  - Obligation items (`interrupt` / `ask`): the owner must act, or may be the
-    person someone waits on (`ask`), with a link beyond `subscribed`/`none`.
-  - High-signal insight items (`signal`): grounded directly to the owner via a
-    non-trivial `link` beyond `subscribed`/`none` (uniform for inbox and
-    untrusted mail; bare literal keyword hits alone never bypass `link`).
-  """
-  def routable?(%{"decision" => "signal"} = item) do
-    link = get_in(item, ["assessment", "link"])
-    is_binary(link) and link not in ~w(subscribed none)
-  end
+  @doc false
+  def routable?(%{"decision" => "signal"} = item), do: prep?(item) and grounded_signal?(item)
 
   def routable?(item) do
     # What ties the item to the owner: watching or being copied is not
@@ -87,6 +77,12 @@ defmodule CommaWeb.ProactiveCheck.QuietHours do
     linked = get_in(item, ["assessment", "link"]) not in ~w(subscribed none)
 
     linked and item["role"] == "act"
+  end
+
+  @doc false
+  def grounded_signal?(item) do
+    link = get_in(item, ["assessment", "link"])
+    is_binary(link) and link not in ~w(subscribed none)
   end
 
   # Maps pool strings for active-meeting deferral: `:code` and `:reserve`
@@ -551,7 +547,7 @@ defmodule CommaWeb.ProactiveCheck.QuietHours do
   end
 
   # When a matter with a due time is judged again: staged lead-time wakes so
-  # multi-day `role: "act"` obligations wake 3 days ahead, 24h ahead, 6h ahead
+  # multi-day `role: "act"` obligations wake 3 days, 24h, 6h and 2h ahead
   # (or 7d for irreversible via reserve_window_at), and finally at the due time.
   # Non-act roles (e.g. calendar) keep the reserve-window + due-time schedule.
   defp due_wake(assessment, now_ms, timezone) do
@@ -565,6 +561,7 @@ defmodule CommaWeb.ProactiveCheck.QuietHours do
           if(act? and due_ms - now_ms > 3 * 86_400_000, do: due_ms - 3 * 86_400_000),
           if(act? and due_ms - now_ms > 30 * 3_600_000, do: due_ms - 86_400_000),
           if(act? and due_ms - now_ms > 6 * 3_600_000, do: due_ms - 6 * 3_600_000),
+          if(act? and due_ms - now_ms > @quiet_pierce_due_ms, do: due_ms - @quiet_pierce_due_ms),
           due_ms
         ]
         |> Enum.filter(&(is_integer(&1) and &1 > now_ms))

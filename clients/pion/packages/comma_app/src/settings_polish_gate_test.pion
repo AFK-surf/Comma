@@ -35,9 +35,9 @@ fn spg_toasts(t : ui::Tester) -> Int {
   n
 }
 
-// (a row of the open menu, chosen or not)
+// (a row of the open list, chosen or not)
 fn spg_row(t : ui::Tester, label : String) -> Bool {
-  t.query(view::Role::MenuItem, label~) is Some(_) || t.query(view::Role::MenuItemCheckbox, label~) is Some(_) || t.query(view::Role::MenuItemRadio, label~) is Some(_)
+  t.query(view::Role::Option, label~) is Some(_)
 }
 
 fn spg_tap(t : ui::Tester, n : ui::SemNode) -> Unit {
@@ -334,7 +334,7 @@ test "P2-123: Theme Studio hangs under its trigger; a press beside it closes it 
   t.click(view::Role::Button, label=msg("settings_theme_custom_back"))
   t.run_for(800.0)
   debug_assert(!up(), "Back closes it")
-  debug_assert(t.query(view::Role::Menu, label=msg("settings_theme_select")) is Some(_), "the themes again")
+  debug_assert(t.query(view::Role::Listbox, label=msg("settings_theme_select")) is Some(_), "the themes again")
   t.dispose()
   ssa_end()
 }
@@ -360,7 +360,7 @@ test "P2-228: the default Home view offers People only where it is; kept as Peop
   t.dispose()
 }
 
-test "P2-229: the system prompt refused says so; the reply style is off till it is read, and opens no menu" {
+test "P2-229: the system prompt refused says so; the reply style is off till it is read, and opens no list" {
   let m = comma_app_state::AppModel::new(tasks=[])
   spg_feed(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, instructions_failed: true })
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
@@ -373,12 +373,12 @@ test "P2-229: the system prompt refused says so; the reply style is off till it 
     t.run_for(400.0)
   }
   press()
-  debug_assert(t.all(view::Role::Menu).length() == 0 && m.settings.get() == Some(comma_app_state::SettingsTab::General), "no menu, and nothing under it pressed")
+  debug_assert(t.all(view::Role::Listbox).length() == 0 && m.settings.get() == Some(comma_app_state::SettingsTab::General), "no list, and nothing under it pressed")
   spg_feed(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, instructions: Some(""), models: Some(comma_app_state::models_view_empty) })
   t.run_for(400.0)
   debug_assert(shows(t, msg("settings_system_prompt_description")), "read: \{joined(drawn_words(t))}")
   press()
-  debug_assert(t.all(view::Role::Menu).length() == 1, "its menu once it is read")
+  debug_assert(t.all(view::Role::Listbox).length() == 1, "its list once it is read")
   t.dispose()
 }
 

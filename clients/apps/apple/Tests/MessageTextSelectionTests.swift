@@ -25,6 +25,22 @@ import XCTest
         XCTAssertTrue(font.fontDescriptor.symbolicTraits.contains(.traitBold))
     }
 
+    /// Selectable text keeps a heading nearer to what it opens than to what it follows, as the bubble shows it.
+    func testASelectableHeadingStaysWithWhatItOpens() throws {
+        // Before / ## Title / After, in a bubble, a list's item and a quote
+        let words = #"["p",["Before"]],["h",["Title"],{"level":2}],["p",["After"]]"#
+        for tree in ["[\(words)]", #"[["list",[["li",[\#(words)]]]]]"#, #"[["quote",[\#(words)]]]"#] {
+            let slots = try slots(tree)
+            guard case .prose(let blocks) = try XCTUnwrap(slots.first) else { return XCTFail("One prose bubble") }
+            let text = SelectableMessageText.prose(blocks)
+            func spaceOver(_ word: String) throws -> CGFloat {
+                let at = (text.string as NSString).range(of: word).location
+                return try XCTUnwrap(text.attribute(.paragraphStyle, at: at, effectiveRange: nil) as? NSParagraphStyle).paragraphSpacingBefore
+            }
+            XCTAssertLessThan(try spaceOver("After"), try spaceOver("Title") / 2, tree)
+        }
+    }
+
     /// A table's rows are lines and its cells are apart by tabs, as a spreadsheet takes them.
     func testATableBubbleCopiesAsTabSeparatedRows() throws {
         // | a | b | / | 1 | 2 |

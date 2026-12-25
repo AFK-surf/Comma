@@ -654,6 +654,22 @@ pub fn compute_disk_of(page : String, disk : String) -> Result[Option[comma_app:
   }
 }
 
+// (the guest's breakdown (local-operator.ts `diskBreakdown`): all of it or none, each a canonical count, its time an
+// ISO one with its offset)
+fn disk_parts(g : json::Json) -> Option[comma_app::ComputeDiskParts] {
+  let count = fn(k : String) -> Option[String] {
+    match g.get_str(k) { Some(x) if comma_app::format_compute_bytes(x) != "—" => Some(x); _ => None }
+  }
+  let at = match g.get_str("breakdownSampledAt") {
+    Some(t) if t.ends_with("Z") || (t.length() > 6 && t.code_unit_at(t.length() - 3) == 0x3A && (t.code_unit_at(t.length() - 6) == 0x2B || t.code_unit_at(t.length() - 6) == 0x2D)) => comma_protocol::parse_iso_timestamp_ms(t)
+    _ => None
+  }
+  match (count("imageRuntimeBytes"), count("buildCacheBytes"), count("privateBytes"), count("otherBytes"), at) {
+    (Some(i), Some(b), Some(p), Some(o), Some(t)) => Some(comma_app::ComputeDiskParts::{ image_runtime: i, build_cache: b, private_data: p, other: o, sampled_at: t })
+    _ => None
+  }
+}
+
 ///|
 /// `compute_disk_of` on the answers as read.
 pub fn compute_disk_json(p : json::Json, d : json::Json) -> Result[Option[comma_app::ComputeDisk], String] {
@@ -670,7 +686,7 @@ pub fn compute_disk_json(p : json::Json, d : json::Json) -> Result[Option[comma_
     Some(g) =>
       match (count(g, "usedBytes"), count(g, "capacityBytes"), count(g, "importReservationBytes")) {
         (Some(u), Some(c), Some(_)) =>
-          if page_boot != boot { Ok(None) } else { Ok(Some(comma_app::ComputeDisk::{ used_bytes: u, capacity_bytes: c, collected_at: collected, fresh: true })) }
+          if page_boot != boot { Ok(None) } else { Ok(Some(comma_app::ComputeDisk::{ used_bytes: u, capacity_bytes: c, collected_at: collected, fresh: true, parts: disk_parts(g) })) }
         _ => Err("unreadable")
       }
     None => Ok(None)

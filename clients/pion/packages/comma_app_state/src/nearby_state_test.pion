@@ -16,6 +16,13 @@ test "nearby names: “Ada’s Comma” is Ada, initials of two words, the defau
   debug_assert(long == "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcd’s Comma", "64 characters in all: " + long)
 }
 
+test "AirDrop name as typed: control characters one space, trimmed as JavaScript trims, whole characters kept" {
+  debug_assert(airdrop_name_typed("  Lin\t\nMac\u{3000}") == "Lin Mac", "C0 and white space")
+  debug_assert(airdrop_name_typed("a\u{85}\u{9F}b\u{A0}c") == "a b\u{A0}c", "C1 a space, a no-break space inside kept")
+  debug_assert(airdrop_name_typed("林的 Mac 😀") == "林的 Mac 😀", "whole characters")
+  debug_assert(airdrop_name_typed(" \n ") == "", "nothing typed")
+}
+
 test "nearby rows: idle until asked; asking, connected, unanswered, unreachable as the ask says" {
   let s = NearbySnapshot::{
     ..nearby_empty(),

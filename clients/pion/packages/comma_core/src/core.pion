@@ -12,6 +12,8 @@ import "json"
 
 pub let RECONNECT_MS : FixedArray[Int64] = [1000L, 2000L, 4000L, 8000L, 15000L]
 pub let STREAM_STEADY_MS : Int64 = 30000L
+// A connection's recovery (lifecycle.ts): its tries, each this long after the one before had its answer.
+pub let CONNECTION_RECOVERY_MS : FixedArray[Int64] = [0L, 1000L, 3000L, 10000L, 30000L]
 pub let BACKGROUND_RECONCILE_MS : FixedArray[Int64] = [1000L, 3000L, 10000L, 30000L]
 pub let BOOTSTRAP_MAX_RETRY_S : Int64 = 10L
 pub let HISTORY_PAGE : Int = 50
@@ -150,12 +152,16 @@ enum Timer {
   // A workspace's next ticket for its socket through Salix (station_relay.pion).
   StationRelay(String)
   Reprobe(Int, Int)
+  // The next try of a connection's recovery (session.pion `follow_recovery`).
+  SessionRecovery
   BootstrapRetry(Int)
   WorkspacesRetry(Int)
   // A chat's read waiting (read_loop.pion): its round.
   ChatWait(String, Int)
   // A chat's reply awaited 150 s (read_loop.pion `reply_wait`): its conversation.
   ReplyWait(String)
+  // A chat's activity with no frame of its round for 150 s (read_loop.pion `ACTIVITY_TTL_MS`): its conversation.
+  ActivityTtl(String)
   // A closed conversation let go 30 s after its last view released it (SurfaceLeases.ts `releaseDelayMs`): its id and
   // instance.
   ChatRelease(String, Int)
@@ -346,6 +352,8 @@ pub struct ChatState {
   mut awaiting_since : Int64
   // The one wake at the 150 s a reply is awaited (`localReplyTimer`, -1 none): what the chat shows turns to timed out.
   mut reply_timer : Int
+  // The one wake at 150 s with no frame after the activity shown (`activityTimer`, -1 none): it goes then.
+  mut activity_timer : Int
   mut reply_due : Int64
   // The seq ranges read (`coverage.pion`, conversationChannel.ts `coverage`): what is new is read after the newest's
   // end. A gap below it is filled by its own chain (`fillingGaps`), older pages by another (`loadingOlder`), each one
@@ -543,6 +551,8 @@ pub struct Core {
   mut stepping : Bool
   // The settings import's batch, till its answer is taken (legacy_settings.pion).
   mut legacy_keep : Option[Int]
+  // What the Electron app's core kept for each account, till that account opens (legacy_core.pion).
+  legacy_core : LegacyCore
   mut account_key : String
   // The open Account instance's number: it moves on each time the account state is closed (`forget_account_state`),
   // never with the lease alone.
@@ -580,6 +590,11 @@ pub struct Core {
   // Telegram Mini App sign-in outcome (web-lifecycle.ts `telegram`).
   mut telegram_auth : TelegramAuthStatus
   mut reprobe_idx : Int
+  // The connection's recovery (lifecycle.ts `#recovery`): the try under way or waited for (-1: none needed), its timer,
+  // and whether every try is spent.
+  mut recovery_step : Int
+  mut recovery_timer : Option[Int]
+  mut recovery_exhausted : Bool
   // The lease the host's gate was last told (`Effect::Gate`).
   mut told_lease : Option[comma_protocol::SessionLease]
   // The protected auth request under way (abuse.pion), and a CAPTCHA it waits for.
@@ -796,6 +811,7 @@ pub fn Core::new(info : HostInfo, direct_media~ : Bool = true) -> Core {
     keep_waiting: [],
     stepping: false,
     legacy_keep: None,
+    legacy_core: new_legacy_core(),
     account_key: "",
     account_open: 0,
     recent_tasks: [],
@@ -821,6 +837,9 @@ pub fn Core::new(info : HostInfo, direct_media~ : Bool = true) -> Core {
     google_grant: Map::new(),
     telegram_auth: TelegramAuthStatus::TelegramNone,
     reprobe_idx: 0,
+    recovery_step: -1,
+    recovery_timer: None,
+    recovery_exhausted: false,
     told_lease: None,
     shield: None,
     captcha: None,
@@ -1166,6 +1185,7 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
     Input::DeviceSetupDone(id, r) => self.on_device_setup_done(id, r)
   }
   self.legacy_settings_settle()
+  self.legacy_core_settle()
   self.compute_settle()
   self.meeting_persist_settle()
   // (the shown suggestions follow their conversation's tail and busy state, whatever moved it)
@@ -1197,6 +1217,7 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     }
     CoreCmd::RetrySession => self.retry_session()
     CoreCmd::ReconcileSession => self.reconcile_web_session()
+    CoreCmd::NetworkBack => if self.recovery_exhausted { self.retry_session() }
     CoreCmd::RenameRouter(req_id, name) => self.rename_router(req_id, name)
     CoreCmd::CheckGuestAvailability => self.check_guest_availability()
     CoreCmd::StartGuestSession => self.start_guest_session()
@@ -1285,6 +1306,7 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     }
     Timer::Activity(gen) => self.on_activity_timer(gen)
     Timer::Reprobe(epoch, idx) => self.on_reprobe(epoch, idx)
+    Timer::SessionRecovery => self.on_recovery_timer(id)
     Timer::WorkspacesRetry(gen) => {
       if self.workspaces_timer != Some(id) { return }
       self.workspaces_timer = None
@@ -1295,6 +1317,7 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::BootstrapRetry(gen) => if gen == self.lease_gen() { self.request_bootstrap() }
     Timer::ChatWait(conv, round) => self.on_chat_wait(conv, round, id)
     Timer::ReplyWait(conv) => self.on_reply_wait(conv, id)
+    Timer::ActivityTtl(conv) => self.on_activity_ttl(conv, id)
     Timer::MiniListRetry(gen, seq) => if gen == self.lease_gen() && seq == self.mini.mutation_seq && self.mini.open {
       self.request_mini_list()
       self.bump_mini()
@@ -1739,6 +1762,7 @@ fn Core::on_start(self : Core, entries : Array[(String, String)]) -> Unit {
   self.stations_start(entries)
   self.meeting_start(entries)
   self.restore_cache(entries)
+  self.legacy_core_start(entries)
   self.start_session()
 }
 

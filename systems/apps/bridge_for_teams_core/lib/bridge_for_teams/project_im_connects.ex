@@ -964,15 +964,6 @@ defmodule BridgeForTeams.ProjectIMConnects do
     end
   end
 
-  # An Operator's new Slack app joins only the channels people invite it to,
-  # unless the admin chose otherwise. Other Swarms keep auto-join on.
-  defp new_connect_defaults(%Project{} = project, "slack", credentials) do
-    if BridgeForTeams.Operators.operator?(project) and
-         not is_boolean(credentials["auto_join_public_channels"]),
-       do: Map.put(credentials, "auto_join_public_channels", false),
-       else: credentials
-  end
-
   defp new_connect_defaults(_project, _provider, credentials), do: credentials
 
   defp lifecycle(org_id, project_id, connect_id, fun, opts) do

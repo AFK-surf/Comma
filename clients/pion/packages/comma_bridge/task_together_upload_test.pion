@@ -1,0 +1,141 @@
+// A Task together's files through the bridge (chat/http.ts `isTaskTogether`): whatever puts a file on its composer or
+// sends one for it, the file goes into the Task's own folder; any other conversation's goes to the workspace's.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "json"
+import "signals"
+
+let TT_FILES : String = "/v1/comma/collaborations/g_demo/t-together/files?name="
+
+fn tt_run() -> (DemoApp, Bridge, Array[String]) {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () }, more_tasks=["{\"group_id\":\"g_demo\",\"id\":\"t-together\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Launch together\",\"updated_at\":1719999990,\"together\":[\"usr_kai\"]}"])
+  let went : Array[String] = []
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      match c {
+        // (left for the test: what each file was sent as)
+        comma_core::CoreCmd::UploadTaskFile(key, group, task, name, path, size, data) => {
+          went.push("task:" + group + "/" + task + ":" + name + ":" + path + ":" + size.to_string() + ":" + data.length().to_string())
+          app.host.cmd(comma_core::CoreCmd::UploadTaskFile(key, group, task, name, path, size, data))
+          let _ = app.signals.apply(app.host.core)
+        }
+        comma_core::CoreCmd::UploadGroupFile(_, name, _) => went.push("group:" + name)
+        comma_core::CoreCmd::UploadGroupFileIn(_, _, name, _) => went.push("group:" + name)
+        comma_core::CoreCmd::UploadGroupFilePath(_, _, name, _, _) => went.push("group:" + name)
+        _ => app.dispatch(c)
+      }
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  (app, b, went)
+}
+
+fn tt_do(b : Bridge, c : comma_app_state::MoreCmd) -> Unit {
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c)))
+}
+
+test "P-513: every way a file reaches a Task together's composer sends it into the Task's folder, a retry too; another chat's goes to the workspace" {
+  let (app, b, went) = tt_run()
+  let last = fn() { if went.length() == 0 { "" } else { went[went.length() - 1] } }
+  let task = fn(name : String, path : String, size : Int, bytes : Int) {
+    "task:g_demo/t-together:" + name + ":" + path + ":" + size.to_string() + ":" + bytes.to_string()
+  }
+  tt_do(b, comma_app_state::MoreCmd::Attach("t-together", [("paste-1", "x.png", "PNG".to_bytes())], true))
+  debug_assert(last() == task("x.png", "", 3, 3), "pasted: " + last())
+  debug_assert(app.host.respond("POST", TT_FILES + "x.png", 500, "{\"error\":\"boom\"}"), "in the Task's folder's route")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  let n = went.length()
+  tt_do(b, comma_app_state::MoreCmd::RetryAttachment("paste-1"))
+  debug_assert(went.length() == n + 1 && last() == task("x.png", "", 3, 3), "sent again: " + last())
+  // (a workspace whose computer reads files where they are holds none of them back for this Task)
+  b.on_local_files_send(fn(_ws : String) -> Bool { true }, fn(_i : Int, _w : String, _c : String, _t : String, _f : Array[(String, String, String)]) { () })
+  b.attach_paths("t-together", [("path-1", "a.zip", "/fixture/a.zip", 9L)])
+  debug_assert(last() == task("a.zip", "/fixture/a.zip", 9, 0), "from its path: " + last())
+  tt_do(b, comma_app_state::MoreCmd::UploadCarried("t-together", [("carry-1", "c.txt", "carried".to_bytes())]))
+  debug_assert(last() == task("c.txt", "", 7, 7), "carried from another draft: " + last())
+  tt_do(b, comma_app_state::MoreCmd::SendInspection("t-together", "look", [("shot.png", "SHOT".to_bytes())]))
+  debug_assert(went.contains(task("shot.png", "", 4, 4)), "an inspection's: " + went.join(" "))
+  b.upload_queued_bytes("ws_demo", "q-1", "q.txt", "qq".to_bytes(), thread="t-together")
+  debug_assert(last() == task("q.txt", "", 2, 2), "prepared after its message was sent: " + last())
+  b.upload_queued_path("ws_demo", "q-2", "q.zip", "/fixture/q.zip", 8L, thread="t-together")
+  debug_assert(last() == task("q.zip", "/fixture/q.zip", 8, 0), "the same from its path: " + last())
+  for w in went {
+    debug_assert(w.starts_with("task:"), "none to the workspace's files: " + w)
+  }
+  tt_do(b, comma_app_state::MoreCmd::Attach("home", [("paste-2", "y.png", "PNG".to_bytes())], true))
+  debug_assert(last() == "group:y.png", "Home's goes to the workspace: " + last())
+}
+
+test "P-513: files picked on a Task together's composer go into the Task's folder, sent again too" {
+  let (app, b, went) = tt_run()
+  b.picked_for("t-together", comma_app_state::PickFor::PickAttach, [("p.txt", "pick".to_bytes())])
+  let want = "task:g_demo/t-together:p.txt::4:4"
+  debug_assert(went == [want], "picked: " + went.join(" "))
+  debug_assert(app.host.respond("POST", TT_FILES + "p.txt", 500, "{\"error\":\"boom\"}"), "asked")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  let held = signals::untracked(fn() { b.model.attachments_for("t-together") })
+  debug_assert(held.length() == 1, "still on the composer")
+  tt_do(b, comma_app_state::MoreCmd::RetryAttachment(comma_app_state::picked_key(held[0].id)))
+  debug_assert(went == [want, want], "sent again: " + went.join(" "))
+}
+
+test "P-513: a file picked again for a Task together's message that lost it goes into the Task's folder" {
+  for disk in [true, false] {
+    let (app, b, went) = tt_run()
+    app.host.cmd(comma_core::CoreCmd::OpenChat("g_demo", "t-together"))
+    app.host.cmd(comma_core::CoreCmd::UploadGroupFilePath("lost", "", "r.txt", "", 3L))
+    app.host.cmd(comma_core::CoreCmd::SendAfterUploads("t-together", "the notes", [("r.txt", "lost")].to_imm()))
+    let mut id = ""
+    match app.host.core.chat_view("t-together") {
+      Some(v) => {
+        for row in v.rows { if row is comma_core::ChatRow::Outgoing(s) { id = s.client_request_id } }
+      }
+      None => debug_assert(false, "no chat")
+    }
+    let missing = app.host.core.missing_send_attachments("t-together", id)
+    debug_assert(missing.length() == 1, "its file is missing")
+    if disk {
+      b.rebind_send_attachment_path("t-together", id, missing[0].0, "r.txt", "/fixture/r.txt", 6L)
+      debug_assert(went == ["task:g_demo/t-together:r.txt:/fixture/r.txt:6:0"], "from its path: " + went.join(" "))
+    } else {
+      b.rebind_send_attachment_bytes("t-together", id, missing[0].0, "r.txt", "notes".to_bytes())
+      debug_assert(went == ["task:g_demo/t-together:r.txt::5:5"], "its bytes: " + went.join(" "))
+    }
+  }
+}
+
+test "P-481: a message naming one Task twice has one card for it, in the first one's place" {
+  let ref_of = fn(id : String) { "{\"type\":\"conversation_ref\",\"kind\":\"agent_task\",\"conversation_id\":\"" + id + "\"}" }
+  let raw = fn(id : String) {
+    "{\"message_id\":\"" + id + "\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-1\",\"content\":[{\"type\":\"text\",\"text\":\"Started.\"}," + ref_of("t-a") + "," + ref_of("t-b") + "," + ref_of("t-a") + "]}"
+  }
+  let of = fn(id : String) {
+    match json::parse(raw(id)) {
+      Ok(v) => match comma_protocol::decode_message(v, "$") { Ok(m) => m; Err(e) => abort("decode: \{e.message}") }
+      Err(_) => abort("parse")
+    }
+  }
+  let rows = preview_thread_of([of("m1"), of("m2")])
+  debug_assert(rows.length() == 2, "two replies")
+  for r in rows {
+    let cards : Array[String] = []
+    for p in r.parts {
+      match p { comma_app_state::Part::TaskCard(id) => cards.push(id); _ => () }
+    }
+    debug_assert(cards == ["t-a", "t-b"], r.id + ": each Task once in each message, got " + cards.join(","))
+  }
+}

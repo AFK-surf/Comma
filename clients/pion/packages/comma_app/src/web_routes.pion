@@ -438,13 +438,15 @@ pub fn public_share_page(parent : view::View, m : comma_app_state::AppModel, tok
                 return
               }
               let _ = comma_ui::scroll_area_node(v, fn(sc : view::View) {
+                if bytes.length() > 0 && (kind == comma_app_state::FileKind::KindMarkdown || mime.contains("markdown")) {
+                  let _ = document_reader_node(sc, file_name, comma_app_state::file_text(bytes), open_link=fn(href : String) { open_outside(m, href) })
+                  return
+                }
                 let _ = sc.padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_2xl, comma_tokens::space_3xl, comma_tokens::space_3xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl))
                 let _ = sc.box(fn(col : view::View) -> Unit {
                   let _ = col.width(view::Live::Is(Some(chat_column_max_width))).max_width(view::Live::Is(Some(chat_column_max_width)), within=true).gap(view::Live::Is(comma_tokens::space_lg))
-                  if bytes.length() > 0 && (kind == comma_app_state::FileKind::KindMarkdown || mime.contains("markdown")) {
-                    let _ = comma_ui::markdown_block_node(col, bytes.to_string(), loc=locale())
-                  } else if bytes.length() > 0 && (kind == comma_app_state::FileKind::KindCode || mime.starts_with("text/") || mime.contains("json")) {
-                    let _ = code_block_node(col, extension(file_name), bytes.to_string(), corner=comma_tokens::radius_xl, collapsible=false)
+                  if bytes.length() > 0 && (kind == comma_app_state::FileKind::KindCode || mime.starts_with("text/") || mime.contains("json")) {
+                    let _ = code_block_node(col, extension(file_name), comma_app_state::file_text(bytes), corner=comma_tokens::radius_xl, collapsible=false)
                   } else if bytes.length() > 0 && kind == comma_app_state::FileKind::KindOffice {
                     office_file_node(col, file_name, bytes)
                   } else {
@@ -612,7 +614,7 @@ fn share_message(parent : view::View, m : comma_app_state::AppModel, token : Str
     for f in files {
       let (index, name, mime, size) = f
       let seq = r.seq
-      chat_file_card(b, name, mime, size~, download=fn() { download(seq, index) })
+      chat_file_card(b, name, mime, size~, open=fn() { download(seq, index) })
     }
   })
 }

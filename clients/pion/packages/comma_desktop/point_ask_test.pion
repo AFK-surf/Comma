@@ -203,6 +203,7 @@ test "point_ask: a selection ends hiding both windows, kept for the next with no
   let t = ui::Tester::tree(fn(root) {
     let _ = root.fill()
     let h = install_point_ask(b,app.host.core,fn(cmd) { app.host.cmd(cmd) },worker,AtomicInt::new(0),comma_app_state::point_to_ask_default)
+    h.request_permissions = fn() { 0 }
     h.locked = fn() { false }; h.revoked = h.locked; h.cursor = fn() { Some((120.0,80.0)) }; h.full = fn() { full.v }
     hosts.push(h)
   })
@@ -307,6 +308,7 @@ test "point_ask: real LocalStationHost screenshot snapshot + /local-file-refs re
     let _ = root.fill()
     let h = install_point_ask(b,app.host.core,fn(cmd) { app.host.cmd(cmd) },worker,AtomicInt::new(0),comma_app_state::point_to_ask_default)
     h.attach_station_host(station_host)
+    h.request_permissions = fn() { 0 }
     h.locked = fn() { false }; h.revoked = fn() { false }; h.cursor = fn() { Some((120.0,80.0)) }; h.full = fn() { (0.0,0.0,800.0,600.0) }
     hosts.push(h)
   })
@@ -464,6 +466,7 @@ test "point_ask: the panel's window never moves or resizes; ended, it stays for 
   let t = ui::Tester::tree(fn(root) {
     let _ = root.fill()
     let h = install_point_ask(b,app.host.core,fn(cmd) { app.host.cmd(cmd) },worker,AtomicInt::new(0),comma_app_state::point_to_ask_default)
+    h.request_permissions = fn() { 0 }
     h.locked = fn() { locked.v }; h.revoked = h.locked; h.cursor = fn() { Some((520.0,130.0)) }; h.full = fn() { (0.0,0.0,1200.0,800.0) }
     h.now_ms = fn() { clock.v }; h.release_key = fn() { keys.v += 1 }
     hosts.push(h)
@@ -618,6 +621,7 @@ test "point_ask: regionNotice zero-PII abort diagnostics and 3s hover jitter pre
   let t = ui::Tester::tree(fn(root) {
     let _ = root.fill()
     let h = install_point_ask(b, app.host.core, fn(cmd) { app.host.cmd(cmd) }, worker, AtomicInt::new(0), comma_app_state::point_to_ask_default)
+    h.request_permissions = fn() { 0 }
     h.locked = fn() { false }; h.revoked = fn() { false }; h.cursor = fn() { Some((120.0, 80.0)) }; h.full = fn() { (0.0, 0.0, 800.0, 600.0) }
     h.now_ms = fn() { clock_ms.v }
     h.on_region_abort_log = fn(reason, bundle_id) { abort_logs.push((reason, bundle_id)) }
@@ -681,6 +685,7 @@ test "point_ask: one-click fill-back anchors editable target, guards re-entrancy
   let t = ui::Tester::tree(fn(root) {
     let _ = root.fill()
     let h = install_point_ask(b, app.host.core, fn(cmd) { app.host.cmd(cmd) }, worker, AtomicInt::new(0), comma_app_state::point_to_ask_default)
+    h.request_permissions = fn() { 0 }
     h.locked = fn() { false }; h.revoked = fn() { false }; h.cursor = fn() { Some((120.0, 80.0)) }; h.full = fn() { (0.0, 0.0, 800.0, 600.0) }
     h.now_ms = fn() { clock_ms.v }
     h.schedule_auto_close = fn(ms) { scheduled.push(ms) }
@@ -768,6 +773,7 @@ test "point_ask: safe window-only focus crop uploads without fill-back; protecte
   let t = ui::Tester::tree(fn(root) {
     let _ = root.fill()
     let h = install_point_ask(b, app.host.core, fn(cmd) { app.host.cmd(cmd) }, worker, AtomicInt::new(0), comma_app_state::point_to_ask_default)
+    h.request_permissions = fn() { 0 }
     h.locked = fn() { false }; h.revoked = fn() { false }; h.cursor = fn() { Some((120.0, 80.0)) }; h.full = fn() { (0.0, 0.0, 800.0, 600.0) }
     h.prepare_screenshot = fn(_, png, _) { prepared.push(png.length()) }
     hosts.push(h)
@@ -822,6 +828,7 @@ fn point_pair() -> (ui::Tester, PointAskHost, QuickCuaHost) {
   let t = ui::Tester::tree(fn(root) {
     let _ = root.fill()
     let h = install_point_ask(b,app.host.core,fn(cmd) { app.host.cmd(cmd) },worker,AtomicInt::new(0),comma_app_state::point_to_ask_default)
+    h.request_permissions = fn() { 0 }
     h.locked = fn() { false }; h.revoked = h.locked; h.cursor = fn() { Some((120.0,80.0)) }; h.full = fn() { full.v }
     let book = script_book([], [])
     let quick = install_quick_chat(b, book, None)

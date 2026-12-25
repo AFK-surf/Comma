@@ -1,0 +1,158 @@
+// P-553: a chat video copied as a file (useMediaContextMenu's Copy, fileClipboard.ts `copyDownloadToClipboard`): saved
+// to Downloads with nothing said of the save, put on the clipboard, that said; copied again, the file already there.
+
+import "comma_app_state"
+import "comma_core"
+import "hostapi"
+import "ui"
+import "view"
+
+fn cfc_said(b : Bridge) -> (Bool, String) {
+  match b.model.ui.notice.get() {
+    Some(n) => (n.tone == comma_app_state::NoticeTone::NoticeDone, n.title)
+    None => (false, "")
+  }
+}
+
+fn cfc_do(b : Bridge, c : comma_app_state::MoreCmd) -> Unit {
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c)))
+}
+
+test "a chat video copied is saved quietly, put on the clipboard as a file and said copied; again, from where it is" {
+  let t = ui::Tester::tree(fn(_root : view::View) { () }, w=100.0, h=100.0)
+  t.clipboard_files_supported(true)
+  let (host, b, settle) = signed_in_fake()
+  b.on_stream_downloads(true)
+  let path = "/uploads/0123456789abcdefghijkl-clip.mp4"
+  let key = "file:" + path
+  cfc_do(b, comma_app_state::MoreCmd::CopyChatFile(key, "clip.mp4"))
+  settle()
+  debug_assert(b.model.chat_download_of(key) == comma_app_state::ChatDownload::DownloadIdle && cfc_said(b).1 == "", "nothing said of the save: \{cfc_said(b).1}")
+  debug_assert(host.respond_bytes("GET", "/v1/comma/groups/g_p" + path, 200, Bytes::new(4096)), "the file asked for")
+  settle()
+  debug_assert(t.clipboard_files() == ["/Downloads/clip.mp4"], "on the clipboard: \{t.clipboard_files().length()}")
+  debug_assert(cfc_said(b) == (true, comma_app::msg("video_context_file_copied")), "said copied: \{cfc_said(b).1}")
+  cfc_do(b, comma_app_state::MoreCmd::CopyChatFile(key, "clip.mp4"))
+  settle()
+  debug_assert(!host.respond_bytes("GET", "/v1/comma/groups/g_p" + path, 200, Bytes::new(4096)), "not read again")
+  t.dispose()
+}
+
+test "a chat video that cannot be saved to be copied says so, and a Download meanwhile is told as any" {
+  let t = ui::Tester::tree(fn(_root : view::View) { () }, w=100.0, h=100.0)
+  t.clipboard_files_supported(true)
+  let (host, b, settle) = signed_in_fake()
+  b.on_stream_downloads(true)
+  let path = "/uploads/0123456789abcdefghijkl-clip.mp4"
+  let key = "file:" + path
+  cfc_do(b, comma_app_state::MoreCmd::CopyChatFile(key, "clip.mp4"))
+  settle()
+  let _ = host.respond("GET", "/v1/comma/groups/g_p" + path, 404, "{\"error\":\"not_found\"}")
+  settle()
+  debug_assert(cfc_said(b) == (false, comma_app::msg("video_context_file_copy_failed")), "said failed: \{cfc_said(b).1}")
+  cfc_do(b, comma_app_state::MoreCmd::CopyChatFile(key, "clip.mp4"))
+  settle()
+  cfc_do(b, comma_app_state::MoreCmd::DownloadChatFile(key, "clip.mp4"))
+  settle()
+  debug_assert(b.model.chat_download_of(key) == comma_app_state::ChatDownload::DownloadBusy, "Download pressed: under way")
+  let _ = host.respond_bytes("GET", "/v1/comma/groups/g_p" + path, 200, Bytes::new(4096))
+  settle()
+  debug_assert(b.model.chat_download_of(key) == comma_app_state::ChatDownload::DownloadSaved("/Downloads/clip.mp4") && t.clipboard_files() == ["/Downloads/clip.mp4"], "saved and copied")
+  t.dispose()
+}
+
+test "a chat video the clipboard refuses says so, and copied again it is saved again" {
+  let t = ui::Tester::tree(fn(_root : view::View) { () }, w=100.0, h=100.0)
+  t.clipboard_files_supported(true)
+  let (host, b, settle) = signed_in_fake()
+  b.on_stream_downloads(true)
+  let path = "/uploads/0123456789abcdefghijkl-clip.mp4"
+  let key = "file:" + path
+  let took = hostapi::host().clipboard_set_files_then
+  hostapi::host().clipboard_set_files_then = fn(_ps : Array[String], done : (Bool) -> Unit, _ms : Int64) { done(false) }
+  cfc_do(b, comma_app_state::MoreCmd::CopyChatFile(key, "clip.mp4"))
+  settle()
+  debug_assert(host.respond_bytes("GET", "/v1/comma/groups/g_p" + path, 200, Bytes::new(4096)), "the file asked for")
+  settle()
+  debug_assert(cfc_said(b) == (false, comma_app::msg("video_context_file_copy_failed")), "said failed: \{cfc_said(b).1}")
+  hostapi::host().clipboard_set_files_then = took
+  cfc_do(b, comma_app_state::MoreCmd::CopyChatFile(key, "clip.mp4"))
+  settle()
+  debug_assert(host.respond_bytes("GET", "/v1/comma/groups/g_p" + path, 200, Bytes::new(4096)), "saved again, the first no more counted on")
+  settle()
+  debug_assert(t.clipboard_files().length() == 1 && cfc_said(b) == (true, comma_app::msg("video_context_file_copied")), "copied: \{cfc_said(b).1}")
+  t.dispose()
+}
+
+test "a chat video's copy stopped as its conversation closes: nothing on the clipboard, nothing said, its file kept" {
+  let t = ui::Tester::tree(fn(_root : view::View) { () }, w=100.0, h=100.0)
+  t.clipboard_files_supported(true)
+  let (host, b, settle) = signed_in_fake()
+  b.on_stream_downloads(true)
+  let path = "/uploads/0123456789abcdefghijkl-clip.mp4"
+  let key = "file:" + path
+  cfc_do(b, comma_app_state::MoreCmd::CopyChatFile(key, "clip.mp4"))
+  settle()
+  cfc_do(b, comma_app_state::MoreCmd::StopChatCopy(key))
+  let _ = host.respond_bytes("GET", "/v1/comma/groups/g_p" + path, 200, Bytes::new(4096))
+  settle()
+  debug_assert(t.clipboard_files().length() == 0 && cfc_said(b).1 == "" && b.model.chat_download_of(key) == comma_app_state::ChatDownload::DownloadIdle, "nothing: \{cfc_said(b).1}")
+  // (stopped while the clipboard is being written)
+  let done : Array[(Bool) -> Unit] = []
+  let took = hostapi::host().clipboard_set_files_then
+  hostapi::host().clipboard_set_files_then = fn(_ps : Array[String], f : (Bool) -> Unit, _ms : Int64) { done.push(f) }
+  cfc_do(b, comma_app_state::MoreCmd::CopyChatFile(key, "clip.mp4"))
+  settle()
+  debug_assert(done.length() == 1, "from where it was saved, not read again")
+  cfc_do(b, comma_app_state::MoreCmd::StopChatCopy(key))
+  (done[0])(true)
+  settle()
+  debug_assert(cfc_said(b).1 == "", "nothing said: \{cfc_said(b).1}")
+  hostapi::host().clipboard_set_files_then = took
+  t.dispose()
+}
+
+test "a chat picture whose read failed is read again when asked again, and its new refusal told" {
+  let t = ui::Tester::tree(fn(_root : view::View) { () }, w=100.0, h=100.0)
+  let (host, b, settle) = signed_in_fake()
+  let path = "/uploads/0123456789abcdefghijkl-plan.png"
+  let key = "file:" + path
+  let asked = "/v1/comma/groups/g_p/files?path=%2Fuploads%2F0123456789abcdefghijkl-plan.png"
+  let refuse = fn() { host.respond("GET", asked, 404, "{\"error\":\"not_found\"}") }
+  cfc_do(b, comma_app_state::MoreCmd::LoadMedia(key))
+  settle()
+  debug_assert(refuse(), "read")
+  settle()
+  debug_assert(b.model.media_of(key) is Some(comma_app_state::MediaState::MediaRefused(_)), "refused")
+  cfc_do(b, comma_app_state::MoreCmd::LoadMedia(key))
+  settle()
+  debug_assert(!refuse(), "not read again for its tile")
+  for _i in 0..<2 {
+    cfc_do(b, comma_app_state::MoreCmd::ReadMediaAgain(key))
+    settle()
+    debug_assert(b.model.media_of(key) == Some(comma_app_state::MediaState::MediaAsked), "being read")
+    debug_assert(refuse(), "read again")
+    settle()
+    debug_assert(b.model.media_of(key) is Some(comma_app_state::MediaState::MediaRefused(_)), "refused anew")
+  }
+  cfc_do(b, comma_app_state::MoreCmd::ReadMediaAgain(key))
+  settle()
+  debug_assert(host.respond_bytes("GET", asked, 200, Bytes::new(64)), "and again")
+  settle()
+  debug_assert(b.model.media_of(key) is Some(comma_app_state::MediaState::MediaHere(_, _)), "here")
+  t.dispose()
+}
+
+test "a chat picture refused at once is told refused at once each time it is asked again" {
+  // (its answer comes within the ask itself, the same as the one before)
+  let r = signed_in()
+  r.app.settle()
+  let key = "web:ftp://example.com/plan.png"
+  cfc_do(r.b, comma_app_state::MoreCmd::LoadMedia(key))
+  r.app.settle()
+  debug_assert(r.b.model.media_of(key) is Some(comma_app_state::MediaState::MediaRefused(_)), "refused")
+  for _i in 0..<2 {
+    cfc_do(r.b, comma_app_state::MoreCmd::ReadMediaAgain(key))
+    debug_assert(r.b.model.media_of(key) is Some(comma_app_state::MediaState::MediaRefused(_)), "refused anew, never left waiting")
+  }
+}

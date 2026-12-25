@@ -194,12 +194,13 @@ pub struct SharedDocRow {
 
 ///|
 /// The Group's document links as read so far (useSharedTasksCategory.tsx `useSharedDocuments`): None while the first
-/// page is read; whether there is a page after; whether the last read failed; the document whose link is being
+/// page is read; whether there is a page after; whether one is being read; whether the last read failed; the document whose link is being
 /// stopped (`shared_doc_key`, "" none); whether the last stop failed.
 #derive(Eq)
 pub struct SharedDocs {
   pub rows : Option[Array[SharedDocRow]]
   pub more : Bool
+  pub loading : Bool
   pub failed : Bool
   pub stopping : String
   pub stop_failed : Bool
@@ -231,7 +232,7 @@ pub let skydive_auth_unavailable : SkydiveAuthState = SkydiveAuthState::{
   error: "",
 }
 
-pub let shared_docs_none : SharedDocs = SharedDocs::{ rows: None, more: false, failed: false, stopping: "", stop_failed: false }
+pub let shared_docs_none : SharedDocs = SharedDocs::{ rows: None, more: false, loading: false, failed: false, stopping: "", stop_failed: false }
 
 ///|
 /// A shared document's key: its Task and its file name (`documentKey`).
@@ -447,12 +448,14 @@ pub let team_none : TeamFeed = TeamFeed::{
 
 ///|
 /// A System File (the workspace's Group's own files): a path under one of `system_file_roots`, a skill's under
-/// `system_skills_dir`, or `system_instructions_path` (system-files.ts:5-:9).
+/// `system_skills_dir`, or `system_instructions_path` (system-files.ts:5-:9). `modified_ms` 0: the server gives no time
+/// (a skill, the instructions).
 #derive(Eq)
 pub struct SystemFileRow {
   pub path : String
   pub size : Int64
   pub hash : String
+  pub modified_ms : Int64
 }
 
 ///|
@@ -944,6 +947,15 @@ pub enum ChatDownload {
 }
 
 ///|
+/// How a chat file's Open in (`MoreCmd::OpenChatFile`) stands (ChatPanelFileOpenInMenu.tsx `operation`).
+#derive(Eq)
+pub enum FileOpen {
+  OpenIdle
+  OpenBusy
+  OpenFailed
+}
+
+///|
 /// A part of a file read for a player that streams it (`MoreCmd::ReadMediaSpan`): its bytes and the file's whole size
 /// (no bytes past its end), or why it could not be read.
 #derive(Eq)
@@ -970,7 +982,7 @@ pub fn inline_media_type(name : String, mime : String) -> String {
       break
     }
   }
-  let bare = name.slice(0, cut).trim(" \t\n\u{b}\u{c}\r\u{a0}\u{feff}").to_string()
+  let bare = comma_protocol::trim_es_whitespace(name.slice(0, cut).to_string())
   // (`inlineMediaBasename`: only the last `/` or `\` segment's dot past its first character is a suffix)
   let mut base = 0
   let mut dot = -1
@@ -1000,7 +1012,7 @@ fn media_type_for_suffix(bare : String, dot : Int, mime : String) -> String {
   } else {
     ""
   }
-  let declared = ascii_lower(cut_at(mime, 0x3B).0.trim(" \t\r\n").to_string())
+  let declared = ascii_lower(comma_protocol::trim_es_whitespace(cut_at(mime, 0x3B).0.to_string()))
   let typed = match declared {
     "" | "application/octet-stream" => by_ext
     "video/x-m4v" => "video/mp4"
@@ -1027,24 +1039,10 @@ pub fn chat_file_previews_as_image(f : ChatFile) -> Bool {
   !f.local && f.name != "" && f.size >= 0L && f.size <= attachment_max_bytes && inline_image_type(f.name, f.mime) != ""
 }
 
+// A picture's bytes as they came (Chat.#readMessageImage `inlineImageMediaTypeOf`): held to its name and the type the
+// answer says, as its attachment was.
 pub fn chat_image_response_valid(name : String, bytes_len : Int, response_mime : String) -> Bool {
-  if bytes_len <= 0 {
-    return false
-  }
-  // Chat.#readMessageImage checks the literal final component, including a leading dot.
-  let mut dot = -1
-  for i in 0..<name.length() {
-    let c = name.code_unit_at(i)
-    if c == 0x2E {
-      dot = i
-    } else if c == 0x2F || c == 0x5C {
-      dot = -1
-    }
-  }
-  if dot + 1 == name.length() {
-    dot = -1
-  }
-  media_type_for_suffix(name, dot, response_mime).starts_with("image/")
+  bytes_len > 0 && inline_image_type(name, response_mime) != ""
 }
 
 ///|
@@ -1374,6 +1372,8 @@ pub enum MoreFeed {
   MediaSpan(String, Int64, SpanRead)
   // A chat file's download (its media key) as it now stands.
   ChatDownload(String, ChatDownload)
+  // A chat file's Open in (its media key) as it now stands.
+  FileOpen(String, FileOpen)
   // The messages the open threads' held messages begin at after messages read around one they did not hold
   // (`historyBoundaryMessageId`), one per thread that has one.
   HistoryBoundaries(Array[String])
@@ -1450,10 +1450,11 @@ pub enum MoreFeed {
   PluginDetail(PluginDetailFeed)
   // What an install waits on from the person (its scan's code, or the credential it asks for), None nothing.
   PluginInstall(Option[PluginInstallFeed])
-  // The MCP servers' read ("" not asked, loading, failed, ready), and how an MCP server's add ended ("" added, else
-  // the server's code).
+  // The MCP servers' read ("" not asked, loading, failed, ready); how a change a dialog asked of an MCP server under
+  // this ticket ended ("" taken, else the server's code); and that a server's row's own change ended.
   McpLoad(String)
-  McpAdded(String)
+  McpAdded(Int, String)
+  McpRowEnded(String)
   // Home "To decide" lightweight per-task message previews.
   TaskPreviews(Array[(String, TaskPreviewState)])
   // The Messages those previews read, for the command palette's (task, its thread; the core keeps the latest 24).
@@ -1470,18 +1471,24 @@ pub enum MoreFeed {
   TaskOrders(Array[(String, Array[String])])
   // What each Task's card wears beside its title (its labels, origin, pull request, Loop …), by Task.
   TaskMeta(Array[TaskMeta])
+  // The Tasks listed that may not be archived, each with why (`not_finished`, or `unavailable` for anything else).
+  TaskArchiveBans(Array[(String, String)])
   // Snapshots carried on `conversation_ref` message blocks, used when a referenced Task is not in `tasks`.
   TaskRefSnapshots(Array[TaskItem])
   TaskRefMisses(Array[String])
+  TaskRefArchived(Array[String])
   // Each followed running Task's Worker's latest step, in words, by Task (TaskSteps, taskSteps.tsx).
   TaskSteps(Array[(String, String)])
+  TaskStepMarks(Array[(String, Int64, Bool)])
   // Task ids whose bound Worker is actively working now (`task_participant_statuses`: `bound_worker` active).
   ActiveWorkers(Array[String])
   // The Task list's read: loading, failed, its next page failed.
   TasksLoad(TasksLoad)
   // The open Task's details beyond its listed self (None: no Task open).
   RequestRuns(NewTaskComputerRuns)
-  TaskReview(Option[(String, String, Int64)])
+  // The Tasks shown (the open one, those beside it) whose result waits to be accepted: the Task, its Group, its review's
+  // version.
+  TaskReviews(Array[(String, String, Int64)])
   TaskDetail(Option[TaskDetail])
   // The Task Feed the core holds for the workspace (task_feed.pion).
   TaskFeed(TaskFeedData)
@@ -1680,7 +1687,8 @@ pub struct PluginInstallFeed {
 }
 
 ///|
-/// How the MCP server added last went (AddMcpServerDialog): asked, added, or refused with the server's code.
+/// How a change a dialog asked of an MCP server went (one added, or the organization's edited or deleted): asked, taken,
+/// or refused with the server's code.
 #derive(Eq)
 pub enum McpAdding {
   McpAddIdle
@@ -1730,6 +1738,8 @@ pub struct TaskParticipantRow {
   pub name : String
   pub actor_role : String
   pub state : String
+  // The maker of the model its Task runs on ("" not told).
+  pub vendor : String
 }
 
 ///|
@@ -1818,6 +1828,8 @@ pub struct ParticipantStatusFeed {
   // While active: a loop's own wake, waiting (on a delegated Task), the tool its running call is ("" none), when that
   // wait or call began (epoch ms, 0 none), the other conversations whose input it answers.
   pub loop_wake : Bool
+  // While active, the messaging channel whose conversation it answers now (wechat | telegram | signal; "" none).
+  pub working_provider : String
   pub waiting : Bool
   pub wait_tool : String
   pub wait_started_ms : Int64
@@ -1878,14 +1890,14 @@ pub enum MoreCmd {
   OpenChannel(String)
   CloseChannel(String)
   RefreshChannel(String)
-  // (url, name)
-  AddMcp(String, String)
+  // (url, name, the ticket its dialog follows it by: `AppModel::mcp_ticket`)
+  AddMcp(String, String, Int)
   ConnectMcp(String)
   RemoveMcp(String)
   BindMcp(String)
-  // (definition, name, url, transport)
-  EditMcp(String, String, String, String)
-  RemoveMcpDefinition(String)
+  // (definition, name, url, transport, ticket)
+  EditMcp(String, String, String, String, Int)
+  RemoveMcpDefinition(String, Int)
   StartIMessage(String)
   CancelIMessage
   DisconnectIMessage
@@ -1993,12 +2005,25 @@ pub enum MoreCmd {
   MessageContext(String, String)
   CancelStationPreview(String)
   LoadMedia(String)
+  // A file a person's act is about to use, read again where its last read failed.
+  ReadMediaAgain(String)
   // A part of a file for a player that streams it (media key, offset, length at most `media_part_max`); the part let go
   // of once the player took it (media key, offset).
   ReadMediaSpan(String, Int64, Int)
   ForgetMediaSpan(String, Int64)
   // Download a chat attachment or workspace file to Downloads: (media_key, file_name).
   DownloadChatFile(String, String)
+  // A chat file put on the clipboard as a file: saved to Downloads first, once (media_key, file_name).
+  CopyChatFile(String, String)
+  // The conversation it was asked in closed: the file is not put on the clipboard any more, and nothing is said.
+  StopChatCopy(String)
+  // A picture only here saved to Downloads (file_name, its bytes).
+  SavePicture(String, Bytes)
+  // A chat file handed to an application ("" shown in the system's file manager), saved to Downloads first, once:
+  // (media_key, file_name, application, whether a failure is said in a notice).
+  OpenChatFile(String, String, String, Bool)
+  // The host's half of it: the saved file (media_key, path, application); told back by `MoreFeed::FileOpen`.
+  OpenSavedFile(String, String, String)
   // a file saved on this device opened by the system's application for it (its path)
   OpenPath(String)
   // (thread, query)
@@ -2024,8 +2049,9 @@ pub enum MoreCmd {
   // (target group, target task, the message, key, whether its files go with it)
   Forward(String, String, String, String, Bool)
   // The message sent into a new Task together started for it: the workspace ("" the one worked in), the people it
-  // starts with (their ids), the message, key, whether its files go with it (ForwardToCollaborationDialog.tsx `start`).
-  ForwardNew(String, Array[String], String, String, Bool)
+  // starts with (their ids), the message, the start's key, the dialog's (`forward_key_in`: the message's own send into
+  // the Task once it is there), the Task's title, whether its files go with it (ForwardToCollaborationDialog.tsx `start`).
+  ForwardNew(String, Array[String], String, String, String, String, Bool)
   ReadMembers(String)
   AddPeople(String, Array[String])
   RemoveCollabMember(String, String)
@@ -2066,6 +2092,9 @@ pub enum MoreCmd {
   // A Drive file named in a composer's `@` menu: read, then sent into the workspace's files as the thread's attachment
   // (Composer.tsx:679-695: `entry.read()`, then `onAttachFiles`): the thread, the file's id, its name.
   AttachDriveFile(String, String, String)
+  // Ask Comma Agent with Drive files (DriveRoute.tsx `askCommaAgent`; each its id, name and size): read in turn, those a
+  // message takes put on Home's composer and Comma opened (`SurfaceAct::DriveAsked`), how many were left out said.
+  AskDriveFiles(Array[(String, String, Int64)])
   // --- The host's own ---
   // a Drive file shown in the system's file manager; a document or a preview in a window of its own
   Reveal(String)
@@ -2210,6 +2239,8 @@ pub enum MoreAct {
   // A Task's Activity milestone pressed (its Task, the message it was recorded in): that message shown in the Task's
   // thread (TaskActivitySection.tsx `onRevealStep`).
   RevealStep(String, String)
+  // A Task's conversation (its Task, its Group) shown in a column of the Feed, or no more there.
+  FeedChat(String, String, Bool)
   // A preview's tab opened (its key), closed.
   PreviewOpen(String)
   PreviewClose(String)
@@ -2318,9 +2349,13 @@ pub struct MoreState {
   media_spans : signals::Signal[Array[(String, Int64, SpanRead)]]
   // The chat files' downloads asked since the session began (media key, how it stands).
   chat_downloads : signals::Signal[Array[(String, ChatDownload)]]
+  // The chat files' Open in asked since the session began (media key, how it stands).
+  file_opens : signals::Signal[Array[(String, FileOpen)]]
   // The parts asked for players and not let go of since (media key, offset): a part read for none of them (its player
   // let go of it, or gone) is dropped as it comes, never held.
   media_asked : Array[(String, Int64)]
+  // What is said where a file being attached by reference cannot be, by its attachment, where its own words are asked for.
+  attach_failed : Map[Int, String]
   // How many times the connection came back (`MoreFeed::ConnectionBack`): faces whose read failed read again on it.
   connection_back : signals::Signal[Int]
   chat_files : signals::Signal[Array[ChatFile]]
@@ -2434,18 +2469,26 @@ pub struct MoreState {
   chat_errors : signals::Signal[Array[(String, String)]]
   task_runs : signals::Signal[Array[(String, Int64)]]
   mcp_load : signals::Signal[String]
-  mcp_adding : signals::Signal[McpAdding]
+  // The changes dialogs asked of MCP servers, each under its own ticket, the latest last; the last ticket given.
+  mcp_changes : signals::Signal[Array[(Int, McpAdding)]]
+  mut mcp_tickets : Int
   task_previews : signals::Signal[Array[(String, TaskPreviewState)]]
   task_orders : signals::Signal[Array[(String, Array[String])]]
   task_meta : signals::Signal[Array[TaskMeta]]
+  // (`TaskArchiveBans`; None: no host has said, a Task's own state tells)
+  task_archive_bans : signals::Signal[Option[Array[(String, String)]]]
   task_ref_misses : signals::Signal[Array[String]]
+  // The Tasks messages name that are archived.
+  task_ref_archived : signals::Signal[Array[String]]
   task_ref_snapshots : signals::Signal[Array[TaskItem]]
   task_steps : signals::Signal[Array[(String, String)]]
+  // Of each of those steps: its Task, when it started (0 not said) and whether its Worker works now.
+  task_step_marks : signals::Signal[Array[(String, Int64, Bool)]]
   active_workers : signals::Signal[Array[String]]
   tasks_load : signals::Signal[TasksLoad]
   task_detail : signals::Signal[Option[TaskDetail]]
   request_runs : signals::Signal[NewTaskComputerRuns]
-  task_review : signals::Signal[Option[(String, String, Int64)]]
+  task_reviews : signals::Signal[Array[(String, String, Int64)]]
   task_feed : signals::Signal[TaskFeedData]
   // A Task's work beside its conversation (task_work.pion).
   work : TaskWork
@@ -3109,7 +3152,9 @@ pub fn MoreState::new() -> MoreState {
     media: signals::signal([]),
     media_spans: signals::signal([]),
     chat_downloads: signals::signal([]),
+    file_opens: signals::signal([]),
     media_asked: [],
+    attach_failed: Map::new(),
     connection_back: signals::signal(0),
     chat_files: signals::signal([]),
     workspace_generation: signals::signal(0),
@@ -3193,18 +3238,22 @@ pub fn MoreState::new() -> MoreState {
     chat_errors: signals::signal([]),
     task_runs: signals::signal([]),
     mcp_load: signals::signal(""),
-    mcp_adding: signals::signal(McpAdding::McpAddIdle),
+    mcp_changes: signals::signal([]),
+    mcp_tickets: 0,
     task_previews: signals::signal([]),
     task_orders: signals::signal([]),
     task_meta: signals::signal([]),
+    task_archive_bans: signals::signal(None),
     task_ref_misses: signals::signal([]),
+    task_ref_archived: signals::signal([]),
     task_ref_snapshots: signals::signal([]),
     task_steps: signals::signal([]),
+    task_step_marks: signals::signal([]),
     active_workers: signals::signal([]),
     tasks_load: signals::signal(tasks_load_none),
     task_detail: signals::signal(None),
     request_runs: signals::signal(new_task_computer_none),
-    task_review: signals::signal(None),
+    task_reviews: signals::signal([]),
     task_feed: signals::signal(task_feed_none),
     work: TaskWork::new(),
     serial: 0,
@@ -3260,6 +3309,8 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.preview_names.set([])
   self.media.set([])
   self.chat_downloads.set([])
+  self.attach_failed.clear()
+  self.file_opens.set([])
   self.workspace_generation.set(self.workspace_generation.untracked() + 1)
   self.chat_files.set([])
   self.chat_replies.set([])
@@ -3296,18 +3347,21 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.plugin_detail.set(None)
   self.plugin_install.set(None)
   self.mcp_load.set("")
-  self.mcp_adding.set(McpAdding::McpAddIdle)
+  self.mcp_changes.set([])
   self.task_previews.set([])
   self.task_orders.set([])
   self.task_meta.set([])
+  self.task_archive_bans.set(None)
   self.task_ref_snapshots.set([])
   self.task_ref_misses.set([])
+  self.task_ref_archived.set([])
   self.task_steps.set([])
+  self.task_step_marks.set([])
   self.active_workers.set([])
   self.tasks_load.set(tasks_load_none)
   self.task_detail.set(None)
   self.request_runs.set(new_task_computer_none)
-  self.task_review.set(None)
+  self.task_reviews.set([])
   self.task_feed.set(task_feed_none)
   self.work.forget()
   if all {
@@ -3359,6 +3413,14 @@ pub fn team_write_key(c : MoreCmd) -> Option[String] {
   }
 }
 
+fn without_key(xs : Array[String], key : String) -> Array[String] {
+  let out : Array[String] = []
+  for x in xs {
+    if x != key { out.push(x) }
+  }
+  out
+}
+
 fn without_pair(xs : Array[(String, String)], key : String) -> Array[(String, String)] {
   let out : Array[(String, String)] = []
   for x in xs {
@@ -3373,8 +3435,8 @@ fn without_pair(xs : Array[(String, String)], key : String) -> Array[(String, St
 /// The key a command is busy under while its answer has not been read (None: it shows nothing of its own).
 pub fn more_busy_key(c : MoreCmd) -> Option[String] {
   match c {
-    MoreCmd::AddMcp(_, _) => Some("mcp:add")
-    MoreCmd::ConnectMcp(id) | MoreCmd::RemoveMcp(id) | MoreCmd::BindMcp(id) | MoreCmd::EditMcp(id, _, _, _) | MoreCmd::RemoveMcpDefinition(id) => Some("mcp:" + id)
+    // (an MCP dialog's change is followed by its ticket, and asked beside any other: `mcp_change_now`)
+    MoreCmd::ConnectMcp(id) | MoreCmd::RemoveMcp(id) | MoreCmd::BindMcp(id) => Some("mcp:" + id)
     MoreCmd::StartIMessage(_) | MoreCmd::CancelIMessage | MoreCmd::DisconnectIMessage => Some("channel:imessage")
     MoreCmd::StartLine | MoreCmd::CancelLine | MoreCmd::DisconnectLine => Some("channel:line")
     MoreCmd::ConnectTelegram | MoreCmd::CancelTelegram | MoreCmd::DisconnectTelegram => Some("channel:telegram")
@@ -3409,6 +3471,37 @@ pub fn AppModel::more_busy(self : AppModel, key : String) -> Bool {
   self.more.busy.get().contains(key)
 }
 
+// (how many MCP changes are told of at once)
+let mcp_changes_kept : Int = 32
+
+fn MoreState::mcp_change_set(self : MoreState, ticket : Int, now : McpAdding) -> Unit {
+  let out : Array[(Int, McpAdding)] = []
+  for x in self.mcp_changes.untracked() {
+    if x.0 != ticket { out.push(x) }
+  }
+  if out.length() >= mcp_changes_kept { let _ = out.remove(0) }
+  out.push((ticket, now))
+  self.mcp_changes.set(out)
+}
+
+///|
+/// A new ticket for a dialog to follow its own MCP change by, whatever others are under way.
+pub fn AppModel::mcp_ticket(self : AppModel) -> Int {
+  self.more.mcp_tickets = self.more.mcp_tickets + 1
+  self.more.mcp_tickets
+}
+
+///|
+/// How the MCP change asked under `ticket` stands.
+pub fn AppModel::mcp_change_now(self : AppModel, ticket : Int) -> McpAdding {
+  for x in self.more.mcp_changes.get() {
+    if x.0 == ticket {
+      return x.1
+    }
+  }
+  McpAdding::McpAddIdle
+}
+
 ///|
 /// The link of `task` (a document of it: `file`), as read.
 pub fn AppModel::share_of(self : AppModel, task : String, file~ : String = "") -> Option[ShareRow] {
@@ -3440,6 +3533,17 @@ pub fn AppModel::chat_download_of(self : AppModel, key : String) -> ChatDownload
     }
   }
   ChatDownload::DownloadIdle
+}
+
+///|
+/// How the Open in of chat file `key` stands (`OpenIdle`: none asked, or done).
+pub fn AppModel::file_open_of(self : AppModel, key : String) -> FileOpen {
+  for o in self.more.file_opens.get() {
+    if o.0 == key {
+      return o.1
+    }
+  }
+  FileOpen::OpenIdle
 }
 
 ///|
@@ -3667,14 +3771,23 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::Channels(c) => {
       s.channels.set(c)
       let mut b = without_busy(busy, "channel:")
-      // (an MCP change waits until the core has its answer: its row's buttons stay waiting meanwhile)
+      // (an MCP change waits until the core has its answer (`McpRowEnded`): its row's buttons stay waiting meanwhile)
       if !c.busy.contains("mcp") {
         b = without_busy(b, "mcp:")
       }
       b = without_busy(b, "key:")
       s.busy.set(b)
     }
-    MoreFeed::SharedDocs(d) => if signals::untracked(fn() { s.shared_docs.get() }) != d { s.shared_docs.set(d) }
+    MoreFeed::SharedDocs(d) => {
+      let was = signals::untracked(fn() { s.shared_docs.get() })
+      if was != d {
+        s.shared_docs.set(d)
+      }
+      // (a link the server did not stop: useSharedTasksCategory.tsx `documents.stop`)
+      if d.stop_failed && !was.stop_failed {
+        self.say("", said="task_share_failed", tone=NoticeTone::NoticeFailed)
+      }
+    }
     MoreFeed::VoiceSample(v) => if signals::untracked(fn() { s.voice_sample.get() }) != v { s.voice_sample.set(v) }
     MoreFeed::SkydiveAuth(v) => if signals::untracked(fn() { s.skydive_auth.get() }) != v { s.skydive_auth.set(v) }
     MoreFeed::Share(r) => {
@@ -3837,6 +3950,7 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
       if s.media_asked.contains((key, offset)) {
         s.media_spans.set(with_span(signals::untracked(fn() { s.media_spans.get() }), key, offset, Some(r)))
       }
+    MoreFeed::FileOpen(key, st) => s.file_opens.set(with_pair(signals::untracked(fn() { s.file_opens.get() }), key, st))
     MoreFeed::ChatDownload(key, st) => s.chat_downloads.set(with_pair(signals::untracked(fn() { s.chat_downloads.get() }), key, st))
     MoreFeed::DocumentSources(xs) => s.document_sources.set(xs)
     MoreFeed::ChatFiles(xs) => s.chat_files.set(xs)
@@ -4020,17 +4134,21 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     }
     MoreFeed::PluginInstall(pi) => if signals::untracked(fn() { s.plugin_install.get() }) != pi { s.plugin_install.set(pi) }
     MoreFeed::McpLoad(l) => if signals::untracked(fn() { s.mcp_load.get() }) != l { s.mcp_load.set(l) }
-    MoreFeed::McpAdded(code) => s.mcp_adding.set(if code == "" { McpAdding::McpAddDone } else { McpAdding::McpAddFailed(code) })
+    MoreFeed::McpAdded(ticket, code) => s.mcp_change_set(ticket, if code == "" { McpAdding::McpAddDone } else { McpAdding::McpAddFailed(code) })
+    MoreFeed::McpRowEnded(id) => if busy.contains("mcp:" + id) { s.busy.set(without_key(busy, "mcp:" + id)) }
     MoreFeed::TaskPreviews(tp) => s.task_previews.set(tp)
     MoreFeed::TaskOrders(to) => s.task_orders.set(to)
     MoreFeed::TaskMeta(ms) => if signals::untracked(fn() { s.task_meta.get() }) != ms { s.task_meta.set(ms) }
+    MoreFeed::TaskArchiveBans(bans) => if s.task_archive_bans.untracked() != Some(bans) { s.task_archive_bans.set(Some(bans)) }
+    MoreFeed::TaskRefArchived(ids) => if signals::untracked(fn() { s.task_ref_archived.get() }) != ids { s.task_ref_archived.set(ids) }
     MoreFeed::TaskRefMisses(ids) => if signals::untracked(fn() { s.task_ref_misses.get() }) != ids { s.task_ref_misses.set(ids) }
     MoreFeed::TaskRefSnapshots(ss) => if signals::untracked(fn() { s.task_ref_snapshots.get() }) != ss { s.task_ref_snapshots.set(ss) }
+    MoreFeed::TaskStepMarks(ms) => if signals::untracked(fn() { s.task_step_marks.get() }) != ms { s.task_step_marks.set(ms) }
     MoreFeed::TaskSteps(ss) => if signals::untracked(fn() { s.task_steps.get() }) != ss { s.task_steps.set(ss) }
     MoreFeed::ActiveWorkers(ws) => if signals::untracked(fn() { s.active_workers.get() }) != ws { s.active_workers.set(ws) }
     MoreFeed::TasksLoad(l) => if signals::untracked(fn() { s.tasks_load.get() }) != l { s.tasks_load.set(l) }
     MoreFeed::RequestRuns(v) => s.request_runs.set(v)
-    MoreFeed::TaskReview(v) => if s.task_review.untracked() != v { s.task_review.set(v) }
+    MoreFeed::TaskReviews(vs) => if s.task_reviews.untracked() != vs { s.task_reviews.set(vs) }
     MoreFeed::TaskDetail(d) => if signals::untracked(fn() { s.task_detail.get() }) != d { s.task_detail.set(d) }
     MoreFeed::TaskFeed(d) => if signals::untracked(fn() { s.task_feed.get() }) != d { s.task_feed.set(d) }
     MoreFeed::Work(w) => return self.work_fed(w)
@@ -4102,8 +4220,7 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
         s.panel_dismissed.set(next)
       }
     }
-    // (asked: what the last add ended with is no longer said)
-    MoreCmd::AddMcp(_, _) => s.mcp_adding.set(McpAdding::McpAddPending)
+    MoreCmd::AddMcp(_, _, ticket) | MoreCmd::EditMcp(_, _, _, _, ticket) | MoreCmd::RemoveMcpDefinition(_, ticket) => s.mcp_change_set(ticket, McpAdding::McpAddPending)
     // (asked anew: an older answer of the same part is not this one's)
     MoreCmd::ReadMediaSpan(key, offset, _) => {
       if !s.media_asked.contains((key, offset)) {
@@ -4143,6 +4260,12 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
         Some(_) => return []
         None => { let _ = self.more_fed(MoreFeed::Media(key, MediaState::MediaAsked)) }
       }
+    MoreCmd::ReadMediaAgain(key) =>
+      match signals::untracked(fn() { self.media_of(key) }) {
+        // (here, or a read of it under way)
+        Some(MediaState::MediaHere(_, _)) | Some(MediaState::MediaAsked) => return []
+        _ => { let _ = self.more_fed(MoreFeed::Media(key, MediaState::MediaAsked)) }
+      }
     // (read again: what is known stays shown while it reads)
     MoreCmd::ReadShare(t, f) =>
       if signals::untracked(fn() { self.share_of(t, file=f) }) == None {
@@ -4166,7 +4289,7 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
     // stopped said at once, one at a time (useSharedTasksCategory.tsx `stop`))
     MoreCmd::ListSharedDocs(more) => {
       let d = signals::untracked(fn() { s.shared_docs.get() })
-      let next = if more { SharedDocs::{ ..d, failed: false } } else { SharedDocs::{ ..shared_docs_none, stopping: d.stopping } }
+      let next = if more { SharedDocs::{ ..d, loading: true, failed: false } } else { SharedDocs::{ ..shared_docs_none, loading: true, stopping: d.stopping } }
       if next != d {
         s.shared_docs.set(next)
       }
@@ -4302,7 +4425,7 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
       s.targets.set([])
       s.targets_state.set(0)
     }
-    MoreCmd::Forward(_, _, _, key, _) | MoreCmd::ForwardNew(_, _, _, key, _) => s.changes.set(with_pair(signals::untracked(fn() { s.changes.get() }), key, "sending"))
+    MoreCmd::Forward(_, _, _, key, _) | MoreCmd::ForwardNew(_, _, _, key, _, _, _) => s.changes.set(with_pair(signals::untracked(fn() { s.changes.get() }), key, "sending"))
     MoreCmd::LoadSessionHistory(_, _, _) => s.history_stream_active.set(true)
     MoreCmd::CloseSessionHistory => {
       s.session_history.set(None)
@@ -4468,6 +4591,7 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
         // (given up, wherever it is: the capture keeps nothing, a transcription under way is let go. By the event, for
         // a dictation whose words came ends idle too)
         (Dictation::Requesting, Dictation::DictationIdle, _) |
+        (Dictation::Requesting, Dictation::DictationFailed(_), DictationEvent::Stop) |
         (Dictation::Listening(_, _), Dictation::DictationIdle, DictationEvent::Cancel) |
         (Dictation::Finishing(_), Dictation::DictationIdle, DictationEvent::Cancel) |
         (Dictation::Transcribing, Dictation::DictationIdle, DictationEvent::Cancel) => [Effect::More(MoreCmd::CancelDictation)]
@@ -4901,6 +5025,22 @@ fn AppModel::apply_more(self : AppModel, a : MoreAct) -> Array[Effect] {
       self.more.step_reveal.set((thread, message, n + 1))
       []
     }
+    MoreAct::FeedChat(task, group, on) => {
+      let next = self.more.work.feed_chats.untracked().copy()
+      if on {
+        next.push((task, group))
+      } else {
+        // (one column's alone: another still showing it keeps it)
+        for i, x in next {
+          if x.0 == task {
+            let _ = next.remove(i)
+            break
+          }
+        }
+      }
+      self.more.work.feed_chats.set(next)
+      []
+    }
     _ => self.more_life(a)
   }
 }
@@ -4950,13 +5090,12 @@ fn AppModel::more_thread_left(self : AppModel) -> Array[Effect] {
   fx
 }
 
-// (a key a Task open takes: K and M the Task before and after it on the board as the board lists them (its columns in
-// turn, each in its saved order, its status filter, its facets: `task_sequence`), while no field or modal has the
-// keys; Cmd or Ctrl+F its find bar)
+// (a key a Task open takes: K and M the Task before and after it as the Tasks page listed them when it was opened
+// there (`task_sequence`), while no field or modal has the keys; Cmd or Ctrl+F its find bar)
 fn AppModel::task_key(self : AppModel, press : KeyPress, typing : Bool, modal : Bool) -> Option[Array[Effect]] {
   let route = signals::untracked(fn() { self.route.get() })
-  let (view, filter, open) = match route {
-    Route::Tasks(v, f, Some(id)) => (v, f, id)
+  let open = match route {
+    Route::Tasks(_, _, Some(id)) => id
     _ => return None
   }
   if modal {
@@ -4969,7 +5108,6 @@ fn AppModel::task_key(self : AppModel, press : KeyPress, typing : Bool, modal : 
   if !plain || typing || (press.code != "KeyM" && press.code != "KeyK") {
     return None
   }
-  // (the board's reading order, column by column: TaskSequenceNavigator.tsx steps the Tasks page's cards)
   let listed = signals::untracked(fn() { self.task_sequence() })
   let mut at = -1
   for i, id in listed {
@@ -4981,7 +5119,7 @@ fn AppModel::task_key(self : AppModel, press : KeyPress, typing : Bool, modal : 
   if at < 0 || next < 0 || next >= listed.length() {
     return Some([])
   }
-  Some(self.dispatch(AppAction::Navigate(Route::Tasks(view, filter, Some(listed[next])))))
+  Some(self.dispatch(AppAction::StepTask(listed[next])))
 }
 
 // --- What a composer's `@` writes for a thing named (mentionSerialization.ts) ----------------------------------------
@@ -5282,6 +5420,34 @@ pub fn AppModel::task_run_version(self : AppModel, id : String) -> Int64 {
 }
 
 ///|
+/// The Tasks that may not be archived now, each with why: `not_finished`, or `unavailable` (archive_availability).
+pub fn AppModel::archive_bans(self : AppModel) -> Array[(String, String)] {
+  match self.more.task_archive_bans.get() {
+    Some(bans) => bans
+    None => {
+      let out : Array[(String, String)] = []
+      for t in self.tasks.get() {
+        if t.state == TaskState::InProgress { out.push((t.id, archive_not_finished)) }
+      }
+      out
+    }
+  }
+}
+
+///|
+/// Why Task `id` may not be archived now, as `archive_bans` has it; None: it may.
+pub fn AppModel::archive_ban(self : AppModel, id : String) -> Option[String] {
+  for b in self.archive_bans() {
+    if b.0 == id { return Some(b.1) }
+  }
+  None
+}
+
+///|
+/// The archive ban of a Task still running (archive_availability's `not_finished`).
+pub let archive_not_finished : String = "not_finished"
+
+///|
 /// Whether a settled Task was cleared out of the chat Task panel at the run it shows or a later one (it docks again
 /// once it runs again).
 pub fn AppModel::panel_task_dismissed(self : AppModel, id : String) -> Bool {
@@ -5325,4 +5491,12 @@ pub fn AppModel::chat_error_for(self : AppModel, thread : String) -> String {
   }
   let (t, k) = self.more.chat_error.get()
   if t == thread { k } else { "" }
+}
+
+///|
+/// The key of the send into `task` from the Send to collaboration dialog whose own key is `dialog`: the same one each
+/// time it is pressed for that Task, by the dialog or after a start (ForwardToCollaborationDialog.tsx:204).
+pub fn forward_key_in(dialog : String, task : String) -> String {
+  let k = dialog + ":" + task
+  if k.length() > 128 { k.slice(0, 128).to_string() } else { k }
 }

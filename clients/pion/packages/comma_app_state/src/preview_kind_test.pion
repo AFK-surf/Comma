@@ -1,0 +1,14 @@
+// The kind of preview a file's name says (`preview_as`; FilePreviewContent.tsx `textExtensions`, `textFileNames`).
+
+test "P-664 a file known by its whole name, whatever its case or folder, and a lock file read as source" {
+  for name in ["Makefile", "makefile", "tools/Dockerfile", ".gitignore", ".editorconfig", ".env", "pnpm.lock", "Cargo.LOCK"] {
+    debug_assert(preview_as(name) == PreviewAs::AsCode, name)
+    // (a System File's bytes are declared Markdown whatever its name: the name goes first)
+    debug_assert(preview_as(name, mime="text/markdown") == PreviewAs::AsCode, name + " declared Markdown")
+  }
+  // (only the whole name: these say no kind)
+  for name in ["Makefile notes", "unlock", "README"] {
+    debug_assert(preview_as(name) != PreviewAs::AsCode, name)
+    debug_assert(preview_as(name, mime="text/markdown") == PreviewAs::AsMarkdown, name + " declared Markdown")
+  }
+}

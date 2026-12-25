@@ -160,7 +160,7 @@
       "only": ["tf_105_rejected"],
       "expect": {
         "routed_any": ["tf_105_rejected"],
-        "decision_any": ["signal"],
+        "decision_any": ["interrupt"],
         "researched": true,
         "message_contains_any": ["version_bump=patch", "Re-run"]
       }

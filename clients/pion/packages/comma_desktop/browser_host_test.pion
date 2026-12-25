@@ -15,7 +15,7 @@ import "ui"
 import "view"
 
 // A window showing the web view of the tab `shown` says (0: none), the desktop's browser installed for a signed-in
-// bridge.
+// bridge; with `shell`, the app's own shell follows that window.
 struct BrowserRig {
   t : ui::Tester
   b : comma_bridge::Bridge
@@ -29,12 +29,19 @@ fn browser_rig(bridge? : comma_bridge::Bridge,
   exists? : (String) -> Bool,
   saved~ : (String, String) -> Unit = fn(_, _) { () },
   downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv],
+  shell~ : Bool = false,
 ) -> BrowserRig {
   let shown = signals::signal(0)
   let b = match bridge { Some(b) => b; None => signed_in_bridge() }
   let layer = comma_ui::Layer::new()
   let t = ui::Tester::tree(fn(root : view::View) {
     let _ = root.fill()
+    if shell {
+      let (updates, _updates_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+      install_shell(b, comma_protocol::CommaChannel::Staging, "", updates, comma_host::install_mini_app_host(b, windows=false)).follow(root)
+    } else {
+      browsers_silent_once_closed(root)
+    }
     comma_ui::layer_node(root, layer)
     comma_app::set_chat_layer(layer)
     root.switch_by(fn() { shown.get() }, fn(slot : view::View, tab : Int) -> Unit {
@@ -868,4 +875,54 @@ test "P-336 a late clear never drops the newly selected workspace" {
 
 test "P-336 cloud success with local failure stays failed after reopening settings" {
   late_browser_clear(false, fail_local=true)
+}
+
+test "browser: the main window closed silences its web view until it is back; minimized or hidden, it plays on" {
+  let rig = browser_rig()
+  let tab = rig.open("https://example.com/music")
+  let id = rig.view(tab)
+  debug_assert(id != 0 && !rig.t.browser_muted(id), "shown and heard")
+  rig.t.set_window_state(0, false, false)
+  debug_assert(!rig.t.browser_muted(id), "minimized, hidden or covered: heard")
+  rig.t.set_window_state(0, true, true)
+  // (no frame between: none is drawn once the window is away)
+  rig.t.set_window_state(0, false, false, put_away=true)
+  debug_assert(rig.t.browser_muted(id), "closed, the app in the tray: silent")
+  // (its tab let go of from view while the window was away, and shown again once it is back)
+  rig.show(0)
+  rig.t.set_window_state(0, true, true)
+  rig.show(tab)
+  debug_assert(rig.view(tab) == id && !rig.t.browser_muted(id), "the same view, heard again")
+  rig.done()
+}
+
+test "browser: a tab behind another plays on; the main window closed silences it too, and one opened then" {
+  let rig = browser_rig()
+  let first = rig.open("https://example.com/music")
+  let a = rig.view(first)
+  let second = rig.open("https://example.com/news")
+  let c = rig.view(second)
+  debug_assert(a != 0 && c != 0 && a != c, "two web views")
+  debug_assert(!rig.t.browser_muted(a) && !rig.t.browser_muted(c), "the tab behind plays on")
+  rig.show(0)
+  debug_assert(!rig.t.browser_muted(a) && !rig.t.browser_muted(c), "the sidebar closed, both play on")
+  rig.t.set_window_state(0, false, false, put_away=true)
+  debug_assert(rig.t.browser_muted(a) && rig.t.browser_muted(c), "the window closed: none heard, shown or not")
+  let third = rig.open("https://example.com/late")
+  debug_assert(rig.view(third) != 0 && rig.t.browser_muted(rig.view(third)), "one opened then starts silent")
+  rig.t.set_window_state(0, true, true)
+  debug_assert(!rig.t.browser_muted(a) && !rig.t.browser_muted(c) && !rig.t.browser_muted(rig.view(third)), "the window back: all heard")
+  rig.done()
+}
+
+test "browser: the app's own shell, following its main window, silences every tab once it is closed" {
+  let rig = browser_rig(shell=true)
+  let a = rig.view(rig.open("https://example.com/music"))
+  let c = rig.view(rig.open("https://example.com/news"))
+  debug_assert(a != 0 && c != 0 && a != c && !rig.t.browser_muted(a) && !rig.t.browser_muted(c), "two web views, both heard")
+  rig.t.set_window_state(0, false, false, put_away=true)
+  debug_assert(rig.t.browser_muted(a) && rig.t.browser_muted(c), "the window closed: neither heard")
+  rig.t.set_window_state(0, true, true)
+  debug_assert(!rig.t.browser_muted(a) && !rig.t.browser_muted(c), "the window back: both heard")
+  rig.done()
 }

@@ -14,6 +14,7 @@ import "hostapi"
 import "player"
 import "signals"
 import "ui"
+import "view"
 
 ///|
 /// What the player is asked: a sample (its number, the file it is written to, its audio in base64) to play.
@@ -231,6 +232,17 @@ pub fn VoiceSampleHost::native(bridge : comma_bridge::Bridge) -> VoiceSampleHost
 }
 
 ///|
+/// The main window closed with the app going on (in the tray, the menu bar): the sample stops, as Electron's `Audio`
+/// goes with its page; minimized, hidden or covered it plays on. `root`: that window's.
+pub fn VoiceSampleHost::stops_once_closed(self : VoiceSampleHost, root : view::View) -> Unit {
+  root.reacts(fn() { ui::window_put_away_of(0) }, fn(away : Bool) {
+    if away && self.file != "" {
+      self.stop()
+    }
+  })
+}
+
+///|
 /// The samples' host this computer has (None: its pages show no Preview): afplay on macOS (`player`, `stopper`, their
 /// files under `dir`), the system's player on Windows, none on Linux.
 pub fn voice_sample_host_for(os : DesktopOs, bridge : comma_bridge::Bridge, player : ui::Worker[SampleCmd, SampleEv], stopper : ui::Worker[SampleStopCmd, SampleEv], dir : String) -> Option[VoiceSampleHost] {
@@ -251,11 +263,17 @@ fn VoiceSampleHost::tell(self : VoiceSampleHost, s : comma_app_state::VoiceSampl
 }
 
 ///|
-/// A sample (its media type, its audio in base64) played; the one playing stopped first.
+/// A sample (its media type, its audio in base64) played; the one playing stopped first. Its audio come once the main
+/// window was closed: not played.
 pub fn VoiceSampleHost::play(self : VoiceSampleHost, content_type : String, audio : String) -> Unit {
   self.stop()
   self.serial = self.serial + 1
   self.stopped = false
+  if signals::untracked(fn() { ui::window_put_away_of(0) }) {
+    self.file = ""
+    self.tell(comma_app_state::VoiceSample::SampleIdle)
+    return
+  }
   match (self.media, self.player) {
     (Some(media), _) => self.play_native(media, content_type, audio)
     (None, Some(player)) => {

@@ -1,0 +1,394 @@
+// The decision card's look held to home-reel.css, home-desk.css and HomeFirstPrinciples.tsx: its sheet, the head (where
+// it comes from on one line, its title under it), what its body names, the options' track, the wells, the foot's order,
+// the wash of a card brought to the reader, the glances beside it, the bar that fills and the note of what was settled.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+let look_dialog : (Double, Double) = (440.0, 1000.0)
+
+// (the real Home's reel open on `items`)
+fn look_reel(m : comma_app_state::AppModel, items : Array[comma_app_state::RoutineItem], dark~ : Bool = false) -> ui::Tester {
+  let t = hd_page(m)
+  comma_ui::set_dark(Some(dark))
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed(items)))
+  t.run_for(400.0)
+  hd_open_reel(t, m)
+  t.move_to(5.0, 5.0)
+  t.run_for(400.0)
+  t
+}
+
+// (the part that says `words` on the card in the middle, its reel 1440 wide)
+fn look_words(t : ui::Tester, words : String) -> view::Drawn {
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.9 && d.x >= look_dialog.0 && d.x + d.w <= look_dialog.1 + 0.5 {
+      return d
+    }
+  }
+  debug_assert(false, "not on the card: " + words + " in " + hd_words(t).join(" | "))
+  t.drawn()[0]
+}
+
+// (the ground `ground` drawn round the middle of `d`, the smallest such; None there is none)
+fn look_ground(t : ui::Tester, d : view::Drawn, ground : Int64) -> Option[view::Drawn] {
+  let (cx, cy) = (d.x + d.w / 2.0, d.y + d.h / 2.0)
+  let mut best : Option[view::Drawn] = None
+  for g in t.drawn() {
+    if g.ground == ground && g.alpha > 0.9 && g.x <= cx && cx <= g.x + g.w && g.y <= cy && cy <= g.y + g.h {
+      match best {
+        Some(b) if b.w * b.h <= g.w * g.h => ()
+        _ => best = Some(g)
+      }
+    }
+  }
+  best
+}
+
+fn look_near(a : Double, b : Double) -> Bool {
+  (a - b).abs() <= 1.0
+}
+
+test "a decision card stands on the main panel's ground; its head says glyph, source and channel on one line, its title under them" {
+  for dark in [false, true] {
+    let m = comma_app_state::AppModel::new(tasks=[])
+    let t = look_reel(m, [td_brief_row()], dark~)
+    let c = comma_ui::colors()
+    let name = look_words(t, "Slack")
+    let channel = look_words(t, "#launch")
+    let title = look_words(t, "Answer Kai about the launch")
+    let sheet = match look_ground(t, title, c.main_panel_bg) { Some(s) => s; None => { debug_assert(false, "its sheet"); title } }
+    debug_assert(look_near(sheet.w, 560.0) && look_near(sheet.h, 720.0) && sheet.radius == reel_card_radius && (sheet.edge.1 & 0xFFL) == 0L, "the sheet, no ring: \{sheet.w} \{sheet.h}")
+    let mut glyph : Option[view::Drawn] = None
+    for d in t.drawn() {
+      if d.ground == c.bg_quaternary && look_near(d.w, 32.0) && look_near(d.h, 32.0) && look_near(d.x, sheet.x + comma_tokens::space_2xl) {
+        glyph = Some(d)
+      }
+    }
+    match glyph {
+      Some(g) => {
+        debug_assert(look_near(g.y, sheet.y + comma_tokens::space_2xl), "the glyph at the head's corner: \{g.y - sheet.y}")
+        debug_assert(look_near(name.x, g.x + 32.0 + comma_tokens::space_md) && look_near(name.y + name.h / 2.0, g.y + 16.0), "the name beside it, on its middle: \{name.x - g.x}")
+        debug_assert(title.y >= g.y + 32.0 && look_near(title.x, g.x), "the title under them, from the same edge")
+      }
+      None => debug_assert(false, "its glyph")
+    }
+    debug_assert(channel.x > name.x + name.w && channel.ink == c.text_tertiary && name.ink == c.text_primary, "the channel after the name, quieter")
+    debug_assert(name.words_look.size == comma_tokens::type_scale_text_sm.size && name.words_look.weight == comma_tokens::weight_semibold, "the name text-sm semibold")
+    debug_assert(title.words_look.size == comma_tokens::type_scale_text_md.size && title.words_look.weight == comma_tokens::weight_semibold && title.words_look.max_lines == 4, "the title text-md semibold, four lines")
+    t.move_to(name.x + name.w / 2.0, name.y + name.h / 2.0)
+    t.run_for(900.0)
+    debug_assert(hd_shows(t, msg("mail_preview_open_in", args=[("provider", "Slack (#launch)")])), "where it opens, under the pointer: " + hd_words(t).join(" | "))
+    t.dispose()
+  }
+  comma_ui::set_dark(Some(false))
+}
+
+test "a Task's card says Task and when it last changed in its head, under Context its result, Details and Mark as done in its foot" {
+  let m = comma_app_state::AppModel::new(tasks=[td_task("t-1", "Ship the release notes", "All notes are drafted.")])
+  m.workspace_team.set(true)
+  let t = hd_page(m)
+  hd_open_reel(t, m)
+  t.run_for(400.0)
+  let source = look_words(t, msg("home_review_task_source"))
+  let title = look_words(t, "Ship the release notes")
+  let context = look_words(t, msg("home_deck_context"))
+  let body = look_words(t, "All notes are drafted.")
+  debug_assert(source.y < title.y && title.y < context.y && context.y < body.y, "head, Context, result")
+  debug_assert(context.words_look.size == comma_tokens::type_scale_text_xs.size && context.ink == comma_ui::colors().text_tertiary, "its label text-xs tertiary")
+  let mut time : Option[view::Drawn] = None
+  for d in t.drawn() {
+    if d.ink == comma_ui::colors().text_quaternary && d.words != "" && d.words != "·" && look_near(d.y + d.h / 2.0, source.y + source.h / 2.0) {
+      time = Some(d)
+    }
+  }
+  debug_assert(match time { Some(d) => d.x > source.x + source.w; None => false }, "its time after the name: " + hd_words(t).join(" | "))
+  let details = t.get(view::Role::Button, label=msg("home_review_task_details")).rect
+  let done = t.get(view::Role::Button, label=msg("home_review_action_approve_task")).rect
+  debug_assert(details.0 < done.0 && look_near(done.0 + done.2, 1000.0 - comma_tokens::space_xl) && look_near(done.3, comma_tokens::space_5xl) && look_near(details.3, comma_tokens::space_5xl), "Details first, Mark as done at the end, 40 high: \{done.0 + done.2}")
+  t.dispose()
+}
+
+test "a decision's options stand on one track, the chosen one raised; the words that go out keep one height under them" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = look_reel(m, [td_brief_row()])
+  let c = comma_ui::colors()
+  let label = look_words(t, msg("home_review_brief_options_label"))
+  let friday = look_words(t, "Friday")
+  let team = look_words(t, "Ask the team")
+  let track = match look_ground(t, team, c.bg_quaternary) { Some(d) => d; None => { debug_assert(false, "a track round both"); team } }
+  debug_assert(track.x <= friday.x && team.x + team.w <= track.x + track.w && look_near(track.h, comma_tokens::space_4xl + 4.0) && track.w < 400.0, "round both, as wide as they need: \{track.w} \{track.h}")
+  debug_assert(track.y >= label.y + label.h, "under its label")
+  let raised = fn(w : String) -> Bool {
+    match look_ground(t, look_words(t, w), c.main_panel_bg) { Some(d) => d.w < 200.0 && look_near(d.h, comma_tokens::space_4xl); None => false }
+  }
+  debug_assert(raised("Friday") && !raised("Ask the team"), "Friday raised")
+  let at = track.y
+  t.tap_text("Ask the team")
+  t.run_for(400.0)
+  debug_assert(raised("Ask the team") && !raised("Friday"), "then the other")
+  debug_assert(match look_ground(t, look_words(t, "Ask the team"), c.bg_quaternary) { Some(d) => look_near(d.y, at); None => false }, "the options where they were, though it has no words of its own")
+  t.dispose()
+}
+
+test "a decision's foot: Leave it, saying what it does under the pointer, the line to Comma, then the one filled button" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = look_reel(m, [td_brief_row()])
+  let c = comma_ui::colors()
+  let leave = t.get(view::Role::Button, label=msg("home_deck_action_done")).rect
+  let reply = msg("home_review_brief_reply_in_channel", args=[("channel", "#launch")])
+  let main = t.get(view::Role::Button, label=reply).rect
+  debug_assert(leave.0 < main.0 && look_near(leave.0, 440.0 + comma_tokens::space_md) && look_near(main.0 + main.2, 1000.0 - comma_tokens::space_xl), "Leave it at the start, the main action at the end: \{leave.0} \{main.0 + main.2}")
+  debug_assert(look_near(leave.3, comma_tokens::space_5xl) && look_near(main.3, comma_tokens::space_5xl), "both 40 high")
+  let mut filled = 0
+  for d in t.drawn() {
+    if d.ground == c.text_primary && d.alpha > 0.9 && d.h > 20.0 && d.x >= 440.0 && d.x + d.w <= 1000.5 {
+      filled += 1
+    }
+  }
+  debug_assert(filled == 1, "one filled control: \{filled}")
+  t.move_to(leave.0 + leave.2 / 2.0, leave.1 + leave.3 / 2.0)
+  t.run_for(900.0)
+  debug_assert(hd_shows(t, msg("home_deck_action_done_hint")), "what Leave it does: " + hd_words(t).join(" | "))
+  t.dispose()
+}
+
+test "a decision with one option says it in a well where it says more than the title, and nothing where it does not" {
+  let of = fn(label : String) -> comma_app_state::RoutineItem {
+    let r = td_brief_row()
+    comma_app_state::RoutineItem::{ ..r, detail: comma_app_state::RoutineDetail::{ ..r.detail, brief: Some(comma_app_state::RoutineBrief::{ delivery_mode: "task", understanding: "Kai wants a date.", options: [comma_app_state::RoutineBriefOption::{ label, draft: "", effect: "task" }] }) } }
+  }
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = look_reel(m, [of("Collect the open launch blockers")])
+  let words = look_words(t, "Collect the open launch blockers")
+  debug_assert(look_words(t, msg("home_deck_prompt")).y < words.y, "named Prompt")
+  debug_assert(match look_ground(t, words, well_bg()) { Some(d) => d.w > 500.0 && d.radius == comma_tokens::radius_xl; None => false }, "in a well as wide as the card's words")
+  t.dispose()
+  let m2 = comma_app_state::AppModel::new(tasks=[])
+  let t2 = look_reel(m2, [of("Answer Kai about the launch")])
+  debug_assert(!hd_shows(t2, msg("home_deck_prompt")) && hd_shows(t2, "Kai wants a date."), "the title says it: " + hd_words(t2).join(" | "))
+  t2.dispose()
+}
+
+test "a card Home brings the reader to is washed once; opened another way it is not" {
+  ui::set_reduced_motion(Some(false))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = hd_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_brief_row(), td_mail_row()])))
+  t.run_for(400.0)
+  // (the strongest the wash is over `ms`)
+  let washed = fn(ms : Double) -> Double {
+    let mut most = 0.0
+    let mut left = ms
+    while left > 0.0 {
+      t.run_shown(20.0)
+      left -= 20.0
+      for d in t.drawn() {
+        if d.edge.1 == comma_ui::alpha(comma_tokens::palette_brand_500, 0.45) && d.w > 500.0 && d.alpha > most {
+          most = d.alpha
+        }
+      }
+    }
+    most
+  }
+  hd_press(t, greeting_subtitle(m))
+  debug_assert(washed(1200.0) == 0.0, "opened from the greeting: none")
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FocusDeckItem("r-mail")))
+  debug_assert(washed(1400.0) > 0.5, "brought to it: washed")
+  debug_assert(washed(1200.0) == 0.0, "once")
+  t.key(ui::key_code_left)
+  let _ = washed(500.0)
+  t.key(ui::key_code_right)
+  debug_assert(washed(1400.0) == 0.0, "never again on coming back to it")
+  // (motion reduced: still washed, and sooner gone)
+  ui::set_reduced_motion(Some(true))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FocusDeckItem("r-mail")))
+  debug_assert(washed(300.0) > 0.5, "motion reduced: washed too")
+  let _ = washed(340.0)
+  debug_assert(washed(400.0) == 0.0, "and gone in 600 ms")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "the glance beside the card is the next card's own top: its source, its title and Comma's reading, nothing made up" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = look_reel(m, [td_long_row(), td_brief_row()])
+  let beside = fn(w : String) -> Option[view::Drawn] {
+    for d in t.drawn() {
+      if d.words == w && d.x > look_dialog.1 && d.alpha > 0.1 {
+        return Some(d)
+      }
+    }
+    None
+  }
+  match (beside("Slack"), beside("#launch"), beside("Answer Kai about the launch"), beside("Kai wants a ship date for the launch.")) {
+    (Some(s), Some(ch), Some(ti), Some(r)) => {
+      debug_assert(ch.x > s.x + s.w - 1.0 && ti.y > s.y && r.y > ti.y, "in the card's own order")
+      debug_assert(r.words_look.size == ti.words_look.size * comma_tokens::type_scale_text_sm.size / comma_tokens::type_scale_text_md.size || r.words_look.size == comma_tokens::type_scale_text_sm.size, "the reading text-sm")
+      debug_assert(r.ink == comma_ui::colors().text_primary, "in the text's own colour")
+    }
+    _ => debug_assert(false, "source, channel, title and reading: " + hd_words(t).join(" | "))
+  }
+  t.dispose()
+}
+
+test "a card's reading and a glance's, of several lines, read as one paragraph" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let r = td_brief_row()
+  let read = comma_app_state::RoutineBrief::{ delivery_mode: "send", understanding: "Kai wants a date.\nThe review is Friday.", options: [comma_app_state::RoutineBriefOption::{ label: "Friday", draft: "Friday.", effect: "reply" }] }
+  let t = look_reel(m, [
+    comma_app_state::RoutineItem::{ ..r, detail: comma_app_state::RoutineDetail::{ ..r.detail, brief: Some(read) } },
+    td_row("r-lines", "Review the outage", "Review the outage", TD_LINEAR_URL, comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, app_id: "linear", source_name: "Linear", quote: "The checkout failed.\nRefunds are due.\n\nTune the alert." }),
+  ])
+  let says = fn(w : String) -> Bool {
+    for d in t.drawn() {
+      if d.words == w && d.alpha > 0.1 {
+        return true
+      }
+    }
+    false
+  }
+  debug_assert(says("Kai wants a date. The review is Friday."), "the card's reading: " + hd_words(t).join(" | "))
+  debug_assert(says("The checkout failed. Refunds are due. Tune the alert."), "the glance's: " + hd_words(t).join(" | "))
+  t.dispose()
+}
+
+///|
+test "the bar of the card in the middle fills from its start as the card arrives; there at once with motion reduced" {
+  // (how far the white fill has come into its bar, 0 to 1, over the first frames of a step)
+  let lowest = fn(reduced : Bool) -> Double {
+    let m = comma_app_state::AppModel::new(tasks=[])
+    let t = look_reel(m, [td_brief_row(), td_mail_row()])
+    // (once the app stands: it sets the device's own preference as it is made)
+    ui::set_reduced_motion(Some(reduced))
+    t.key(ui::key_code_right)
+    let mut low = 1.0
+    for _i in 0..<8 {
+      t.run_shown(16.0)
+      let mut bar : Option[view::Drawn] = None
+      for d in t.drawn() {
+        if d.ground == 0xFFFFFF38L || d.ground == 0xFFFFFF99L {
+          bar = Some(d)
+        }
+        if d.ground == 0xFFFFFFFFL && d.h < 8.0 && d.w > 20.0 {
+          match bar {
+            Some(b) => {
+              let k = 1.0 + (d.x - b.x) / b.w
+              if k < low { low = k }
+            }
+            None => ()
+          }
+        }
+      }
+    }
+    t.dispose()
+    ui::set_reduced_motion(None)
+    low
+  }
+  let (moving, still) = (lowest(false), lowest(true))
+  debug_assert(moving < 0.9, "fills: \{moving}")
+  debug_assert(still == 1.0, "at once: \{still}")
+}
+
+test "what was settled is said under the card, one gap below it, coming in, with its Undo" {
+  ui::set_reduced_motion(Some(false))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = look_reel(m, [td_brief_row(), td_mail_row()])
+  hd_leave(t)
+  let mut faint = false
+  for _i in 0..<10 {
+    t.run_shown(16.0)
+    for d in t.drawn() {
+      if d.words == msg("home_review_undo") && dof_seen(d) > 0.0 && dof_seen(d) < 0.95 {
+        faint = true
+      }
+    }
+  }
+  debug_assert(faint, "fades in")
+  t.run_shown(600.0)
+  let undo = t.get(view::Role::Button, label=msg("home_review_undo")).rect
+  let mut pill : Option[view::Drawn] = None
+  for d in t.drawn() {
+    if d.ground == card_bg() && d.x < undo.0 && d.x + d.w > undo.0 + undo.2 && d.y <= undo.1 && d.y + d.h >= undo.1 + undo.3 && d.h < 60.0 {
+      pill = Some(d)
+    }
+  }
+  match pill {
+    // (the card 720 high in a window of 900)
+    Some(p) => {
+      let card_foot = look_ground(t, look_words(t, "Reply to Dana about the contract"), comma_ui::colors().main_panel_bg)
+      debug_assert(match card_foot { Some(c) => look_near(p.y, c.y + c.h + comma_tokens::space_xl) && look_near(p.x + p.w / 2.0, c.x + c.w / 2.0); None => false }, "one gap under the card, on its middle: \{p.y}")
+    }
+    None => debug_assert(false, "its note: " + hd_words(t).join(" | "))
+  }
+  // (put back by its Undo, it fades out a little lower and is gone; its words, not its button, which says it takes no press)
+  let note = match m.ui.settled.get() { Some(r) => settled_summary(r); None => "" }
+  let mut stood = 0.0
+  for d in t.drawn() {
+    if d.words == note { stood = d.y }
+  }
+  debug_assert(stood > 0.0, "said: " + note)
+  t.tap(undo.0 + undo.2 / 2.0, undo.1 + undo.3 / 2.0)
+  let mut lower = false
+  let mut fading = false
+  for _i in 0..<10 {
+    t.run_shown(16.0)
+    for d in t.drawn() {
+      if d.words == note && dof_seen(d) > 0.0 && dof_seen(d) < 0.95 {
+        fading = true
+      }
+      if d.words == note && d.y > stood + 1.0 {
+        lower = true
+      }
+    }
+  }
+  debug_assert(fading, "fades out")
+  debug_assert(lower, "going down")
+  t.run_shown(300.0)
+  debug_assert(!hd_shows(t, note), "then gone")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "a greeting too long for one line breaks into even lines" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = hd_page(m)
+  let said = greeting_title(greeting_name(m.account.get()), m.clock.get())
+  let mut even = false
+  for d in t.drawn() {
+    if d.words == said { even = d.words_look.balance && d.words_look.wrap }
+  }
+  debug_assert(even, "balanced: " + hd_words(t).join(" | "))
+  t.dispose()
+}
+
+test "the whole window blurs behind the open decisions, its bar and rail with it, and clears as they close" {
+  ui::set_reduced_motion(Some(false))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = look_reel(m, [td_brief_row()])
+  // (what is as large as the window and holds all but the layer)
+  let behind = fn() -> Double {
+    let mut out = 0.0
+    for d in t.drawn() {
+      if d.x == 0.0 && d.y == 0.0 && d.w == 1440.0 && d.h == 900.0 && d.blur > out { out = d.blur }
+    }
+    out
+  }
+  debug_assert(look_near(behind(), comma_tokens::space_3xl), "blurred: \{behind()}")
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(behind() == 0.0, "clear again: \{behind()}")
+  // (left for another page while they are open: nothing stays blurred)
+  hd_open_reel(t, m)
+  t.run_for(400.0)
+  debug_assert(behind() > 0.0, "open again")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  t.run_for(600.0)
+  debug_assert(behind() == 0.0 && !m.ui.deck_open.get(), "clear on another page: \{behind()}")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}

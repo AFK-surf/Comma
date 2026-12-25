@@ -748,7 +748,7 @@ pub fn run_electron_handoff(
     fs_write_journal(journal, text, retries=if left <= 0L { 0 } else { (left / 200L).to_int() })
   }
   handoff_launch(place, hooks, journal, write, fn(wrote : Bool, mark : () -> Bool) {
-    import_electron_sign_ins(w, os, channel, place.electron, place.sep, secrets, wrote, mark)
+    handoff_sign_ins(pion_dir, fn() { import_electron_sign_ins(w, os, channel, place.electron, place.sep, secrets, wrote, mark) })
   })
 }
 
@@ -1575,6 +1575,58 @@ pub fn handoff_refusal(identity : AppIdentity, build_channel : comma_protocol::C
   }
 }
 
+///| Opens what the Electron app in `electron` sealed with `safeStorage`: Ok(None) it does not open (no key for it, or not its
+/// key), Err the key could not be read now. The key is read at the first use and once found held for the rest.
+pub fn electron_sealed_opener(w : World, os : DesktopOs, channel : comma_protocol::CommaChannel, electron : String, sep : String) -> (Bytes) -> Result[Option[String], String] {
+  // (macOS: the keychain's password; Windows: `Local State`)
+  let found : Array[String] = []
+  fn(sealed : Bytes) -> Result[Option[String], String] {
+    match os {
+      DesktopOs::MacOS => {
+        if found.length() == 0 {
+          let (service, account) = electron_safe_storage(channel)
+          let (status, data) = comma_net::keychain_read(service, account)
+          match macos_keychain_read_of(status, data) {
+            KeychainRead::KeyFound(password) => found.push(password)
+            // (no such item: certainly no key; refused or failed: not known now)
+            KeychainRead::KeyMissing => return Ok(None)
+            _ => return Err("the keychain did not answer")
+          }
+        }
+        Ok(open_electron_session_mac(sealed, found[0]))
+      }
+      DesktopOs::Windows => {
+        if found.length() == 0 {
+          let ls_path = electron + sep + "Local State"
+          let k = ls_fs_kind(ls_path)
+          if k == "none" {
+            return Ok(None)
+          }
+          if !k.starts_with("file:") {
+            return Err("Local State is not a plain file")
+          }
+          match fs_read(w, ls_path) {
+            Ok(ls) => found.push(ls)
+            Err(e) => return Err(e)
+          }
+        }
+        Ok(open_electron_session_windows(sealed, found[0], native_dpapi_unprotect))
+      }
+      DesktopOs::Linux => Ok(None)
+    }
+  }
+}
+
+///| What the sign-in step comes to in this app's data directory `dir`: `take`'s, but none once the person reset this app
+/// (they sign in themselves), and tried again while it cannot be told whether they did.
+pub fn handoff_sign_ins(dir : String, take : () -> String) -> String {
+  match legacy_import_ended(dir) {
+    Some(true) => "skipped"
+    Some(false) => take()
+    None => "retry"
+  }
+}
+
 fn import_electron_sign_ins(
   w : World,
   os : DesktopOs,
@@ -1587,7 +1639,7 @@ fn import_electron_sign_ins(
 ) -> String {
   let sealed_path = electron + sep + "secure-session.bin"
   import_sign_ins(SignInSources::{
-    read_vault: fn() { secrets.get(comma_net::VAULT_KEY) },
+    read_vault: fn() { comma_net::read_secret(secrets, comma_net::VAULT_KEY) },
     write_vault: fn(d : String) { secrets.set(comma_net::VAULT_KEY, d) is Ok(_) },
     read_sealed: fn() {
       // (certainly none, or there and read whole; anything else is not known and tried again)
@@ -1604,36 +1656,7 @@ fn import_electron_sign_ins(
           }
       }
     },
-    open_sealed: fn(sealed : Bytes) {
-      match os {
-        DesktopOs::MacOS => {
-          let (service, account) = electron_safe_storage(channel)
-          let (status, data) = comma_net::keychain_read(service, account)
-          match macos_keychain_read_of(status, data) {
-            KeychainRead::KeyFound(password) => Ok(open_electron_session_mac(sealed, password))
-            // (no such item: certainly no key; refused or failed: not known now)
-            KeychainRead::KeyMissing => Ok(None)
-            _ => Err("the keychain did not answer")
-          }
-        }
-        DesktopOs::Windows => {
-          let ls_path = electron + sep + "Local State"
-          match ls_fs_kind(ls_path) {
-            "none" => Ok(None)
-            k =>
-              if !k.starts_with("file:") {
-                Err("Local State is not a plain file")
-              } else {
-                match fs_read(w, ls_path) {
-                  Ok(ls) => Ok(open_electron_session_windows(sealed, ls, native_dpapi_unprotect))
-                  Err(e) => Err(e)
-                }
-              }
-          }
-        }
-        DesktopOs::Linux => Ok(None)
-      }
-    },
+    open_sealed: electron_sealed_opener(w, os, channel, electron, sep),
   }, wrote~, mark~)
 }
 

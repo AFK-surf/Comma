@@ -146,21 +146,30 @@ function Check-CacheOpened([string]$Step, [bool]$Require) {
   }
 }
 
+# What the import's record says once this build's import is done (comma_core's LEGACY_SETTINGS_DONE_ALL): "2" by a build
+# that takes the Electron app's own small files too, whose log lines ("config import: ") came with that word; "true" by
+# one before it. Such a record is kept over an update until the newer build's own.
+function Settings-DoneWord([string]$ExeText) {
+  if ($ExeText.Contains("config import: ")) { return "2" }
+  return "true"
+}
+
 # After the takeover (T6) or an update (T7): the import as the build took it.
 function Check-Settings([string]$Step) {
   Settings-Untouched $Step
   if (-not $script:PrefsSeen) { return }
   $exe = Join-Path $InstallRoot "current\$ExeName"
-  $has = $false
-  try { $has = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($exe)).Contains("settings import: ") } catch { }
-  if (-not $has) {
+  $exeText = ""
+  try { $exeText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($exe)) } catch { }
+  if (-not $exeText.Contains("settings import: ")) {
     Say "$($Step): this build has no settings import (no 'settings import: ' in $ExeName): its settings are not judged"
     $Summary["settings_import_$Step"] = "not in this build"
     return
   }
-  # (the store read until the import's record is there, up to 60 s: the import's batch is answered after the start)
+  $doneWord = Settings-DoneWord $exeText
+  # (the store read until this build's record is there, up to 60 s: the import's batch is answered after the start)
   $st = $null; $d = (Get-Date).AddSeconds(60)
-  while ((Get-Date) -lt $d) { $st = Settings-Store; if ($st -and -not $st.Contains("error") -and $st.done -ceq "true") { break }; Start-Sleep -Seconds 2 }
+  while ((Get-Date) -lt $d) { $st = Settings-Store; if ($st -and -not $st.Contains("error") -and $st.done -ceq $doneWord) { break }; Start-Sleep -Seconds 2 }
   $Summary["settings_store_$Step"] = $st
   $lines = @(foreach ($dir in @((Join-Path $PionData "host\logs"), (Join-Path $PionData "logs"))) { if (Test-Path -LiteralPath $dir) { foreach ($f in Get-ChildItem -LiteralPath $dir -Filter "*.log" -File -ErrorAction SilentlyContinue) { try { (Read-Shared $f.FullName) -split "`r?`n" | Where-Object { $_ -match "settings import: " } } catch { } } } })
   $Summary["settings_import_log_$Step"] = $lines
@@ -168,7 +177,7 @@ function Check-Settings([string]$Step) {
   if (-not $st -or $st.Contains("error")) { Verdict $Step "the build's store holds the Electron app's settings" $false "$(if ($st) { $st.error } else { 'no cache.sqlite under the data folder' })"; return }
   $p = $st.prefs
   $get = { param($k) if ($p.Contains($k)) { $p[$k] } else { "<absent>" } }
-  Verdict $Step "the import is recorded done (comma.legacy-settings-done)" ($st.done -ceq "true") "'$($st.done)'"
+  Verdict $Step "the import is recorded done (comma.legacy-settings-done)" ($st.done -ceq $doneWord) "'$($st.done)', '$doneWord' by this build"
   Verdict $Step "theme: dark" ((& $get "theme") -ceq "dark") "theme '$(& $get 'theme')'"
   Verdict $Step "language: Chinese (comma.client-settings locale zh)" ($st.locale -ceq "zh") "locale '$($st.locale)'"
   Verdict $Step "usage analytics: off" ((& $get "usageAnalyticsEnabled") -ceq "false") "usageAnalyticsEnabled '$(& $get 'usageAnalyticsEnabled')'"

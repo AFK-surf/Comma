@@ -120,13 +120,6 @@ fn set_bounded_str(m : Map[String, String], o : Array[String], k : String, v : S
 fn set_bounded_i64(m : Map[String, Int64], o : Array[String], k : String, v : Int64, lim : Int) -> Unit { m.set(k, v); lru_touch(o, k); while o.length() > lim { m.remove(o.remove(0)) } }
 fn set_bounded_bool(m : Map[String, Bool], o : Array[String], k : String, v : Bool, lim : Int) -> Unit { m.set(k, v); lru_touch(o, k); while o.length() > lim { m.remove(o.remove(0)) } }
 
-fn rt_truncate_utf8(s : String, max_bytes : Int) -> String {
-  if s.length() <= max_bytes { return s }
-  let mut cut = max_bytes
-  while cut > 0 && (s.code_unit_at(cut) & 0xC0) == 0x80 { cut = cut - 1 }
-  s.slice(0, cut).to_string()
-}
-
 fn rt_msg_before(a : comma_protocol::SalixMessage, b : comma_protocol::SalixMessage) -> Bool {
   let (asq, bsq) = (a.seq.unwrap_or(9223372036854775807L), b.seq.unwrap_or(9223372036854775807L))
   if asq != bsq { asq < bsq } else { a.created_at.unwrap_or(0.0) < b.created_at.unwrap_or(0.0) }
@@ -648,7 +641,8 @@ fn Core::on_router_threads_cmd(self : Core, cmd : RouterThreadsCmd) -> Unit {
         None => ()
       }
       let t_key = rt_thread_key(t)
-      let text = (match text_opt { Some(s) => s; None => self.rt.drafts.get(t_key).unwrap_or("") }).trim(" \t\r\n").to_string()
+      // (`.trim()`, and the preview's `.slice(0, 200)`, are JavaScript's: any Unicode space, UTF-16 units)
+      let text = comma_protocol::trim_es_whitespace(match text_opt { Some(s) => s; None => self.rt.drafts.get(t_key).unwrap_or("") })
       if text == "" { self.rt.last_error = Some("Message text is required."); return }
       let crid = match crid_opt { Some(id) if id != "" => id; _ => self.send_id() }
       let entry = self.rt_ensure_thread(t)
@@ -658,7 +652,7 @@ fn Core::on_router_threads_cmd(self : Core, cmd : RouterThreadsCmd) -> Unit {
       let prev_s = entry.summary
       let opt_s = match prev_s {
         Some(ps) => {
-          let next = comma_protocol::ThreadSummary::{ ..ps, reply_count: ps.reply_count + 1, last_reply_at: self.now.to_double(), last_reply_preview: Some(rt_truncate_utf8(text, 200)), last_reply_actor_type: Some("user") }
+          let next = comma_protocol::ThreadSummary::{ ..ps, reply_count: ps.reply_count + 1, last_reply_at: self.now.to_double(), last_reply_preview: Some(comma_protocol::utf16_prefix(text, 200)), last_reply_actor_type: Some("user") }
           entry.summary = Some(next)
           for k in self.rt.lists.keys() { match self.rt.lists.get(k) { Some(l) if l.conv_key == entry.conv_key => self.rt_upsert_list_summary(l, next); _ => () } }
           Some(next)

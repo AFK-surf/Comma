@@ -34,4 +34,5 @@ test "Reply wait e2e: a send from Home thinks; no reply in 150 s, the core wakes
   t.run_shown(600.0)
   debug_assert(t.query(view::Role::Status, label=comma_app::msg("chat_timeout")) is Some(_), "Home's line: the message went and no reply came")
   debug_assert(t.query(view::Role::Status, label=comma_app::msg("chat_activity_thinking")) is None, "no longer thinking")
+  b.assert_current()
 }

@@ -30,8 +30,8 @@ const paramsOf = (key) => {
 };
 
 const targetPkgs = [
-  "comma_app", "comma_app_state", "comma_bridge", "comma_core", "comma_desktop",
-  "comma_harness", "comma_host", "comma_i18n", "comma_mobile", "comma_net",
+  "comma_android", "comma_app", "comma_app_state", "comma_bridge", "comma_core", "comma_desktop",
+  "comma_harness", "comma_host", "comma_i18n", "comma_mobile", "comma_net", "comma_phone",
   "comma_ui", "comma_ui_shots", "comma_web",
 ];
 const files = [];
@@ -133,7 +133,7 @@ for (const file of files.sort()) {
 // (the `en_zh(` lines each package keeps until its words are in the shared catalogs; 0 where none is listed)
 const enZhCaps = {
   comma_app: 1,
-  comma_mobile: 96,
+  comma_mobile: 88,
   comma_ui_shots: 2,
   comma_web: 1,
 };

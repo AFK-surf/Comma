@@ -1,0 +1,30 @@
+// A reference on Home opened inside Comma (RouteScreens.tsx `onOpenInCommaBrowser`): each kind of address in its own
+// place, never handed to the system's browser.
+
+fn oic(url : String, source : String) -> (AppModel, Array[Effect]) {
+  let m = AppModel::new()
+  let fx = m.dispatch(AppAction::Surface(SurfaceAct::OpenInComma(url, source)))
+  (m, fx)
+}
+
+test "open in Comma: an email or a still.fail chat opens its own tab with the connection it was found through; a System File its file; a web page a browser page" {
+  for x in [("mail", "https://mail.google.com/mail/u/0/#inbox/m1"), ("mail", "https://outlook.office.com/mail/inbox/id/a"), ("stillfail", "https://still.fail/o/acme/station-1/chat-1")] {
+    let (m, fx) = oic(x.1, "conn_2")
+    debug_assert(m.sidebar.tabs.get() == [SideTab::Link(LinkTab::{ kind: x.0, href: x.1, source: "conn_2", title: "" })], "its own tab, read through its connection: " + x.1)
+    debug_assert(m.right_sidebar_open.get() && m.ui.browser_tabs.get().length() == 0 && !fx.contains(Effect::Surface(SurfaceFx::OpenUrl(x.1))), "in the sidebar, no page of the browser's: " + x.1)
+  }
+  let (file, _) = oic("comma:system-file/memory/notes.md", "")
+  debug_assert(file.sidebar.tabs.get() == [SideTab::Drive(system_file_tab("/memory/notes.md"))] && file.right_sidebar_open.get(), "the System File's tab")
+  let url = "https://linear.app/acme/issue/OPS-7"
+  let (page, fx) = oic(url, "conn_3")
+  let pages = page.ui.browser_tabs.get()
+  debug_assert(pages.length() == 1 && pages[0].url == url && page.right_sidebar_open.get(), "a page of the sidebar's browser")
+  debug_assert(!fx.contains(Effect::Surface(SurfaceFx::OpenUrl(url))), "never the system's browser")
+}
+
+test "open in Comma: an address of another scheme, or none, opens nothing" {
+  for url in ["javascript:alert(1)", "file:///etc/hosts", "mailto:lin@example.com", "example.com/a", ""] {
+    let (m, fx) = oic(url, "")
+    debug_assert(m.ui.browser_tabs.get().length() == 0 && m.sidebar.tabs.get().length() == 0 && !m.right_sidebar_open.get() && fx.length() == 0, "nothing for [" + url + "]")
+  }
+}

@@ -2,8 +2,10 @@
 // chat/workspace-chat.ts`), resolved by `POST /groups/:g/assistant-chat` (`chat/http.ts:268`). A chat found before is
 // shown at once (kept on the device per workspace) and confirmed or replaced by the server's answer; while the
 // workspace is still being made the core asks again after the server's hint (1..10 s). Words sent before the chat is
-// known wait and go once it is. Sending, streaming the reply and stopping it are the chat's own (chat.pion). The
-// Router's unread replies come from `router-notifications` (`notifications.ts:329`, `:345`).
+// known wait and go once it is. A chat found before is shown no more once the server says the workspace is still being
+// made, or that this account has none (`#start`: `chat: null`); a server or network failure leaves it shown, with
+// `error`. Sending, streaming the reply and stopping it are the chat's own (chat.pion).
+// The Router's unread replies come from `router-notifications` (`notifications.ts:329`, `:345`).
 //
 // Bounds: one resolution at a time, one request per wait while the workspace is made, nothing after an answer that
 // settles it (a failure waits for the next `OpenHomeChat` and lets go of the words held); at most 20 words held.
@@ -21,6 +23,9 @@ pub struct HomeChatView {
   pub chat : Option[ChatView]
   // Shown from the device; the server has not confirmed it yet.
   pub kept : Bool
+  // Why the chat could not be resolved: with `failed`, or with `ready` where the chat shown is one found before that the
+  // server could not confirm (workspace-chat.ts `error` with a `kept` chat). `unauthorized` a 401, `no_workspace` a 403
+  // or 404 (WorkspaceChatResolver.ts `#resolve`), else the server's code. `OpenHomeChat` asks again.
   pub error : Option[String]
   // Words waiting for the chat.
   pub queued : Int
@@ -53,7 +58,7 @@ pub fn Core::home_chat(self : Core) -> HomeChatView {
     HomeStatus::Idle => ("idle", None, None)
     HomeStatus::Resolving => ("loading", None, None)
     HomeStatus::Provisioning(_) => ("provisioning", None, None)
-    HomeStatus::Ready(c) => ("ready", Some(c), None)
+    HomeStatus::Ready(c) => ("ready", Some(c), if h.error == "" { None } else { Some(h.error) })
     HomeStatus::Failed(e) => ("failed", None, Some(e))
   }
   let chat = match conv {
@@ -134,7 +139,8 @@ fn Core::open_home_chat_with(self : Core, user_open : Bool) -> Unit {
       self.open_chat(h.group, c)
       self.release_held()
     }
-    _ =>
+    // (only before the first answer: a Retry after a refusal does not bring back a chat found before)
+    HomeStatus::Idle =>
     match self.kept.get(self.acct_key("home_chat:" + w.id)) {
       Some(c) => {
         h.status = HomeStatus::Ready(c)
@@ -146,6 +152,7 @@ fn Core::open_home_chat_with(self : Core, user_open : Bool) -> Unit {
       }
       None => ()
     }
+    _ => ()
   }
   self.resolve_home()
   self.request_router_unread()
@@ -176,6 +183,8 @@ fn Core::on_home_chat(self : Core, ws : String, v : json::Json) -> Unit {
   h.resolving = false
   match comma_protocol::decode_assistant_chat(v, "$") {
     Ok(comma_protocol::AssistantChat::Provisioning(retry)) => {
+      self.leave_kept_home()
+      h.error = ""
       match h.status {
         HomeStatus::Ready(_) => ()
         _ => h.status = HomeStatus::Provisioning(retry)
@@ -189,6 +198,7 @@ fn Core::on_home_chat(self : Core, ws : String, v : json::Json) -> Unit {
       h.status = HomeStatus::Ready(conv.id)
       match prev { Some(before) => if before != conv.id { self.close_chat(before) }; None => () }
       h.kept = false
+      h.error = ""
       let k = self.acct_key("home_chat:" + ws)
       if self.kept.get(k) != Some(conv.id) {
         self.kept.set(k, conv.id)
@@ -219,18 +229,46 @@ fn Core::on_home_chat(self : Core, ws : String, v : json::Json) -> Unit {
   self.bump_home()
 }
 
+// A chat found before that the server's answer does not confirm: shown no more (kept on the device still). One the
+// server confirmed stays.
+fn Core::leave_kept_home(self : Core) -> Unit {
+  let h = self.live.home
+  match h.status {
+    HomeStatus::Ready(c) if h.kept => {
+      h.kept = false
+      h.status = HomeStatus::Resolving
+      self.close_chat(c)
+    }
+    _ => ()
+  }
+}
+
+// (WorkspaceChatResolver.ts `#resolve`: a 401 is `unauthorized`, a 403 or 404 `hidden`, whatever its code)
+fn home_refusal(e : comma_protocol::ApiError) -> Option[String] {
+  match e.status {
+    Some(401) => Some("unauthorized")
+    Some(403) | Some(404) => Some("no_workspace")
+    _ => None
+  }
+}
+
 fn Core::on_home_chat_error(self : Core, ws : String, e : comma_protocol::ApiError) -> Unit {
   let h = self.live.home
   if ws != h.workspace {
     return
   }
   h.resolving = false
-  // A chat shown from the device stays; otherwise the failure shows until the next `OpenHomeChat`, and the words held
-  // for it are sent with none (the app gives them back to the person: RouteScreens.tsx `setPendingDraft`).
+  let refused = home_refusal(e)
+  let why = refused.unwrap_or(e.code)
+  if refused is Some(_) {
+    self.leave_kept_home()
+  }
+  // A chat shown stays, the failure in `error`; otherwise the failure shows until the next `OpenHomeChat`, and the
+  // words held for it are sent with none (the app gives them back to the person: RouteScreens.tsx `setPendingDraft`).
   match h.status {
-    HomeStatus::Ready(_) => ()
+    HomeStatus::Ready(_) => h.error = why
     _ => {
-      h.status = HomeStatus::Failed(e.code)
+      h.status = HomeStatus::Failed(why)
       self.pause_home_held_on_error()
     }
   }
@@ -311,43 +349,24 @@ fn Core::request_router_unread(self : Core) -> Unit {
   }
 }
 
-// Read up to the newest reply the server named, else the chat's newest message.
-fn Core::mark_home_read(self : Core) -> Unit {
+// Read up to `message`, the newest reply the reader was shown, in the scope they saw: with thread replies folded the main
+// chat's read position moves, each thread keeping its own unread state (useMarkHomeRouterRead.ts `scope`).
+fn Core::mark_home_read(self : Core, message : String) -> Unit {
   let h = self.live.home
-  if h.group == "" {
+  if h.group == "" || message == "" {
     return
   }
-  let latest = match h.unread {
-    Some(u) => u.latest_message_id
+  let read_scope = match self.home_conversation() {
+    Some(c) => match self.chats.get(c) { Some(chat) => match chat.message_scope { Some(sc) => Some(sc.as_str()); None => None }; None => None }
     None => None
   }
-  let message = match latest {
-    Some(m) => Some(m)
-    None =>
-    match self.home_conversation() {
-      Some(c) =>
-      match self.chats.get(c) {
-        Some(chat) => if chat.messages.length() > 0 { Some(chat.messages[chat.messages.length() - 1].message_id) } else { None }
-        None => None
-      }
-      None => None
+  if self.live_request("POST", comma_protocol::router_read_path(h.group), Some(comma_protocol::router_read_body(message, thread_scope=read_scope)), LiveReq::RouterRead(h.group)) {
+    h.reply_since_read = false
+    h.read_generation = h.read_generation + 1
+    if h.read_error != None {
+      h.read_error = None
+      self.bump_home()
     }
-  }
-  match message {
-    Some(m) =>
-    if m != "" {
-      // (what the reader saw: with thread replies folded the main chat's read position moves, each thread keeping its
-      // own unread state (useMarkHomeRouterRead.ts `scope`))
-      let read_scope = match self.home_conversation() {
-        Some(c) => match self.chats.get(c) { Some(chat) => match chat.message_scope { Some(sc) => Some(sc.as_str()); None => None }; None => None }
-        None => None
-      }
-      if self.live_request("POST", comma_protocol::router_read_path(h.group), Some(comma_protocol::router_read_body(m, thread_scope=read_scope)), LiveReq::RouterRead(h.group)) {
-        h.reply_since_read = false
-        h.read_generation = h.read_generation + 1
-      }
-    }
-    None => ()
   }
 }
 
@@ -366,9 +385,12 @@ fn Core::on_router_unread(self : Core, group : String, v : json::Json, read : Bo
   match comma_protocol::decode_router_unread(v, "$") {
     Ok(u) => {
       h.unread = Some(u)
-      h.read_error = None
+      // (a count read says nothing of a read refused: that one is still to be sent again)
+      if read {
+        h.read_error = None
+      }
     }
-    Err(_) => h.read_error = Some("bad_response")
+    Err(_) => if read { h.read_error = Some("bad_response") }
   }
   self.bump_home()
 }
@@ -376,7 +398,7 @@ fn Core::on_router_unread(self : Core, group : String, v : json::Json, read : Bo
 fn Core::on_router_unread_error(self : Core, group : String, e : comma_protocol::ApiError, read : Bool, generation~ : Int = 0) -> Unit {
   if !read && !self.finish_router_unread(group, generation) { return }
   let h = self.live.home
-  if group == h.group {
+  if group == h.group && read {
     h.read_error = Some(e.code)
     self.bump_home()
   }

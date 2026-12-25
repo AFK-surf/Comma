@@ -101,7 +101,7 @@ fn read_device_cache(w : World, path : String, log : (String) -> Unit) -> (dyn c
   let keys = [
     (comma_core::SETTINGS_KEY, None),
     (comma_core::PREFS_KEY, Some("[[\"usageAnalyticsEnabled\",null]]")),
-    (comma_core::LEGACY_SETTINGS_DONE_KEY, Some("true")),
+    (comma_core::LEGACY_SETTINGS_DONE_KEY, Some(comma_core::LEGACY_SETTINGS_DONE_ALL)),
     (comma_core::CREDIT_DISMISSED_KEY, None),
     (comma_protocol::MEETING_JOURNAL_KEY, None),
     (comma_core::STATION_KEY_DOC, None),

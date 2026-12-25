@@ -430,7 +430,7 @@ fn OnboardingSheet::tree(self : OnboardingSheet, root : view::View) -> Unit {
     }
     self.was_front = front
   }, at_start=false)
-  comma_app::onboarding_sheet_tree(root, m, dock=fn() { dock.get() }, focused=fn() { ui::window_focused_of(mounted_wid) })
+  comma_app::onboarding_sheet_tree(root, m, dock=fn() { let d = dock.get(); (d.0, d.1 / window_zoom_factor(m)) }, focused=fn() { ui::window_focused_of(mounted_wid) })
 }
 
 // --- The sound ---------------------------------------------------------------------------------------------------

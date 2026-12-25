@@ -12,11 +12,12 @@
 import "json"
 
 pub let MAIN_WINDOW_SIZE_FILE : String = "main-window-size.json"
-// (the window's least size and first size, as main.pion has always said them to `hostapi::window_setup`)
-pub let MAIN_WINDOW_MIN_W : Int = 720
-pub let MAIN_WINDOW_MIN_H : Int = 520
-pub let MAIN_WINDOW_DEFAULT_W : Int = 1280
-pub let MAIN_WINDOW_DEFAULT_H : Int = 820
+// (the window's least size and first size, the Electron app's: MIN_MAIN_WINDOW_SIZE and DEFAULT_MAIN_WINDOW_SIZE,
+// window-options.ts; the host fits the first into the screen's work area)
+pub let MAIN_WINDOW_MIN_W : Int = 500
+pub let MAIN_WINDOW_MIN_H : Int = 640
+pub let MAIN_WINDOW_DEFAULT_W : Int = 1440
+pub let MAIN_WINDOW_DEFAULT_H : Int = 1024
 // (no window is kept larger than this on either side: a file saying more is read as this)
 pub let MAIN_WINDOW_MAX_SIDE : Int = 16384
 pub let MAIN_WINDOW_RESIZE_DEBOUNCE_MS : Int64 = 250L
@@ -84,6 +85,15 @@ pub fn parse_main_window_size(raw : String) -> Option[MainWindowSize] {
       maximized: v.get_bool("maximized") == Some(true),
     })
     _ => None
+  }
+}
+
+///|
+/// The size the main window first opens at: as it was kept, else the default.
+pub fn main_window_first_size(saved : Option[MainWindowSize]) -> (Int, Int) {
+  match saved {
+    Some(s) => (s.width, s.height)
+    None => (MAIN_WINDOW_DEFAULT_W, MAIN_WINDOW_DEFAULT_H)
   }
 }
 

@@ -108,12 +108,12 @@ test "dropdown: choosing an option sets it and closes the list" {
   let t = layered(fn(p : view::View, layer : Layer) {
     let _ = dropdown_node(p, layer, ["Auto detect", "English"], chosen, label="Language", width=200.0)
   })
-  t.click(view::Role::Button, label="Language")
+  t.click(view::Role::Button, label="Language: Select option")
   t.run_shown(400.0)
-  t.click(view::Role::MenuItemRadio, label="English")
+  t.click(view::Role::Option, label="English")
   t.run_shown(400.0)
   debug_assert(chosen.get() == 1, "English chosen")
-  debug_assert(t.query(view::Role::MenuItemRadio, label="English") is None, "the list closed")
+  debug_assert(t.query(view::Role::Option, label="English") is None, "the list closed")
   t.dispose()
 }
 
@@ -121,13 +121,13 @@ test "dropdown: sm vs md heights, placeholder, keyboard selection, Escape cancel
   let chosen = signals::signal(-1)
   let disabled_chosen = signals::signal(0)
   let t = layered(fn(p : view::View, layer : Layer) {
-    let _ = dropdown_node(p, layer, ["Light", "Dark", "System"], chosen, label="Theme", placeholder="Choose theme", width=200.0, size=ControlSize::ControlSm)
-    let _ = dropdown_node(p, layer, ["LockedOption"], disabled_chosen, label="LockedSelect", width=200.0, size=ControlSize::ControlMd, disabled=fn() { true })
+    let _ = dropdown_node(p, layer, ["Light", "Dark", "System"], chosen, label="Theme", placeholder="Choose theme", width=200.0, rows=SelectRows::RowsSm)
+    let _ = dropdown_node(p, layer, ["LockedOption"], disabled_chosen, label="LockedSelect", width=200.0, rows=SelectRows::RowsMd, disabled=fn() { true })
   })
-  let (_, _, _, h_sm) = rect_of(t, view::Role::Button, "Theme")
+  let (_, _, _, h_sm) = rect_of(t, view::Role::Button, "Theme: Choose theme")
   let (_, _, _, h_md) = rect_of(t, view::Role::Button, "LockedSelect: LockedOption")
-  debug_assert((h_sm - 28.0).abs() < 0.01 && (h_md - 32.0).abs() < 0.01, "dropdown heights sm=28 md=32, got \{h_sm} vs \{h_md}")
-  let r_sm = rect_of(t, view::Role::Button, "Theme")
+  debug_assert((h_sm - 36.0).abs() < 0.01 && (h_md - 40.0).abs() < 0.01, "dropdown heights sm=36 md=40, got \{h_sm} vs \{h_md}")
+  let r_sm = rect_of(t, view::Role::Button, "Theme: Choose theme")
   let r_md = rect_of(t, view::Role::Button, "LockedSelect: LockedOption")
   let mut rad_sm = -1.0
   let mut rad_md = -1.0
@@ -139,21 +139,21 @@ test "dropdown: sm vs md heights, placeholder, keyboard selection, Escape cancel
       rad_md = d.radius
     }
   }
-  debug_assert((rad_sm - 6.0).abs() < 0.01 && (rad_md - 8.0).abs() < 0.01, "dropdown radii sm=6 md=8, got \{rad_sm} vs \{rad_md}")
+  debug_assert((rad_sm - 8.0).abs() < 0.01 && (rad_md - 8.0).abs() < 0.01, "dropdown radii 8 at every size, got \{rad_sm} vs \{rad_md}")
   debug_assert(t.find("Choose theme") is Some(_), "placeholder shown when nothing chosen")
   // Disabled dropdown cannot open
   let (dx, dy, dw, dh) = rect_of(t, view::Role::Button, "LockedSelect: LockedOption")
   t.tap(dx + dw / 2.0, dy + dh / 2.0)
   t.run_shown(300.0)
-  debug_assert(t.query(view::Role::MenuItemRadio, label="LockedOption") is None, "disabled dropdown never opens")
+  debug_assert(t.query(view::Role::Option, label="LockedOption") is None, "disabled dropdown never opens")
   // Open, Escape closes without changing selection
-  t.click(view::Role::Button, label="Theme")
+  t.click(view::Role::Button, label="Theme: Choose theme")
   t.run_shown(400.0)
   t.key(ui::key_escape)
   t.run_shown(400.0)
   debug_assert(chosen.get() == -1, "Escape closes dropdown without changing selection")
   // Open, ArrowDown -> Dark, Enter commits
-  t.click(view::Role::Button, label="Theme")
+  t.click(view::Role::Button, label="Theme: Choose theme")
   t.run_shown(400.0)
   t.key(ui::key_code_down)
   t.run_shown(100.0)
@@ -628,13 +628,13 @@ test "dialog: dropdown using window layer renders above dialog body and never cl
     })
   })
   t.run_shown(600.0)
-  t.click(view::Role::Button, label="Mode")
+  t.click(view::Role::Button, label="Mode: Select option")
   t.run_shown(400.0)
   let under_rect = rect_of(t, view::Role::Button, "Underneath")
   let mut hit_idx = -1
   let mut hit_pt : Option[(Double, Double)] = None
   for i, opt in options {
-    match t.query(view::Role::MenuItemRadio, label=opt) {
+    match t.query(view::Role::Option, label=opt) {
       Some(item) =>
         match overlap_center(item.rect, under_rect) {
           Some(pt) if hit_pt is None => {
@@ -677,13 +677,13 @@ test "dialog: dropdown using misordered local Layer before button still hits opt
     })
   })
   t.run_shown(600.0)
-  t.click(view::Role::Button, label="LocalMode")
+  t.click(view::Role::Button, label="LocalMode: Select option")
   t.run_shown(400.0)
   let under_rect = rect_of(t, view::Role::Button, "BelowLocal")
   let mut hit_idx = -1
   let mut hit_pt : Option[(Double, Double)] = None
   for i, opt in options {
-    match t.query(view::Role::MenuItemRadio, label=opt) {
+    match t.query(view::Role::Option, label=opt) {
       Some(item) =>
         match overlap_center(item.rect, under_rect) {
           Some(pt) if hit_pt is None => {
@@ -921,4 +921,96 @@ test "dialog_action_node: pending false -> true -> false keeps same button node,
   t.run_shown(100.0)
   debug_assert(hits.v == 3 && second_hits.v == 0, "restored Deploy stays ahead of second Enter action")
   t.dispose()
+}
+
+test "autofocus: a dialog opens with the focus in its input: typed at once, Enter acts, Escape gives the focus back" {
+  let open = signals::signal(false)
+  let field = ui::Field::new()
+  let made = ui::ref_new("")
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = button_node(p, fn() { "New folder" }, fn() { open.set(true) }, hierarchy=Hierarchy::SecondaryGray)
+    dialog_node(layer, open, fn() { "Name it" }, body=fn(b : view::View) {
+      let _ = button_node(b, fn() { "Suggest" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray)
+      let _ = input_node(b, field, label="Name", autofocus=true)
+    }, actions=fn(f : view::View) {
+      let _ = dialog_action_node(f, fn() { "Cancel" }, fn() { open.set(false) })
+      let _ = dialog_action_node(f, fn() { "Create" }, fn() { made.v = field.text(); open.set(false) }, hierarchy=Hierarchy::Primary)
+    })
+  })
+  t.key(ui::key_tab)
+  debug_assert(t.get(view::Role::Button, label="New folder").focused, "the opener has the focus")
+  t.key(ui::key_enter)
+  t.run_shown(400.0)
+  debug_assert(t.get(view::Role::TextField, label="Name").focused, "the input has the focus, over the button before it")
+  t.type_text("Trips")
+  debug_assert(field.text() == "Trips", "typed without a press: " + field.text())
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(!open.get() && t.get(view::Role::Button, label="New folder").focused, "Escape closes it, the focus back on the opener")
+  t.key(ui::key_enter)
+  t.run_shown(400.0)
+  t.type_text("!")
+  t.key(ui::key_enter)
+  t.run_shown(400.0)
+  debug_assert(made.v == "Trips!" && !open.get(), "opened again, typed at its end, Enter acts: " + made.v)
+  t.dispose()
+}
+
+test "autofocus: a dialog without it keeps the focus out of its input; an input of a later step takes it as the step comes" {
+  let open = signals::signal(false)
+  let step = signals::signal(0)
+  let email = ui::Field::new()
+  let code = ui::Field::new()
+  let t = layered(fn(_p : view::View, layer : Layer) {
+    dialog_node(layer, open, fn() { "Change email" }, body=fn(b : view::View) {
+      b.switch_by(fn() { step.get() }, fn(w : view::View, s : Int) {
+        if s == 0 {
+          let _ = input_node(w, email, label="Email")
+        } else {
+          let _ = input_node(w, code, label="Code", autofocus=true)
+        }
+      })
+    })
+  })
+  open.set(true)
+  t.run_shown(400.0)
+  t.type_text("a")
+  debug_assert(!t.get(view::Role::TextField, label="Email").focused && email.text() == "", "not declared: nothing typed in it")
+  step.set(1)
+  t.run_shown(400.0)
+  t.type_text("42")
+  debug_assert(code.text() == "42", "the next step's input typed at once: " + code.text())
+  t.key(ui::key_escape)
+  t.run_shown(400.0)
+  debug_assert(!open.get(), "Escape closes it")
+  t.dispose()
+}
+
+test "menu: opened by a press while a field has the keys, it takes them: Escape is the menu's, and what is typed never the field's; opened from the field, the field keeps them" {
+  for from in [false, true] {
+    let open = signals::signal(false)
+    let field = ui::Field::new()
+    let t = layered(fn(p : view::View, layer : Layer) {
+      let _ = input_node(p, field, label="Words")
+      let a = button_node(p, fn() { "More" }, fn() { cause(fn() { open.set(true) }) }, hierarchy=Hierarchy::SecondaryGray)
+      menu_node(layer, a, open, fn() { [menu_item("Rename", fn() { () })] }, from_field=fn() { from })
+    })
+    ui::set_pointing(Some(ui::Pointing::Mouse))
+    t.click(view::Role::TextField, label="Words")
+    t.type_text("ab")
+    t.click(view::Role::Button, label="More")
+    t.run_shown(400.0)
+    debug_assert(open.get(), "the menu is open")
+    t.type_text("c")
+    t.run_shown(50.0)
+    debug_assert(field.text() == (if from { "abc" } else { "ab" }), "typed while it is open (from the field: \{from}): \{field.text()}")
+    t.key(ui::key_escape)
+    t.run_shown(400.0)
+    debug_assert(!open.get(), "Escape closes the menu")
+    t.type_text("d")
+    t.run_shown(50.0)
+    debug_assert(field.text() == (if from { "abcd" } else { "ab" }), "typed after it (from the field: \{from}): \{field.text()}")
+    ui::set_pointing(None)
+    t.dispose()
+  }
 }

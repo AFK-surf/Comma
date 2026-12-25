@@ -9,6 +9,7 @@ defmodule Salix.Bindings.EnvPublicURL do
 
     case base do
       "https://" <> rest -> "wss://" <> rest
+      # nosem: javascript.lang.security.detect-insecure-websocket -- the scheme follows the deployment's configured public URL (https gives wss://)
       "http://" <> rest -> "ws://" <> rest
       other -> other
     end

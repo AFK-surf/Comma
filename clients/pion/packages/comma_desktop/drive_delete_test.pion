@@ -1,0 +1,486 @@
+// Drive's Delete and New folder through the whole chain: the page's dialog, the bridge, the core over a scripted
+// server, the synch worker and a node. The node is a stand-in `synch` (sh) over a folder of this test's own; with
+// COMMA_REAL_SYNCH_BIN the deletions run again on the real program with a data directory of the test's own.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_i18n"
+import "comma_protocol"
+import "comma_store"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (the stand-in: its sources in `sources`, the other devices' spaces in `elsewhere`; a listing is the folder's files;
+// `delete` as the real one: the file alone, refused for a folder, for all with `refuse`, for one path with `refuse-one`)
+let dd_cli : String = "#!/bin/sh\nset -eu\ncd \"$2\"\nshift 2\necho \"$*\" >> calls\n" +
+  "dir_of() { grep \"^$1  fs  \" sources | head -1 | sed 's/^.*  fs  //'; }\n" +
+  "case \"$1\" in\n" +
+  "daemon) echo 'daemon running (pid 999)' ;;\n" +
+  "id) printf 'origin: key:own\\nnamed by: own.comma\\n' ;;\n" +
+  "domain|peer|pin) echo ok ;;\n" +
+  "source) case \"$2\" in\n" +
+  "  ls) cat sources ;;\n" +
+  "  add) if [ -f refuse-add ]; then echo 'the folder is inside another source' >&2; exit 1; fi; printf '%s  fs  %s\\n' \"$3\" \"$4\" >> sources ;;\n" +
+  "  *) echo ok ;; esac ;;\n" +
+  "delete) sp=\"${2%%/*}\"; rel=\"${2#*/}\"; at=\"$(dir_of \"$sp\")/$rel\"\n" +
+  "  if [ -f refuse ] || { [ -f refuse-one ] && [ \"$(cat refuse-one)\" = \"$rel\" ]; }; then echo 'the node is read-only' >&2; exit 1; fi\n" +
+  "  if [ -d \"$at\" ] && [ ! -L \"$at\" ]; then echo 'a directory' >&2; exit 1; fi\n" +
+  "  rm -f \"$at\"; echo deleted ;;\n" +
+  "mcp) while IFS= read -r line; do\n" +
+  "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n" +
+  "  [ -n \"$id\" ] || continue\n" +
+  "  case \"$line\" in\n" +
+  "  *initialize*) r='{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}' ;;\n" +
+  "  *synch_spaces*) r='{\"content\":[],\"isError\":false,\"structuredContent\":{\"spaces\":['$(cat sources elsewhere | sed 's/^\\([^ ]*\\) .*/{\"id\":\"\\1\"}/' | paste -s -d , -)']}}' ;;\n" +
+  "  *) sp=$(printf '%s' \"$line\" | sed -n 's/.*\"space\":\"\\([^\"]*\\)\".*/\\1/p')\n" +
+  "    r='{\"content\":[],\"isError\":false,\"structuredContent\":{\"entries\":['$(cd \"$(dir_of \"$sp\")\" && find . -type f | sed 's/^..\\(.*\\)$/{\"path\":\"\\1\",\"kind\":\"file\",\"size\":3,\"origin\":\"key:own\",\"versions\":1}/' | sort | paste -s -d , -)'],\"next_cursor\":null}}' ;;\n" +
+  "  esac\n" +
+  "  printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}\\n' \"$id\" \"$r\"\n" +
+  "done ;;\n" +
+  "esac\n"
+
+// (the hosted Drive: a file of the same path as the node's, and one only it has)
+let dd_tree : String = "{\"entries\":[" +
+  "{\"path\":\"notes.md\",\"name\":\"notes.md\",\"kind\":\"file\",\"size\":5,\"modified_at\":1719990000,\"etag\":\"cloud-1\"}," +
+  "{\"path\":\"plan.md\",\"name\":\"plan.md\",\"kind\":\"file\",\"size\":5,\"modified_at\":1719990000,\"etag\":\"cloud-2\"}" +
+  "],\"writable\":true,\"truncated\":false}"
+
+let dd_group : String = "/v1/comma/groups/g_demo"
+
+struct DdRig {
+  dir : String
+  link : SynchLink
+  st : SynchWorkerState
+  host : SynchHost
+  app : comma_bridge::DemoApp
+  b : comma_bridge::Bridge
+  m : comma_app_state::AppModel
+  t : ui::Tester
+  // (the files the server was asked to delete; how it answers: 200, or the status and body here)
+  cloud : Array[String]
+  refuse : Array[(Int, String)]
+  // (whether the node lists the default space; without it the hosted Drive's is the one shown, and the worker's commands
+  // are kept here, not run)
+  node : signals::Ref[Bool]
+  unrun : Array[SynchCmd]
+  // (the deletions the worker was sent, run or not)
+  sent : signals::Ref[Int]
+  // (the hosted Drive's listing as the server has it now)
+  tree : signals::Ref[String]
+}
+
+fn dd_rig(w : World, node~ : Bool = true, synch~ : String = "") -> DdRig {
+  let dir = match create_exclusive_temp_dir(comma_store::temp_dir(), prefix="dd-") { Some(d) => d; None => abort("test directory") }
+  let _ = fs_mkdir_p(w, dir + "/node")
+  let _ = fs_mkdir_p(w, dir + "/root/sub")
+  let _ = fs_mkdir_p(w, dir + "/outside")
+  for f in [("root/notes.md", "one"), ("root/keep.md", "two"), ("root/sub/deep.md", "tri"), ("outside/mine.md", "own")] {
+    let _ = fs_write(w, dir + "/" + f.0, f.1)
+  }
+  if synch == "" {
+    let _ = fs_write(w, dir + "/node/control.token", "0123456789abcdef0123456789abcdef")
+    let _ = fs_write(w, dir + "/node/control.sock", "sock")
+  }
+  let _ = fs_write(w, dir + "/node/sources", "comma-drive  fs  " + dir + "/root\n")
+  let _ = fs_write(w, dir + "/node/elsewhere", "field-notes  other\n")
+  let _ = fs_write(w, dir + "/synch", dd_cli)
+  debug_assert(proc_exec_capture(w, ["/bin/chmod", "+x", dir + "/synch"]) is Ok(_), "the stand-in runs")
+  let cloud : Array[String] = []
+  let refuse : Array[(Int, String)] = []
+  let tree = signals::ref_new(dd_tree)
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+  let answer = fn() {
+    let _ = app.host.respond("GET", dd_group + "/drive/tree", 200, tree.v)
+    match app.host.find("DELETE", dd_group + "/drive/file") {
+      Some(r) => {
+        cloud.push(r.req.path.slice(r.req.path.index_of("path=") + 5, r.req.path.length()))
+        let (status, body) = if refuse.length() > 0 { refuse[0] } else { (200, "{}") }
+        let _ = app.host.respond("DELETE", r.req.path, status, body)
+      }
+      None => ()
+    }
+    // (the list read again after it: this Drive's still, not the demo's)
+    let _ = app.host.respond("GET", dd_group + "/drive/tree", 200, tree.v)
+  }
+  let ports = comma_bridge::BridgePorts::{
+    ..app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false),
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      answer()
+      app.settle()
+    },
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  let link = SynchLink::new()
+  let host = install_synch_host(b, link, dir + "/node", dir + "/root", if synch != "" { synch } else { dir + "/synch" })
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  comma_app::set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) { comma_bridge::render_app(root, b) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  let r = DdRig::{ dir, link, st: SynchWorkerState::new(), host, app, b, m: b.model, t, cloud, refuse, node: signals::ref_new(true), unrun: [], sent: signals::ref_new(0), tree }
+  if synch != "" {
+    link.send(SynchCmd::Start)
+    dd_settle(w, r)
+    let mut tries = 0
+    while r.st.node_status != "ready" && tries < 300 {
+      tries = tries + 1
+      sleep_ms(w, 100)
+      r.st.life.tick(r.st.ports(w, fn(ev : SynchEv) { r.host.on_event(ev) }))
+    }
+    debug_assert(r.st.node_status == "ready", "the node ready: " + r.st.node_status + " " + r.st.node_reason)
+    link.send(SynchCmd::Refresh)
+  } else {
+    link.send(SynchCmd::Refresh)
+  }
+  dd_settle(w, r)
+  dd_shows(w, r, node)
+  b.act(comma_app_state::AppAction::OpenDriveSpace("comma-drive"))
+  dd_settle(w, r)
+  r
+}
+
+// (the node's default space listed, or no more: Drive shows the hosted one of the same id)
+fn dd_shows(w : World, r : DdRig, node : Bool) -> Unit {
+  let all = r.st.spaces.copy()
+  r.node.v = node
+  if !node {
+    r.st.spaces.clear()
+  }
+  r.host.on_event(SynchEv::Snapshot(r.st.encode_snapshot(w)))
+  if !node {
+    for s in all {
+      r.st.spaces.push(s)
+    }
+  }
+  dd_settle(w, r)
+  debug_assert(signals::untracked(fn() { r.m.drive_node_space("comma-drive") }) == node, "Drive shows it as the node's: \{node}")
+}
+
+// (the worker's commands run, its events taken, the core and the page caught up)
+fn dd_settle(w : World, r : DdRig) -> Unit {
+  for _ in 0..<4 {
+    while true {
+      match r.link.cmds.recv_timeout(0L) {
+        Ok(Some(cmd)) => {
+          if cmd is SynchCmd::Delete(_, _) { r.sent.v = r.sent.v + 1 }
+          if r.node.v { synch_worker_step(w, r.st, cmd, fn(ev : SynchEv) { r.host.on_event(ev) }) } else { r.unrun.push(cmd) }
+        }
+        _ => break
+      }
+    }
+    r.app.settle()
+    r.b.sync()
+    r.t.run_shown(200.0)
+  }
+}
+
+fn dd_done(w : World, r : DdRig) -> Unit {
+  r.t.dispose()
+  comma_app::set_drive_writer(None)
+  let _ = proc_exec_capture(w, ["/bin/rm", "-rf", r.dir])
+}
+
+fn dd_listed(r : DdRig, id : String) -> Bool {
+  for f in signals::untracked(fn() { r.m.files.get() }) {
+    if f.id == id {
+      return true
+    }
+  }
+  false
+}
+
+// (a row's own menu's Delete: the confirmation up)
+fn dd_ask(r : DdRig, name : String) -> Unit {
+  let at = r.t.get(view::Role::Button, label=name).rect
+  r.t.right_click(at.0 + at.2 / 2.0, at.1 + at.3 / 2.0)
+  r.t.run_shown(300.0)
+  r.t.click(view::Role::MenuItem, label=comma_app::msg("drive_file_menu_delete"))
+  r.t.run_shown(300.0)
+}
+
+// (both rows checked, the selection's Delete)
+fn dd_ask_many(r : DdRig, names : Array[String]) -> Unit {
+  for name in names {
+    let at = r.t.get(view::Role::Button, label=name).rect
+    r.t.move_to(at.0 + 60.0, at.1 + at.3 / 2.0)
+    r.t.run_shown(200.0)
+    r.t.click(view::Role::Checkbox, label=comma_app::msg("drive_select_file", args=[("fileName", name)]))
+    r.t.run_shown(300.0)
+  }
+  dd_quiet(r)
+  r.t.click(view::Role::Button, label=comma_app::msg("drive_delete_selected"))
+  r.t.run_shown(300.0)
+}
+
+// (the confirmation up: its Cancel; the selection bar's Delete reads as the dialog's)
+fn dd_dialog(r : DdRig) -> Bool {
+  r.t.query(view::Role::Button, label=comma_app::msg("drive_delete_cancel")) is Some(_)
+}
+
+fn dd_confirm(r : DdRig) -> Unit {
+  r.m.ui.notice.set(None)
+  r.t.click(view::Role::Button, label=comma_app::msg("drive_delete_confirm"))
+}
+
+// (what the last deletion said gone, its time over: at this window's width its toast stands over the end of the
+// selection bar, Delete under it)
+fn dd_quiet(r : DdRig) -> Unit {
+  r.t.run_shown(comma_ui::toast_stays + 1000.0)
+}
+
+fn dd_said(r : DdRig) -> (String, String) {
+  match signals::untracked(fn() { r.m.ui.notice.get() }) {
+    Some(n) => (n.said, n.detail)
+    None => ("", "")
+  }
+}
+
+fn dd_calls(w : World, r : DdRig, verb : String) -> Array[String] {
+  let out : Array[String] = []
+  for line in fs_read(w, r.dir + "/node/calls").unwrap_or("").split("\n") {
+    if line.starts_with(verb + " ") {
+      out.push(line.to_string())
+    }
+  }
+  out
+}
+
+fn dd_one(name : String) -> String {
+  comma_app::msg("drive_delete_done_one", args=[("name", name)])
+}
+
+// (a file of this computer's Drive the hosted Drive also has: the one case where the same id names both)
+fn dd_local_delete(w : World, r : DdRig) -> Unit {
+  let id = "synch:comma-drive:notes.md"
+  r.b.act(comma_app_state::AppAction::PreviewFile(Some(id)))
+  dd_settle(w, r)
+  debug_assert(signals::untracked(fn() { r.m.drive.get().preview }) == Some(id), "previewed")
+  dd_ask(r, "notes.md")
+  dd_confirm(r)
+  dd_settle(w, r)
+  debug_assert(r.cloud.length() == 0, "the hosted Drive's file of the same id untouched: " + r.cloud.join(","))
+  debug_assert(!fs_exists(w, r.dir + "/root/notes.md"), "gone from this computer's folder")
+  debug_assert(fs_read(w, r.dir + "/root/keep.md").unwrap_or("") == "two" && fs_read(w, r.dir + "/root/sub/deep.md").unwrap_or("") == "tri", "nothing else touched")
+  debug_assert(!dd_listed(r, id) && dd_listed(r, "synch:comma-drive:keep.md"), "out of the list")
+  debug_assert(dd_said(r) == ("drive_delete_done_title", dd_one("notes.md")), "said: " + dd_said(r).0 + " " + dd_said(r).1)
+  debug_assert(signals::untracked(fn() { r.m.drive.get().preview }) == None, "its preview closed")
+  debug_assert(!dd_dialog(r), "the dialog closed")
+}
+
+test "Drive delete: a file of this computer's Drive is deleted by its node, the hosted Drive's file of the same id left alone; said, its preview closed" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = dd_rig(w)
+  dd_local_delete(w, r)
+  debug_assert(dd_calls(w, r, "delete") == ["delete comma-drive/notes.md"], "that file asked of the node, once")
+  debug_assert(r.st.history.length() == 0, "no line of the sync history made up for it")
+  dd_done(w, r)
+}
+
+test "Drive delete: refused by the node, said as its refusal: the file, its preview and the selection stay, the dialog closes" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = dd_rig(w)
+  let _ = fs_write(w, r.dir + "/node/refuse", "1")
+  dd_ask_many(r, ["notes.md"])
+  dd_confirm(r)
+  dd_settle(w, r)
+  debug_assert(fs_exists(w, r.dir + "/root/notes.md") && r.cloud.length() == 0, "nothing deleted, here or there")
+  debug_assert(dd_said(r) == ("drive_delete_failed_title", comma_app::msg("drive_node_rejected_description")), "said: " + dd_said(r).0 + " " + dd_said(r).1)
+  debug_assert(!dd_dialog(r) && dd_listed(r, "synch:comma-drive:notes.md"), "the dialog closed, the file still listed")
+  debug_assert(r.t.query(view::Role::Button, label=comma_app::msg("drive_delete_selected")) is Some(_), "still selected")
+  dd_done(w, r)
+}
+
+test "Drive delete: several are deleted in the order asked, up to the first the node refuses; the ones after it stay" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = dd_rig(w)
+  let _ = fs_write(w, r.dir + "/root/zz.md", "zzz")
+  r.link.send(SynchCmd::Refresh)
+  dd_settle(w, r)
+  let _ = fs_write(w, r.dir + "/node/refuse-one", "notes.md")
+  dd_ask_many(r, ["keep.md", "notes.md", "zz.md"])
+  dd_confirm(r)
+  dd_settle(w, r)
+  debug_assert(dd_calls(w, r, "delete") == ["delete comma-drive/keep.md", "delete comma-drive/notes.md"], "stopped at the refused: " + dd_calls(w, r, "delete").join(","))
+  debug_assert(!fs_exists(w, r.dir + "/root/keep.md") && fs_exists(w, r.dir + "/root/notes.md") && fs_exists(w, r.dir + "/root/zz.md"), "the first gone, the others here")
+  debug_assert(dd_said(r).0 == "drive_delete_failed_title" && !dd_listed(r, "synch:comma-drive:keep.md"), "said as failed, the list read again")
+  // (asked again for the two left, now taken: both, counted)
+  let _ = fs_remove(w, r.dir + "/node/refuse-one")
+  dd_quiet(r)
+  r.t.click(view::Role::Button, label=comma_app::msg("drive_delete_selected"))
+  r.t.run_shown(300.0)
+  dd_confirm(r)
+  dd_settle(w, r)
+  debug_assert(dd_said(r) == ("drive_delete_done_title", comma_app::msg("drive_delete_done_many", args=[("count", "2")])), "two counted: " + dd_said(r).1)
+  debug_assert(r.t.query(view::Role::Button, label=comma_app::msg("drive_delete_selected")) is None, "nothing selected any more")
+  dd_done(w, r)
+}
+
+test "Drive delete: the dialog stays till the node answers, and a second press asks nothing more" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = dd_rig(w)
+  dd_ask(r, "notes.md")
+  dd_confirm(r)
+  r.t.run_shown(300.0)
+  debug_assert(dd_dialog(r) && dd_said(r).0 == "", "open, nothing said yet")
+  dd_confirm(r)
+  dd_settle(w, r)
+  debug_assert(r.sent.v == 1, "sent to the worker once: \{r.sent.v}")
+  debug_assert(dd_calls(w, r, "delete").length() == 1 && !dd_dialog(r), "asked once, closed once answered")
+  debug_assert(dd_said(r).0 == "drive_delete_done_title", "said as deleted, no failure after it: " + dd_said(r).0)
+  dd_done(w, r)
+}
+
+test "Drive delete: a hosted file goes by the server at the version shown; one changed since is said by its name and stays" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = dd_rig(w, node=false)
+  r.refuse.push((409, "{\"error\":\"changed\"}"))
+  dd_ask(r, "plan.md")
+  dd_confirm(r)
+  dd_settle(w, r)
+  debug_assert(r.cloud == ["plan.md&expected_etag=cloud-2"], "the version shown: " + r.cloud.join(","))
+  debug_assert(dd_said(r) == ("drive_delete_failed_title", comma_app::msg("drive_delete_changed_description", args=[("name", "plan.md")])), "said: " + dd_said(r).1)
+  debug_assert(!dd_dialog(r) && dd_listed(r, "synch:comma-drive:plan.md"), "still there")
+  r.refuse.clear()
+  r.cloud.clear()
+  dd_ask_many(r, ["notes.md", "plan.md"])
+  dd_confirm(r)
+  dd_settle(w, r)
+  debug_assert(r.cloud == ["notes.md&expected_etag=cloud-1", "plan.md&expected_etag=cloud-2"], "both, in order: " + r.cloud.join(","))
+  debug_assert(dd_said(r).0 == "drive_delete_done_title", "said: " + dd_said(r).0)
+  for cmd in r.unrun {
+    debug_assert(!(cmd is SynchCmd::Delete(_, _)), "the node asked for nothing")
+  }
+  debug_assert(dd_calls(w, r, "delete").length() == 0 && fs_exists(w, r.dir + "/root/notes.md"), "this computer's file of the same id untouched")
+  dd_done(w, r)
+}
+
+test "Drive delete: a hosted file listed anew at another version while the confirmation is open goes at the version it opened with" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = dd_rig(w, node=false)
+  let etag_now = fn() {
+    for f in r.app.host.core.drive().files {
+      if f.id == "synch:comma-drive:plan.md" { return f.etag.unwrap_or("") }
+    }
+    ""
+  }
+  dd_ask(r, "plan.md")
+  debug_assert(dd_dialog(r) && etag_now() == "cloud-2", "asked at the version shown: " + etag_now())
+  r.tree.v = dd_tree.replace("cloud-2", "cloud-3")
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RefreshDrive))
+  dd_settle(w, r)
+  debug_assert(dd_dialog(r) && etag_now() == "cloud-3", "listed at the new version, the confirmation still open: " + etag_now())
+  r.refuse.push((409, "{\"error\":\"changed\"}"))
+  dd_confirm(r)
+  dd_settle(w, r)
+  debug_assert(r.cloud == ["plan.md&expected_etag=cloud-2"], "the version confirmed, not the one listed since: " + r.cloud.join(","))
+  debug_assert(dd_said(r) == ("drive_delete_failed_title", comma_app::msg("drive_delete_changed_description", args=[("name", "plan.md")])), "said as changed since: " + dd_said(r).1)
+  debug_assert(dd_listed(r, "synch:comma-drive:plan.md"), "still there")
+  dd_done(w, r)
+}
+
+test "Drive delete: the file shown from another source by the time it is confirmed: nothing is deleted, here or on the server" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  // (the hosted Drive's file confirmed once this computer's node shows one of the same id, and the other way round)
+  for node in [false, true] {
+    let r = dd_rig(w, node~)
+    dd_ask(r, "notes.md")
+    dd_shows(w, r, !node)
+    dd_confirm(r)
+    dd_settle(w, r)
+    debug_assert(r.cloud.length() == 0 && fs_exists(w, r.dir + "/root/notes.md"), "nothing deleted: " + r.cloud.join(","))
+    debug_assert(dd_said(r).0 == "drive_delete_failed_title", "said: " + dd_said(r).0)
+    dd_done(w, r)
+  }
+}
+
+test "Drive delete: the worker asks the node only for files it listed in a folder shared from here, never a folder, a link out or a path out" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = dd_rig(w)
+  debug_assert(proc_exec_capture(w, ["/bin/ln", "-s", r.dir + "/outside", r.dir + "/root/out"]) is Ok(_), "a link out")
+  r.st.spaces.push(("team", "", "", true))
+  for id in ["synch:comma-drive:sub", "synch:comma-drive:out/mine.md", "synch:comma-drive:../outside/mine.md", "synch:team:a.md", "synch:nowhere:a.md", "f-1"] {
+    let told : Array[(Int, String)] = []
+    synch_worker_step(w, r.st, SynchCmd::Delete(7, [id, "synch:comma-drive:notes.md"].to_imm()), fn(ev : SynchEv) {
+      match ev {
+        SynchEv::Deleted(req, why) => told.push((req, why))
+        _ => ()
+      }
+    })
+    debug_assert(told.length() == 1 && told[0].0 == 7 && told[0].1 != "", id + " refused, answered once")
+  }
+  debug_assert(dd_calls(w, r, "delete").length() == 0, "the node asked for none")
+  debug_assert(fs_exists(w, r.dir + "/outside/mine.md") && fs_exists(w, r.dir + "/root/sub/deep.md") && fs_exists(w, r.dir + "/root/notes.md"), "all still here")
+  // (a held launch: answered, nothing run)
+  let told : Array[String] = []
+  r.st.held = "held"
+  synch_worker_step(w, r.st, SynchCmd::Delete(8, ["synch:comma-drive:notes.md"].to_imm()), fn(ev : SynchEv) { match ev { SynchEv::Deleted(8, why) => told.push(why); _ => () } })
+  debug_assert(told == ["held"] && fs_exists(w, r.dir + "/root/notes.md"), "held: refused with why")
+  dd_done(w, r)
+}
+
+test "Drive delete, on the real node (COMMA_REAL_SYNCH_BIN): the file alone is removed and published as gone" (w : World) {
+  let real = env_get(w, "COMMA_REAL_SYNCH_BIN").unwrap_or("")
+  if real == "" || desktop_os() == DesktopOs::Windows { return }
+  let r = dd_rig(w, synch=real)
+  dd_local_delete(w, r)
+  let said = r.st.control_run(w, ["status", "comma-drive/notes.md"])
+  debug_assert(said is Ok(out) && out.contains("deleted"), "published as gone")
+  // (its data directory's daemon stopped before the directory goes)
+  synch_worker_step(w, r.st, SynchCmd::Close, fn(_ev : SynchEv) { () })
+  dd_done(w, r)
+}
+
+test "Drive New folder: a folder's space id is its name as a namespace, never one taken" {
+  let none : Array[String] = []
+  debug_assert(drive_folder_name("/Users/lin/Field Recordings 2026/") == "Field Recordings 2026" && drive_folder_name("C:\\Users\\lin\\Notes") == "Notes", "the last part")
+  debug_assert(drive_space_id_for("Field Recordings 2026", none) == "field-recordings-2026", "in lower case, dashes between")
+  debug_assert(drive_space_id_for("--A  &  b--", none) == "a-b" && drive_space_id_for("项目资料", none) == "space", "runs of anything else one dash, none at the ends")
+  debug_assert(drive_space_id_for("space", ["space", "space-2"]) == "space-3", "the next free")
+  let mut long = ""
+  for _ in 0..<60 { long = long + "a" }
+  debug_assert(drive_space_id_for(long, none).length() == 48, "48 at most")
+}
+
+test "Drive New folder: the folder picked is shared as a new space of its own id, opened and said, System Files left; refused, the node's words" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let r = dd_rig(w)
+  let folder = r.dir + "/Field Notes"
+  let _ = fs_mkdir_p(w, folder)
+  let _ = fs_write(w, folder + "/day.md", "day")
+  let on = fn(ev : SynchEv) { r.host.on_event(ev) }
+  // (System Files open as the folder is picked)
+  r.t.click(view::Role::Button, label=comma_app::msg("drive_system_files_space"))
+  r.t.run_shown(300.0)
+  let _ = fs_write(w, r.dir + "/node/refuse-add", "1")
+  r.st.add_space(w, folder, on)
+  dd_settle(w, r)
+  debug_assert(dd_said(r).0 == "drive_space_add_failed_title" && dd_said(r).1.contains("inside another source"), "refused: " + dd_said(r).1)
+  debug_assert(r.st.spaces.length() == 1 && r.m.drive.get().space == comma_app_state::drive_system_space, "nothing shared, System Files still open")
+  let _ = fs_remove(w, r.dir + "/node/refuse-add")
+  r.st.add_space(w, folder, on)
+  dd_settle(w, r)
+  // (another device already has a space `field-notes`: the same id would make the two one)
+  debug_assert(dd_calls(w, r, "source").contains("source add field-notes-2 " + folder) && dd_calls(w, r, "source").contains("source scan field-notes-2"), "added and published: " + dd_calls(w, r, "source").join(","))
+  debug_assert(r.m.drive.get().space == "field-notes-2" && dd_listed(r, "synch:field-notes-2:day.md"), "opened, its files listed: " + r.m.drive.get().space)
+  debug_assert(r.t.query(view::Role::Button, label="day.md") is Some(_), "shown, System Files left")
+  debug_assert(dd_said(r) == ("drive_space_added_title", comma_app::msg("drive_space_added_description", args=[("path", folder)])), "said: " + dd_said(r).1)
+  // (kept for the next launch)
+  let mut kept = false
+  for s in load_drive_settings_data(w, r.dir + "/node").spaces {
+    if s.space_id == "field-notes-2" && s.root_path == Some(folder) && s.label is None {
+      kept = true
+    }
+  }
+  debug_assert(kept, "kept, its name its id")
+  dd_done(w, r)
+}

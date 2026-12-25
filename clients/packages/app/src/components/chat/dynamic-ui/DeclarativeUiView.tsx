@@ -348,7 +348,7 @@ function RenderNode(props: NodeProps) {
       const hasHead = node.title || node.subtitle || node.meta || node.badge;
       return (
         <section
-          className="flex min-w-0 flex-col gap-xl rounded-4xl border-[0.5px] border-[color-mix(in_srgb,var(--color-text-primary)_5%,transparent)] bg-popup-secondary p-2xl shadow-lg dark:border-[color-mix(in_srgb,var(--color-text-primary)_8%,transparent)] dark:inset-shadow-[0_0.5px_0_color-mix(in_srgb,var(--color-text-primary)_6%,transparent)]"
+          className="flex min-w-0 flex-col gap-xl rounded-4xl border-[0.5px] border-primary bg-popup-secondary p-2xl shadow-xs dark:inset-shadow-[0_0.5px_0_color-mix(in_srgb,var(--color-text-primary)_6%,transparent)]"
           aria-label={node.title}
         >
           {hasHead ? (
@@ -856,7 +856,7 @@ function DeclarativeTable({
                 key={idx}
                 scope="col"
                 className={cx(
-                  "border-b-[0.5px] border-secondary pb-sm pr-lg text-xs font-medium text-tertiary last:pr-0",
+                  "border-b-[0.5px] border-secondary pb-sm pr-lg text-xs font-medium text-tertiary wrap-normal last:pr-0",
                   alignClass(align[idx] ?? "left")
                 )}
               >
@@ -1278,6 +1278,14 @@ function DeclarativeChart({ node }: { node: Extract<ViewNode, { type: "chart" }>
   const tickLabels = ticks.map((t) => formatFiniteNumber(t));
   const groups = series.length;
   const mark = isLine ? last : single ? peak : -1;
+  // A line that falls into its last point would run through a figure over it:
+  // the figure stands under the point where there is room and no other line.
+  const markUnder =
+    isLine &&
+    last > 0 &&
+    first[last - 1]! > first[last]! &&
+    y(first[last]!) <= 75 &&
+    series.slice(1).every((s) => (s.values[last] ?? first[last]!) >= first[last]!);
   const barGrid = !isLine && n <= 8;
   const maxDisplayWidth = Math.max(0, ...node.labels.map(chartLabelDisplayWidth));
   const maxSlots = maxDisplayWidth > 12 ? 3 : maxDisplayWidth > 7 ? 4 : 5;
@@ -1439,7 +1447,8 @@ function DeclarativeChart({ node }: { node: Extract<ViewNode, { type: "chart" }>
               {mark >= 0 && mark < first.length ? (
                 <span
                   className={cx(
-                    "absolute -translate-y-full pb-sm text-xs font-semibold text-primary",
+                    "absolute whitespace-nowrap text-xs font-semibold text-primary",
+                    markUnder ? "pt-sm" : "-translate-y-full pb-sm",
                     edgeClass(x(mark))
                   )}
                   style={{ left: `${x(mark)}%`, top: `${y(first[mark]!)}%` }}

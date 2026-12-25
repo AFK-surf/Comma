@@ -1,6 +1,7 @@
 // `--probe [<url>]`: one unauthenticated HTTPS exchange with the API through the app's own transport (comma_net:
 // the platform TLS stack, the system trust store, hostname verification always on). No credential is sent: the
 // session endpoint answers 401 without one, which proves the handshake, the certificate chain and HTTP/1.1 framing.
+// On Windows, how long the search for the network's proxy script (WPAD) takes too: a first request may wait for it.
 
 import "comma_net"
 import "comma_protocol"
@@ -33,6 +34,19 @@ fn probe_one(w : World, o : comma_net::Origin, path : String) -> String {
   }
 }
 
+// (two hosts: what Windows itself remembers of the first search shows in the second)
+fn probe_wpad() -> String {
+  if !comma_net::on_windows() {
+    return ""
+  }
+  let one = fn(host : String) -> String {
+    let t0 = clock_monotonic_us()
+    let found = comma_net::system_pac("https://" + host + "/", "", 5000) is Some(_)
+    "{\"found\":" + (if found { "true" } else { "false" }) + ",\"ms\":" + ((clock_monotonic_us() - t0) / 1000L).to_string() + "}"
+  }
+  ",\"wpad\":[" + one("a.example") + "," + one("b.example") + "]"
+}
+
 pub fn probe(w : World, url : String) -> Int {
   let o = match comma_net::parse_origin(url) {
     Ok(o) => o
@@ -41,9 +55,10 @@ pub fn probe(w : World, url : String) -> Int {
       return 2
     }
   }
+  let wpad = probe_wpad()
   let a = probe_one(w, o, "/v1/comma/auth/session")
   let b = probe_one(w, o, "/healthz")
   let ok = a.contains("\"status\":401")
-  io_println("{\"ok\":" + (if ok { "true" } else { "false" }) + ",\"api\":" + jstr(url) + ",\"tls_backend\":" + jstr(comma_net::tls_backend()) + ",\"exchanges\":[" + a + "," + b + "]}")
+  io_println("{\"ok\":" + (if ok { "true" } else { "false" }) + ",\"api\":" + jstr(url) + ",\"tls_backend\":" + jstr(comma_net::tls_backend()) + ",\"exchanges\":[" + a + "," + b + "]" + wpad + "}")
   if ok { 0 } else { 1 }
 }

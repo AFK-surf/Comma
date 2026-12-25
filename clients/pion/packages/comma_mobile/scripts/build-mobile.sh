@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
-# Builds Comma's phone app (comma_mobile/app on Invar's native host) on macOS and prints its sizes:
+# Builds Comma's iOS app (comma_mobile/app on Invar's native host) on macOS and prints its sizes:
 #   - the iOS Simulator app (ios_sim_arm64), bundled as Comma.app and signed ad hoc;
-#   - the iOS device binary (ios_arm64), stripped and gzipped for its size (unsigned: no device certificate here);
-#   - the Android library (android_arm64, --emit-cdylib), with the JNI entry points the Invar Android host loads.
+#   - the iOS device binary (ios_arm64), stripped and gzipped for its size (unsigned: no device certificate here).
+# The Android app is comma_android's (scripts/build-android-apk.sh there).
 # With --shots it also installs the Simulator app on a new iPhone 17 Pro simulator, opens each page in light and dark
 # (COMMA_MOBILE_PAGE, the system's appearance) and saves the simulator's screenshots, then deletes the simulator.
 #
 # Run from clients/pion:
 #   PIONC=<pionc2> PION_SRC=<pion source at the pinned commit> \
 #     packages/comma_mobile/scripts/build-mobile.sh <out-dir> [--shots]
-# PION_SRC lets pionc build its runtime (runtime/pion_rt.c) for the phone targets. ANDROID_NDK_HOME defaults to the
-# newest NDK under ~/Library/Android/sdk/ndk.
+# PION_SRC lets pionc build its runtime (runtime/pion_rt.c) for the phone targets.
 set -euo pipefail
 
 OUT="${1:?usage: build-mobile.sh <out-dir> [--shots]}"
@@ -18,17 +17,13 @@ SHOTS="${2:-}"
 : "${PIONC:?set PIONC to pionc2}"
 : "${PION_SRC:?set PION_SRC to the pion source tree pionc was built from}"
 export PION_SRC
-if [ -z "${ANDROID_NDK_HOME:-}" ] && [ -d "$HOME/Library/Android/sdk/ndk" ]; then
-  ANDROID_NDK_HOME="$HOME/Library/Android/sdk/ndk/$(ls "$HOME/Library/Android/sdk/ndk" | sort -V | tail -1)"
-fi
-export ANDROID_NDK_HOME
 APP=packages/comma_mobile/app
 BUNDLE_ID=dev.comma.pion.mobile
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 
-size_of() { stat -f %z "$1" 2>/dev/null || stat -c %s "$1"; }
-report() { printf '%-44s %12s B  %8.2f MB\n' "$1" "$2" "$(echo "$2 / 1048576" | bc -l)"; }
+size_of() { wc -c < "$1" | tr -d " "; }
+report() { printf '%-44s %12s B  %8.2f MB\n' "$1" "$2" "$(awk -v bytes="$2" 'BEGIN {print bytes / 1048576}')"; }
 
 echo "== iOS Simulator (ios_sim_arm64)"
 mkdir -p "$OUT/ios-sim/Comma.app"
@@ -48,20 +43,6 @@ report "ios Comma (Mach-O)" "$(size_of "$OUT/ios/Comma")"
 report "ios Comma, stripped" "$(size_of "$OUT/ios/Comma.stripped")"
 report "ios Comma, stripped, gzip -9" "$(size_of "$OUT/ios/Comma.stripped.gz")"
 xcrun vtool -show-build "$OUT/ios/Comma" | grep -E 'platform|minos' || true
-
-echo "== Android (android_arm64, cdylib)"
-mkdir -p "$OUT/android"
-"$PIONC" build --release --target android_arm64 --emit-cdylib "$OUT/android/libcomma_mobile.so" "$APP"
-LLVM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin"
-"$LLVM/llvm-strip" --strip-unneeded -o "$OUT/android/libcomma_mobile.stripped.so" "$OUT/android/libcomma_mobile.so"
-gzip -n -9 -c "$OUT/android/libcomma_mobile.stripped.so" > "$OUT/android/libcomma_mobile.stripped.so.gz"
-report "android libcomma_mobile.so" "$(size_of "$OUT/android/libcomma_mobile.so")"
-report "android libcomma_mobile.so, stripped" "$(size_of "$OUT/android/libcomma_mobile.stripped.so")"
-report "android libcomma_mobile.so, stripped, gzip -9" "$(size_of "$OUT/android/libcomma_mobile.stripped.so.gz")"
-"$LLVM/llvm-readelf" -h "$OUT/android/libcomma_mobile.stripped.so" | grep -E 'Class|Machine|Type'
-echo "JNI_OnLoad: $("$LLVM/llvm-nm" -D --defined-only "$OUT/android/libcomma_mobile.stripped.so" | grep -c ' JNI_OnLoad$')"
-echo "Java_dev_invar_* exported: $("$LLVM/llvm-nm" -D --defined-only "$OUT/android/libcomma_mobile.stripped.so" | grep -c ' Java_dev_invar_')"
-echo "NEEDED: $("$LLVM/llvm-readelf" -d "$OUT/android/libcomma_mobile.stripped.so" | grep NEEDED | sed 's/.*\[\(.*\)\]/\1/' | tr '\n' ' ')"
 
 [ "$SHOTS" = "--shots" ] || exit 0
 

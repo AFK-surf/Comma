@@ -1,0 +1,93 @@
+// This computer's own connection to a workspace as Settings › Devices shows it (connector-runtime's
+// `#publishScopeState`): up only as the station's own status says it, with its access; not after it drops, is
+// removed or the session ends.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "signals"
+import "ui"
+
+fn lcs_is(r : LdRig, available : Bool, access : String) -> Bool {
+  match signals::untracked(fn() { r.b.model.devices.get().this_app }) {
+    Some(l) => l.available == available && l.access == access
+    None => false
+  }
+}
+
+fn lcs_app(r : LdRig) -> comma_app_state::LocalComputer {
+  match signals::untracked(fn() { r.b.model.devices.get().this_app }) {
+    Some(l) => l
+    None => panic("no card for this computer")
+  }
+}
+
+fn lcs_tick(r : LdRig) -> Unit {
+  let _ = r.sw.send(StationCmd::Tick)
+  r.events()
+}
+
+test "this computer's connection: there from the start, up as the station's status says, down with it, a status before its last write not taken" {
+  let r = ld_rig(["standard"])
+  debug_assert(lcs_is(r, false, "read"), "the desktop runs on a computer: its card, connecting")
+  r.host.sync_session()
+  r.events()
+  debug_assert(r.credential("ws_1"), "its credential asked")
+  r.events()
+  lcs_tick(r)
+  debug_assert(!lcs_app(r).available, "asked, no status yet")
+  w30_write_status(r.tmp, "ws_1", "connected", "dev_ws_1", 2, 0L)
+  lcs_tick(r)
+  debug_assert(!lcs_app(r).available, "a status of before says nothing")
+  w30_write_status(r.tmp, "ws_1", "connected", "dev_ws_1", 2, 1000L)
+  lcs_tick(r)
+  debug_assert(lcs_is(r, true, "full"), "up, with the scope its status gives")
+  w30_write_status(r.tmp, "ws_1", "disconnected", "dev_ws_1", 2, 1001L)
+  lcs_tick(r)
+  debug_assert(!lcs_app(r).available, "dropped")
+  r.sw.close()
+  r.aw.close()
+}
+
+test "this computer's connection: its access set through the station, the answer shown; one of the session before says nothing" {
+  let r = ld_rig(["standard"])
+  r.host.sync_session()
+  r.events()
+  let _ = r.credential("ws_1")
+  r.events()
+  w30_write_status(r.tmp, "ws_1", "connected", "dev_ws_1", 2, 1000L)
+  lcs_tick(r)
+  debug_assert(lcs_is(r, true, "full"), "up")
+  let ep = r.host.session_epoch
+  // (the station comes up again with what is asked)
+  let up_again = "{\"device_id\":\"dev_ws_1\",\"scope\":\"" + comma_protocol::LOCAL_FILE_READ_SCOPE + "\",\"state\":\"connected\",\"local_file_index_version\":2,\"updated_at\":1001}"
+  debug_assert(fs_write_atomic(connector_instance_status_path(r.tmp + "/station", "ws_1"), up_again, mode_0600=true), "its status")
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetLocalConnectorScope(comma_protocol::LOCAL_FILE_READ_SCOPE))))
+  debug_assert(lcs_app(r).pending, "under way")
+  r.events()
+  debug_assert(lcs_app(r).access == "read" && !lcs_app(r).pending, "answered: Read")
+  r.host.on_event(StationEv::LocalConnectorState(ep - 1, "ws_1", Some((true, ""))))
+  debug_assert(lcs_app(r).access == "read", "of the session before: not taken")
+  r.host.on_event(StationEv::LocalConnectorState(ep, "ws_1", None))
+  debug_assert(lcs_is(r, false, "read"), "none here any more")
+  r.sw.close()
+  r.aw.close()
+}
+
+test "this computer's connection: an access change its station no longer takes is answered as failed, never left under way" {
+  let r = ld_rig(["standard"])
+  r.host.sync_session()
+  r.events()
+  let _ = r.credential("ws_1")
+  r.events()
+  w30_write_status(r.tmp, "ws_1", "connected", "dev_ws_1", 2, 1000L)
+  lcs_tick(r)
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+  (r.step)()
+  r.sw.close()
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetLocalConnectorScope(comma_protocol::LOCAL_FILE_READ_SCOPE))))
+  r.events()
+  debug_assert(!lcs_app(r).pending && lcs_app(r).access == "full", "answered: as it was")
+  debug_assert(signals::untracked(fn() { r.b.model.devices.get().access_error }) == "local_connector_unavailable", "and why")
+  r.aw.close()
+}

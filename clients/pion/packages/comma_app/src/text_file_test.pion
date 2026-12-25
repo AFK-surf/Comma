@@ -1,0 +1,237 @@
+// A text file's preview, in Drive and in the Chat Sidebar, is what FilePreviewContent.tsx shows: prose as it is on the
+// code face, any other file its source with numbered, coloured lines (SkillFileSource), neither on a ground of its own.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+let tft_code : String = "fn main() {\n  let team = \"acme\";\n}"
+
+// (the run whose words are `words`, in `area`)
+fn tft_run(t : ui::Tester, words : String, area : (Double, Double, Double, Double)) -> ui::TextRun {
+  let said : Array[String] = []
+  for r in t.text_runs() {
+    if r.x0 >= area.0 && r.top >= area.1 {
+      if r.text == words {
+        return r
+      }
+      said.push(r.text)
+    }
+  }
+  debug_assert(false, "not drawn: \{words} among \{said.join(" | ")}")
+  t.text_runs()[0]
+}
+
+// (whether every line that starts with `words` is on the code face)
+fn tft_mono(t : ui::Tester, words : String) -> Bool {
+  let mut mono = false
+  for d in t.drawn() {
+    if d.words.starts_with(words) {
+      mono = d.runs.length() > 0
+      if !mono {
+        return false
+      }
+      for r in d.runs {
+        if !r.mono {
+          return false
+        }
+      }
+    }
+  }
+  mono
+}
+
+// (no card, rounded or on a code block's or a table's ground, stands behind the line that starts with `words`: one would
+// start just over it)
+fn tft_bare(t : ui::Tester, words : String, what : String) -> Unit {
+  let c = comma_ui::colors()
+  let mut seen = false
+  for line in t.drawn() {
+    if line.words.starts_with(words) && line.alpha > 0.4 {
+      seen = true
+      for d in t.drawn() {
+        if d.alpha > 0.0 && d.w >= line.w && d.x <= line.x && d.x + d.w >= line.x + line.w && d.y <= line.y && d.y + d.h >= line.y + line.h && line.y - d.y < comma_ui::tw(20.0) {
+          debug_assert(d.radius == 0.0 && d.ground != c.markdown_bg_table && d.ground != c.bg_secondary, "\{what} on a card: \{d.x} \{d.y}, \{d.w} by \{d.h}")
+        }
+      }
+    }
+  }
+  debug_assert(seen, "\{what}: not drawn: \{words}")
+}
+
+// (prose from the panel's own margin, on the code face, in the main ink)
+fn tft_prose(t : ui::Tester, words : String, area : (Double, Double, Double, Double), what : String) -> Unit {
+  let r = tft_run(t, words, area)
+  debug_assert(tft_mono(t, words) && dpg_near(r.x0 - area.0, comma_tokens::space_xl), "\{what}: mono \{tft_mono(t, words)}, from \{r.x0 - area.0}")
+  debug_assert(dpg_near(r.bottom - r.top, comma_tokens::type_small.line), "\{what}: \{r.bottom - r.top} high")
+  for d in t.drawn() {
+    if d.words.starts_with(words) {
+      debug_assert(d.ink == comma_ui::colors().text_primary, "\{what}: in the main ink")
+    }
+  }
+  tft_bare(t, words, what)
+}
+
+// (how many colours the line that starts with `words` is in)
+fn tft_inks(t : ui::Tester, words : String) -> Int {
+  let inks : Array[Int64] = []
+  for d in t.drawn() {
+    if d.words.starts_with(words) {
+      for r in d.runs {
+        if r.text != " " && !inks.contains(r.color) {
+          inks.push(r.color)
+        }
+      }
+    }
+  }
+  inks.length()
+}
+
+// (source: each line's number from the panel's margin, its words beside it, its keywords coloured)
+fn tft_source(t : ui::Tester, area : (Double, Double, Double, Double), what : String) -> Unit {
+  let n = tft_run(t, "1", area)
+  let first = tft_run(t, "fn main() {", area)
+  let last = tft_run(t, "3", area)
+  debug_assert(tft_mono(t, "fn main") && dpg_near(n.x0 - area.0, comma_tokens::space_xl), "\{what}: its numbers from \{n.x0 - area.0}")
+  debug_assert(first.x0 > n.x1 && dpg_near(first.top, n.top), "\{what}: a line beside its number: \{first.x0}, \{n.x1}")
+  debug_assert(dpg_near(last.top - n.top, 2.0 * comma_tokens::type_small.line), "\{what}: a row a line: \{last.top - n.top}")
+  debug_assert(tft_inks(t, "fn main") >= 2, "\{what}: coloured: \{tft_inks(t, "fn main")} inks")
+  tft_bare(t, "fn main", what)
+}
+
+test "a text file is prose by its ending, or by having none, and source by any other" {
+  for x in [("notes.txt", true), ("RUN.LOG", true), ("README", true), ("docs/LICENSE", true), ("v1.2/LICENSE", true), (".profile", true), ("notes.", true), ("main.rs", false), ("a.text", false), ("config.yaml", false), ("Makefile", false), ("ci/Dockerfile", false), (".gitignore", false), ("export.json", false)] {
+    let (name, prose) = x
+    debug_assert(prose_text_file(name) == prose, name)
+  }
+}
+
+test "a chat's text file in the sidebar: prose as it is, source by numbered, coloured lines, on no card" {
+  let (_, t) = cfp_open("notes.txt", "text/plain", "First words.\n\nThen more.".to_bytes())
+  tft_prose(t, "First words.", cfp_area(t, "notes.txt"), "prose")
+  t.dispose()
+  let (_, t) = cfp_open("notes.txt", "text/plain", "\u{FEFF}First words.".to_bytes())
+  tft_prose(t, "First words.", cfp_area(t, "notes.txt"), "prose after a byte order mark")
+  t.dispose()
+  let (_, t) = cfp_open("main.rs", "text/plain", tft_code.to_bytes())
+  tft_source(t, cfp_area(t, "main.rs"), "source")
+  t.dispose()
+  // (where no conversation takes annotations: the file alone)
+  let alone = comma_app_state::Route::Place(comma_app_state::Nav::Drive)
+  let (_, t) = cfp_open("main.rs", "text/plain", tft_code.to_bytes(), route=alone)
+  debug_assert(!shows(t, msg("artifact_notes_hint")), "no annotations there")
+  tft_source(t, cfp_area(t, "main.rs"), "source alone")
+  t.dispose()
+}
+
+test "Drive's text files are drawn the same, on its page and in the Chat Sidebar" {
+  let (m, t) = dpg_sidebar([("notes.txt", "First words."), ("main.rs", tft_code), ("bad.json", "{oops")])
+  let open = fn(id : String) -> (Double, Double, Double, Double) {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::PreviewOpen(id)))
+    t.run_for(600.0)
+    t.get(view::Role::ScrollArea, label=id).rect
+  }
+  tft_prose(t, "First words.", open("notes.txt"), "prose")
+  tft_source(t, open("main.rs"), "source")
+  let _ = open("bad.json")
+  tft_bare(t, "{oops", "a broken JSON file's source")
+  t.dispose()
+  set_file_reader(None)
+}
+
+test "a listed source file on Drive's page has numbered, coloured lines on no card" {
+  let file = comma_app_state::DriveFile::{ ..dpp_file("tft-code", "main.rs", kind=comma_app_state::FileKind::KindCode, size=tft_code.length().to_int64()), body: tft_code }
+  let (m, _, t) = dpp_drive(files=[file])
+  m.act(comma_app_state::AppAction::PreviewFile(Some("tft-code")))
+  t.run_for(600.0)
+  tft_source(t, t.get(view::Role::ScrollArea, label=msg("drive_preview_sidebar")).rect, "a listed file")
+  t.dispose()
+}
+
+test "a chat's long text file shows its first 256 KB and says so, as Drive's does" {
+  let line = "a line of the log that is sixty-three characters long, no more.\n"
+  let long = StringBuilder::new()
+  long.write_string("The start.\n")
+  long.write_string(rep(line, text_preview_max / line.length()))
+  long.write_string("The end.")
+  let (_, t) = cfp_open("run.log", "text/plain", long.to_string().to_bytes())
+  debug_assert(shows(t, msg("file_preview_text_truncated")), "said cut short")
+  debug_assert(!joined(drawn_words(t)).contains("The end."), "what is past it is not drawn")
+  t.dispose()
+  let (_, t) = cfp_open("run.log", "text/plain", "The start.".to_bytes())
+  debug_assert(!shows(t, msg("file_preview_text_truncated")), "a short one is whole")
+  t.dispose()
+  let (_, t) = cfp_open("run.log", "text/plain", long.to_string().to_bytes(), route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  debug_assert(shows(t, msg("file_preview_text_truncated")), "said where no conversation takes annotations")
+  t.dispose()
+}
+
+// (the annotations over `name`, a note on the four characters at `at`)
+fn tft_noted(name : String, text : String, at : Int, cut~ : Bool = false) -> ui::Tester {
+  artifact_notes_kept.set("t|tft", [ArtifactNote::{ id: "n1", start: at, end: at + 4, quote: text.slice(at, at + 4), body: "Why?" }])
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(b : view::View) { artifact_annotations_node(b, layer, "t|tft", name, text, fn(_w : String) { () }, cut~) })
+  }, w=600.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  t
+}
+
+test "annotations: what a note quotes is marked over source as over prose, its number over the line's end" {
+  let mark = comma_ui::alpha(comma_ui::colors().bg_warning_solid, 0.2)
+  for name in ["main.rs", "notes.txt"] {
+    let t = tft_noted(name, tft_code, 18)
+    let mut marked = ""
+    let mut wide = 0.0
+    for d in t.drawn() {
+      for r in d.runs {
+        if r.bg == mark {
+          marked = marked + r.text
+          wide = d.x + d.w
+        }
+      }
+    }
+    debug_assert(marked == "team", "\{name}: marked \{marked}")
+    let (x, _, w, _) = t.get(view::Role::Button, label=msg("artifact_notes_edit") + " 1").rect
+    debug_assert(dpg_near(x + w, 600.0) && dpg_near(wide, 600.0), "\{name}: the number at the line's end, the words as wide as before: \{x + w} \{wide}")
+    tft_bare(t, "fn main", name)
+    debug_assert(name == "notes.txt" || tft_inks(t, "fn main") >= 2, "a source with a note keeps its colours")
+    t.dispose()
+  }
+  let t = tft_noted("notes.txt", tft_code, 18, cut=true)
+  debug_assert(shows(t, msg("file_preview_text_truncated")), "a text cut short is said to be")
+  t.dispose()
+  let _ = artifact_notes_kept.set("t|tft", [])
+}
+
+test "a chat's picture stands in the middle of the panel's room, one taller than it from its top" {
+  let (m, t) = dpg_sidebar([])
+  m.act(comma_app_state::AppAction::Resized(1440.0, 900.0, 0.0))
+  for x in [("wide.png", 800, 400), ("tall.png", 400, 1600)] {
+    let (name, w, h) = x
+    let bytes = png_of(w, h, fn(_x : Int, _y : Int) { 0x3366CC })
+    let file = comma_app_state::ChatFile::{ message: "a1", index: 0, name, mime: "image/png", kind: "image", path: "", size: bytes.length().to_int64(), local: false, hosted: false }
+    let key = comma_app_state::chat_file_key(file)
+    more_fed(m, comma_app_state::MoreFeed::ChatFiles([file]))
+    more_fed(m, comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaHere(bytes, "image/png")))
+    preview_in_sidebar(m, key)
+    t.run_for(600.0)
+    // (the panel's own room, as it is laid out in the window)
+    let area = t.get(view::Role::ScrollArea, label=name).rect
+    let (px, py, pw, ph) = t.get(view::Role::Button, label=msg("ui_file_preview", args=[("fileName", name)])).rect
+    debug_assert(dpg_near(px + pw / 2.0, area.0 + area.2 / 2.0), "\{name}: \{px}, \{pw} wide in \{area.0}, \{area.2} wide")
+    if h > w {
+      debug_assert(ph > area.3 && dpg_near(py - area.1, comma_tokens::space_xl), "\{name}: \{ph} high in \{area.3}, \{py - area.1} from the top")
+    } else {
+      debug_assert(ph < area.3 && dpg_near(py + ph / 2.0, area.1 + area.3 / 2.0), "\{name}: \{py - area.1} over it, \{area.1 + area.3 - py - ph} under it")
+    }
+  }
+  t.dispose()
+  set_file_reader(None)
+}

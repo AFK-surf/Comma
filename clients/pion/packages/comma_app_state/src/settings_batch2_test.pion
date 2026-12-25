@@ -10,6 +10,7 @@ test "shortcuts: a chord recorded for New task is kept, opens it, and ⌘N no lo
   m.act(AppAction::OpenSettings(SettingsTab::KeyboardShortcuts))
   m.act(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::Recording("app:new-task"))))
   m.act(AppAction::Key(key("KeyN", mods="cmd+shift"), 0.0, false))
+  m.act(AppAction::Settings(SettingsAction::ShortcutKeyUp("KeyN")))
   debug_assert(m.settings_dialog.get() == SettingsDialog::NoDialog, "recorded, the recording ends")
   debug_assert(m.pref(shortcuts_pref, "") == "new-task=chord:cmd+shift:KeyN", "kept: \{m.pref(shortcuts_pref, "")}")
   debug_assert(binding_caps(binding_in(m.shortcut_table(), Shortcut::NewTask), Platform::MacOS) == ["⇧", "⌘", "N"], "shown ⇧⌘N")
@@ -25,6 +26,7 @@ test "shortcuts: another command's keys are refused and said; Escape stops the r
   m.act(AppAction::OpenSettings(SettingsTab::KeyboardShortcuts))
   m.act(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::Recording("app:new-task"))))
   m.act(AppAction::Key(key("KeyK", mods="cmd"), 0.0, false))
+  m.act(AppAction::Settings(SettingsAction::ShortcutKeyUp("KeyK")))
   debug_assert(m.settings_dialog.get() == SettingsDialog::ShortcutError("app:new-task", "conflict") && m.pref(shortcuts_pref, "") == "", "⌘K is Search's")
   m.act(AppAction::Key(key("KeyA", mods=""), 0.0, false))
   debug_assert(m.pref(shortcuts_pref, "") == "" && m.settings_dialog.get() == SettingsDialog::ShortcutError("app:new-task", "conflict"), "ShortcutError does not capture keys")
@@ -40,9 +42,11 @@ test "shortcuts: the global ones recorded as accelerators; one the app's keys ta
   m.act(AppAction::OpenSettings(SettingsTab::KeyboardShortcuts))
   m.act(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::Recording("open_comma"))))
   m.act(AppAction::Key(key("KeyC", mods="ctrl+alt"), 0.0, false))
+  m.act(AppAction::Settings(SettingsAction::ShortcutKeyUp("KeyC")))
   debug_assert(m.pref(open_comma_pref, "") == "Ctrl+Alt+C" && accel_caps("Ctrl+Alt+C", Platform::MacOS) == ["⌃", "⌥", "C"], "⌃⌥C kept")
   m.act(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::Recording("quick_chat"))))
   m.act(AppAction::Key(key("KeyB", mods="cmd+alt"), 0.0, false))
+  m.act(AppAction::Settings(SettingsAction::ShortcutKeyUp("KeyB")))
   debug_assert(m.settings_dialog.get() == SettingsDialog::ShortcutError("quick_chat", "conflict"), "⌥⌘B is the right sidebar's")
   debug_assert(m.quick_chat_shortcut() == "tap:meta" && accel_caps("tap:alt", Platform::MacOS) == ["⌥", "⌥"], "a double tap by default, shown twice")
 }
@@ -135,6 +139,7 @@ test "shortcuts: app sequence records 2-key on timeout and 3-key immediately, re
   // 4-keycap chord rejected for app shortcuts
   m.act(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::Recording("app:go-search"))))
   m.act(AppAction::Key(key("KeyP", mods="ctrl+alt+cmd"), 0.0, false))
+  m.act(AppAction::Settings(SettingsAction::ShortcutKeyUp("KeyP")))
   debug_assert(m.settings_dialog.get() == SettingsDialog::Recording("app:go-search") && binding_in(m.shortcut_table(), Shortcut::GoSearch) == Binding::Sequence("KeyJ", "KeyK", "KeyL"), "4-keycap chord ignored")
   // Global shortcut still rejects plain keys
   m.act(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::Recording("open_comma"))))

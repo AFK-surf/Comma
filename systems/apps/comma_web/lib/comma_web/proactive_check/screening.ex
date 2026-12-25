@@ -6,7 +6,6 @@ defmodule CommaWeb.ProactiveCheck.Screening do
   `CommaWeb.ProactiveCheck`.
   """
 
-  require Logger
   import Ecto.Query, only: [from: 2]
 
   alias Comma.{MemberSourceItems, Repo}
@@ -554,11 +553,10 @@ defmodule CommaWeb.ProactiveCheck.Screening do
           "instructions" => "Choose the proactive attention decision for the owner's Home feed.",
           "criteria" => %{
             "interrupt" =>
-              "Urgent/actionable blocker, direct human ask, code, incident, or owner deadline needing prompt interruption",
-            "ask" =>
-              "Ambiguous ownership where asking the owner once whether to take it is warranted",
+              "Verified action where waiting 2–4 hours blocks someone, increases loss or misses a deadline or code",
+            "ask" => "Someone is blocked now and the owner may be responsible",
             "signal" =>
-              "High-value non-urgent update that changes action or lets the owner drop a matter",
+              "Verified update for the daily brief that can wait, or time-sensitive meeting prep",
             "briefing" =>
               "Stay silent with no Home notification (including passive-repo routine CI/PRs by others or channel status updates needing no owner action)",
             "resolved" =>
@@ -1009,23 +1007,8 @@ defmodule CommaWeb.ProactiveCheck.Screening do
   defp meeting_prep_only?(_items), do: false
 
   @doc """
-  The checked screening of one matter: `{:ok, :unclear}`,
-  `{:ok, {:investigate, queries}}` (only on round 1 when `allow_investigate: true`),
-  `{:ok, {:settle, decision, assessment}}` for `briefing` and `resolved`, or
-  `{:ok, {:handoff, item, message}}` for an `interrupt`, `ask` or `signal`
-  matter the Router may receive. An answer about another candidate, with an
-  unknown decision, or a handoff without a usable message is
-  `{:error, :invalid_attention_decision}`. The server enforces only narrow
-  routing guards: signal-only triggers (`meeting_prep`, Gmail
-  `mentions_your_work`) cannot escalate above `signal`; already-started
-  confirmed calendar events and automated routine calendar reminder emails
-  settle as `briefing` (`role: "calendar"`); and watched-channel Slack bystander
-  messages (`slackAudience` in `other_users`, `other_thread`,
-  `unaddressed_group`) cannot escalate to `interrupt`, `ask`, or `signal` while
-  claiming `link: "named"` or `"assigned"`, nor escalate ungrounded bystander
-  chatter to `interrupt`/`ask` (clearing `due` when vetoed so no `due_wakeup` is
-  scheduled). Any other `interrupt`, `ask` or `signal` matter that is not
-  routable settles as `briefing`.
+  Validate one answer and its audience. Only immediate actions and meeting
+  prep reach handoff. Other grounded signals settle for daily review.
   """
   def decide(answer, matter, now \\ SystemsClock.utc_now(), matters \\ [], opts \\ [])
 
@@ -1178,15 +1161,25 @@ defmodule CommaWeb.ProactiveCheck.Screening do
       (veto = slack_bystander_veto(matter, decision, answer, assessment, opts)) != nil ->
         {:ok, {:settle, "briefing", veto}}
 
-      decision in ~w(interrupt ask signal) and QuietHours.routable?(item) ->
+      (decision == "signal" and QuietHours.grounded_signal?(item)) or
+          (decision in ~w(interrupt ask) and QuietHours.routable?(item)) ->
         cleaned =
           message
           |> sanitize_message_links(matter, matters, opts)
           |> Comma.ProviderDisplay.replace_raw_ids(matter)
 
-        if cleaned == "" or String.length(cleaned) > 900,
-          do: {:error, :invalid_attention_decision},
-          else: {:ok, {:handoff, display_item(item), cleaned}}
+        cond do
+          cleaned == "" or String.length(cleaned) > 900 ->
+            {:error, :invalid_attention_decision}
+
+          QuietHours.routable?(item) ->
+            {:ok, {:handoff, display_item(item), cleaned}}
+
+          true ->
+            {:ok,
+             {:settle, "signal",
+              Map.merge(assessment, %{"message" => cleaned, "url" => matter["url"]})}}
+        end
 
       decision in ~w(interrupt ask signal) ->
         vetoed =
@@ -1195,20 +1188,6 @@ defmodule CommaWeb.ProactiveCheck.Screening do
           |> Map.put("veto", "unroutable")
 
         {:ok, {:settle, "briefing", vetoed}}
-
-      decision == "briefing" and Map.has_key?(answer, "quietReason") and
-          invalid_act_briefing?(matter, role, assessment, quiet_reason, now) ->
-        logged_quiet_reason =
-          if quiet_reason in [nil | ~w(portrait_muted ordinary_ci repeat tracked_future_due)],
-            do: quiet_reason,
-            else: :invalid
-
-        Logger.warning(
-          "proactive_check invalid_act_briefing id=#{id} link=#{assessment["link"]} " <>
-            "quiet_reason=#{inspect(logged_quiet_reason)} due=#{inspect(assessment["due"])}"
-        )
-
-        {:error, :invalid_attention_decision}
 
       true ->
         {:ok, {:settle, decision, assessment}}
@@ -1230,27 +1209,6 @@ defmodule CommaWeb.ProactiveCheck.Screening do
       _ -> base_ms
     end
   end
-
-  defp invalid_act_briefing?(matter, "act", assessment, quiet_reason, now) do
-    owned_link? = assessment["link"] not in ~w(subscribed none)
-
-    exempt? =
-      QuietHours.signal_only?(matter) or
-        assessment["repeats"] == true or
-        ProactiveAttentionSource.started_calendar_event?(matter, now) or
-        ProactiveAttentionSource.routine_calendar_reminder_mail?(matter)
-
-    valid_quiet_reason? =
-      case quiet_reason do
-        r when r in ~w(portrait_muted ordinary_ci repeat) -> true
-        "tracked_future_due" -> is_binary(assessment["due"]) and assessment["due"] != ""
-        _ -> false
-      end
-
-    owned_link? and not exempt? and not valid_quiet_reason?
-  end
-
-  defp invalid_act_briefing?(_matter, _role, _assessment, _quiet_reason, _now), do: false
 
   defp slack_bystander_veto(matter, decision, answer, assessment, opts)
        when decision in ~w(interrupt ask) do

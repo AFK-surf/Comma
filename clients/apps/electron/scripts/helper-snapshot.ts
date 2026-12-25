@@ -35,6 +35,7 @@ import {
   proactiveFileCardHostDistPath,
   quickChatHostDistPath,
   skydiveHostDistPath,
+  skydiveNoticesDistPath,
   sleepGuardDistPath,
 } from "./native-paths";
 
@@ -223,6 +224,7 @@ function distPath(path: string) {
 const menu = distPath(menuBarHostDistAppPath(electron));
 const computer = distPath(computerUseDistAppPath(electron, "darwin", "arm64"));
 const skydiveHost = distPath(skydiveHostDistPath(electron, "darwin", "arm64"));
+const skydiveNotices = distPath(skydiveNoticesDistPath(electron, "darwin", "arm64"));
 const programs = [
   notchHostDistPath,
   macAppsHostDistPath,
@@ -232,7 +234,7 @@ const programs = [
   sleepGuardDistPath,
 ].map((path) => distPath(path(electron)));
 const macHelpers = [...programs, menu].map((path) => basename(path));
-const skydiveFiles = [skydiveHost];
+const skydiveFiles = [skydiveHost, skydiveNotices];
 type Snapshot = Pick<ReturnType<typeof helperKey>, "key" | "includeSkydive">;
 
 function verifyLayout(native: string, includeSkydive: boolean) {
@@ -258,6 +260,8 @@ function verifyHelpers(native: string, { includeSkydive }: Snapshot) {
   for (const file of programs) executable(join(native, file));
   if (includeSkydive) {
     executable(join(native, skydiveHost));
+    const notices = lstatSync(join(native, skydiveNotices));
+    assert(notices.isFile() && notices.size > 0, skydiveNotices);
   }
   verifyApp(join(native, menu), menuBarAppName, "surf.comma.desktop.staging.side-chat");
   verifyApp(

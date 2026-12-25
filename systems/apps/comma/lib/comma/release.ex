@@ -57,8 +57,10 @@ defmodule Comma.Release do
         is_map(decoded) and decoded["stage"] == "workspace_provisioning" ->
           retry_workspace_provisioning_page(decoded["source"])
 
+        # Retired stage: treat any cursor left by a previous release during a
+        # rolling upgrade as completed.
         is_map(decoded) and decoded["stage"] == "operator_prompt_refresh" ->
-          operator_prompt_refresh_page(decoded["source"])
+          {:ok, %{processed: 0, next_cursor: nil}}
 
         true ->
           with {:ok, phase} <- apply(rollout, :state, []) do
@@ -1701,8 +1703,7 @@ defmodule Comma.Release do
          SystemsRuntime.Proc.whereis(repo) != nil do
       case apply(workspaces, :retry_failed_provisioning_page, [cursor]) do
         {:ok, %{next_cursor: nil} = summary} ->
-          {:ok,
-           %{summary | next_cursor: %{"stage" => "operator_prompt_refresh", "source" => nil}}}
+          {:ok, %{summary | next_cursor: nil}}
 
         {:ok, %{next_cursor: next} = summary} ->
           {:ok,
@@ -1712,93 +1713,7 @@ defmodule Comma.Release do
           {:error, {:workspace_provisioning, reason}}
       end
     else
-      {:ok,
-       %{processed: 0, next_cursor: %{"stage" => "operator_prompt_refresh", "source" => nil}}}
-    end
-  end
-
-  # Queue one bounded page of AI colleague instruction and default-schedule
-  # refreshes after core rollout so existing Operators converge idempotently.
-  # The stage keeps its name; each page retires the fixed schedules of up to
-  # 25 AI colleagues (`BridgeForTeams.Operators.retire_page/2`) within a 20 s
-  # budget. The budget travels as a duration: the node that runs the page
-  # starts its own clock.
-  @operator_page_budget_ms 20_000
-
-  defp operator_prompt_refresh_page(cursor) do
-    operators =
-      SystemsRuntime.get_env(
-        :comma,
-        :operator_prompt_refresh_module,
-        Module.concat([BridgeForTeams, Operators])
-      )
-
-    repo =
-      SystemsRuntime.get_env(
-        :comma_core,
-        :cmft_control_bft_repo,
-        Module.concat([BridgeForTeams, Repo])
-      )
-
-    deadline = SystemsClock.monotonic_time(:millisecond) + @operator_page_budget_ms
-    remaining = fn -> deadline - SystemsClock.monotonic_time(:millisecond) end
-
-    result =
-      cond do
-        not enabled?(:bridge_for_teams, deployed_subsystems()) ->
-          {:ok, %{processed: 0, next: nil}}
-
-        Code.ensure_loaded?(operators) and SystemsRuntime.Proc.whereis(repo) != nil ->
-          case remaining.() do
-            remaining_ms when remaining_ms > 0 ->
-              apply(operators, :retire_page, [cursor, remaining_ms])
-
-            _none_left ->
-              {:error, :page_budget_exhausted}
-          end
-
-        peer = find_bft_peer(repo, deadline) ->
-          # The peer starts its own clock from what is left here.
-          case remaining.() do
-            remaining_ms when remaining_ms > 0 ->
-              try do
-                :erpc.call(
-                  peer,
-                  operators,
-                  :retire_page,
-                  [cursor, remaining_ms],
-                  remaining_ms
-                )
-              rescue
-                err -> {:error, {:bft_peer_failed, err}}
-              catch
-                _, reason -> {:error, {:bft_peer_failed, reason}}
-              end
-
-            _none_left ->
-              {:error, :page_budget_exhausted}
-          end
-
-        remaining.() <= 0 ->
-          {:error, :page_budget_exhausted}
-
-        true ->
-          {:error, :bft_repo_unavailable}
-      end
-
-    case result do
-      {:ok, %{processed: processed, next: nil}} ->
-        {:ok, %{processed: processed, next_cursor: nil}}
-
-      {:ok, %{processed: processed, next: next}} ->
-        {:ok,
-         %{
-           processed: processed,
-           next_cursor: %{"stage" => "operator_prompt_refresh", "source" => next}
-         }}
-
-      {:error, reason} ->
-        {:error, {:operator_prompt_refresh, reason}}
+      {:ok, %{processed: 0, next_cursor: nil}}
     end
   end
 

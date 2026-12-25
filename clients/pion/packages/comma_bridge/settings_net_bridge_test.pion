@@ -59,6 +59,7 @@ test "Apps P1-253, P1-254: opened at once, the apps are read; grants and install
   r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::MiniApps))
   (r.settle)()
   debug_assert(r.asks("GET", SN_WS + "/apps") == 2, "read each time it opens")
+  r.b.assert_current()
 }
 
 test "Tailscale P1-272, P2-245, P2-246: an error stays an error with its code and tailnets; the node's addresses, key and devices; Connect's body" {
@@ -85,6 +86,7 @@ test "Tailscale P1-272, P2-245, P2-246: an error stays an error with its code an
   debug_assert(r.b.model.settings_net.get().tailnet_busy && r.asks("DELETE", SN_WS + "/integrations/tailnet") == 1, "busy, one DELETE")
   r.answer("DELETE", SN_WS + "/integrations/tailnet", 500, "{}")
   debug_assert(r.b.model.settings_net.get().tailnet_refused && !r.b.model.settings_net.get().tailnet_busy, "a refusal said")
+  r.b.assert_current()
 }
 
 test "Inbound API P2-201, P2-321: rename and status PATCH the key; a refused change is said and the keys stay" {
@@ -108,4 +110,5 @@ test "Inbound API P2-201, P2-321: rename and status PATCH the key; a refused cha
   }
   sn_more(r, comma_app_state::MoreCmd::DeleteKey("k1"))
   debug_assert(r.asks("DELETE", SN_WS + "/router-api-keys/k1") == 1, "one DELETE")
+  r.b.assert_current()
 }

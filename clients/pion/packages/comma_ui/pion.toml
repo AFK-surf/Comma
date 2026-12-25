@@ -24,6 +24,8 @@ text = { workspace = true }
 markdown = { workspace = true }
 url = { workspace = true }
 ui_svg = { workspace = true }
+texmath_outline = { workspace = true }
+katex_fonts = { workspace = true }
 svg = { workspace = true }
 player = { workspace = true }
 ecma_string = { workspace = true }

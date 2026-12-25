@@ -1,0 +1,86 @@
+// Uploads to the hosted Drive as driveTransfers.ts sends them, through the bridge and the core: at most 16 at once, the
+// next once those are through, a folder's files in their folders; a file past 50 MB, or one that could not be read, begins
+// no upload and is said once.
+
+import "comma_app_state"
+
+let dub_put : String = "/v1/comma/groups/g_demo/drive/file?path="
+
+// (the demo signed in over a hosted Drive that takes files; the PUTs wait for the test)
+fn dub_signed_in() -> (DemoApp, Bridge) {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let hold = Hold::{ on: false }
+  let ports = BridgePorts::{
+    ..app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false),
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      let _ = app.host.respond("GET", "/v1/comma/groups/g_demo/drive/tree", 200, "{\"entries\":[],\"writable\":true,\"truncated\":false}")
+      if !hold.on {
+        app.settle()
+      }
+    },
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  b.act(comma_app_state::AppAction::OpenDriveSpace("comma-drive"))
+  b.sync()
+  // (from here the server answers what the test does)
+  hold.on = true
+  (app, b)
+}
+
+fn dub_waiting(app : DemoApp) -> Array[String] {
+  let out : Array[String] = []
+  for r in app.host.waiting() {
+    if r.req.method == "PUT" && r.req.path.starts_with(dub_put) {
+      out.push(r.req.path)
+    }
+  }
+  out
+}
+
+// (the server stored the file; the bridge hears of it)
+fn dub_stored(app : DemoApp, b : Bridge, path : String) -> Unit {
+  let _ = app.host.respond("PUT", path, 200, "{}")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+}
+
+test "Drive upload: 20 files for the hosted Drive go 16 at once, the other four once those are through, each in its folder" {
+  let (app, b) = dub_signed_in()
+  let files : Array[(String, Bytes)] = []
+  for i in 0..<20 {
+    files.push(("Proj/sub/n-\{100 + i}.txt", "x".to_bytes()))
+  }
+  b.picked(comma_app_state::PickFor::PickUploadFolder, files)
+  let first = dub_waiting(app)
+  debug_assert(first.length() == 16, "sixteen: \{first.length()}")
+  debug_assert(first[0] == dub_put + "Proj%2Fsub%2Fn-100.txt", "in its folder: " + first[0])
+  for i, p in first {
+    if i < 15 {
+      dub_stored(app, b, p)
+    }
+  }
+  debug_assert(dub_waiting(app).length() == 1, "none sent while one is under way: \{dub_waiting(app).length()}")
+  dub_stored(app, b, first[15])
+  debug_assert(dub_waiting(app).length() == 4, "the last four: \{dub_waiting(app).length()}")
+  b.assert_current()
+}
+
+test "Drive upload: a file past 50 MB begins no upload: no row, said once; the one beside it goes" {
+  let (app, b) = dub_signed_in()
+  b.picked(comma_app_state::PickFor::PickUpload, [("big.bin", Bytes::new(50 * 1024 * 1024 + 1)), ("small.txt", "x".to_bytes())])
+  debug_assert(dub_waiting(app) == [dub_put + "small.txt"], "the small one sent: " + dub_waiting(app).join(","))
+  let rows = b.model.ui.transfers.get()
+  debug_assert(rows.length() == 1 && rows[0].name == "small.txt", "one row: \{rows.length()}")
+  match b.model.ui.notice.get() {
+    Some(n) => debug_assert(n.said == "drive_upload_failed_publish" && n.tone == comma_app_state::NoticeTone::NoticeFailed && n.key == "comma-drive-upload-failed", "said: " + n.said)
+    None => debug_assert(false, "said")
+  }
+  b.assert_current()
+}

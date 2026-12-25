@@ -1,0 +1,90 @@
+// A player in the main window as that window is closed with the app going on: paused, wherever its picture is; minimized
+// or hidden it plays on. And an inline video's ring, never covered by its stage, on every screen.
+
+import "comma_tokens"
+import "player"
+import "signals"
+import "ui"
+import "view"
+
+// How often the host was asked to pause native view `nv`.
+fn mwc_pauses(t : ui::Tester, nv : ui::NativeView) -> Int {
+  let mut n = 0
+  for l in t.views() {
+    if l == "control \{nv.id()} 2 0" {
+      n += 1
+    }
+  }
+  n
+}
+
+fn mwc_pauses_once_closed(what : String, kind : MediaKind, in_pip : Bool, parked : Bool) -> Unit {
+  let m = player::Media::new(key="closed-" + what)
+  let pip = signals::signal(false)
+  let away = signals::signal(false)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(440.0))).laid_nowhere(view::Live::By(fn() { away.get() }))
+      let _ = media_player_node(row, layer, m, kind~, label=what, pip~)
+    })
+  })
+  let nv = opened_video(t, m, 640.0, 360.0)
+  t.set_player(nv.id(), playing=true)
+  t.run_shown(200.0)
+  if in_pip {
+    pip.set(true)
+    t.run_shown(500.0)
+  }
+  if parked {
+    away.set(true)
+    t.run_shown(200.0)
+  }
+  let before = mwc_pauses(t, nv)
+  // (minimized, hidden by the app or covered: the host says each the same, not shown)
+  t.set_window_state(0, false, false)
+  t.set_window_state(0, true, true)
+  debug_assert(mwc_pauses(t, nv) == before && m.status().playing, "\{what}: out of sight, it plays on")
+  // (closed: at once, no frame drawn after)
+  t.set_window_state(0, false, false, put_away=true)
+  debug_assert(mwc_pauses(t, nv) == before + 1, "\{what}: the window closed, paused")
+  t.set_player(nv.id(), playing=false)
+  t.set_window_state(0, true, true)
+  t.run_shown(200.0)
+  debug_assert(!m.status().playing && !t.views().join("\n").ends_with("control \{nv.id()} 1 0"), "\{what}: the window back, it stays paused")
+  t.dispose()
+}
+
+test "media: the main window closed pauses what plays in it, in picture in picture or on a parked page too" {
+  mwc_pauses_once_closed("video", MediaKind::Video, false, false)
+  mwc_pauses_once_closed("audio", MediaKind::Audio, false, false)
+  mwc_pauses_once_closed("picture in picture", MediaKind::Video, true, false)
+  mwc_pauses_once_closed("picture in picture, its page parked", MediaKind::Video, true, true)
+}
+
+test "media: an inline video's stage stands inside its ring, as thick as the screen lays it out" {
+  for scale in [1.0, 2.0] {
+    let line = if scale == 1.0 { 1.0 } else { comma_tokens::border_width_0_5 }
+    let layer = Layer::new()
+    let m = player::Media::new(key="ring-\{scale.to_string()}")
+    m.pin(media_status_at(0.0, 60000.0, width=1920.0, height=1080.0))
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      layer_node(root, layer)
+      let _ = root.box(fn(row : view::View) -> Unit {
+        let _ = row.width(view::Live::Is(Some(820.0)))
+        let _ = media_player_node(row, layer, m, label="ring.mp4", inline=true)
+      })
+    }, w=900.0, h=700.0, scale~, theme=ui_theme, platform=0)
+    t.run_shown(200.0)
+    let (x, y, w, h) = rect_of(t, view::Role::Group, "ring.mp4")
+    let stage_radius = comma_tokens::radius_md - comma_tokens::border_width_0_5
+    let mut held = false
+    for b in t.boxes_held() {
+      if (b.radius - stage_radius).abs() < 0.01 && (b.w - (w - 2.0 * line)).abs() < 0.01 {
+        held = (b.x - (x + line)).abs() < 0.01 && (b.y - (y + line)).abs() < 0.01 && (b.h - (h - 2.0 * line)).abs() < 0.01
+        break
+      }
+    }
+    debug_assert(held, "at \{scale.to_string()}x the stage is \{line.to_string()} in from the ring's outside all round")
+    t.dispose()
+  }
+}

@@ -112,4 +112,9 @@ test "confirmed_team_workspace_ids: None when signed out, cached-only, or worksp
   debug_assert(h5.respond("GET", "/v1/comma/workspaces", 200, ctw_page([])), "empty workspaces")
   ctw_sync(h5, sigs5, b5)
   debug_assert(b5.confirmed_team_workspace_ids() == Some([]), "empty workspaces list yields Some([])")
+  b.assert_current()
+  b2.assert_current()
+  b3.assert_current()
+  b4.assert_current()
+  b5.assert_current()
 }

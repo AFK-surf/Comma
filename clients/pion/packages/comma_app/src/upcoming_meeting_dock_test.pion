@@ -208,7 +208,7 @@ test "dock: a Task to review leads it with the same +N toggle as a card's, its c
   debug_assert((pill.3 - (comma_tokens::space_3xl + comma_tokens::space_lg)).abs() < 0.5, "1 in progress 36 high: \{umd_r(pill)}")
   // (its glyph `md` in from the border, its chevron's box `xs`: the chevron's own blank evens the two)
   let label_w = umd_drawn_w(t, "1 in progress")
-  let sides = comma_tokens::space_md + comma_tokens::space_xs + 2.0 * comma_tokens::border_width_default
+  let sides = comma_tokens::space_md + comma_tokens::space_xs + 2.0 * comma_tokens::border_width_0_5
   debug_assert(label_w > 0.0 && (pill.2 - (sides + 2.0 * comma_tokens::space_xl + 2.0 * comma_tokens::space_sm + label_w)).abs() < 1.0, "1 in progress and its chevron in the pill: \{umd_r(pill)} (label \{label_w})")
   t.dispose()
 }

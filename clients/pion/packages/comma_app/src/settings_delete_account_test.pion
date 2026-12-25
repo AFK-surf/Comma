@@ -1,0 +1,118 @@
+// Settings › Account › Delete account (AccountDeletionDialog.tsx): the team workspaces that stay with their
+// organizations named at its first step, why a step was refused under its field till it is typed in, the code six
+// digits at most, and the billing portal waited on.
+
+import "comma_app_state"
+import "view"
+import "ui"
+
+fn del_feed(m : comma_app_state::AppModel, f : comma_app_state::SettingsFeed) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(f)))
+}
+
+fn del_open(t : ui::Tester, m : comma_app_state::AppModel) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::DeleteAccount)))
+  t.run_for(600.0)
+}
+
+fn del_workspace(id : String, name : String, kind : String) -> comma_app_state::WorkspaceRef {
+  comma_app_state::WorkspaceRef::{ id, name, kind, org_name: "", icon_hash: "", status: "", org_status: None }
+}
+
+test "delete account: its first step names the team workspaces that stay with their organizations" {
+  let (m, t, _) = opened(comma_app_state::SettingsTab::Profile)
+  ui::words_over_known([("", 16)])
+  let own = del_workspace("w1", "Lin's workspace", "personal")
+  let acme = del_workspace("w2", "Acme", "team")
+  m.ui.workspaces.set([own])
+  del_open(t, m)
+  let first = msg("settings_delete_account_confirm_description", args=[("email", m.account.get().email)])
+  let one = msg("settings_delete_account_team_workspace", args=[("workspace", "Acme")])
+  let two = msg("settings_delete_account_team_workspaces", args=[("workspaces", "Acme and Beta")])
+  debug_assert(pb_drawn_has(t, first) && !pb_drawn_has(t, "Acme"), "a personal workspace alone: nothing more")
+  m.ui.workspaces.set([own, acme])
+  t.run_for(300.0)
+  debug_assert(pb_drawn_has(t, first) && pb_drawn_has(t, one), "the one: \{joined(drawn_words(t))}")
+  m.ui.workspaces.set([own, acme, del_workspace("w3", "Beta", "team")])
+  t.run_for(300.0)
+  debug_assert(pb_drawn_has(t, two), "both: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("settings_delete_account_continue"))
+  t.run_for(300.0)
+  debug_assert(!pb_drawn_has(t, two), "the first step's alone")
+  t.dispose()
+}
+
+test "delete account: a refused step keeps saying what it asks, the reason under its field till it is typed in; a code is six digits" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Profile)
+  ui::words_over_known([("", 16)])
+  let feed = m.settings_feed.get()
+  let address = m.account.get().email
+  let e = [("email", address)]
+  // (what a screen reader is told of an empty field beside its name: its placeholder)
+  let hint = fn(label : String) { t.get(view::Role::TextField, label=msg(label)).description }
+  del_open(t, m)
+  t.click(view::Role::Button, label=msg("settings_delete_account_continue"))
+  t.run_for(300.0)
+  debug_assert(hint("settings_delete_account_type_email_label") == "", "the address is not written in the field for them")
+  t.type_text(m.account.get().email)
+  del_feed(m, { ..feed, failed: Some(("deletion:code", "rate_limited")) })
+  t.run_for(300.0)
+  let limited = msg("settings_delete_account_rate_limited")
+  debug_assert(shows(t, limited) && pb_drawn_has(t, msg("settings_delete_account_type_email_description", args=e)), "both said: \{joined(drawn_words(t))}")
+  t.type_text(" ")
+  t.run_for(600.0)
+  debug_assert(!shows(t, limited), "typed in: no longer said")
+  del_feed(m, { ..feed, deletion_sent: true })
+  t.run_for(300.0)
+  debug_assert(hint("settings_delete_account_code_label") == "", "no made-up code")
+  t.type_text("12a4-5678")
+  t.run_for(200.0)
+  let field = t.get(view::Role::TextField, label=msg("settings_delete_account_code_label"))
+  debug_assert(field.value == "124567", "six digits: \{field.value}")
+  del_feed(m, { ..feed, deletion_sent: true, failed: Some(("deletion:delete", "invalid_verification_code")) })
+  t.run_for(300.0)
+  let wrong = msg("settings_delete_account_invalid_code")
+  debug_assert(shows(t, wrong) && pb_drawn_has(t, msg("settings_delete_account_code_description", args=e)), "both said")
+  t.key(ui::key_code_backspace)
+  t.run_for(600.0)
+  debug_assert(!shows(t, wrong), "typed in: no longer said")
+  t.type_text("8")
+  t.click(view::Role::Button, label=msg("settings_delete_account_confirm"))
+  t.run_for(200.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::DeleteAccount("124568")), "sent as typed")
+  t.dispose()
+}
+
+test "delete account: Manage subscription waits for the portal: nothing closes the dialog meanwhile, a refusal leaves it, the page closes it" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Profile)
+  ui::words_over_known([("", 16)])
+  let feed = m.settings_feed.get()
+  let there = fn() { m.settings_dialog.get() == comma_app_state::SettingsDialog::DeleteAccount }
+  let manage = msg("settings_delete_account_manage_subscription")
+  m.ui.workspace_id.set("")
+  del_open(t, m)
+  let stopped = { ..feed, deletion_block: "subscription" }
+  del_feed(m, stopped)
+  t.run_for(300.0)
+  debug_assert(t.get(view::Role::Button, label=manage).disabled, "no workspace to manage")
+  m.ui.workspace_id.set("w1")
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=manage)
+  t.run_for(200.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::OpenBillingPortal) && there(), "asked, the dialog there")
+  del_feed(m, { ..stopped, busy: ["billing:portal"] })
+  t.run_for(100.0)
+  debug_assert(t.get(view::Role::Button, label=manage).disabled, "one at a time")
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(there(), "not closed while it is asked")
+  del_feed(m, { ..stopped, failed: Some(("billing:portal", "failed")) })
+  t.run_for(400.0)
+  debug_assert(there() && !t.get(view::Role::Button, label=manage).disabled, "refused: there, to ask again")
+  t.click(view::Role::Button, label=manage)
+  t.run_for(200.0)
+  del_feed(m, { ..stopped, billing_pages: 1 })
+  t.run_for(400.0)
+  debug_assert(!there(), "the portal open: closed")
+  t.dispose()
+}

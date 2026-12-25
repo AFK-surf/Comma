@@ -28,7 +28,11 @@
       ]
     }
   },
-  "include": ["src/renderer/**/*.ts", "src/renderer/**/*.tsx"],
+  "include": [
+    "native/macos/Installer/artwork/**/*.tsx",
+    "src/renderer/**/*.ts",
+    "src/renderer/**/*.tsx"
+  ],
   "exclude": [
     "**/*.test.*",
     "**/*.spec.*",

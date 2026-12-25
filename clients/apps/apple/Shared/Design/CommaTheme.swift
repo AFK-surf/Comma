@@ -81,6 +81,13 @@ enum CommaTheme {
     /// Same role, same style everywhere. Glyphs inside fixed-size controls keep point sizes. Chat body text is
     /// `.body`, as in Messages.
     static let messageFont = Font.body
+    /// What a message's lines keep between them, in place of the font's leading. An Agent's reply is read at length, so
+    /// its lines stand at about 1.5 times the default text size; a person's short message stays closer. Like the space
+    /// between blocks it does not grow with the text: a larger size has fewer words on a line and needs less of it.
+    static let replyLineSpacing: CGFloat = 5
+    static let personLineSpacing: CGFloat = 3
+    /// The longest line of a message to read: about 34 Han characters or 70 Latin ones, as the desktop's bubble.
+    static let messageMaxWidth: CGFloat = 600
     static let bubbleRadius: CGFloat = 20
     static let bubblePadding = EdgeInsets(top: 10, leading: 13, bottom: 10, trailing: 13)
     /// Avatar column: a 16pt mark with 4pt margin, plus spacing-md.

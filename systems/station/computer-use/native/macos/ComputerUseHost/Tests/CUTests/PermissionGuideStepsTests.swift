@@ -118,42 +118,29 @@ final class PermissionGuideStepsTests: XCTestCase {
     }
 
     func testStepsNameTheButtonsOfMacOS27Point3() {
-        func steps(_ pane: PermissionPane, _ locale: String) -> String {
-            PermissionGuideSteps.make(pane: pane, appDisplayName: "Comma Computer Use", localeIdentifier: locale)
-                .steps.joined(separator: "\n")
-        }
-        let expected: [(PermissionPane, String, [String])] = [
-            (.accessibility, "en", ["Recently Requested", "Choose App…", "Override System Protections", "Choose Apps"]),
-            (.accessibility, "zh-Hans", ["最近请求", "选取App…", "覆盖系统保护", "选取App”"]),
-            (.accessibility, "zh-Hant-TW", ["最近要求", "選擇 App⋯", "覆蓋系統防護", "選擇App」"]),
-            (.accessibility, "zh-Hant-HK", ["最近要求", "選擇App⋯", "覆蓋系統保護", "選擇App」"]),
-            (.screenRecording, "en", ["Open System Settings", "Later"]),
-            (.screenRecording, "zh-Hans", ["打开系统设置", "以后"]),
-            (.screenRecording, "zh-Hant-TW", ["打開系統設定", "稍後"]),
+        typealias Step = PermissionGuideProgress.Step
+        let app = "**Comma Computer Use**"
+        let expected: [(PermissionPane, String, [(Step, [String])], String)] = [
+            (.accessibility, "en", [(.remove, [app, "**−**"]), (.add, ["**+**", app]), (.override, ["**Override…**"]), (.allow, ["**OK**", "**Allow…**"])], "Choose App…"),
+            (.accessibility, "zh-Hans", [(.remove, [app, "**−**"]), (.add, ["**+**", app]), (.override, ["**覆盖系统保护**"]), (.allow, ["**好**", "**允许…**"])], "选取App…"),
+            (.accessibility, "zh-Hant-TW", [(.remove, [app, "**−**"]), (.add, ["**+**", app]), (.override, ["**覆蓋系統防護**"]), (.allow, ["**好**", "**允許⋯**"])], "選擇 App⋯"),
+            (.accessibility, "zh-Hant-HK", [(.remove, [app, "**−**"]), (.add, ["**+**", app]), (.override, ["**覆蓋系統保護**"]), (.allow, ["**好**", "**允許⋯**"])], "選擇App⋯"),
+            (.screenRecording, "en", [(.answer, ["**Open System Settings**"]), (.turnOn, [app]), (.later, ["**Later**"])], "+"),
+            (.screenRecording, "zh-Hans", [(.answer, ["**打开系统设置**"]), (.turnOn, [app]), (.later, ["**以后**"])], "+"),
+            (.screenRecording, "zh-Hant-TW", [(.answer, ["**打開系統設定**"]), (.turnOn, [app]), (.later, ["**稍後**"])], "+"),
         ]
-        for (pane, locale, names) in expected {
-            let text = steps(pane, locale)
-            for name in names + ["Comma Computer Use"] {
-                XCTAssertTrue(text.contains(name), "\(name) missing for \(locale)")
+        for (pane, locale, steps, afterCopy) in expected {
+            let words = PermissionGuideSteps.make(pane: pane, appDisplayName: "Comma Computer Use", localeIdentifier: locale)
+            for (step, names) in steps {
+                for name in names { XCTAssertTrue(words[step].contains(name), "\(name) missing for \(locale)") }
             }
+            XCTAssertTrue(words.copiedHint.contains(afterCopy), locale)
         }
-    }
-
-    /// macOS offers full access only when the app is added. An app that is in the list with chosen apps comes off first.
-    func testOnlyAnAppWithChosenAppsIsRemovedFirst() {
-        for locale in ["en", "zh-Hans", "zh-Hant-TW", "zh-Hant-HK"] {
-            func steps(_ pane: PermissionPane, chosenAppsOnly: Bool) -> [String] {
-                PermissionGuideSteps.make(
-                    pane: pane, appDisplayName: "Comma Computer Use", localeIdentifier: locale, chosenAppsOnly: chosenAppsOnly
-                ).steps
-            }
-            let first = steps(.accessibility, chosenAppsOnly: false)
-            let chosen = steps(.accessibility, chosenAppsOnly: true)
-            XCTAssertEqual(first.count, 3, locale)
-            XCTAssertEqual(Array(chosen.dropFirst()), first, locale)
-            XCTAssertTrue(chosen[0].contains("−") && chosen[0].contains("Comma Computer Use"), locale)
-            XCTAssertEqual(steps(.screenRecording, chosenAppsOnly: true), steps(.screenRecording, chosenAppsOnly: false))
+        for (locale, done) in [("en", "**Done**"), ("zh-Hans", "**完成**"), ("zh-Hant-TW", "**完成**")] {
+            let words = PermissionGuideSteps.make(pane: .accessibility, appDisplayName: "Comma", localeIdentifier: locale)
+            XCTAssertTrue(words.astray.contains(done), locale)
         }
+        XCTAssertEqual(String(PermissionGuideSteps.text("Click **+** now", emphasis: .semibold).characters), "Click + now")
     }
 
     @MainActor

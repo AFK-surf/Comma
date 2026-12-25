@@ -76,4 +76,66 @@ test "home bridge: provisioning and a failed resolution are said with Retry; the
   for r in host.sent {
     debug_assert(!(r.req.method == "POST" && r.req.path.starts_with("/v1/comma/groups/g_p/conversations/r_home/messages")), "the words given back are not sent by themselves")
   }
+  b.assert_current()
+}
+
+// The app signed in with Home's chat kept on the device from before, the server not yet asked about it answering.
+fn hr_kept() -> (comma_core::FakeHost, Bridge, () -> Unit) {
+  let host = comma_core::FakeHost::new(test_info())
+  host.store.set("acct:u_h:home_chat:ws_p", "r_home")
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.seed_credential("t-h", "s_h", "u_h", "lin@example.com")
+  host.start()
+  settle()
+  let _ = host.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_h\",\"user\":{\"id\":\"u_h\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_h\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_p\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  settle()
+  debug_assert(b.model.home_chat.get() == "ready" && host.core.home_chat().kept, "the kept chat shown: " + b.model.home_chat.get())
+  (host, b, settle)
+}
+
+test "P-523 bridge: a kept chat being prepared, or not this account's, is said with Retry, which asks again; one not confirmed stays, nothing said" {
+  let path = "/v1/comma/groups/g_p/assistant-chat"
+  let ready = "{\"group_id\":\"g_p\",\"id\":\"r_home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"
+  let retry = ("common_retry", comma_app_state::AppAction::RetryHomeChat)
+  for x in [(202, "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":2}", "provisioning", "home_workspace_preparing"), (403, "{\"error\":{\"code\":\"forbidden\"}}", "hidden", "home_no_workspace")] {
+    let (host, b, settle) = hr_kept()
+    let m = b.model
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "half a thought"))))
+    debug_assert(host.respond("POST", path, x.0, x.1), "answered")
+    settle()
+    debug_assert(m.home_chat.get() == x.2, "\{x.2}: " + m.home_chat.get())
+    debug_assert(match m.ui.notice.get() { Some(n) => n.said == x.3 && n.actions.contains(retry); None => false }, "said, with Retry")
+    debug_assert(m.draft_for("home") == "half a thought", "what was being typed stays: " + m.draft_for("home"))
+    b.act(comma_app_state::AppAction::RetryHomeChat)
+    settle()
+    debug_assert(m.home_chat.get() == "loading", "asked again, the kept chat not back: " + m.home_chat.get())
+    debug_assert(host.respond("POST", path, 200, ready), "Retry asked")
+    settle()
+    debug_assert(m.home_chat.get() == "ready" && m.draft_for("home") == "half a thought", "ready, the words still there")
+    b.assert_current()
+  }
+  // (useWorkspaceChat.ts `workspaceChatState`: `error` with a kept chat is `ready`)
+  let (host, b, settle) = hr_kept()
+  debug_assert(host.respond("POST", path, 500, "{\"error\":{\"code\":\"internal\"}}"), "500")
+  settle()
+  debug_assert(b.model.home_chat.get() == "ready" && b.model.ui.notice.get() is None, "the chat stays, nothing said")
+  b.assert_current()
 }

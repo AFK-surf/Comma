@@ -65,11 +65,14 @@ test "Shortcut recorder: the recorder takes Backspace; with a modifier it clears
   debug_assert(handle_window_key(at[0], r.b, ui::key_code_backspace, ui::mod_ctrl), "recording: Ctrl+Backspace taken")
   debug_assert(open_comma_keys(m) == comma_app_state::open_comma_default && still_recording(m), "Ctrl+Backspace: no chord, kept, still recording")
   debug_assert(handle_window_key(at[0], r.b, 1000 + 57, ui::mod_ctrl + ui::mod_alt), "recording: Ctrl+Alt+9 taken")
-  debug_assert(open_comma_keys(m) != comma_app_state::open_comma_default && open_comma_keys(m).ends_with("9"), "Ctrl+Alt+9 recorded")
+  debug_assert(open_comma_keys(m) == comma_app_state::open_comma_default && still_recording(m), "held: nothing kept yet")
+  t.key_release(1000 + 57, mods=ui::mod_ctrl + ui::mod_alt)
+  debug_assert(open_comma_keys(m) != comma_app_state::open_comma_default && open_comma_keys(m).ends_with("9"), "Ctrl+Alt+9 recorded, let go")
   record_open_comma(r)
   debug_assert(handle_window_key(at[0], r.b, ui::key_code_backspace, 0), "recording: Backspace taken")
   debug_assert(open_comma_keys(m) == "" && !still_recording(m), "Backspace alone cleared it")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "Shortcut recorder: Q->1 records and triggers via handle_window_key, Escape cancels recording first, auto-repeat filtered, real G G G commits, Space mapped, ShortcutError does not capture (P-432)" {
@@ -94,6 +97,7 @@ test "Shortcut recorder: Q->1 records and triggers via handle_window_key, Escape
   // ShortcutError does not capture window keys (signed_in() runs on Linux, where GoSearch is Ctrl+K)
   r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("app:new-task"))))
   debug_assert(handle_window_key(root, r.b, key_k, ui::mod_ctrl), "Ctrl+K hits conflict")
+  t.key_release(key_k, mods=ui::mod_ctrl)
   debug_assert(signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::ShortcutError("app:new-task", "conflict"), "ShortcutError entered")
   debug_assert(!handle_window_key(root, r.b, key_q, 0), "ShortcutError does not capture plain Q")
   debug_assert(signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::ShortcutError("app:new-task", "conflict"), "still ShortcutError")
@@ -144,6 +148,7 @@ test "Shortcut recorder: Q->1 records and triggers via handle_window_key, Escape
   debug_assert(handle_window_key(root, r.b, key_1, 0), "plain Digit1 completes recorded sequence")
   debug_assert(signals::untracked(fn() { m.new_task.get() }) is Some(_), "Q->1 triggered NewTask through window key handler")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "Shortcut execution: OS auto-repeat does not trigger G G G sequence; real triple-tap after release does (P-432)" {
@@ -177,4 +182,5 @@ test "Shortcut execution: OS auto-repeat does not trigger G G G sequence; real t
   }
   debug_assert(signals::untracked(fn() { m.new_task.get() }) is Some(_), "real G G G triggered NewTask after release")
   t.dispose()
+  r.b.assert_current()
 }

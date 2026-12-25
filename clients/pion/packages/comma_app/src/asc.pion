@@ -162,7 +162,7 @@ fn asc_switcher(p : view::View, f : Frame, s : comma_protocol::AscStatus, app : 
     for a in s.apps {
       rows.push(comma_ui::menu_item(a.name, fn() {
         if a.id != app.id { shown.set(a); asc_act(f.model, comma_app_state::SidebarAct::AscDo("default-app", a.id)) }
-      }, checked=a.id == app.id, key=a.id, leading=fn(tile : view::View) { asc_app_icon(tile, f.model, a, comma_ui::tw(4.0)) }))
+      }, mark=comma_ui::MenuMark::MarkCheck, checked=a.id == app.id, key=a.id, leading=fn(tile : view::View) { asc_app_icon(tile, f.model, a, comma_ui::tw(4.0)) }))
     }
     rows
   }, label=msg("asc_switch_app"))

@@ -1,0 +1,245 @@
+// Settings › Model & API: its page, a profile added, and the sign-ins a browser finishes.
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+
+fn settings_models_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    ("93-wave44a-models-page", 1440.0, 900.0, 930),
+    ("93-wave44a-models-page-2", 1440.0, 900.0, 930),
+    ("93-wave44a-models-pick", 1440.0, 900.0, 931),
+    ("93-wave44a-models-custom-endpoint", 1440.0, 900.0, 932),
+    ("93-wave44a-models-profile", 1440.0, 900.0, 933),
+    ("93-wave44a-models-profile-choose", 1440.0, 900.0, 934),
+    ("93-wave44a-models-reset", 1440.0, 900.0, 935),
+    ("93-wave44a-models-local-agent", 1440.0, 900.0, 936),
+    ("93-modal-fix-profile-email", 1440.0, 900.0, 937),
+    ("93-modal-fix-profile-remove", 1440.0, 900.0, 938),
+    ("93-modal-fix-connect-anthropic", 1440.0, 900.0, 939),
+    ("93-models-subpage-connect-anthropic", 1440.0, 900.0, 992),
+    ("93-models-subpage-connect-key", 1440.0, 900.0, 993),
+    ("93-models-subpage-profile", 1440.0, 900.0, 994),
+    ("93-models-subpage-remove-confirm", 1440.0, 900.0, 995),
+    ("93-models-subpage-local-detail", 1440.0, 900.0, 996),
+    ("93-models-subpage-replace-key", 1440.0, 900.0, 997),
+    ("93-models-subpage-local-edit", 1440.0, 900.0, 998),
+    ("93-models-refused", 1440.0, 900.0, 1990),
+    ("93-models-subpage-reauth", 1440.0, 900.0, 1991),
+    // Model & API's desktop sign-ins a browser finishes here (P-36): TokenDance's tile (980), its page waiting (981) and
+    // failed (982); a ChatGPT plan waiting for the browser (983)
+    ("98-p36-models-pick-tokendance", 1440.0, 900.0, 980),
+    ("98-p36-tokendance-waiting", 1440.0, 900.0, 981),
+    ("98-p36-tokendance-failed", 1440.0, 900.0, 982),
+    ("98-p36-codex-loopback-waiting", 1440.0, 900.0, 983),
+  ]
+}
+
+// (what the app holds in picture `which`, over the fixture: app_page.pion)
+fn settings_models_state(m : comma_app_state::AppModel, which : Int) -> Unit {
+  match which {
+    // (Model & API, Wave 4.4A: the page with a ChatGPT plan (its resets and credits), a Custom endpoint and a DeepSeek key
+    // beside a server on this computer (930); the Add profile page (931); Custom's connect form (932); the plan's page
+    // (933) and its models chosen (934); its reset (935); a new local server's form (936))
+    // (the plan's page named by its email, as an account is, and Remove asked again (937, 938); Anthropic's tile, a plan
+    // and a key: which way in (939))
+    // (Model & API's pages of their own, each in the category's place (useModelsCategory.tsx `detailView`): Anthropic's
+    // two ways in (992), its key's form (993), the plan's page (994) and its removal asked again (995), the server on
+    // this computer's page (996), a key's replacement (997), the server's form edited (998); a choice and a change refused, each said where
+    // it was made, over a plan whose sign-in lapsed (1990), and that plan signed in again (1991))
+    930 | 931 | 932 | 933 | 934 | 935 | 936 | 937 | 938 | 939 | 992 | 993 | 994 | 995 | 996 | 997 | 998 | 1990 | 1991 => {
+      let models = w44_models()
+      let models = if which == 937 || which == 938 || which == 994 || which == 995 {
+        let profiles : Array[comma_app_state::ProfileRow] = []
+        for p in models.profiles {
+          profiles.push(if p.id == "p-gpt" { comma_app_state::ProfileRow::{ ..p, name: "alex.rivera@example.com" } } else { p })
+        }
+        comma_app_state::ModelsView::{ ..models, profiles }
+      } else {
+        models
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), models: Some(models) })))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{
+        ..comma_app_state::local_models_feed_empty,
+        available: true,
+        runtimes: [
+          comma_app_state::LocalModelRuntimeView::{ runtime: "codex", source: "endpoint", local: Some(comma_app_state::LocalModelEndpointView::{ base_url: "http://localhost:11434", has_api_key: false, models: ["llama3.3", "qwen3-coder"], status: "ok", error: "", checked_at: "" }) },
+          comma_app_state::LocalModelRuntimeView::{ runtime: "claude", source: "local", local: None },
+        ],
+      })))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+      let go = fn(p : comma_app_state::ModelsPage) { let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ModelsPage(p))) }
+      if which == 933 || which == 934 || which == 935 || which == 937 || which == 938 || which == 994 || which == 995 {
+        go(comma_app_state::ModelsPage::ModelsProfile("p-gpt"))
+      }
+      if which == 935 {
+        let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::ResetQuota("p-gpt"))))
+      }
+      if which == 995 {
+        let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::RemoveProfileConfirm("p-gpt"))))
+      }
+      if which == 936 {
+        go(comma_app_state::ModelsPage::ModelsLocalConnect("claude", false))
+      }
+      if which == 992 {
+        go(comma_app_state::ModelsPage::ModelsConnect("anthropic", ""))
+      }
+      if which == 993 {
+        go(comma_app_state::ModelsPage::ModelsConnect("anthropic", "api_key"))
+      }
+      if which == 996 {
+        go(comma_app_state::ModelsPage::ModelsLocalDetail("codex"))
+      }
+      if which == 997 {
+        go(comma_app_state::ModelsPage::ModelsReplaceKey("p-ds"))
+      }
+      if which == 998 {
+        go(comma_app_state::ModelsPage::ModelsLocalConnect("codex", true))
+      }
+      if which == 1990 || which == 1991 {
+        let profiles : Array[comma_app_state::ProfileRow] = []
+        for p in models.profiles {
+          profiles.push(if p.id == "p-gpt" { comma_app_state::ProfileRow::{ ..p, status: "expired" } } else { p })
+        }
+        let lapsed = comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), models: Some(comma_app_state::ModelsView::{ ..models, profiles }) }
+        let load = fn(f : comma_app_state::SettingsFeed) { let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(f))) }
+        load(lapsed)
+        if which == 1990 {
+          for one in [("model:router", "authorization_expired"), ("account:p-ds", "conflict")] {
+            load(comma_app_state::SettingsFeed::{ ..lapsed, busy: [one.0] })
+            load(comma_app_state::SettingsFeed::{ ..lapsed, failed: Some(one) })
+          }
+        } else {
+          go(comma_app_state::ModelsPage::ModelsReauth("p-gpt"))
+          load(comma_app_state::SettingsFeed::{ ..lapsed, sign_in: Some(comma_app_state::SubscriptionSignInView::{ id: "att", url: "https://auth.example.test/oauth", mode: "callback", user_code: "", provider: "codex" }) })
+        }
+      }
+    }
+    980 | 981 | 982 | 983 => {
+      let tdance = if which == 981 { "pending" } else if which == 982 { "authorization_port_in_use" } else { "" }
+      let si = if which == 983 {
+        Some(comma_app_state::SubscriptionSignInView::{ id: "loopback", url: "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&state=demo", mode: "loopback", user_code: "", provider: "codex" })
+      } else {
+        None
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), models: Some(w44_models()), token_dance: tdance, sign_in: si, sign_in_error: "" })))
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::loopback_sign_in]))))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+      if which == 983 {
+        let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ModelsPage(comma_app_state::ModelsPage::ModelsConnect("openai", "subscription"))))
+      }
+    }
+    _ => ()
+  }
+}
+
+// (what is done to picture `name` before it is taken, as a person would; "" nothing)
+fn settings_models_script(name : String) -> String {
+  if name.starts_with("98-p36-") {
+    p36_script(name)
+  } else if name == "93-modal-fix-profile-remove" {
+    "wheel 2000\nwait 600\ntap " + comma_app::msg("settings_providers_remove") + "\nwait 600"
+  } else if name == "93-modal-fix-connect-anthropic" {
+    "tap " + comma_app::msg("settings_providers_add_profile") + "\nwait 700\ntap Anthropic\nwait 700"
+  } else if name == "93-wave44a-models-page-2" {
+    "wheel 700\nwait 600"
+  } else if name == "93-wave44a-models-pick" {
+    "tap " + comma_app::msg("settings_providers_add_profile") + "\nwait 700"
+  } else if name == "93-wave44a-models-custom-endpoint" {
+    "tap " + comma_app::msg("settings_providers_add_profile") + "\nwait 600\ntap " + comma_app::msg("settings_providers_custom") + "\nwait 500\ntap " + comma_app::msg("settings_providers_base_url") + "\npaste https://llm.example.com/v1\nwait 400"
+  } else if name == "93-wave44a-models-profile-choose" {
+    "tap " + comma_app::msg("settings_providers_models_choose") + "\nwait 600"
+  } else {
+    ""
+  }
+}
+
+// (Model & API's Wave 4.4A pictures: presets as the catalog gives them, a ChatGPT plan with its resets, credits and
+// models (one no longer listed it has turned off), a Custom endpoint, a DeepSeek key; the Router renamed Atlas)
+fn w44_models() -> comma_app_state::ModelsView {
+  let preset = fn(id : String, group : String, brand : String, name : String, key : String, sub : String, plan : String) -> comma_app_state::PresetRow {
+    comma_app_state::PresetRow::{ id, group, brand, name, key_source: key, subscription_source: sub, base_url: false, key_optional: false, key_uses_plan: false, discover: false, discover_protocol: "", discover_placeholder: "", device_sign_in: sub == "codex", protocols: [], plan }
+  }
+  let sm = fn(id : String, name : String, family : String, vendor : String, off : Bool) -> comma_app_state::ServableModel {
+    comma_app_state::ServableModel::{ id, name, family, vendor, request: id, off }
+  }
+  comma_app_state::ModelsView::{
+    ..comma_app_state::models_view_empty,
+    listed: true,
+    router_name: "Atlas",
+    router: ("gpt-5.5", "p-gpt", "high", false),
+    presets: [
+      preset("openai", "labs", "openai", "OpenAI", "openai", "codex", "ChatGPT"),
+      preset("anthropic", "labs", "anthropic", "Anthropic", "anthropic", "claude", "Claude"),
+      preset("google", "labs", "google", "Google", "google", "", ""),
+      preset("xai", "labs", "xai", "xAI", "xai", "grok", "Grok"),
+      preset("deepseek", "china", "deepseek", "DeepSeek", "deepseek", "", ""),
+      preset("qwen", "china", "qwen", "Qwen", "qwen", "", ""),
+      preset("moonshotai", "china", "kimi", "Moonshot AI", "moonshotai", "kimi-code", "Kimi Code"),
+      preset("zai", "china", "zai", "Z.ai", "zai", "", ""),
+      preset("openrouter", "gateways", "openrouter", "OpenRouter", "openrouter", "", ""),
+      comma_app_state::PresetRow::{ ..preset("azure-openai", "cloud", "azure", "Azure OpenAI", "azure-openai", "", ""), base_url: true, protocols: ["chat_completions", "responses"] },
+      preset("groq", "inference", "groq", "Groq", "groq", "", ""),
+      preset("together", "inference", "together", "Together AI", "together", "", ""),
+      comma_app_state::PresetRow::{ ..preset("ollama", "local", "ollama", "Ollama", "custom", "", ""), base_url: true, key_optional: true, discover: true, discover_protocol: "chat_completions", discover_placeholder: "https://ollama.example.com/v1" },
+      comma_app_state::PresetRow::{ ..preset("custom", "local", "custom", "", "custom", "", ""), base_url: true, key_optional: true, discover: true, discover_placeholder: "https://api.example.com/v1" },
+    ],
+    models: [
+      comma_app_state::PickModel::{ id: "gpt-5.5", name: "GPT-5.5", family: "GPT", vendor: "openai", efforts: ["low", "medium", "high"], serving: ["p-gpt"], listed: true },
+      comma_app_state::PickModel::{ id: "deepseek-v4", name: "DeepSeek V4", family: "DeepSeek", vendor: "deepseek", efforts: [], serving: ["p-ds"], listed: true },
+    ],
+    profiles: [
+      comma_app_state::ProfileRow::{
+        ..comma_app_state::profile_row_empty,
+        id: "p-gpt",
+        name: "Lin ChatGPT",
+        source: "codex",
+        provider: "ChatGPT",
+        subscription: true,
+        plan: "pro",
+        preset: "openai",
+        observed_at: "2026-12-13T09:40:00Z",
+        windows: [
+          comma_app_state::QuotaRow::{ period: "5h", model: "", percent: 62, reset_at: "2026-12-13T13:10:00Z" },
+          comma_app_state::QuotaRow::{ period: "week", model: "", percent: 8, reset_at: "2026-12-18T09:00:00Z" },
+        ],
+        use_credits: true,
+        credits: Some((true, false, "12345.67")),
+        resets: [
+          comma_app_state::ResetOffer::{ kind: "weekly", model: "", left: 2, expiries: ["2026-12-20T08:00:00Z", "2026-12-27T08:00:00Z"], usable: true },
+          comma_app_state::ResetOffer::{ kind: "session", model: "", left: 1, expiries: [], usable: false },
+        ],
+        servable: [
+          sm("gpt-5.5", "GPT-5.5", "GPT", "openai", false),
+          sm("gpt-5.5-mini", "GPT-5.5 mini", "GPT", "openai", false),
+          sm("gpt-5", "GPT-5", "GPT", "openai", true),
+          sm("codex-2", "Codex 2", "Codex", "openai", false),
+          sm("codex-1", "Codex 1", "Codex", "openai", true),
+          sm("o5", "o5", "o-series", "openai", false),
+          sm("o5-mini", "o5 mini", "o-series", "openai", false),
+          sm("o4", "o4", "o-series", "openai", true),
+          sm("o4-mini", "o4 mini", "o-series", "openai", false),
+          sm("gpt-4.5", "GPT-4.5", "GPT", "openai", true),
+          sm("gpt-4.1", "GPT-4.1", "GPT", "openai", false),
+          sm("gpt-4.1-mini", "GPT-4.1 mini", "GPT", "openai", false),
+          sm("gpt-4o", "GPT-4o", "GPT", "openai", true),
+          sm("codex-mini", "Codex mini", "Codex", "openai", false),
+          sm("gpt-image-2", "GPT Image 2", "Images", "openai", false),
+        ],
+      },
+      comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p-custom", name: "llm.example.com", source: "custom", provider: "Custom", preset: "custom", key_hint: "", servable: [sm("llama-4", "llama-4", "", "custom", false)] },
+      comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p-ds", name: "DeepSeek", source: "deepseek", provider: "DeepSeek", preset: "deepseek", key_hint: "…7f3a" },
+    ],
+  }
+}
+
+// (Model & API's desktop sign-ins, P-36: the Add profile page's Other shelf; TokenDance's page; a plan chosen in Add profile)
+fn p36_script(name : String) -> String {
+  let pick = "tap " + comma_app::msg("settings_providers_add_profile") + "\nwait 700\n"
+  match name {
+    "98-p36-models-pick-tokendance" => pick + "wheel 700\nwait 600"
+    "98-p36-tokendance-waiting" | "98-p36-tokendance-failed" => pick + "wheel 700\nwait 400\ntap TokenDance\nwait 800"
+    // (the plan's way in chosen in the dialog, as a person does: its sign-in waiting)
+    _ => "wait 400\ntap " + comma_app::msg("settings_providers_signin") + "\nwait 800"
+  }
+}

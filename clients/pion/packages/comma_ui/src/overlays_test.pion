@@ -110,6 +110,80 @@ test "context menu: Shift+F10 opens it from the keys; disabled preset rows do no
   t.dispose()
 }
 
+test "context menu: a right press elsewhere while one is open closes it and opens the menu under the pointer, made anew" {
+  let did = ui::ref_new("")
+  let said = ui::ref_new("one")
+  let cms = [ContextMenu::new(), ContextMenu::new()]
+  let t = layered(fn(p : view::View, layer : Layer) {
+    for i, name in ["First", "Second"] {
+      let _ = p.box(fn(a : view::View) -> Unit {
+        let _ = a.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(200.0))).says(view::Live::Is(Some(view::said(view::Role::Region, label=name))))
+        let _ = context_menu_on(a, cms[i])
+        context_menu_node(layer, a, cms[i], fn() {
+          let words = name + " " + said.v
+          [context_row(menu_item(words, fn() { did.v = words })), context_submenu("More of " + name, [menu_item("Deep", fn() { () })])]
+        }, label=name + " menu")
+      })
+    }
+    let _ = p.box(fn(a : view::View) -> Unit {
+      let _ = a.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(40.0))).says(view::Live::Is(Some(view::said(view::Role::Region, label="Bare"))))
+    })
+  })
+  let at = fn(name : String, dx : Double, dy : Double) {
+    let (x, y, _, _) = rect_of(t, view::Role::Region, name)
+    t.right_click(x + dx, y + dy)
+  }
+  // (one menu, its corner `spacing.xs` right of the point it was asked at, its first row with the keys)
+  let holds = fn(name : String, dx : Double, dy : Double, words : String) {
+    let ms = t.all(view::Role::Menu)
+    debug_assert(ms.length() == 1 && ms[0].label == name + " menu", "one menu, \{name}'s: \{ms.length()}")
+    let (x, y, _, _) = rect_of(t, view::Role::Region, name)
+    let (mx, my, _, _) = rect_of(t, view::Role::Menu, name + " menu")
+    debug_assert((mx - (x + dx + comma_tokens::space_xs)).abs() < 1.0 && (my - (y + dy)).abs() < 1.0, "at the pointer: \{mx},\{my}")
+    debug_assert(t.query(view::Role::MenuItem, label=words) is Some(_), "its rows are of now: \{words}")
+    debug_assert(t.focus_said().contains(words), "its first row has the keys: \{t.focus_said()}")
+  }
+  at("First", 20.0, 20.0)
+  t.run_shown(400.0)
+  holds("First", 20.0, 20.0, "First one")
+  // (another's, a submenu of the first open)
+  t.click(view::Role::MenuItem, label="More of First")
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label="Deep") is Some(_), "the submenu is open")
+  at("Second", 300.0, 150.0)
+  t.run_shown(400.0)
+  debug_assert(!cms[0].open.get() && cms[1].open.get() && t.query(view::Role::MenuItem, label="Deep") is None, "the first is closed, its submenu with it")
+  holds("Second", 300.0, 150.0, "Second one")
+  // (the same one's again, elsewhere on it)
+  said.v = "two"
+  at("Second", 10.0, 10.0)
+  t.run_shown(400.0)
+  holds("Second", 10.0, 10.0, "Second two")
+  // (and again before the last has left)
+  said.v = "three"
+  at("Second", 350.0, 60.0)
+  t.run_shown(20.0)
+  said.v = "four"
+  at("Second", 30.0, 120.0)
+  t.run_shown(400.0)
+  holds("Second", 30.0, 120.0, "Second four")
+  // (on the menu itself: it stays)
+  let (rx, ry, rw, rh) = rect_of(t, view::Role::MenuItem, "Second four")
+  t.right_click(rx + rw / 2.0, ry + rh / 2.0)
+  t.run_shown(400.0)
+  holds("Second", 30.0, 120.0, "Second four")
+  t.click(view::Role::MenuItem, label="Second four")
+  t.run_shown(400.0)
+  debug_assert(did.v == "Second four" && !cms[1].open.get(), "it acts for what it opened on: \{did.v}")
+  // (where nothing has a menu: only closed)
+  at("First", 200.0, 100.0)
+  t.run_shown(400.0)
+  at("Bare", 390.0, 20.0)
+  t.run_shown(400.0)
+  debug_assert(t.all(view::Role::Menu).length() == 0 && !cms[0].open.get(), "closed, none opened")
+  t.dispose()
+}
+
 test "link menu leaves out Copy message where none is given; copy menu leaves out Reply and Forward" {
   let link = link_menu_entries(fn(_id : String) { () })
   debug_assert(link.length() == 3, "three link rows")
@@ -488,5 +562,22 @@ test "Desktop surfaces: only a replacement removes the exiting submenu immediate
   debug_assert(!mounted(), "replaced before the first frame")
   t.tap(60.0, 60.0)
   debug_assert(hit.v == "page", "the former panel cannot intercept the tap")
+  t.dispose()
+}
+
+test "context menu: opened again before the last has left, only the one opened last is said to stand" {
+  let cm = ContextMenu::new()
+  let stands : Array[() -> Bool] = []
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    cm.floats(p, "Close", fn(_m : view::View, open : () -> Bool) { stands.push(open) })
+  })
+  cm.open_at(1.0, 1.0)
+  t.run_shown(200.0)
+  debug_assert(stands.length() == 1 && (stands[0])(), "it stands")
+  cm.close()
+  t.run_shown(16.0)
+  cm.open_at(2.0, 2.0)
+  t.run_shown(16.0)
+  debug_assert(stands.length() == 2 && !(stands[0])() && (stands[1])(), "the leaving one goes on leaving")
   t.dispose()
 }

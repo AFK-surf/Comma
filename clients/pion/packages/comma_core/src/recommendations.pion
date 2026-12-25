@@ -799,6 +799,16 @@ fn Core::rec_merge_envelope(
   }
 
   self.keep_rec_envelope(ws, merged_raw)
+  // (Settings › Briefing shows the same envelope: AppSettingsRoute.tsx reads Home's topic)
+  if ws == self.extra.workspace && self.extra.briefing_live is Some(_) {
+    match comma_protocol::decode_briefing_settings(merged_raw, "$") {
+      Ok(b) => {
+        self.extra.briefing = Some(b)
+        self.bump_extra()
+      }
+      Err(_) => ()
+    }
+  }
   if ws != self.rec.workspace {
     return
   }

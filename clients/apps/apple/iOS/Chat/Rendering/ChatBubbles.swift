@@ -48,6 +48,26 @@ private struct MessageBubbleContextMenuModifier: ViewModifier {
 
 // MARK: - Bubble
 
+extension View {
+    /// Keeps a message's lines short enough to read where there is room for more (`CommaTheme.messageMaxWidth`): the
+    /// view stays as wide as its words up to there, and wraps past it.
+    func messageMeasure() -> some View { MessageMeasure { self } }
+}
+
+private struct MessageMeasure: Layout {
+    private func capped(_ proposal: ProposedViewSize) -> ProposedViewSize {
+        ProposedViewSize(width: min(proposal.width ?? .infinity, CommaTheme.messageMaxWidth), height: proposal.height)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        subviews.first?.sizeThatFits(capped(proposal)) ?? .zero
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: capped(proposal))
+    }
+}
+
 enum BubbleTail { case none, leading, trailing }
 
 /// A chat bubble with the desktop's 20pt radius and optional message tail.
@@ -124,13 +144,14 @@ struct MessageBubbles: View {
                         SelectableBubbleText(text: SelectableMessageText.person(Self.inline(text), color: UIColor(CommaTheme.textPrimary)),
                                              breaks: .lines, controller: selection)
                     } else {
-                        Text(Self.inline(text)).font(font).foregroundStyle(CommaTheme.textPrimary)
+                        Text(Self.inline(text)).font(font).lineSpacing(CommaTheme.personLineSpacing).foregroundStyle(CommaTheme.textPrimary)
                     }
                 }
                 .padding(padding)
                 .fixedSize(horizontal: false, vertical: true)
             }
             .selectableMessageText()
+            .messageMeasure()
         } else if isUser {
             let colors = PlatformBubble.colors(platform)
             ChatBubbleSurface(fill: colors?.fill ?? CommaTheme.brandSolid, tail: tail ? .trailing : .none, radius: radius) {
@@ -140,7 +161,7 @@ struct MessageBubbles: View {
                         SelectableBubbleText(text: SelectableMessageText.person(Self.inline(text), color: color), tint: color,
                                              breaks: .lines, controller: selection)
                     } else {
-                        Text(Self.inline(text)).font(font).foregroundStyle(colors?.text ?? .white)
+                        Text(Self.inline(text)).font(font).lineSpacing(CommaTheme.personLineSpacing).foregroundStyle(colors?.text ?? .white)
                             .tint(colors?.text ?? .white)
                     }
                 }
@@ -148,6 +169,7 @@ struct MessageBubbles: View {
                 .fixedSize(horizontal: false, vertical: true)
             }
             .selectableMessageText()
+            .messageMeasure()
         } else {
             if let tree = markdown?.array {
                 MarkdownBubbles(tree: tree, parts: parts, tail: tail, compact: compact,

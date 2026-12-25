@@ -269,6 +269,7 @@ fi
 check_file_nonempty "$res/fonts/InterVariable.ttf" "InterVariable font"
 check_file_nonempty "$res/fonts/GeistMono-Variable.ttf" "GeistMono-Variable font"
 check_file_nonempty "$res/fonts/LICENSE.txt" "font license"
+check_file_nonempty "$res/fonts/KaTeX-LICENSE.txt" "equation font license"
 check_file_nonempty "$res/build.json" "build.json"
 check_wav "$res/sounds/notification.wav" "notification.wav" any
 check_wav "$res/sounds/request.wav" "request.wav" any

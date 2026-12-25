@@ -1,0 +1,197 @@
+// The marks of a reply's lists stand where the Electron app's do: measured in Chrome from MarkdownStream at text-sm on
+// its 20 line (`styles.css` `.markdown-stream-list`), from an item's own words.
+
+import "comma_ui"
+import "markdown"
+import "ui"
+import "view"
+
+let lmk_src : String = "8. Freeze main.\n9. Check the build:\n   - on macOS\n     - both versions\n10. Tell the team.\n\nBefore it goes out:\n\n- Signed on both systems\n  - the app\n    - its helper\n\n- [x] Notes sent\n- [ ] Tags pushed\n"
+
+fn lmk_near(a : Double, b : Double) -> Bool {
+  (a - b).abs() < 0.75
+}
+
+// (the shape before the line `words`, nothing else being as small on that line: left, top, size)
+fn lmk_shape(t : ui::Tester, words : String) -> (Double, Double, Double) {
+  let line = rt_line(t, words)
+  let mid = (line.top + line.bottom) / 2.0
+  for d in t.drawn() {
+    if d.words == "" && d.w == d.h && d.w > 3.0 && d.w < 6.0 && (d.y + d.h / 2.0 - mid).abs() < 4.0 && d.x < line.x0 && d.x > line.x0 - 20.0 {
+      return (d.x, d.y, d.w)
+    }
+  }
+  debug_assert(false, "no shape before \{words}")
+  (0.0, 0.0, 0.0)
+}
+
+test "a list's numbers end at one edge, a space before their items, however many digits" {
+  let t = rt_tree(lmk_src)
+  let (eight, ten, item) = (rt_line(t, "8."), rt_line(t, "10."), rt_line(t, "Freeze main."))
+  debug_assert(lmk_near(eight.x1, ten.x1), "one edge: \{eight.x1} \{ten.x1}")
+  debug_assert(ten.x0 < eight.x0 - 4.0, "ten reaches out before eight: \{ten.x0} \{eight.x0}")
+  debug_assert(lmk_near(item.x0 - eight.x1, 5.6), "a space and `xxs` before the item: \{item.x0 - eight.x1}")
+  debug_assert(lmk_near(eight.base, item.base), "on its item's line")
+  t.dispose()
+}
+
+test "a list's bullets are drawn shapes: a disc, a circle within a list of them, a square from the third list" {
+  let t = rt_tree(lmk_src)
+  for s in [("on macOS", 4.0, 17.0), ("Signed on both systems", 4.0, 17.0), ("the app", 5.0, 17.5), ("its helper", 4.0, 17.0)] {
+    let (words, size, before) = s
+    let (x, y, w) = lmk_shape(t, words)
+    let line = rt_line(t, words)
+    debug_assert(w == size && lmk_near(line.x0 - x, before), "\{words}: \{w} across, \{line.x0 - x} before it")
+    debug_assert(lmk_near(y + w / 2.0, (line.top + line.bottom) / 2.0 + 1.0), "\{words}: at the small letters' middle")
+  }
+  t.dispose()
+  debug_assert(list_shape(1, false) is ListShape::Disc && list_shape(1, true) is ListShape::Circle && list_shape(2, false) is ListShape::Square && list_shape(3, true) is ListShape::Square, "a disc within a numbered list, a square in two of any kind")
+}
+
+test "a task's box stands where its item starts, its words a space past its margin, and says them" {
+  let t = rt_tree(lmk_src)
+  let (done, open) = (t.get(view::Role::Checkbox, label="Notes sent"), t.get(view::Role::Checkbox, label="Tags pushed"))
+  debug_assert(done.check == Some(view::Check::On) && open.check == Some(view::Check::Off), "ticked and not")
+  let words = rt_line(t, "Notes sent")
+  let first = rt_line(t, "Before it goes out:")
+  debug_assert(lmk_near(done.rect.0 - first.x0, 20.0) && done.rect.2 == 16.0 && done.rect.3 == 16.0, "`2xl` in, `xl` large: \{done.rect.0 - first.x0} \{done.rect.2}")
+  debug_assert(lmk_near(words.x0 - done.rect.0, 27.6), "its words: \{words.x0 - done.rect.0}")
+  t.dispose()
+}
+
+test "the phone keeps its own marks, in a list of one item too" {
+  for x in [("- one\n- [x] two\n", ["•", "☑"]), ("- one\n", ["•"]), ("- [x] two\n", ["☑"]), ("- one\n  - two\n    - three\n", ["•", "◦", "▪"]), ("1. one\n   - two\n", ["1.", "◦"])] {
+    let (src, marks) = x
+    let t = rt_tree(src, phone=true)
+    for mark in marks {
+      let _ = rt_line(t, mark)
+    }
+    debug_assert(t.query(view::Role::Checkbox, label="two") is None, "no browser's box: \{src}")
+    t.dispose()
+  }
+}
+
+test "an item with no words yet is a line tall, a task's box named by its mark" {
+  for src in ["- ", "1. ", "- [ ] ", "- [x] "] {
+    let blocks = markdown::parse_document(src, markdown::Options::gfm()).blocks
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.box(fn(v : view::View) -> Unit {
+        let _ = v.says(view::Live::Is(Some(view::said(view::Role::Group, label="list"))))
+        md_blocks(v, blocks)
+      })
+    }, w=600.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_shown(200.0)
+    let tall = t.get(view::Role::Group, label="list").rect.3
+    debug_assert(tall >= md_role().line && tall <= md_role().line + 2.0, "`\{src}`: \{tall}")
+    if src.contains("[") {
+      let _ = t.get(view::Role::Checkbox, label=if src.contains("x") { "☑" } else { "☐" })
+    }
+    t.dispose()
+  }
+}
+
+test "a list in a quote counts the lists the quote is in" {
+  let t = rt_tree("- one\n  - two\n\n    > - three\n")
+  let (_, _, circle) = lmk_shape(t, "two")
+  let (_, _, square) = lmk_shape(t, "three")
+  debug_assert(circle == 5.0 && square == 4.0, "a circle, then a square: \{circle} \{square}")
+  t.dispose()
+}
+
+test "on the phone a list in a quote starts from the first mark again" {
+  let t = rt_tree("- one\n  - two\n\n    > - three\n", phone=true)
+  let words : Array[String] = []
+  for r in t.text_runs() {
+    words.push(r.text)
+  }
+  debug_assert(words == ["•", "one", "◦", "two", "•", "three"], "its marks: \{words.join(" | ")}")
+  t.dispose()
+}
+
+test "a task's box is in the greys the browser shows on its ground, a reply's or a page's, light and dark" {
+  let src = "- [x] one\n- [ ] two\n"
+  for x in [
+    (false, false, 0xCDCDCDFFL, 0xF3F3F3FFL, 9.0), (false, true, 0xA3A3A3FFL, 0xB7B7B7FFL, 9.0),
+    (true, false, 0xD2D2D2FFL, 0xF8F8F8FFL, 8.5), (true, true, 0x9B9B9BFFL, 0xAAAAABFFL, 8.5),
+  ] {
+    let (page, dark, done, open, above) = x
+    comma_ui::set_dark(Some(dark))
+    let t = ui::Tester::tree(fn(root : view::View) {
+      if page { let _ = document_reader_node(root, "list.md", src, open_link=fn(_h) { () }) } else { md_blocks(root, markdown::parse_document(src, markdown::Options::gfm()).blocks) }
+    }, w=600.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_shown(200.0)
+    for b in [("one", done), ("two", open)] {
+      let (words, ground) = b
+      let (x, y, w, _) = t.get(view::Role::Checkbox, label=words).rect
+      let mut seen = 0L
+      for d in t.drawn() {
+        if (d.x - x).abs() < 0.1 && (d.y - y).abs() < 0.1 && d.w == w && d.ground != 0L {
+          seen = d.ground
+        }
+      }
+      debug_assert(seen == ground, "page \{page}, dark \{dark}, \{words}: \{seen}, not \{ground}")
+      // (its top above its line's middle)
+      let mid = if page { let r = t.get(view::Role::Text, label=words).rect; r.1 + r.3 / 2.0 } else { let line = rt_line(t, words); (line.top + line.bottom) / 2.0 }
+      let up = mid - y
+      debug_assert((up - above).abs() < 0.2, "page \{page}, \{words}: \{up} above the middle")
+    }
+    t.dispose()
+  }
+  comma_ui::set_dark(Some(false))
+}
+
+test "a document's page draws the same marks at its own size, a number wider than its inset whole" {
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = document_reader_node(root, "list.md", "99. one\n100. two\n\n- [x] three\n- [ ] five\n\n- four\n", open_link=fn(_h) { () })
+  }, w=600.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(200.0)
+  let line = fn(words : String) { t.get(view::Role::Text, label=words).rect }
+  let (n99, n100) = (rt_line(t, "99."), rt_line(t, "100."))
+  debug_assert(lmk_near(n99.x1, n100.x1) && n100.x0 < n99.x0 - 4.0, "one edge: \{n99.x1} \{n100.x1}")
+  let done = t.get(view::Role::Checkbox, label="three")
+  debug_assert(lmk_near(done.rect.0, page_margins(600.0).0) && done.rect.2 == 16.0, "a task's box at the page's edge: \{done.rect.0}")
+  let four = line("four")
+  let mut disc = (0.0, 0.0)
+  for d in t.drawn() {
+    if d.words == "" && d.w == d.h && d.w > 3.0 && d.w < 6.0 && (d.y + d.h / 2.0 - four.1 - four.3 / 2.0).abs() < 4.0 {
+      disc = (d.x, d.w)
+    }
+  }
+  debug_assert(disc.1 == 5.0 && lmk_near(four.0 - disc.0, 15.0), "a disc 5 across: \{disc.1}, \{four.0 - disc.0} before")
+  let _ = t.get(view::Role::Checkbox, label="five")
+  t.dispose()
+}
+
+test "a reply still being written has the same marks as one that ended" {
+  let marks = fn(live : Bool) {
+    let blocks = markdown::parse_document("- one\n\n1. two\n\n- [x] three\n", markdown::Options::gfm()).blocks
+    let t = ui::Tester::tree(fn(root : view::View) {
+      for b in blocks {
+        let _ = root.box(fn(v : view::View) -> Unit {
+          if live { live_prose_block_node(v, LiveBlock::new(b)) } else { md_block_one(v, b, 0.0) }
+        })
+      }
+    }, w=600.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_shown(200.0)
+    let (x, _, w) = lmk_shape(t, "one")
+    let out = [rt_line(t, "one").x0 - x, w, rt_line(t, "two").x0 - rt_line(t, "1.").x1, rt_line(t, "three").x0 - t.get(view::Role::Checkbox, label="three").rect.0, rt_line(t, "one").x0]
+    t.dispose()
+    out
+  }
+  let (live, ended) = (marks(true), marks(false))
+  for i, want in [17.0, 4.0, 5.6, 27.6, 22.0] {
+    debug_assert(lmk_near(live[i], want) && lmk_near(ended[i], want), "\{i}: \{live[i]} and \{ended[i]}")
+  }
+}
+
+test "a task still being written says its words as they come" {
+  let of = fn(src : String) { markdown::parse_document(src, markdown::Options::gfm()).blocks[0] }
+  let live = LiveBlock::new(of("- [ ] Tags"))
+  let t = ui::Tester::tree(fn(root : view::View) { live_prose_block_node(root, live) }, w=600.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(200.0)
+  let _ = t.get(view::Role::Checkbox, label="Tags")
+  live.set(of("- [ ] Tags pushed"))
+  t.run_for(100.0)
+  let _ = t.get(view::Role::Checkbox, label="Tags pushed")
+  t.dispose()
+}

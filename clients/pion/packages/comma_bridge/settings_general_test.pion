@@ -45,6 +45,7 @@ test "P2-355: PATCH profile refused (500) keeps the language and says so; taken,
   let spoken = comma_app::locale()
   comma_app::set_locale(comma_i18n::Locale::En)
   debug_assert(spoken == comma_i18n::Locale::ZhCn && r.host.core.settings().locale == comma_core::LocalePref::Zh, "taken: Chinese, kept by the core")
+  r.b.assert_current()
 }
 
 test "P2-229: GET instructions refused (500): the row says it could not be loaded; read as General is opened again" {
@@ -64,6 +65,7 @@ test "P2-229: GET instructions refused (500): the row says it could not be loade
   debug_assert(!r.says(failed) && r.says(comma_app::msg("settings_system_prompt_set")), "read")
   debug_assert(signals::untracked(fn() { r.b.model.settings_feed.get() }).instructions == Some("Be brief."), "its words")
   r.t.dispose()
+  r.b.assert_current()
 }
 
 // (the reviewer's, with the page: the refusal's toast worded in the language gone back to, while a picture still uploads)
@@ -83,4 +85,5 @@ test "P2-355: a refused language goes back at once, its toast in English, while 
   debug_assert(comma_app::locale() == comma_i18n::Locale::En, "back to the saved English at once")
   debug_assert(r.says(comma_app::msg("settings_profile_save_failed")), "the refusal said in English")
   r.t.dispose()
+  r.b.assert_current()
 }

@@ -1,0 +1,128 @@
+import "mobile_audit"
+import "mobile_tokens"
+import "ui"
+import "view"
+
+///| A finger down and up on the tab named `label`, no frame drawn after.
+fn tap_tab(d : Drive, label : String) -> Unit {
+  let (x, y, w, h) = d.t.all(view::Role::Tab, label~)[0].rect
+  d.t.touch(0, x + w / 2.0, y + h / 2.0)
+  d.t.touch(2, x + w / 2.0, y + h / 2.0)
+}
+
+///| The width the tab `label`'s icon is drawn at.
+fn tab_icon(d : Drive, label : String) -> Double {
+  let (x, y, w, h) = d.t.all(view::Role::Tab, label~)[0].rect
+  for v in d.t.drawn() {
+    let mid = v.x + v.w / 2.0
+    if v.shapes.length() > 0 && mid > x && mid < x + w && v.y > y && v.y < y + h {
+      return v.w
+    }
+  }
+  0.0
+}
+
+///| The grounds drawn under the tabs now.
+fn tab_grounds(d : Drive) -> Array[view::Drawn] {
+  let grey = mobile_tokens::Theme::of(false).pill
+  let out : Array[view::Drawn] = []
+  for v in d.t.drawn() {
+    if v.ground == grey && v.y > 800.0 && v.h > 40.0 && v.h < 70.0 && v.alpha > 0.01 {
+      out.push(v)
+    }
+  }
+  out
+}
+
+///| The middle of the ground under the chosen tab, between its two edges as they fly.
+fn tab_ground(d : Drive) -> Double {
+  let mut lo = 10000.0
+  let mut hi = -1.0
+  for v in tab_grounds(d) {
+    if v.x < lo { lo = v.x }
+    if v.x + v.w > hi { hi = v.x + v.w }
+  }
+  (lo + hi) / 2.0
+}
+
+test "a tab tapped: its icon springs up and settles, the ground under it glides there, and no frame of it lays anything out" {
+  let d = drive("home")
+  let rest = tab_icon(d, "Inbox")
+  let from = tab_ground(d)
+  let (tx, _, tw, _) = d.t.all(view::Role::Tab, label="Inbox")[0].rect
+  let to = tx + tw / 2.0
+  tap_tab(d, "Inbox")
+  let mut most = 0.0
+  let mut between = 0
+  let mut was = rest
+  let mut n = 0
+  while n < 90 {
+    d.t.frame(ms=1000.0 / 120.0)
+    // (the first two make the Inbox's page and lay it out)
+    if n >= 2 {
+      debug_assert(d.t.frame_perf().tree_laid == 0, "frame \{n} laid out \{d.t.frame_perf().tree_laid}")
+    }
+    let k = tab_icon(d, "Inbox")
+    debug_assert((k - was).abs() < 2.0, "no jump at \{n}: \{was} to \{k}")
+    was = k
+    if k > most { most = k }
+    let g = tab_ground(d)
+    if g > from + 4.0 && g < to - 4.0 { between = between + 1 }
+    n = n + 1
+  }
+  debug_assert(most > rest * 1.03, "sprung up: \{rest} to \{most}")
+  debug_assert((was - rest).abs() < 0.1, "settled: \{was}")
+  debug_assert(between >= 5 && (tab_ground(d) - to).abs() < 1.0, "glided there: \{between} frames between, at \{tab_ground(d)} for \{to}")
+  mobile_audit::assert_idle_quiet(d.t, ms=2000.0, label="the tab bar at rest")
+  d.done()
+}
+
+test "tabs tapped one after another before the last has landed: each goes on from where it is, and the last is the one shown" {
+  let d = drive("home")
+  let names = ["Inbox", "People", "Home", "More", "Inbox"]
+  let mut at = tab_ground(d)
+  let mut was : Array[Double] = []
+  for name in names { was.push(tab_icon(d, name)) }
+  for name in names {
+    tap_tab(d, name)
+    for i in 0..<7 {
+      d.t.frame(ms=1000.0 / 120.0)
+      let g = tab_ground(d)
+      debug_assert((g - at).abs() < 60.0, "the ground never jumps on the way to \{name}, \{i}: \{at} to \{g}")
+      at = g
+      for j, other in names {
+        let k = tab_icon(d, other)
+        debug_assert(k > 0.0 && (k - was[j]).abs() < 2.5, "\{other}'s icon neither goes nor jumps on the way to \{name}, \{i}: \{was[j]} to \{k}")
+        was[j] = k
+      }
+    }
+  }
+  d.rest()
+  let (tx, _, tw, _) = d.t.all(view::Role::Tab, label="Inbox")[0].rect
+  debug_assert((tab_ground(d) - tx - tw / 2.0).abs() < 1.0, "under the last one")
+  debug_assert(d.phone.tab.untracked() == tab_inbox, "its page")
+  mobile_audit::assert_idle_quiet(d.t, ms=2000.0, label="after them all")
+  d.done()
+}
+
+test "with Reduce motion nothing travels: the ground goes at one tab as it comes at the other, the icon unmoved" {
+  let d = drive("home")
+  set_pref(d.b.model, "reducedMotion", true)
+  d.rest()
+  let rest = tab_icon(d, "Inbox")
+  let from = tab_ground(d)
+  let (tx, _, tw, _) = d.t.all(view::Role::Tab, label="Inbox")[0].rect
+  let to = tx + tw / 2.0
+  tap_tab(d, "Inbox")
+  for _i in 0..<40 {
+    d.t.frame(ms=1000.0 / 120.0)
+    for v in tab_grounds(d) {
+      let mid = v.x + v.w / 2.0
+      debug_assert((mid - from).abs() < 1.0 || (mid - to).abs() < 1.0, "between the two: \{mid}")
+    }
+    debug_assert((tab_icon(d, "Inbox") - rest).abs() < 0.1, "unmoved")
+  }
+  debug_assert((tab_ground(d) - to).abs() < 1.0, "there: \{tab_ground(d)}")
+  set_pref(d.b.model, "reducedMotion", false)
+  d.done()
+}

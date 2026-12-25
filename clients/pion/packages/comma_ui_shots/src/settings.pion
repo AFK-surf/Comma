@@ -1,0 +1,499 @@
+// Settings' pages but Model & API's (settings_models.pion) and Devices' (settings_devices.pion).
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn settings_parity_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // Wave P-SETTINGS-PARITY: Devices › This Mac local CLI (9991), Requests › Link subpage (9992), Voice presets dropdown (9993)
+    ("99-p213-device-local-cli", 1440.0, 1100.0, 9991),
+    ("99-p214-requests-link", 1440.0, 900.0, 9992),
+    ("99-p211-voice-presets-menu", 1440.0, 900.0, 9993),
+    ("90-wave42-home-collab-rest", 1440.0, 900.0, 902),
+    // Settings › Proactive suggestions on a Mac whose sensor runs: its ready drafts, the sample suggestion, the
+    // default coding tool and folder, document folders, excluded apps and windows (920)
+    ("92-wave43a-proactivity-settings-1", 1440.0, 900.0, 920),
+    ("92-wave43a-proactivity-settings-2", 1440.0, 900.0, 920),
+    ("92-wave43a-proactivity-settings-3", 1440.0, 900.0, 920),
+    ("92-wave43a-proactivity-settings-4", 1440.0, 900.0, 920),
+    ("92-wave43a-proactivity-settings-5", 1440.0, 900.0, 920),
+  ]
+}
+
+fn settings_billing_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // (Settings › Profile: the saved avatar, the accounts kept on this device; the avatar's crop over a picture picked;
+    // Settings › Usage & billing: the plan, the allowance's meter, the plans and packs (and, scrolled, the redeem and
+    // Comma for Teams), and a plan change's confirmation)
+    ("28-settings-profile", 1440.0, 900.0, 55),
+    ("28-settings-profile-crop", 1440.0, 900.0, 56),
+    ("29-settings-usage-1", 1440.0, 900.0, 57),
+    ("29-settings-usage-2", 1440.0, 900.0, 57),
+    ("29-settings-usage-quote", 1440.0, 900.0, 58),
+  ]
+}
+
+fn settings_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // Settings Models secret key mask, Voice delete confirmation, Team SSO, About auto-update, Plugins account labels
+    ("36-settings-models-secret-key", 1440.0, 900.0, 190),
+    ("36-settings-voice-delete-confirm", 1440.0, 900.0, 191),
+    ("36-settings-voice-rows", 1440.0, 1200.0, 9995),
+    ("36-settings-voice-key-made", 1440.0, 900.0, 9994),
+    ("36-settings-voice-pin-hint", 1440.0, 900.0, 9996),
+    ("36-settings-team-sso", 1440.0, 900.0, 172),
+    // (Settings › Team › Usage of a self-serve org: the pool, and Change seats to the Members tab, no CFT billing link)
+    ("36-settings-team-usage-self-serve", 1440.0, 900.0, 9983),
+    ("36-settings-search-launch", 1440.0, 900.0, 377),
+    ("36-settings-search-invite", 1440.0, 900.0, 378),
+    ("36-settings-about-update-ready", 1440.0, 900.0, 173),
+    ("36-settings-shortcut-clear", 1440.0, 900.0, 370),
+    ("36-settings-airdrop-name", 1440.0, 900.0, 376),
+    ("36-settings-delete-account", 1440.0, 900.0, 3790),
+    ("36-settings-delete-account-refused", 1440.0, 900.0, 3791),
+    ("36-settings-airdrop-name-edit", 1440.0, 900.0, 376),
+    ("36-settings-airdrop-name-long", 1440.0, 900.0, 376),
+    // (New task's recorder with ⌥⌘U held; Settings on a narrow card; a label not renamed; a sent request's menu; a
+    // paged list with a page after)
+    ("36-settings-shortcut-held", 1440.0, 900.0, 3805),
+    ("36-settings-narrow-general", 700.0, 900.0, 5),
+    ("36-settings-narrow-appearance", 700.0, 900.0, 6),
+    ("36-settings-labels-not-saved", 1440.0, 900.0, 3806),
+    ("36-settings-request-menu", 1440.0, 900.0, 3807),
+    ("36-settings-shared-more", 1440.0, 900.0, 3808),
+    ("36-settings-shortcut-empty", 1440.0, 900.0, 372),
+    ("36-settings-shortcut-empty-2", 1440.0, 900.0, 373),
+    ("36-settings-briefing-time", 1440.0, 900.0, 374),
+    ("36-settings-briefing-time-menu", 1440.0, 900.0, 374),
+    ("36-settings-briefing-sources", 1440.0, 900.0, 374),
+    ("36-settings-briefing-unread", 1440.0, 900.0, 375),
+    ("36-plugins-account-labels", 1440.0, 900.0, 174),
+  ]
+}
+
+fn settings_macos_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // macOS General 4 rows, Privacy Share location, OS Permissions (208, 209, 211)
+    ("41-settings-general-macos", 1440.0, 900.0, 208),
+    ("41-settings-privacy-location", 1440.0, 900.0, 209),
+    ("41-settings-permissions-os", 1440.0, 900.0, 211),
+  ]
+}
+
+// (what the app holds in picture `which`, over the fixture: app_page.pion)
+fn settings_state(root : view::View, m : comma_app_state::AppModel, which : Int) -> Unit {
+  match which {
+    // (Settings › General's AirDrop name: its row (376), renamed, and a name too long)
+    376 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["airdrop"]))))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("airDropName", "Lin's MacBook"))))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+    }
+    208 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["reset", comma_app_state::app_menu, "quick_chat", "keep_awake_lid", "airdrop", "notch"]))))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("keepAwakeWhenLidClosedStatus", "available"))))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("keepAwakeWhenLidClosed", "true"))))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInAirDrop", "true"))))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("airDropName", "Lin's MacBook"))))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInNotch", "true"))))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+    }
+    920 => {
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), proactivity_enabled: true })))
+      let pref = fn(k : String, v : String) { let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(k, v)))) }
+      pref("proactivitySensorEnabled", "true")
+      pref(comma_app_state::proactivity_doc_roots_pref, comma_app_state::proactivity_list_text(["/Users/lin/Documents/Specs", "/Users/lin/Projects/comma"]))
+      pref(comma_app_state::proactivity_blocked_apps_pref, comma_app_state::proactivity_list_text(["com.tinyspeck.slackmacgap", "com.example.vault"]))
+      pref(comma_app_state::proactivity_blocked_windows_pref, comma_app_state::proactivity_list_text(["Bank", "Private"]))
+      let now = comma_app_state::fixture_now_ms
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ProactivityLoaded(comma_app_state::ProactivityRuntime::{
+        ..comma_app_state::proactivity_runtime_none,
+        reported: true,
+        sensor_status: "running",
+        accessibility_granted: true,
+        shown_today: 3,
+        daily_show_limit: 8,
+        paste_apps: ["Slack", "WeChat"].to_imm(),
+        app_names: [("com.tinyspeck.slackmacgap", "Slack"), ("com.example.vault", "Vault")].to_imm(),
+        local_cli: Some(comma_app_state::ProactivityLocalCli::{
+          ..comma_app_state::proactivity_local_cli_empty,
+          loaded: true,
+          tools: [
+            comma_app_state::ProactivityLocalTool::{ runtime: "claude", enabled: true, available: true, account_source: "local_cli" },
+            comma_app_state::ProactivityLocalTool::{ runtime: "codex", enabled: true, available: true, account_source: "workspace" },
+            comma_app_state::ProactivityLocalTool::{ runtime: "cursor", enabled: false, available: true, account_source: "" },
+          ].to_imm(),
+          choice: Some(("claude", "/Users/lin/Projects/comma")),
+          device_name: "Lin MacBook Pro",
+        }),
+        drafts: [
+          comma_app_state::ProactivityReadyDraft::{ draft_id: "d-q4", draft_rev: 2, title: "Q4 review summary for Ada", expires_at_ms: now + 90L * 60000L },
+          comma_app_state::ProactivityReadyDraft::{ draft_id: "d-launch", draft_rev: 1, title: "Reply to Ben about the launch date", expires_at_ms: now + 180L * 60000L },
+        ].to_imm(),
+      })))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Proactivity))
+    }
+    209 => {
+      let _ = m.dispatch(comma_app_state::AppAction::HostPermissionsLoaded(comma_app_state::HostPermissions::{ ..comma_app_state::host_permissions_default, available: true, location: comma_app_state::PermStatus::PermGranted }))
+      let _ = m.dispatch(comma_app_state::AppAction::LocationSharingLoaded(true, false))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Privacy))
+    }
+    211 => {
+      let _ = m.dispatch(comma_app_state::AppAction::HostPermissionsLoaded(comma_app_state::HostPermissions::{
+        available: true,
+        accessibility: comma_app_state::PermStatus::PermGranted,
+        screen_recording: comma_app_state::PermStatus::PermGranted,
+        notifications: comma_app_state::PermStatus::PermGranted,
+        microphone: comma_app_state::PermStatus::PermGranted,
+        camera: comma_app_state::PermStatus::PermUnknown,
+        calendar: comma_app_state::PermStatus::PermDenied,
+        location: comma_app_state::PermStatus::PermGranted,
+      }))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Permissions))
+    }
+    // (Settings' search over the pages' own data: 377 "launch", 378 "invite")
+    377 | 378 => {
+      let now = comma_app_state::fixture_now_ms
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+        ..m.settings_feed.get(),
+        archived: Some([comma_app_state::ArchivedRow::{ id: "a1", title: "Launch checklist", from_status: "done", archived_ms: now }]),
+        shared: Some([comma_app_state::SharedRow::{ id: "s1", title: "Launch review notes", shared_ms: now, files: 2 }]),
+        grants: Some([comma_app_state::GrantRow::{ id: "g1", person: "u_ann", name: "Ann Lee", invited: false, invite_url: "", invite_expires_ms: 0L, auto: false, daily_limit: 20 }]),
+        targets: [comma_app_state::TargetRow::{ grant: "g3", owner_id: "u_bo", owner: "Bo Chen", workspace: "Bo Lab", sent_today: 3, daily_limit: 20, full: false }],
+      })))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Search(if which == 377 { "launch" } else { "invite" })))
+    }
+    // (Settings › Account › Delete account: 3790 its first step, in two team workspaces; 3791 a code refused)
+    3790 | 3791 => {
+      let team = fn(id : String, name : String, kind : String) { comma_app_state::WorkspaceRef::{ id, name, kind, org_name: "", icon_hash: "", status: "", org_status: None } }
+      m.ui.workspaces.set([team("w1", "Smoke Workspace", "personal"), team("w2", "Acme", "team"), team("w3", "Beta", "team")])
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Profile))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::DeleteAccount)))
+      if which == 3791 {
+        let _ = ui::after(root, 300.0, fn() {
+          let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), deletion_sent: true, failed: Some(("deletion:delete", "invalid_verification_code")) })))
+        })
+      }
+    }
+    55 | 56 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::app_menu]))))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), profile_name: "Lin", avatar_pending: Some((1, comma_app::sample_png())), other_accounts: [("u_kai", "kai@example.com"), ("u_mia", "mia@example.com")] })))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Profile))
+      if which == 56 {
+        let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::CropAvatar("photo.png", comma_app::sample_png()))))
+      }
+    }
+    57 | 58 => {
+      let pro = comma_app_state::BillingPlanRow::{ key: "pro-monthly", name: "Pro", mode: "subscription", currency: "usd", amount_minor: 2000L, credits: 20_000_000L, period: "month", package_code: "pro", package_version: "1" }
+      let max = comma_app_state::BillingPlanRow::{ ..pro, key: "max-monthly", name: "Max", amount_minor: 10000L, credits: 120_000_000L, package_code: "max" }
+      let pack = comma_app_state::BillingPlanRow::{ ..pro, key: "credits-10", name: "10,000 credits", mode: "payment", amount_minor: 1000L, credits: 10_000_000L, period: "", package_code: "credits10" }
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+        ..m.settings_feed.get(),
+        billing: Some(comma_app_state::BillingView::{
+          ..comma_app_state::billing_view_none,
+          plan: "Pro",
+          status: "active",
+          subscribed: true,
+          active: Some(pro),
+          package_code: "pro",
+          package_version: "1",
+          period_end_ms: comma_app_state::fixture_now_ms + 2600000000L,
+          credits: 12_840_000L,
+          non_llm: 500_000L,
+          non_llm_expires_ms: comma_app_state::fixture_now_ms + 15552000000L,
+          allowance: Some((64, 20_000_000L)),
+          sub_expires_ms: comma_app_state::fixture_now_ms + 2600000000L,
+          org: "Smoke Workspace",
+        }),
+        plans: [pro, max, pack],
+        quote: if which == 58 { Some(comma_app_state::PlanQuote::{ plan: "max-monthly", effect: "upgrade", amount_minor: 8000L, currency: "usd", period_end_ms: comma_app_state::fixture_now_ms + 2600000000L }) } else { None },
+      })))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
+    }
+    190 => {
+      // (OpenAI's key refused on its connect page: said under the key, the key kept)
+      let models = comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true, reply_style: "chat", presets: w44_models().presets }
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, models: Some(models) })))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ModelsPage(comma_app_state::ModelsPage::ModelsConnect("openai", "api_key"))))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, models: Some(models), failed: Some(("model:profile", "key_rejected")) })))
+    }
+    191 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Voice))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+        ..comma_app_state::settings_feed_empty,
+        voice: Some(comma_app_state::VoiceView::{
+          ..comma_app_state::voice_view_empty,
+          lines: ["+15550100100"],
+          numbers: [comma_app_state::VoiceNumberRow::{ e164: "+15550100200", pin_set: true, verified_ms: 1719950000000L, locked_until_ms: 0L }],
+          keys: [comma_app_state::VoiceKeyRow::{ id: "vk-1", name: "Office Voice CLI", prefix: "cvk_8a2f", active: true, created_ms: 1719950000000L, used_ms: 0L }],
+          ready: true,
+          call_ready: true,
+        }),
+      })))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::VoiceDeleteKey("vk-1", "Office Voice CLI"))))
+    }
+    9992 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TaskRequests))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+        ..comma_app_state::settings_feed_empty,
+        incoming_requests: Some([]),
+        grants: Some([]),
+        linked_accounts: Some([]),
+        entered: Some(comma_app_state::EnteredLink::{
+          kind: "link",
+          ready: true,
+          accepted: false,
+          inviter: "",
+          workspace: "",
+          own: false,
+          provider: "slack",
+          account: "Alex Chen",
+          back: None,
+          reciprocal: None,
+          read: 1,
+        }),
+      })))
+    }
+    9993 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Voice))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+        ..comma_app_state::settings_feed_empty,
+        voice: Some(comma_app_state::VoiceView::{
+          ..comma_app_state::voice_view_empty,
+          lines: ["+15550100100"],
+          ready: true,
+          call_ready: true,
+          voices: ["yomna", "pearl", "halo", "gleam", "compas", "luciernaga", "bailin", "tanyang"],
+          custom_voice_name: "Studio Host",
+          custom_voice_desc: "Warm baritone",
+        }),
+      })))
+    }
+    // (Voice's numbers and keys; a key just made; a PIN not whole yet)
+    9994 | 9995 | 9996 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Voice))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+        ..comma_app_state::settings_feed_empty,
+        voice: Some(comma_app_state::VoiceView::{
+          ..comma_app_state::voice_view_empty,
+          lines: ["+15550100100"],
+          numbers: [
+            comma_app_state::VoiceNumberRow::{ e164: "+15550100200", pin_set: true, verified_ms: 1719950000000L, locked_until_ms: 0L },
+            comma_app_state::VoiceNumberRow::{ e164: "+15550100300", pin_set: true, verified_ms: 1719950000000L, locked_until_ms: 1719990000000L },
+          ],
+          keys: [
+            comma_app_state::VoiceKeyRow::{ id: "vk-1", name: "Desk phone", prefix: "cvk_8a2f", active: true, created_ms: 1719950000000L, used_ms: 1719990000000L },
+            comma_app_state::VoiceKeyRow::{ id: "vk-2", name: "Old phone", prefix: "cvk_1b7c", active: false, created_ms: 1719950000000L, used_ms: 0L },
+          ],
+          ready: true,
+          call_ready: true,
+          voices: ["pearl", "halo"],
+          created_key_name: if which == 9994 { "Studio" } else { "" },
+          created_key_secret: if which == 9994 { "cvk_example_shown_once" } else { "" },
+          created_key_readiness_url: "https://api.example.com/v1/agent-groups/g_demo/voice",
+        }),
+      })))
+      if which == 9996 {
+        // (the hint under the field comes at once as it is typed, as the React dialog's does)
+        ui::sizes_steady_known([("", 1)])
+        let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::VoiceSetPin("+15550100200"))))
+      }
+    }
+    172 => {
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+        ..comma_app_state::settings_feed_empty,
+        team: true,
+      })))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
+        ..comma_app_state::team_none,
+        loaded: true,
+        role: "owner",
+        can_manage: true,
+        sso_enabled: true,
+        sso_provider: "Okta",
+        sso_domains: ["acme.example", "corp.example"],
+        sso_default_role: "admin",
+        sso_secret_configured: true,
+        sso_last_verified_at: "2026-12-01T10:00:00Z",
+        sso_manage_url: "https://cft.example.test/org/acme/security",
+      }))))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamSecurity))
+    }
+    9983 => {
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+        ..comma_app_state::settings_feed_empty,
+        team: true,
+      })))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
+        ..comma_app_state::team_none,
+        loaded: true,
+        name: "Acme",
+        slug: "acme",
+        role: "owner",
+        can_manage: true,
+        billing_tier: "self_serve",
+        seats_manage: true,
+        console_url: "https://teams.example.test/login",
+        pool_balance: Some(380_000_000L),
+        my_used: Some(12_500_000L),
+        my_cap: Some(50_000_000L),
+      }))))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamUsage))
+    }
+    // (Settings › Keyboard shortcuts, Go to Settings's keys being recorded: its Clear over the keycaps' corner)
+    370 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("app:go-settings"))))
+    }
+    3805 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("app:new-task"))))
+      let _ = m.dispatch(comma_app_state::AppAction::Key(comma_app_state::key("KeyU", mods="cmd+alt"), 0.0, false))
+    }
+    3806 => {
+      let label = fn(id : String, name : String, color : String, about : String) { comma_app_state::LabelRow::{ id, name, color, description: about, created_ms: 0L, task_count: Some(2) } }
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Labels))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+        ..comma_app_state::settings_feed_empty,
+        labels: Some([label("l1", "Bug", "error", "Something is broken"), label("l2", "Docs", "blue", ""), label("l3", "Release", "purple", "Release planning")]),
+        failed: Some(("label:l1", "http_500")),
+      })))
+    }
+    3807 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TaskRequests))
+      let sent = comma_app_state::SentRequestRow::{ avatar: "", id: "s1", to_id: "", to: "Alice", email: "alice@example.com", title: "Deck", content: "Review the deck", status: "accepted", sender_status: "accepted", decline_reason: "", task_status: "", reply: "", updated_ms: comma_app_state::fixture_now_ms }
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, incoming_requests: Some([]), sent_requests: Some([sent]) })))
+    }
+    3808 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::SharedTasks))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, shared: Some([comma_app_state::SharedRow::{ id: "s1", title: "Public roadmap", shared_ms: comma_app_state::fixture_now_ms, files: 2 }]) })))
+      let row = comma_app_state::SharedDocRow::{ conversation: "t-q4", file_name: "Q4 report.pdf", task: "Q4 plan", url: "https://docs.example.com/d/x", shared_ms: comma_app_state::fixture_now_ms }
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SharedDocs(comma_app_state::SharedDocs::{ ..comma_app_state::shared_docs_none, rows: Some([row]), more: true }))))
+    }
+    // (the same page with shortcuts cleared, two "-" keycaps each: New task idle and Go to Drive recorded; below, Open
+    // Comma and Point to Ask idle and Quick Control Computer recorded; each recording started by the picture's click)
+    372 | 373 => {
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_pref, "true"))))
+      for target in ["app:new-task", "app:go-drive", "open_comma", "point_to_ask", "quick_cua"] {
+        let _ = m.dispatch(comma_app_state::AppAction::ClearShortcut(target))
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+    }
+    // (Settings › Briefing with a delivery time off the hour and its sources, one without a logo (374; `-menu`: its times
+    // open), and before it is read (375))
+    375 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Briefing))
+    }
+    374 => {
+      let app = fn(app_id : String, name : String, on : Bool) { comma_app_state::BriefingSourceRow::{ id: "c-" + app_id, app_id, name, icon_url: "", on } }
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+        ..m.settings_feed.get(),
+        briefing: Some(comma_app_state::BriefingView::{ member: true, auto_sources: true, schedule_on: true, hour: 7, minute: 30, timezone: "UTC", sources: [app("github", "GitHub", true), app("googlecalendar", "Google Calendar", true), app("acme", "Acme CRM", false)] }),
+        briefing_sources_checked: true,
+      })))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Briefing))
+    }
+    173 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
+      let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::ReadyOnRestart("0.2.0")))
+    }
+    174 => {
+      let google = comma_app_state::Plugin::{
+        id: "google",
+        name: "Google",
+        summary: "Gmail & Google Calendar",
+        description: "Gmail & Google Calendar",
+        icon: "brand:google",
+        kind: comma_app_state::PluginKind::Mcp,
+        category: "plugins_category_integrations",
+        status: comma_app_state::PluginStatus::Connected, installed: true,
+        tools: [],
+        mcp_ids: [],
+        skills: [],
+        stations: false,
+        tool_groups: false,
+        locked: false,
+        credential: "",
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::PluginsFed([google], comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsReady, acting: [] }))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenPlugin(Some("google")))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginDetail(comma_app_state::PluginDetailFeed::{
+        plugin_id: "google",
+        stations: [],
+        stations_loaded: true,
+        stations_error: "",
+        stations_busy: false,
+        tool_groups: [],
+        tool_groups_error: "",
+        tool_groups_busy: false,
+        sources: [
+          comma_app_state::PluginSourceRow::{
+            connection_id: "conn-gmail",
+            binding_id: "bind-gmail",
+            toolkit: "gmail",
+            kind: "composio",
+            state: "ready",
+            selected_account_id: "acc-1",
+            account_labels: ["lin@example.com"],
+            accounts: [],
+            candidates: ["acc-1"],
+            mcp_ids: [],
+            missing_scopes: [],
+            ccu_balance: None,
+            active_vm_count: 0,
+            account: None,
+          },
+        ],
+        sources_error: "",
+        sources_busy: "",
+        confirmation: None,
+        sources_pending: None,
+      }))))
+    }
+    _ => ()
+  }
+}
+
+// (what is done to picture `name` before it is taken, as a person would; "" nothing)
+fn settings_script(name : String, which : Int) -> String {
+  if which == 9996 {
+    "wait 600\ntype 12\nwait 400"
+  } else if which == 9994 {
+    "wheel 900\nwait 600"
+  } else if name == "36-settings-shortcut-empty" {
+    "tapxy 1108 526\nwait 600"
+  } else if name == "36-settings-shortcut-empty-2" {
+    "wheel 2000\nwait 600\ntapxy 1108 761\nwait 600"
+  } else if name == "36-settings-airdrop-name" {
+    "wheel 1500\nwait 600"
+  } else if name == "36-settings-airdrop-name-edit" {
+    "wheel 1500\nwait 600\ntap " + comma_app::msg("settings_airdrop_edit_name") + ": Lin's MacBook" + "\nwait 700"
+  } else if name == "36-settings-airdrop-name-long" {
+    "wheel 1500\nwait 600\ntap " + comma_app::msg("settings_airdrop_edit_name") + ": Lin's MacBook" + "\nwait 700\ntype , on the desk by the window of the office on the second floor\nwait 500"
+  } else if name == "36-settings-briefing-sources" {
+    "wheel 1500\nwait 600"
+  } else if name == "36-settings-briefing-time-menu" {
+    "tap " + comma_app::msg("settings_recommendations_time") + ": 07:30\nwait 600"
+  } else if name == "92-wave43a-proactivity-settings-2" {
+    "wheel 520\nwait 600"
+  } else if name == "92-wave43a-proactivity-settings-3" {
+    "wheel 1040\nwait 600"
+  } else if name == "92-wave43a-proactivity-settings-4" {
+    "wheel 1560\nwait 600"
+  } else if name == "92-wave43a-proactivity-settings-5" {
+    "wheel 2080\nwait 600"
+  } else if name == "29-settings-usage-2" || name == "41-settings-general-macos" {
+    "wheel 900\nwait 600"
+  } else if name == "36-settings-request-menu" {
+    "tap " + comma_app::msg("task_requests_manage") + "\nwait 600"
+  } else if name == "99-p211-voice-presets-menu" {
+    "tap " + comma_app::msg("settings_voice_voice") + ": " + comma_app::msg("settings_voice_voice_default") + "\nwait 600"
+  } else {
+    ""
+  }
+}

@@ -65,6 +65,7 @@ test "skills tab: every skill with its family; a failed read is said and read ag
   skp_do(r, comma_app_state::MoreCmd::OpenSkill(""))
   r.app.settle()
   debug_assert(m.more.skill_page.get() is None, "let go with the page")
+  r.b.assert_current()
 }
 
 test "skills tab: a skill page refused says so; a file refused says so and is read again when chosen again" {
@@ -89,4 +90,5 @@ test "skills tab: a skill page refused says so; a file refused says so and is re
   debug_assert(r.app.host.respond("GET", "/v1/comma/workspaces/ws_demo/skills/c1/file?path=references%2Fa.md", 200, "{\"path\":\"references/a.md\",\"content\":\"Now\"}"), "read again")
   r.app.settle()
   debug_assert(skp_file(m) == Some(comma_app_state::SkillFileState::SkillFileShown("Now")), "and shown")
+  r.b.assert_current()
 }

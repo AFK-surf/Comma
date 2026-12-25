@@ -202,6 +202,8 @@ export function skydiveHostBinaryName(platform: string = currentPlatform) {
   return platform === "win32" ? "SkydiveHost.exe" : "SkydiveHost";
 }
 
+export const skydiveNoticesFileName = "THIRD_PARTY_NOTICES";
+
 export function skydiveHostDistPath(
   appDir: string,
   platform: string = currentPlatform,
@@ -211,4 +213,12 @@ export function skydiveHostDistPath(
     platformNativeDistDir(appDir, platform, arch),
     skydiveHostBinaryName(platform)
   );
+}
+
+export function skydiveNoticesDistPath(
+  appDir: string,
+  platform: string = currentPlatform,
+  arch: string = currentArch
+) {
+  return resolve(platformNativeDistDir(appDir, platform, arch), skydiveNoticesFileName);
 }

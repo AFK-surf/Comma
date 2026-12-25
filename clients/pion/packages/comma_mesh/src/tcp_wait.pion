@@ -25,9 +25,9 @@ struct TcpWaiter {
 }
 
 fn TcpWaiter::new() -> Result[TcpWaiter, tcp::TcpError] {
-  let poller = tcp::TcpPoller::new()?
+  let poller = Mutex::new(tcp::TcpPoller::new()?)
   Ok(TcpWaiter::{
-    waker: poller.waker(), poller: Mutex::new(poller),
+    waker: poller.with_lock(fn(p : tcp::TcpPoller) -> tcp::TcpWaker { p.waker() }), poller,
     notices: Mutex::new(TcpNotices::{ parked: true, failed: false, ready: Map::new() }),
     armed: Channel::new(1), retry: Map::new(), next: 0,
   })

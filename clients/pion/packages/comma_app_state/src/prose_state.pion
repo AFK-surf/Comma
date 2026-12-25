@@ -1,0 +1,432 @@
+// The document editor's state: the document, what is selected, the marks for the next words, and the way back
+// (prosemirror-state and prosemirror-history, with what Tiptap and its extensions add to every change, `follow`).
+// Without IO: `now` is the page's clock in milliseconds. See prose_node.pion for what this follows, and its licence.
+
+import "utf16"
+
+// (a pause this long starts a new step of undo; how many steps there are at most, and how many over before any goes)
+let pm_undo_pause : Int = 500
+let pm_undo_depth : Int = 100
+let pm_undo_overflow : Int = 20
+
+// (one step back: what undoes a step, and what was selected before it where a person's step begins with it)
+struct PmPast {
+  step : PmStep
+  sel : Option[PmSel]
+}
+
+// (a way back, or forward again: the steps, the last first to go, and how many of a person's they are)
+struct PmBranch {
+  items : Array[PmPast]
+  events : Int
+}
+
+let pm_no_past : PmBranch = PmBranch::{ items: [], events: 0 }
+
+///|
+/// The editor of one document.
+pub struct PmEditor {
+  mut doc : PmNode
+  mut sel : PmSel
+  // The marks the next words wear, where a person chose them; None for those of the words beside the caret.
+  mut stored : Option[Array[PmMark]]
+  mac : Bool
+  mut done : PmBranch
+  mut undone : PmBranch
+  // (what the last change touched, when it was, and the input method it came from)
+  mut touched : Option[Array[(Int, Int)]]
+  mut last : Int
+  mut last_composition : Int
+  mut compositions : Int
+  mut rule : Option[PmRule]
+  // How places moved since the page last took them (`take_maps`).
+  mut maps : Array[Array[(Int, Int, Int)]]
+}
+
+///|
+/// An editor of `doc`, its caret at the first place for one.
+pub fn pm_editor(doc : PmNode, mac~ : Bool) -> PmEditor {
+  PmEditor::{ doc, sel: doc.at_start(), stored: None, mac, done: pm_no_past, undone: pm_no_past, touched: None, last: 0, last_composition: -1, compositions: 0, rule: None, maps: [] }
+}
+
+///|
+/// How places moved since the last call.
+pub fn PmEditor::take_maps(self : PmEditor) -> Array[Array[(Int, Int, Int)]] {
+  let maps = self.maps
+  self.maps = []
+  maps
+}
+
+fn PmNode::at_start(self : PmNode) -> PmSel {
+  match sel_in(self, self, 0, 0, 1, false) { Some(s) => s; None => self.all_of() }
+}
+
+fn PmNode::at_end(self : PmNode) -> PmSel {
+  match sel_in(self, self, self.size, self.kids.length(), -1, false) { Some(s) => s; None => self.all_of() }
+}
+
+fn PmNode::says_nothing(self : PmNode) -> Bool {
+  if self.kind == PmKind::PmText {
+    return self.size == 0
+  }
+  if self.kind.is_leaf() {
+    return false
+  }
+  for k in self.kids {
+    if !k.says_nothing() {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// A change to begin from what is there.
+pub fn PmEditor::change(self : PmEditor) -> PmTr {
+  pm_change(self.doc, self.sel, self.stored)
+}
+
+///|
+/// Makes what `act` does to a change happen, whether it says it did something or not (as Tiptap's commands do), and
+/// says what it said. Nothing happens where a step of it did not fit.
+pub fn PmEditor::run(self : PmEditor, now : Int, act : (PmAct) -> Bool) -> Bool {
+  let tr = self.change()
+  let did = act(pm_act(tr, rule=self.rule))
+  self.dispatch(tr, now)
+  did || tr.failed
+}
+
+///|
+/// Selects `sel`, as a click or an arrow does.
+pub fn PmEditor::select(self : PmEditor, sel : PmSel, now : Int) -> Unit {
+  let tr = self.change()
+  tr.select(sel)
+  self.dispatch(tr, now)
+}
+
+///|
+/// Makes a change happen, and what follows from it.
+pub fn PmEditor::dispatch(self : PmEditor, tr : PmTr, now : Int) -> Unit {
+  if tr.failed || (tr.steps.length() == 0 && !tr.sel_set && tr.stored == self.stored) {
+    return
+  }
+  let doc = self.doc
+  let sel = self.sel
+  self.apply(tr, now, None)
+  self.follow(tr, doc, sel, now)
+}
+
+// (how many things add to a change, in their order: the links pasted, the links typed, the tables, the paragraph at the
+// end, the six ways a mark is written in what is pasted, and a document emptied whole)
+let pm_followers : Int = 11
+
+// (what comes after a change until nothing more does (`applyTransaction`): each of the followers is shown the changes
+// it has not seen yet, and the document and the selection as it last saw them)
+fn PmEditor::follow(self : PmEditor, root : PmTr, doc : PmNode, sel : PmSel, now : Int) -> Unit {
+  let trs = [root]
+  let counts : Array[Int] = []
+  let docs : Array[PmNode] = []
+  let sels : Array[PmSel] = []
+  for _i in 0..<pm_followers {
+    counts.push(0)
+    docs.push(doc)
+    sels.push(sel)
+  }
+  let mut more = true
+  while more {
+    more = false
+    for i in 0..<pm_followers {
+      if counts[i] < trs.length() {
+        match self.follower(i, trs, counts[i], docs[i], sels[i]) {
+          Some(tr) if !tr.failed => {
+            trs.push(tr)
+            self.apply(tr, now, Some(root))
+            more = true
+          }
+          _ => ()
+        }
+      }
+      counts[i] = trs.length()
+      docs[i] = self.doc
+      sels[i] = self.sel
+    }
+  }
+}
+
+fn PmEditor::follower(self : PmEditor, which : Int, trs : Array[PmTr], from : Int, doc : PmNode, sel : PmSel) -> Option[PmTr] {
+  let mut changed = false
+  let mut composing = false
+  let mut no_links = false
+  for i in from..<trs.length() {
+    changed = changed || trs[i].steps.length() > 0
+    composing = composing || trs[i].composition >= 0
+    no_links = no_links || trs[i].no_links
+  }
+  if which == 1 {
+    if !changed || no_links || doc.same(self.doc) {
+      return None
+    }
+    let tr = self.change()
+    let seen : Array[PmTr] = []
+    for i in from..<trs.length() {
+      seen.push(trs[i])
+    }
+    add_links(tr, seen)
+    return if tr.steps.length() > 0 { Some(tr) } else { None }
+  }
+  if which == 2 {
+    let tr = self.change()
+    let tables : Array[(PmNode, Int)] = []
+    changed_tables(doc.kids, self.doc.kids, 0, tables)
+    for t in tables {
+      tr.even_table(t.0, t.1)
+    }
+    match sel_in_cell(tr.doc, tr.selection()) {
+      Some(s) => tr.select(s)
+      None => ()
+    }
+    return if tr.sel_set || tr.steps.length() > 0 { Some(tr) } else { None }
+  }
+  if which == 3 {
+    match self.doc.last() {
+      Some(n) if n.kind == PmKind::PmParagraph => return None
+      _ => ()
+    }
+    let tr = self.change()
+    tr.insert(self.doc.size, [pm_node(PmKind::PmParagraph, [])])
+    return Some(tr)
+  }
+  if which == 10 {
+    if !changed || composing || sel.empty() || sel.from() != doc.at_start().from() || sel.to() != doc.at_end().to() || !self.doc.says_nothing() || doc.same(self.doc) {
+      return None
+    }
+    let tr = self.change()
+    ignore(pm_act(tr).clear_blocks())
+    if tr.steps.length() == 0 && self.stored is None {
+      return None
+    }
+    tr.stored = None
+    return Some(tr)
+  }
+  if !trs[from].paste {
+    return None
+  }
+  let start = diff_start(doc.kids, self.doc.kids, 0)?
+  let end = diff_end(doc.kids, self.doc.kids, doc.size, self.doc.size)?
+  if end.0 == 0 || start == end.1 {
+    return None
+  }
+  let tr = self.change()
+  if pasted_marks(tr, if which > 3 { which - 1 } else { which }, if start > 0 { start - 1 } else { 0 }, end.1 - 1) && tr.steps.length() > 0 { Some(tr) } else { None }
+}
+
+// (`root`: the change this one follows, where it does)
+fn PmEditor::apply(self : PmEditor, tr : PmTr, now : Int, root : Option[PmTr]) -> Unit {
+  if tr.way == 0 {
+    self.remember(tr, now, root)
+  }
+  match tr.rule {
+    Some(r) => self.rule = Some(r)
+    None =>
+      match (self.rule, root) {
+        (Some(r), Some(t)) if t.rule is Some(_) => {
+          let steps = r.steps.copy()
+          steps.extend(tr.steps)
+          let docs = r.docs.copy()
+          docs.extend(tr.docs)
+          self.rule = Some(PmRule::{ ..r, steps, docs })
+        }
+        _ => if tr.sel_set || tr.steps.length() > 0 { self.rule = None }
+      }
+  }
+  self.doc = tr.doc
+  self.sel = tr.selection()
+  self.stored = if self.sel.kind == PmSelKind::PmWords && self.sel.empty() { tr.stored } else { None }
+  self.maps.extend(tr.maps)
+}
+
+// --- The way back -------------------------------------------------------------------------------------------------
+
+fn PmEditor::remember(self : PmEditor, tr : PmTr, now : Int, root : Option[PmTr]) -> Unit {
+  if tr.rule is Some(_) {
+    self.forget_last()
+  }
+  if tr.steps.length() == 0 {
+    return
+  }
+  match root {
+    Some(t) if t.way > 0 => {
+      self.done = self.done.with(tr, None)
+      self.touched = Some(ranges_of(tr.maps))
+      return
+    }
+    Some(t) if t.way < 0 => {
+      self.undone = self.undone.with(tr, None)
+      self.touched = None
+      return
+    }
+    _ => ()
+  }
+  let fresh = self.last == 0 || (root is None && (tr.composition < 0 || self.last_composition != tr.composition) && (self.last < now - pm_undo_pause || !self.beside(tr.maps[0])))
+  self.done = self.done.with(tr, if fresh { Some(self.sel) } else { None })
+  self.touched = if root is Some(_) { self.moved_touched(tr.maps) } else { Some(ranges_of(tr.maps)) }
+  self.undone = pm_no_past
+  self.last = if now > 0 { now } else { 1 }
+  if tr.composition >= 0 {
+    self.last_composition = tr.composition
+  }
+}
+
+// (what comes next is a new step of undo)
+fn PmEditor::forget_last(self : PmEditor) -> Unit {
+  self.touched = None
+  self.last = 0
+  self.last_composition = -1
+}
+
+// (the branch with what undoes `tr` too, a person's step of its own where `sel` says what was selected before it)
+fn PmBranch::with(self : PmBranch, tr : PmTr, sel : Option[PmSel]) -> PmBranch {
+  let items = if self.items.length() == 0 { [] } else { self.items }
+  let mut events = self.events
+  let mut before = sel
+  for i, s in tr.steps {
+    let step = s.undone(tr.docs[i])
+    let joined = match (before, last_of(items)) { (None, Some(l)) => step.merged(l.step); _ => None }
+    match joined {
+      Some(one) => {
+        let l = items[items.length() - 1]
+        items[items.length() - 1] = PmPast::{ step: one, sel: l.sel }
+      }
+      None => items.push(PmPast::{ step, sel: before })
+    }
+    if before is Some(_) {
+      events += 1
+      before = None
+    }
+  }
+  if events - pm_undo_depth <= pm_undo_overflow {
+    return PmBranch::{ items, events }
+  }
+  let mut over = events - pm_undo_depth
+  let kept : Array[PmPast] = []
+  for p in items {
+    if p.sel is Some(_) {
+      over -= 1
+    }
+    if over < 0 {
+      kept.push(p)
+    }
+  }
+  PmBranch::{ items: kept, events: pm_undo_depth }
+}
+
+// (whether a change is beside what the last one touched)
+fn PmEditor::beside(self : PmEditor, map : Array[(Int, Int, Int)]) -> Bool {
+  match self.touched {
+    None => false
+    Some(ranges) => {
+      for r in map {
+        for t in ranges {
+          if r.0 <= t.1 && r.0 + r.1 >= t.0 {
+            return true
+          }
+        }
+      }
+      false
+    }
+  }
+}
+
+fn PmEditor::moved_touched(self : PmEditor, maps : Array[Array[(Int, Int, Int)]]) -> Option[Array[(Int, Int)]] {
+  match self.touched {
+    None => None
+    Some(ranges) => {
+      let out : Array[(Int, Int)] = []
+      for r in ranges {
+        let from = pm_moved(maps, r.0, side=1)
+        let to = pm_moved(maps, r.1, side=-1)
+        if from <= to {
+          out.push((from, to))
+        }
+      }
+      Some(out)
+    }
+  }
+}
+
+fn ranges_of(maps : Array[Array[(Int, Int, Int)]]) -> Array[(Int, Int)] {
+  let out : Array[(Int, Int)] = []
+  let mut i = maps.length() - 1
+  while i >= 0 && out.length() == 0 {
+    let mut diff = 0
+    for r in maps[i] {
+      out.push((r.0 + diff, r.0 + diff + r.2))
+      diff += r.2 - r.1
+    }
+    i -= 1
+  }
+  out
+}
+
+///|
+/// Whether there is a step to go back.
+pub fn PmEditor::can_undo(self : PmEditor) -> Bool {
+  self.done.events > 0
+}
+
+///|
+/// Whether there is a step to go forward again.
+pub fn PmEditor::can_redo(self : PmEditor) -> Bool {
+  self.undone.events > 0
+}
+
+///|
+/// One step back; whether there was one.
+pub fn PmEditor::undo(self : PmEditor, now : Int) -> Bool {
+  self.go(-1, now)
+}
+
+///|
+/// One step forward again; whether there was one.
+pub fn PmEditor::redo(self : PmEditor, now : Int) -> Bool {
+  self.go(1, now)
+}
+
+fn PmEditor::go(self : PmEditor, way : Int, now : Int) -> Bool {
+  let from = if way < 0 { self.done } else { self.undone }
+  if from.events == 0 {
+    return false
+  }
+  let tr = self.change()
+  tr.way = way
+  let mut sel = self.sel
+  let mut more = true
+  while more {
+    match from.items.pop() {
+      None => more = false
+      Some(p) => {
+        tr.step(p.step)
+        tr.failed = false
+        match p.sel {
+          Some(s) => {
+            sel = s
+            more = false
+          }
+          None => ()
+        }
+      }
+    }
+  }
+  let left = PmBranch::{ items: from.items, events: from.events - 1 }
+  if way < 0 {
+    self.undone = self.undone.with(tr, Some(self.sel))
+    self.done = left
+  } else {
+    self.done = self.done.with(tr, Some(self.sel))
+    self.undone = left
+  }
+  self.forget_last()
+  tr.select(sel.kept(tr.doc))
+  self.dispatch(tr, now)
+  true
+}

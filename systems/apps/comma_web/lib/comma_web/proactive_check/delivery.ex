@@ -140,7 +140,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
 
   # Settles each screened matter by its decision and hands over up to
   # `handoff_limit` (sharing #{@handoffs_per_check} per check with OTP
-  # fast-pass) `interrupt`, `ask`, or `signal` matters, ordered by pool
+  # fast-pass) `interrupt`, `ask`, or meeting prep matters, ordered by pool
   # priority, earliest due time, then oldest arrival. Matters beyond the limit
   # or the job's time stay pending for the follow-up check. A single-item `:mail_operation_pending`
   # conflict retries later without blocking healthy sibling matters.
@@ -167,9 +167,12 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
         {:error, :dependency_saturated}
 
       true ->
-        handoffs =
-          Enum.flat_map(screened, fn {matter, result} ->
-            Closure.settle_screened(ctx, home, profile, conversation, matter, result, now)
+        {handoffs, errors} =
+          Enum.flat_map_reduce(screened, [], fn {matter, result}, errors ->
+            case Closure.settle_screened(ctx, home, profile, conversation, matter, result, now) do
+              {:error, _} = error -> {[], [error | errors]}
+              items -> {items, errors}
+            end
           end)
 
         # Refresh Home conversation after settling batch items so same-batch
@@ -181,8 +184,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
           Enum.sort_by(handoffs, fn {item, _message} ->
             pool = QuietHours.pool_for(item, now_dt)
 
-            {handoff_pool_rank(pool), signal_link_rank(pool, item), handoff_deadline_ms(item),
-             Screening.arrived(item)}
+            {handoff_pool_rank(pool), handoff_deadline_ms(item), Screening.arrived(item)}
           end)
 
         meeting_busy =
@@ -199,7 +201,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
           end
         end
 
-        initial = {[], conversation, handoff_limit, []}
+        initial = {[], conversation, handoff_limit, delivered_copies(opts[:recovered] || [])}
 
         {outcomes, _, _, delivered} =
           Enum.reduce_while(ordered, initial, fn {item, message}, state ->
@@ -252,6 +254,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
           {_, result} ->
             result
         end)
+        |> Enum.concat(errors)
         |> finalize_dispose_outcomes(screened)
     end
   end
@@ -300,17 +303,10 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
     "code" => 0,
     "reserve" => 1,
     "prep" => 2,
-    "ordinary" => 3,
-    "signal" => 4
+    "ordinary" => 3
   }
 
   defp handoff_pool_rank(pool), do: Map.get(@handoff_pool_ranks, pool, 3)
-
-  defp signal_link_rank("signal", item) do
-    if get_in(item, ["assessment", "link"]) == "named", do: 0, else: 1
-  end
-
-  defp signal_link_rank(_pool, _item), do: 0
 
   defp handoff_deadline_ms(item),
     do: QuietHours.due_ms(item) || item["prep_start_ms"] || :infinity
@@ -330,6 +326,8 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
 
     {Enum.reverse(kept), Enum.reverse(copies)}
   end
+
+  defp delivered_copies(items), do: Enum.map(items, &{copy_signature(&1), Closure.item_key(&1)})
 
   defp settle_copy(item, key) do
     Closure.settle_if_pending([item], "duplicate", item["urgency"], item["assessment"], of: key)
@@ -664,7 +662,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
     # alerts, imminent due items, or `code`/`reserve`/`prep` pools.
     members = CommaWeb.ProactiveMatters.items([item])
 
-    if pool not in ~w(ordinary signal) or
+    if pool != "ordinary" or
          QuietHours.direct_code_eligible?(item, message, now_ms) or
          QuietHours.urgent_or_pierce?(item, pool, now_ms) or
          Enum.any?(members, &QuietHours.urgent_or_pierce?(&1, pool, now_ms)) do
@@ -1093,44 +1091,31 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
 
     snapshot_tail_seq = Keyword.get(opts, :snapshot_tail_seq)
 
-    delivery_mode =
-      ProactiveDirectHome.delivery_mode(%{
-        direct_code?: direct_code?,
-        item: item,
-        message: message,
-        evidence: evidence,
-        conversation: conversation,
-        current: current,
-        continues: item_continues,
-        group_id: ctx.group_id,
-        home: home,
-        snapshot_tail_seq: snapshot_tail_seq
-      })
-
-    enrich_result =
-      if delivery_mode == :direct and is_nil(item["due_thread"]) do
-        briefing_opts =
-          opts
-          |> Keyword.put(:direct_code?, direct_code?)
-          |> Keyword.put(:continues, item_continues)
-          |> Keyword.put(:prior_target, prior_target)
-          |> Keyword.put(:time_left_ms, fn -> optional_ms(opts) end)
-
-        CommaWeb.ProactiveBriefing.enrich(
+    verification =
+      if prior_target && not direct_code? && is_nil(item["due_thread"]) do
+        CommaWeb.ProactiveBriefing.verify_prior(
           workspace,
           ctx,
           profile,
           item,
           message,
           evidence,
-          briefing_opts
+          Keyword.merge(opts,
+            continues: item_continues,
+            prior_target: prior_target,
+            time_left_ms: fn -> optional_ms(opts) end
+          )
         )
       else
-        {message, evidence}
+        :keep
       end
 
-    case enrich_result do
-      {:withdraw, reason, withdrawn_evidence} ->
+    case verification do
+      :unverified ->
+        Closure.retry([item])
+        disposed({:ok, :quiet}, item, :unverified)
+
+      {:withdraw, reason, closes_prior?} ->
         Logger.info(
           "proactive_check briefing_withdrawn pool=#{item["pool"]} decision=#{item["decision"]}"
         )
@@ -1148,7 +1133,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
             "veto" => "briefing_withdrawn"
           })
 
-        if withdrawn_evidence["closes_prior"] == true and is_map(prior_target) do
+        if closes_prior? and is_map(prior_target) do
           locked_close =
             with_item_lock(workspace, profile, item, fn ->
               if not commit_time_left?(opts) do
@@ -1199,7 +1184,26 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
           disposed({:ok, :withdrawn}, item, :briefing_withdrawn)
         end
 
-      {message, evidence} ->
+      :keep ->
+        delivery_mode =
+          ProactiveDirectHome.delivery_mode(%{
+            direct_code?: direct_code?,
+            item: item,
+            message: message,
+            evidence: evidence,
+            conversation: conversation,
+            current: current,
+            continues: item_continues,
+            group_id: ctx.group_id,
+            home: home,
+            snapshot_tail_seq: snapshot_tail_seq
+          })
+
+        evidence =
+          if delivery_mode == :direct and not direct_code? and is_nil(item["due_thread"]),
+            do: CommaWeb.ProactiveBriefing.with_reply(evidence, item, opts),
+            else: evidence
+
         route_opts = [
           delivery_mode: delivery_mode,
           profile: profile,
@@ -1923,6 +1927,139 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
     end
   end
 
+  @doc false
+  def pending_present?(entry, key, obs, owner) do
+    cmd = entry["pending"]["command"]
+
+    is_binary(obs) and entry["owner_id"] == owner and entry["message_id"] == obs and
+      cmd["action"] == "present" and cmd["key"] == key and
+      ((is_map(cmd["direct_home"]) and cmd["message_id"] in [nil, obs]) or
+         (cmd["message_id"] == obs and cmd["automatic"] == true and is_nil(cmd["direct_home"]) and
+            cmd["request_id"] == check_request_id(key, obs)))
+  end
+
+  @doc false
+  def recover_pending_present(workspace, ctx, home, profile, conversation, views) do
+    owner = profile.user_id
+    address = {ctx.group_id, home, owner, ctx.agent_id}
+    entries = MailInteraction.entries(conversation)
+
+    candidates =
+      for item <- views do
+        {key, obs, entry} = resolve_existing_entry(entries, item, owner)
+        att = get_in(item, ["record", Access.key(:attention)]) || %{}
+
+        signature =
+          unless att["close_targets"] || att["outcome"] == "resolved", do: copy_signature(item)
+
+        {signature, %{item: item, key: key, obs: obs, entry: entry, att: att}}
+      end
+
+    {jobs, remaining} =
+      Enum.split_with(candidates, fn {_, job} ->
+        job.att["close_targets"] || pending_present?(job.entry, job.key, job.obs, owner)
+      end)
+
+    prior =
+      for {signature, job} <- remaining,
+          signature,
+          job.entry["owner_id"] == owner,
+          job.entry["message_id"] == job.obs,
+          is_nil(job.entry["pending"]),
+          job.entry["presented_seq"] || job.entry["home_message_id"],
+          do: {signature, job.key}
+
+    # Check competitors before replay. A failed commit leaves its copies pending.
+    probes =
+      for {signature, job} = candidate <- jobs,
+          duplicate_of(signature, List.delete(jobs, candidate)),
+          into: %{},
+          do: {job.key, ConversationServer.reconcile_pending_present(address, job.entry, :probe)}
+
+    ordered = Enum.sort_by(jobs, fn {_, job} -> probes[job.key] == {:ok, false} end)
+
+    {done, errors, seen} =
+      Enum.reduce(ordered, {[], [], prior}, fn {signature, job}, {done, errors, seen} = acc ->
+        %{item: item, key: key, entry: entry, att: att} = job
+        cmd = entry["pending"]["command"]
+        copy = duplicate_of(signature, seen)
+        resume = fn mode -> ConversationServer.reconcile_pending_present(address, entry, mode) end
+
+        result =
+          cond do
+            att["close_targets"] ->
+              result = {:ok, {:settle, "resolved", att}}
+              now = SystemsClock.system_time(:millisecond)
+
+              with [] <-
+                     Closure.settle_screened(ctx, home, profile, conversation, item, result, now),
+                   do: :closed
+
+            att["outcome"] == "resolved" ->
+              with {:ok, _} <- resume.(%{"kind" => "resolved"}), do: :closed
+
+            match?({:error, _}, probes[key]) ->
+              probes[key]
+
+            copy == :blocked ->
+              :blocked
+
+            true ->
+              mode = if copy, do: %{"kind" => "duplicate"}, else: :retry
+
+              with_item_lock(nil, nil, item, fn -> resume.(mode) end)
+          end
+
+        case result do
+          status when status in [:closed, :blocked] ->
+            acc
+
+          {:ok, _} when is_binary(copy) ->
+            settle_copy(item, copy)
+            acc
+
+          {:ok, committed} ->
+            seen = [{signature, key} | seen]
+
+            case ensure_routed_earlier_fallback(workspace, home, owner, %{key => committed}, item) do
+              {:error, ^key, reason} ->
+                {[item | done], [{key, reason} | errors], seen}
+
+              :ok ->
+                decision = committed["decision"] || cmd
+
+                Closure.settle_if_pending(
+                  [item],
+                  "routed",
+                  committed["urgency"],
+                  committed["assessment"],
+                  pool: committed["pool"],
+                  decision: decision["decision"],
+                  reason: decision["reason"]
+                )
+
+                {[item | done], errors, seen}
+            end
+
+          {:error, reason} ->
+            failure = if is_map(cmd["direct_home"]), do: {key, reason}, else: {:router, reason}
+            {done, [failure | errors], [{signature, :blocked} | seen]}
+        end
+      end)
+
+    fresh =
+      for {signature, job} <- remaining,
+          job.att["outcome"] != "resolved",
+          duplicate_of(signature, seen) != :blocked,
+          do: job.item
+
+    refreshed = if jobs == [], do: conversation, else: refresh_home(ctx, home, conversation)
+    {Enum.reverse(done), Enum.reverse(errors), fresh, refreshed}
+  end
+
+  defp check_request_id(key, observation),
+    do: "check:" <> Base.encode16(:crypto.hash(:sha256, key <> observation), case: :lower)
+
   defp route(ctx, home, owner, conversation, item, message, evidence, opts) do
     entries = MailInteraction.entries(conversation)
     {ref, key, current} = resolve_route_reference(entries, item, owner)
@@ -1933,8 +2070,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
       if item["due_thread"] do
         item["sourceVersion"]
       else
-        "check:" <>
-          Base.encode16(:crypto.hash(:sha256, key <> ref["observation_id"]), case: :lower)
+        check_request_id(key, ref["observation_id"])
       end
 
     channel =

@@ -1,0 +1,101 @@
+// Settings › Keyboard shortcuts: a cleared shortcut shows two "-" keycaps (SettingsShortcut.tsx `emptyShortcutKeycaps`,
+// AppKeybindingShortcut.tsx `emptyKeycaps`), idle and while its keys are recorded, so a click on them records others.
+
+fn se_dashes(t : ui::Tester) -> Int {
+  let mut n = 0
+  for w in drawn_words(t) {
+    if w == "-" {
+      n += 1
+    }
+  }
+  n
+}
+
+// (Clear pressed while the shortcut called `title`, its keys `accel`, is recorded: its two "-" keycaps are there)
+fn se_clear(m : comma_app_state::AppModel, t : ui::Tester, title : String, shown : String) -> Unit {
+  let before = se_dashes(t)
+  t.click(view::Role::Button, label=shown)
+  t.run_for(100.0)
+  t.click(view::Role::Button, label="Clear shortcut")
+  t.run_for(300.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, title + ": cleared, no longer recorded")
+  debug_assert(se_dashes(t) == before + 2, title + ": two - keycaps once cleared, not \{se_dashes(t) - before}")
+}
+
+// (the empty shortcut clicked: still two "-", no Clear, no words in their place)
+fn se_click_empty(m : comma_app_state::AppModel, t : ui::Tester, title : String, target : String) -> Unit {
+  let before = se_dashes(t)
+  t.click(view::Role::Button, label=title + ": Not set")
+  t.run_for(300.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::Recording(target), title + ": a click on the empty shortcut records it")
+  debug_assert(se_dashes(t) == before && !shows(t, msg("settings_press_shortcut")), title + ": its two - keycaps while nothing is pressed yet")
+  debug_assert(!sc_clear_shown(t), title + ": nothing to clear")
+}
+
+test "Keyboard: a cleared global shortcut keeps two - keycaps, and a click on them records another" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, _) = opened(comma_app_state::SettingsTab::KeyboardShortcuts)
+  act_do(m, comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_pref, "true"))
+  t.run_for(200.0)
+  // (the Commands card, at the page's foot, under the pointer)
+  t.wheel(900.0, 450.0, 2000.0)
+  t.run_for(500.0)
+  let rows = [
+    ("open_comma", msg("settings_open_comma"), comma_app_state::open_comma_pref, comma_app_state::open_comma_default, "KeyU"),
+    ("point_to_ask", msg("settings_debug_point_to_ask_title"), comma_app_state::point_to_ask_pref, comma_app_state::point_to_ask_default, "KeyI"),
+    ("quick_cua", msg("settings_debug_quick_control_computer_title"), comma_app_state::quick_cua_shortcut_pref, comma_app_state::quick_cua_shortcut_default, "KeyO"),
+  ]
+  for r in rows {
+    let (target, title, pref, first, code) = r
+    se_clear(m, t, title, sc_label(m, title, first))
+    debug_assert(m.pref(pref, "missing") == "", title + ": kept as none")
+    se_click_empty(m, t, title, target)
+    m.act(comma_app_state::AppAction::Key(comma_app_state::key(code, mods="ctrl+alt"), 0.0, false))
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ShortcutKeyUp(code)))
+    t.run_for(300.0)
+    let now = m.pref(pref, "")
+    debug_assert(now != "" && now != first, title + ": recorded again (" + now + ")")
+    debug_assert(t.query(view::Role::Button, label=sc_label(m, title, now)) is Some(_) && se_dashes(t) == 0, title + ": its new keys in place of the two -")
+  }
+  t.dispose()
+}
+
+test "Keyboard: a cleared app shortcut keeps two - keycaps, and a click on them records another" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, _) = opened(comma_app_state::SettingsTab::KeyboardShortcuts)
+  let title = msg("settings_new_task")
+  se_clear(m, t, title, title + ": Command + N")
+  se_click_empty(m, t, title, "app:new-task")
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyU", mods="cmd+alt"), 0.0, false))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ShortcutKeyUp("KeyU")))
+  t.run_for(300.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog && se_dashes(t) == 0, "recorded again")
+  debug_assert(t.query(view::Role::Button, label=title + ": Not set") is None, "its new keys shown")
+  t.dispose()
+}
+
+test "Keyboard: Quick Chat cleared shows its double tap's keycap, and a click on it records a lone modifier" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, _) = opened(comma_app_state::SettingsTab::KeyboardShortcuts)
+  t.wheel(900.0, 450.0, 2000.0)
+  t.run_for(500.0)
+  t.click(view::Role::Button, label=sc_quick(m))
+  t.run_for(100.0)
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyU", mods="ctrl+alt"), 0.0, false))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ShortcutKeyUp("KeyU")))
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=sc_quick(m))
+  t.run_for(100.0)
+  t.click(view::Role::Button, label="Clear shortcut")
+  t.run_for(300.0)
+  debug_assert(m.quick_chat_shortcut() == "tap:meta" && se_dashes(t) == 0, "never none: the platform's own double tap")
+  t.click(view::Role::Button, label=sc_quick(m))
+  t.run_for(100.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::Recording("quick_chat"), "a click records it")
+  t.hold_mods(ui::mod_alt)
+  t.run_for(100.0)
+  t.hold_mods(0)
+  t.run_for(300.0)
+  debug_assert(m.quick_chat_shortcut() == "tap:alt", "the lone modifier: " + m.quick_chat_shortcut())
+  t.dispose()
+}

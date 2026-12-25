@@ -1,0 +1,376 @@
+// Every row a settings page shows is found by Settings' search, and everything found is on its page: with everything
+// read and filled (on macOS a person's own workspace, a Team's admin's and a member's), with everything read and empty
+// (Windows), with nothing read, with every read refused, and for a guest. The people and names are made up.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+fn full_fed(m : comma_app_state::AppModel, f : comma_app_state::MoreFeed) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f)))
+}
+
+fn full_set(m : comma_app_state::AppModel, a : comma_app_state::SettingsAction) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(a))
+}
+
+fn full_model(platform : comma_app_state::Platform, team~ : Bool = false) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(platform~, tasks=[])
+  m.user_id.set("u_lin")
+  if team {
+    m.act(comma_app_state::AppAction::WorkspaceKind(true, false))
+  }
+  full_fed(m, comma_app_state::MoreFeed::Abilities([comma_app_state::app_menu, "quick_chat", "airdrop", "notch", "keep_awake_lid", comma_app_state::voice_preview_audio]))
+  full_set(m, comma_app_state::SettingsAction::PrefsLoaded([
+    (comma_app_state::router_threads_pref, "true"),
+    ("condensedWorkspaceSettingsVisible", "true"),
+    ("keepAwakeWhenLidClosed", "true"),
+    ("keepAwakeWhenLidClosedStatus", "requires-approval"),
+    (comma_app_state::quick_cua_pref, "true"),
+    (comma_app_state::quick_cua_engine_pref, "skydive"),
+    ("proactivitySensorEnabled", "true"),
+    ("proactivityPaused", "true"),
+    (comma_app_state::proactivity_doc_roots_pref, comma_app_state::proactivity_list_text(["/Users/lin/Notes"])),
+    (comma_app_state::proactivity_blocked_apps_pref, comma_app_state::proactivity_list_text(["com.example.ledger"])),
+    (comma_app_state::proactivity_blocked_windows_pref, comma_app_state::proactivity_list_text(["Payroll window"])),
+  ]))
+  m
+}
+
+fn full_plan(key : String, mode : String, period : String) -> comma_app_state::BillingPlanRow {
+  comma_app_state::BillingPlanRow::{ key, name: key + " plan", mode, currency: "usd", amount_minor: 2000L, credits: 200000000L, period, package_code: key, package_version: "1" }
+}
+
+fn full_doc(i : Int) -> comma_app_state::SharedDocRow {
+  comma_app_state::SharedDocRow::{ conversation: "c\{i}", file_name: "notes-\{i}.pdf", task: "Plan the offsite", url: "", shared_ms: comma_app_state::fixture_now_ms }
+}
+
+// (a person's own workspace with everything there is)
+fn full_personal_feed() -> comma_app_state::SettingsFeed {
+  let now = comma_app_state::fixture_now_ms
+  let monthly = full_plan("Pro", "subscription", "month")
+  comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    proactivity_enabled: true,
+    profile_name: "Lin",
+    instructions: Some("Answer in short sentences"),
+    other_accounts: [("u_kai", "kai@example.com")],
+    billing: Some(comma_app_state::BillingView::{
+      ..comma_app_state::billing_view_none,
+      plan: "Pro", status: "active", subscribed: true, active: Some(monthly), package_code: "Pro", package_version: "1",
+      cancelled: true, period_end_ms: now, scheduled: Some(("Starter", now)), credits: 5000000L, non_llm: 700000L, non_llm_expires_ms: now,
+      allowance: Some((40, 9000000L)), sub_expires_ms: now, pack_expiries: ["Mar 3"], org: "Lin Studio",
+    }),
+    plans: [monthly, full_plan("Max", "subscription", "month"), full_plan("Pack", "payment", "")],
+    models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true, router_name: "Atlas", more_profiles: true, profiles: [comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", name: "Lin's key", source: "key", provider: "openai", key_hint: "ab12" }] }),
+    labels: Some([]),
+    archived: Some([comma_app_state::ArchivedRow::{ id: "a1", title: "Old launch plan", from_status: "done", archived_ms: now }]),
+    archived_more: true,
+    shared: Some([comma_app_state::SharedRow::{ id: "s1", title: "Quarter review", shared_ms: now, files: 2 }]),
+    shared_more: true,
+    briefing: Some(comma_app_state::BriefingView::{ member: false, auto_sources: true, schedule_on: true, hour: 9, minute: 0, timezone: "Asia/Shanghai", sources: [comma_app_state::BriefingSourceRow::{ id: "src1", app_id: "googlecalendar", name: "Team calendar", icon_url: "", on: true }] }),
+    briefing_sources_checked: true,
+    voice: Some(comma_app_state::VoiceView::{ ..comma_app_state::voice_view_empty, lines: ["+14155550100"], numbers: [comma_app_state::VoiceNumberRow::{ e164: "+14155550123", pin_set: true, verified_ms: now, locked_until_ms: 0L }], keys: [comma_app_state::VoiceKeyRow::{ id: "k1", name: "Kitchen speaker", prefix: "cvk_1", active: true, created_ms: now, used_ms: 0L }], custom_voice_name: "Harbor", readiness_reason: "disabled" }),
+    condensed: Some(comma_app_state::CondensedView::{ enabled: true, statements: [comma_app_state::CondensedStatementRow::{ id: "f1", text: "The office is in Shanghai" }], bytes: 25L, recommended_max_bytes: 4000L }),
+    incoming_requests: Some([comma_app_state::IncomingRequestRow::{ avatar: "", id: "r1", sender_id: "u_ann", task: "", sender: "Ann Lee", email: "ann@example.com", title: "Review the checklist", content: "", status: "pending", task_status: "", created_ms: now, decline_reason: "", cft: None }]),
+    grants: Some([
+      comma_app_state::GrantRow::{ id: "g1", person: "u_ann", name: "Ann Lee", invited: false, invite_url: "", invite_expires_ms: 0L, auto: false, daily_limit: 20 },
+      comma_app_state::GrantRow::{ id: "g2", person: "", name: "", invited: true, invite_url: "https://example.com/i", invite_expires_ms: now, auto: false, daily_limit: 20 },
+    ]),
+    targets: [comma_app_state::TargetRow::{ grant: "g3", owner_id: "u_bo", owner: "Bo Chen", workspace: "Bo Lab", sent_today: 3, daily_limit: 20, full: false }],
+    sent_requests: Some([comma_app_state::SentRequestRow::{ avatar: "", id: "q1", to_id: "u_bo", to: "Bo Chen", email: "bo@example.com", title: "Book the venue", content: "", status: "pending", sender_status: "", decline_reason: "", task_status: "", reply: "", updated_ms: now }]),
+    swarm_sent: [comma_app_state::SwarmRow::{ id: "w1", title: "Draft the deck", content: "", status: "pending", report: "", org: "Acme", name: "Design", dashboard: "" }],
+    swarm_cursor: "next",
+    cft_links: Some([("o1", "Acme for Teams")]),
+    linked_accounts: Some([comma_app_state::LinkedAccountRow::{ id: "l1", provider: "slack", title: "Lin on Slack", email: "lin@example.com", workspace: "Acme", bot: "" }]),
+    own_auto: Some(true),
+  }
+}
+
+fn full_personal() -> comma_app_state::AppModel {
+  let now = comma_app_state::fixture_now_ms
+  let m = full_model(comma_app_state::Platform::MacOS)
+  full_set(m, comma_app_state::SettingsAction::Loaded(full_personal_feed()))
+  let channel = fn(id : String, state : comma_app_state::ChannelState) { comma_app_state::ChannelRow::{ ..comma_app_state::channel_row_new(id), state, who: "Lin Chat", detail: "lin_bot", linked: state == comma_app_state::ChannelState::ChannelLinked } }
+  let linked = comma_app_state::ChannelState::ChannelLinked
+  full_fed(m, comma_app_state::MoreFeed::Channels(comma_app_state::ChannelsFeed::{ ..comma_app_state::channels_none, channels: [channel("telegram", linked), channel("wechat", linked), channel("signal", linked), channel("imessage", linked), channel("line", linked), comma_app_state::ChannelRow::{ ..channel("linear", linked), org: "Lin Labs" }] }))
+  full_fed(m, comma_app_state::MoreFeed::SharedDocs(comma_app_state::SharedDocs::{ ..comma_app_state::shared_docs_none, rows: Some([full_doc(1)]), more: true }))
+  let sync = fn(id : String, title : String, kind : String) { comma_app_state::MeetingPendingSync::{ id, title, file_name: id + ".m4a", local_path: "", cloud_path: "", workspace_id: "", workspace_name: "Lin Studio", workspace_kind: kind, status: "failed", archive: "", error: "", uploaded_parts: 0, total_parts: 0, task_id: "" } }
+  full_fed(m, comma_app_state::MoreFeed::MeetingPendingSyncs([sync("rec-1", "Weekly sync", "personal"), sync("rec-2", "", "team")]))
+  m.act(comma_app_state::AppAction::PersonalMeetingBotsLoaded([comma_app_state::PersonalMeetingBot::{ meeting_id: "mt1", status: "in_meeting", meet_url: "", meet_code: "abc-defg-hij", conversation_id: "", title: "", started_ms: now, reason_code: "", error_reason: "" }]))
+  let local = comma_app_state::LocalModelRuntimeView::{ runtime: "codex", source: "endpoint", local: Some(comma_app_state::LocalModelEndpointView::{ base_url: "http://127.0.0.1:11434", has_api_key: false, models: ["m1", "m2"].to_imm(), status: "ok", error: "", checked_at: "" }) }
+  full_set(m, comma_app_state::SettingsAction::LocalModelsLoaded(comma_app_state::LocalModelsFeed::{ ..comma_app_state::local_models_feed_empty, available: true, runtimes: [local].to_imm() }))
+  full_set(m, comma_app_state::SettingsAction::NetLoaded(comma_app_state::SettingsNet::{
+    ..comma_app_state::settings_net_empty,
+    tailnet: Some(comma_app_state::TailnetNode::{ enabled: true, state: "running", login_url: "", tailnet: "lin.example", node_name: "lin-cloud", addresses: ["100.64.0.7"], key_expiry: "", error_code: "", tags: [], accept_routes: false, expected: "" }),
+    apps: Some([comma_app_state::AppAccessRow::{ id: "app1", name: "Water tracker", grants: ["camera"], installed: true, author: "Ann Lee" }]),
+  }))
+  let tool = comma_app_state::ProactivityLocalTool::{ runtime: "codex", enabled: true, available: true, account_source: "" }
+  full_set(m, comma_app_state::SettingsAction::ProactivityLoaded(comma_app_state::ProactivityRuntime::{
+    ..comma_app_state::proactivity_runtime_none,
+    reported: true,
+    app_names: [("com.example.ledger", "Ledger")].to_imm(),
+    local_cli: Some(comma_app_state::ProactivityLocalCli::{ ..comma_app_state::proactivity_local_cli_empty, loaded: true, tools: [tool].to_imm(), choice: Some(("codex", "/Users/lin/Projects/site")) }),
+    drafts: [comma_app_state::ProactivityReadyDraft::{ draft_id: "d1", draft_rev: 1, title: "Reply to Ann about the venue", expires_at_ms: now }].to_imm(),
+  }))
+  m
+}
+
+fn full_plugin(id : String, name : String, installed : Bool) -> comma_app_state::Plugin {
+  comma_app_state::Plugin::{ id, name, summary: name + " for the team", description: "", icon: "", kind: comma_app_state::PluginKind::Mcp, category: "", status: comma_app_state::PluginStatus::Available, installed, tools: [], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" }
+}
+
+// (a Team Workspace whose organization is read: `admin` may manage it, a member reads)
+fn full_team(admin : Bool) -> comma_app_state::AppModel {
+  let now = comma_app_state::fixture_now_ms
+  let m = full_model(comma_app_state::Platform::MacOS, team=true)
+  full_set(m, comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..full_personal_feed(),
+    team: true,
+    billing: Some(comma_app_state::BillingView::{ ..comma_app_state::billing_view_none, team: Some(comma_app_state::TeamBillingView::{ org_name: "Acme", has_pool: true, period_start_ms: now, period_end_ms: now, member_cap: if admin { 9000000L } else { 0L }, member_used: 12000000L, member_remaining: 0L, pool_total: if admin { 90000000L } else { 0L }, pool_used: 10000000L, pool_remaining: 80000000L, pool_prepaid: 0L, purchased_seats: 3L, pool_shared: true }) }),
+  }))
+  let role = if admin { "owner" } else { "member" }
+  let option = fn(k : String) { comma_app_state::TeamModelOption::{ key: k, label: "Model " + k, model: k, paid: false, raw: k } }
+  full_set(m, comma_app_state::SettingsAction::TeamAdminLoaded(comma_app_state::TeamAdminView::{
+    ..comma_app_state::team_admin_none,
+    workspace: "ws_acme", loaded: true, name: "Acme", slug: "acme", role, can_update_org: admin, can_manage_members: admin, can_manage_models: false, can_leave_org: true, is_sole_owner: admin,
+    policy: if admin { Some(([option("one"), option("two")], Some(option("one")), None)) } else { None },
+    period_start: "2026-12-01", period_end: "2026-12-31", mcp_read: "ready", plugins_read: "ready",
+  }))
+  full_fed(m, comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
+    ..comma_app_state::team_none,
+    workspace: "ws_acme", name: "Acme", slug: "acme", role, can_manage: admin, loaded: true, page_view: if admin { "admin" } else { "member" }, seats_manage: admin,
+    seats_occupied: 2, seats_purchased: Some(5), seat_cap: Some(5), seat_status: "active", seats_pending: Some((7, true, false)), billing_tier: "self_serve",
+    pool_balance: Some(90000000L), pool_expiring: Some(1000000L), pool_prepaid: Some(2000000L),
+    my_used: Some(12000000L), my_cap: if admin { Some(9000000L) } else { None },
+    sso_enabled: true, sso_provider: "Okta", sso_domains: ["example.com"], sso_default_role: "member", sso_secret_configured: true, sso_last_verified_at: "2026-12-01",
+  }))
+  m.act(comma_app_state::AppAction::PluginsLoaded([full_plugin("notes", "Notes", true), full_plugin("maps", "Maps", false)]))
+  full_fed(m, comma_app_state::MoreFeed::Channels(comma_app_state::ChannelsFeed::{ ..comma_app_state::channels_none, definitions: [comma_app_state::McpDefinition::{ id: "d1", name: "Acme search", url: "https://mcp.example.com/sse", transport: "http", bound: true, groups: 1 }] }))
+  m.act(comma_app_state::AppAction::McpServersLoaded([comma_app_state::McpServerItem::{ id: "s1", name: "Issue tracker", url: "https://issues.example.com", status: "connected", tools: 4 }]))
+  m
+}
+
+// (everything read, and nothing there)
+fn full_empty() -> comma_app_state::AppModel {
+  let m = full_model(comma_app_state::Platform::Windows)
+  full_set(m, comma_app_state::SettingsAction::PrefsLoaded([("condensedWorkspaceSettingsVisible", "true")]))
+  full_set(m, comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    proactivity_enabled: true,
+    billing: Some(comma_app_state::billing_view_none),
+    plans: [full_plan("Pro", "subscription", "month"), full_plan("Pro year", "subscription", "year")],
+    models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true }),
+    labels: Some([]), archived: Some([]), shared: Some([]),
+    briefing: Some(comma_app_state::BriefingView::{ member: true, auto_sources: true, schedule_on: true, hour: 9, minute: 0, timezone: "Asia/Shanghai", sources: [] }),
+    briefing_sources_checked: true, proactive: "owner_only",
+    voice: Some(comma_app_state::VoiceView::{ ..comma_app_state::voice_view_empty, ready: true }),
+    condensed: Some(comma_app_state::CondensedView::{ enabled: true, statements: [], bytes: 0L, recommended_max_bytes: 4000L }),
+    incoming_requests: Some([]), grants: Some([]), sent_requests: Some([]), cft_links: Some([]), linked_accounts: Some([]),
+  }))
+  full_fed(m, comma_app_state::MoreFeed::SharedDocs(comma_app_state::SharedDocs::{ ..comma_app_state::shared_docs_none, rows: Some([]) }))
+  full_set(m, comma_app_state::SettingsAction::NetLoaded(comma_app_state::SettingsNet::{ ..comma_app_state::settings_net_empty, apps: Some([]) }))
+  m
+}
+
+// (every read refused)
+fn full_refused() -> comma_app_state::AppModel {
+  let m = full_model(comma_app_state::Platform::MacOS)
+  full_set(m, comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    billing_failed: "offline", models_failed: "offline", failed: Some(("briefing:time", "offline")), labels_failed: true, archived_failed: "Could not load", shared_failed: "Could not share", briefing_failed: "offline", voice: Some(comma_app_state::VoiceView::{ ..comma_app_state::voice_view_empty, line_read: false, line_failed: true, keys_read: false, keys_failed: true }), condensed_failed: true, incoming_requests_failed: true, proactivity_enabled: true,
+  }))
+  full_fed(m, comma_app_state::MoreFeed::SharedDocs(comma_app_state::SharedDocs::{ ..comma_app_state::shared_docs_none, failed: true }))
+  full_set(m, comma_app_state::SettingsAction::NetLoaded(comma_app_state::SettingsNet::{ ..comma_app_state::settings_net_empty, apps_failed: true, tailnet_failed: true }))
+  full_set(m, comma_app_state::SettingsAction::ProactivityLoaded(comma_app_state::ProactivityRuntime::{ ..comma_app_state::proactivity_runtime_none, reported: true, local_cli: Some(comma_app_state::ProactivityLocalCli::{ ..comma_app_state::proactivity_local_cli_empty, failed: true }) }))
+  m
+}
+
+// (a Team Workspace whose organization, plugins and connections are `loading`, or could not be read)
+fn full_team_unread(loading : Bool) -> comma_app_state::AppModel {
+  let m = full_model(comma_app_state::Platform::MacOS, team=true)
+  let read = if loading { "loading" } else { "offline" }
+  full_set(m, comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true }))
+  full_set(m, comma_app_state::SettingsAction::TeamAdminLoaded(comma_app_state::TeamAdminView::{ ..comma_app_state::team_admin_none, workspace: "ws_acme", reading: loading, read_failed: if loading { "" } else { "offline" }, mcp_read: read, plugins_read: read }))
+  full_fed(m, comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{ ..comma_app_state::team_none, load_error: if loading { "" } else { "offline" } }))
+  m.act(comma_app_state::AppAction::PluginsLoaded([]))
+  m.act(comma_app_state::AppAction::McpServersLoaded([]))
+  m
+}
+
+fn full_guest() -> comma_app_state::AppModel {
+  let m = full_model(comma_app_state::Platform::MacOS)
+  full_fed(m, comma_app_state::MoreFeed::GuestState(true, true, false))
+  m
+}
+
+// (each page opened: what the search finds of it is there under its section, saying what the search says it does; and
+// every row there is found)
+fn full_checked(name : String, m : comma_app_state::AppModel) -> Unit {
+  let t = page(m, h=6000.0)
+  // (no settings: the button for a list's next page, and the lines of a wait or a refusal, their setting found by its
+  // own name; where a Task runs is on Pion's page alone)
+  let exempt = [msg("common_load_more"), msg("settings_task_place"), msg("common_loading"), msg("settings_voice_loading"), msg("settings_voice_error"), msg("settings_condensed_workspace_failed")]
+  let wrong : Array[String] = []
+  // (a member table's search: the page shows its field, neither its section nor its words as a row's)
+  let table = msg("team_settings_member_search")
+  // (the profiles not read yet: the page says it is loading, or why not, in its hint's place)
+  let waiting = if m.settings_feed.get().models is None { msg("settings_providers_empty_hint") } else { "" }
+  for tab in group_tabs(sidebar_groups(m)) {
+    settings_rows.v = []
+    m.act(comma_app_state::AppAction::OpenSettings(tab))
+    t.run_for(400.0)
+    let items = settings_items(m, [tab])
+    let where_ = tab.id()
+    if items.length() == 0 {
+      wrong.push("\{where_}: nothing found")
+    }
+    let words = drawn_words(t)
+    for it in items {
+      if !(settings_row_named(it.title) is Some(_)) && !words.contains(it.title) {
+        wrong.push("\{where_}: found, not there: \{it.title}")
+      }
+      if it.section != "" && it.title != table && !words.contains(it.section) {
+        wrong.push("\{where_}: \{it.title}: no section \{it.section}")
+      }
+      if it.description != "" && it.description != waiting && it.title != table && !words.contains(it.description) {
+        wrong.push("\{where_}: \{it.title}: does not say \{it.description}")
+      }
+    }
+    for e in settings_rows.v {
+      if e.1.alive() && !exempt.contains(e.0) {
+        let mut found = false
+        for it in items {
+          if it.title == e.0 {
+            found = true
+          }
+        }
+        if !found {
+          wrong.push("\{where_}: there, not found: \{e.0}")
+        }
+      }
+    }
+  }
+  t.dispose()
+  let said = wrong.join("\n")
+  debug_assert(wrong.length() == 0, "\{name}:\n\{said}")
+}
+
+test "Settings search: what it finds is what the pages show, a personal workspace with everything in it" {
+  full_checked("personal", full_personal())
+}
+
+test "Settings search: what it finds is what the pages show, a team's admin" {
+  full_checked("admin", full_team(true))
+}
+
+test "Settings search: what it finds is what the pages show, a team's member" {
+  full_checked("member", full_team(false))
+}
+
+test "Settings search: what it finds is what the pages show, everything read and empty" {
+  full_checked("empty", full_empty())
+}
+
+test "Settings search: what it finds is what the pages show, nothing read" {
+  full_checked("unread", full_model(comma_app_state::Platform::MacOS))
+}
+
+test "Settings search: what it finds is what the pages show, every read refused" {
+  full_checked("refused", full_refused())
+}
+
+test "Settings search: what it finds is what the pages show, a team being read" {
+  full_checked("team loading", full_team_unread(true))
+}
+
+test "Settings search: what it finds is what the pages show, a team that could not be read" {
+  full_checked("team refused", full_team_unread(false))
+}
+
+test "Settings search: what it finds is what the pages show, a guest" {
+  full_checked("guest", full_guest())
+}
+
+// (what a person types, and the titles the search lists for it, in a page of its own)
+fn full_typed(m : comma_app_state::AppModel, queries : Array[String]) -> Array[Array[String]] {
+  let groups = sidebar_groups(m)
+  let out : Array[Array[String]] = []
+  for q in queries {
+    let titles : Array[String] = []
+    for g in comma_app_state::settings_search(settings_items(m, group_tabs(groups)), q, fn(t : comma_app_state::SettingsTab) { search_category_words(t, groups, team_name(m)) }) {
+      for it in g.2 {
+        titles.push(it.title)
+      }
+    }
+    out.push(titles)
+  }
+  out
+}
+
+test "Settings search: a person's own data, a row's hidden words and a group's name are found; words no setting has are not" {
+  set_locale(comma_i18n::Locale::En)
+  let m = full_personal()
+  let found = full_typed(m, ["old launch", "kitchen speaker", msg("settings_voice_pin_set"), "lin-cloud", "lin_bot", "11434", "shanghai office", "kai@example"])
+  let want = ["Old launch plan", "Kitchen speaker", "+14155550123", msg("settings_tailscale"), msg("settings_telegram"), local_model_title("codex"), "The office is in Shanghai", "kai@example.com"]
+  for i, w in want {
+    debug_assert(found[i].contains(w), "\{w}: \{found[i].join(", ")}")
+  }
+  // (the group's name finds all its categories' rows: settingsRegistry.ts puts `group.label` in the haystack)
+  let groups = sidebar_groups(m)
+  let all = settings_items(m, groups[0].1)
+  let by_group = full_typed(m, [group_label(groups[0].0)])[0]
+  debug_assert(all.length() > 0 && by_group.length() >= all.length(), "the first group's \{all.length()} rows: \{by_group.length()}")
+  // (words the React categories do not carry: "slack" and "feishu" of Channels, "invoice" of General)
+  let none = full_typed(m, ["feishu", "badge"])
+  debug_assert(none[0].length() == 0 && none[1].length() == 0, "no such setting: \{none[0].join(", ")} / \{none[1].join(", ")}")
+}
+
+test "Settings search: a result of a card jumps to it, and the row takes the focus" {
+  let m = full_personal()
+  let t = page(m)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  t.run_for(300.0)
+  for title in [msg("settings_signal"), msg("settings_tailscale"), msg("settings_redeem_code"), "Weekly sync", "Team calendar", msg("cft_swarm_load_more")] {
+    full_set(m, comma_app_state::SettingsAction::Search(title))
+    t.run_for(300.0)
+    t.act(view::Role::Button, view::Action::Activate, label=title)
+    t.run_for(600.0)
+    let on = match settings_row_named(title) { Some(r) => r.focused(); None => false }
+    debug_assert(on, "\{title} takes the focus")
+  }
+  t.dispose()
+}
+
+test "Settings search: results held on screen follow the data: a task archived meanwhile is found" {
+  let m = full_empty()
+  let t = page(m)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  t.run_for(300.0)
+  full_set(m, comma_app_state::SettingsAction::Search("launch plan"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label="Old launch plan") is None && shows(t, msg("settings_search_empty")), "not there yet")
+  full_set(m, comma_app_state::SettingsAction::Loaded(full_personal_feed()))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label="Old launch plan") is Some(_), "found once it is there")
+  t.dispose()
+}
+
+test "Settings search: a heading too long for the rail goes on under itself, whole" {
+  let m = full_personal()
+  let t = page(m)
+  // (the letters as wide as Inter's, as the window sets them)
+  t.use_inter_advances()
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  full_set(m, comma_app_state::SettingsAction::Search("Ann Lee"))
+  t.run_for(400.0)
+  let gap = fn(tab : comma_app_state::SettingsTab, section : String, title : String) {
+    let g = t.get(view::Role::Group, label=tab_label(tab) + " · " + section)
+    t.get(view::Role::Button, label=title, within=g).rect.1 - g.rect.1
+  }
+  let short = gap(comma_app_state::SettingsTab::TaskRequests, msg("task_requests_incoming"), "Review the checklist")
+  let long = gap(comma_app_state::SettingsTab::TaskRequests, msg("task_requests_senders"), "Ann Lee")
+  t.dispose()
+  debug_assert(long > short, "its rows a line lower: \{long} \{short}")
+}

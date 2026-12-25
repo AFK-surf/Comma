@@ -231,6 +231,57 @@ test "app reset: what runs and what this device kept goes, back to a fresh launc
   debug_assert(said == [true, false] && signals::untracked(fn() { desk.last_download.get() }) == "", "the computer let sleep, the last download forgotten")
 }
 
+// (an app handed the words an earlier app kept for its account, not signed in yet)
+fn handed_app() -> (comma_bridge::DemoApp, comma_bridge::Bridge) {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s) { () })
+  let db = comma_core::legacy_core_db(app.host.core.config().api_base_url, "u_demo")
+  app.host.store.set(comma_core::LEGACY_CORE_ENTRY, "{\"accounts\":[{\"db\":\"" + db + "\",\"docs\":{\"chatDraft:g_1/t_earlier\":\"earlier words\"},\"metas\":{},\"stations\":{}}]}")
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, platform_now(), false))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  (app, b)
+}
+
+fn handed_sign_in(b : comma_bridge::Bridge) -> Unit {
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+}
+
+test "app reset: the earlier app's data ends before anything is let go, on the disk and in this run" (w : World) {
+  let kept = "acct:u_demo:draft:t_earlier"
+  let (plain, pb) = handed_app()
+  handed_sign_in(pb)
+  debug_assert(plain.host.store.get(kept) == Some("earlier words"), "taken as the account opens, without a reset")
+  let (dir, _) = lct_dirs()
+  let (app, b) = handed_app()
+  let (worker, ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let at_wipe : Array[Option[Bool]] = []
+  let desk = DeskHost::new(b, worker, dir, script_book([], []), wipe=fn() { at_wipe.push(legacy_import_ended(dir)) })
+  debug_assert(desk.reset(), "a reset starts")
+  debug_assert(at_wipe == [Some(true)], "written down before the cache goes")
+  handed_sign_in(b)
+  debug_assert(app.host.store.get("acct:u_demo:draft:t_earlier") is None && app.host.core.account_key() == "u_demo", "an account signed in after it takes nothing in this run")
+  let _ = ctx
+}
+
+test "app reset: a word not written before is written by the desk's step, or said to have failed" (w : World) {
+  let (dir, _) = lct_dirs()
+  let failed : Array[Int] = []
+  let hear = fn(e : DeskEv) {
+    match e {
+      DeskEv::ResetDone(_, f) => failed.push(f.length())
+      _ => ()
+    }
+  }
+  desk_step(w, DeskCmd::Reset(dir), hear)
+  debug_assert(failed == [0] && legacy_import_ended(dir) == Some(true), "written")
+  let (blocked, _) = lct_dirs()
+  let _ = fs_mkdir_private(blocked + "/" + LEGACY_CONFIG_RECORD + "/in-the-way")
+  desk_step(w, DeskCmd::Reset(blocked), hear)
+  debug_assert(failed == [0, 1], "said")
+}
+
 test "system open: files the system opened the app with attach within bounds" {
   let b = signed_in_bridge()
   let said = "{\"files\":[{\"name\":\"a.txt\",\"type\":\"text/plain\",\"size\":2},{\"name\":\"b.txt\",\"type\":\"text/plain\",\"size\":2}]}"

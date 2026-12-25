@@ -1,0 +1,273 @@
+// The page of the document editor beyond its keys (prose_keys_test.pion): what it makes of a document and writes back,
+// words an input method puts in, one way back for all of it, the arrows out of a table's cells and what is pasted over
+// a selection.
+
+import "utf16"
+
+fn written(markdown : String) -> String {
+  let (front, doc) = document_page(markdown)
+  page_markdown(front, doc)
+}
+
+// (`markdown` opened, `acts` done to it, and written)
+fn worked(markdown : String, acts : (PmEditor) -> Unit) -> String {
+  let (front, doc) = document_page(markdown)
+  let e = pm_editor(doc, mac=true)
+  acts(e)
+  page_markdown(front, e.doc)
+}
+
+// (the caret put right after `words`)
+fn PmEditor::after_words(self : PmEditor, words : String) -> Unit {
+  let mut found = -1
+  self.doc.between(0, self.doc.size, fn(n, pos, _parent, _index) {
+    if n.kind == PmKind::PmText && found < 0 {
+      let at = n.word.index_of(words)
+      if at >= 0 {
+        found = pos + utf16::len(n.word.slice(0, at).to_string()) + utf16::len(words)
+      }
+    }
+    true
+  })
+  self.select(pm_caret(found), 0)
+}
+
+test "Document editor page: a document opened and written again keeps all it holds" {
+  let same = [
+    "# 标题 **bold**\n\nwords *it* ~~no~~ `code` and [a link](https://x.co \"its title\")\n",
+    "[**`bold code`**](https://x.co)\n",
+    "- a\n- b\n  1. one\n  2. two\n- c\n",
+    "3. three\n4. four\n",
+    "- [ ] to do\n- [x] done\n",
+    "> quoted\n>\n> - in it\n",
+    "```pion\nlet a = 1\n\n\nlet b = 2\n```\n",
+    "| a | b |\n| --- | --: |\n| 1 | 🙂 |\n",
+    "$$\nx^2\n$$\n",
+    "![a picture](chart-1.png)\n",
+    "one  \ntwo\n",
+    "---\ntitle: a\n---\nwords\n",
+  ]
+  for md in same {
+    debug_assert(written(md) == md, "\{md}--\n" + written(md))
+  }
+}
+
+test "Document editor page: what a block keeps goes through the page, saved once or twice" {
+  let mut wrong = ""
+  for row in saved_whole {
+    let (name, source, saved) = row
+    let got = worked(source, fn(e) {
+      e.after_words("尾段")
+      e.type_words("改", 0)
+    })
+    if got != saved {
+      wrong = wrong + "\{name}:\n\{got}\nnot\n\{saved}\n"
+    }
+    if written(got) != saved {
+      wrong = wrong + "\{name}, again:\n" + written(got) + "\n"
+    }
+  }
+  debug_assert(wrong == "", wrong)
+}
+
+test "Document editor page: what a block keeps stays with it through an edit in it" {
+  // (source, the words the caret is after, what is written once 改 is put there)
+  let edits = [
+    ("```js title=\"demo.js\" {1,3}\nlet a;\n```\n", "let a", "```js title=\"demo.js\" {1,3}\nlet a改;\n```\n"),
+    ("| a | b |\n|---|---|\n| 1 | 2 | 3 | **4** |\n", "2", "| a | b |\n| --- | --- |\n| 1 | 2改 | 3 | **4** |\n"),
+    ("看 [图 ![徽章](b.svg \"图题\") 后](https://x.co \"链题\")\n", "看", "看改 [图 ![徽章](b.svg \"图题\") 后](https://x.co \"链题\")\n"),
+    ("看 [图 ![徽章](b.svg \"图题\") 后](https://x.co \"链题\")\n", "图", "看 [图改 ![徽章](b.svg \"图题\") 后](https://x.co \"链题\")\n"),
+    ("甲 <u>[链](https://x.co \"题\")</u>\n", "甲", "甲改 <u>[链](https://x.co \"题\")</u>\n"),
+    ("[按 <kbd>K</kbd>] 后\n", "按", "\\[按改 <kbd>K</kbd>\\] 后\n"),
+    ("[甲][d]\n\n:::note\n[文档][d]\n:::\n\n[d]: https://x.co/doc\n", "甲", "[甲改](https://x.co/doc)\n\n:::note\n[文档][d]\n:::\n\n[d]: https://x.co/doc\n"),
+  ]
+  for row in edits {
+    let (source, at, saved) = row
+    let got = worked(source, fn(e) {
+      e.after_words(at)
+      e.type_words("改", 0)
+    })
+    debug_assert(got == saved, "\{source}--\n\{got}")
+    let e = pm_editor(document_page(source).1, mac=true)
+    e.after_words(at)
+    e.type_words("改", 0)
+    let _ = e.press("Mod-z", 1000)
+    debug_assert(page_markdown(document_page(source).0, e.doc) == written(source), "\{source}, undone")
+  }
+}
+
+test "Document editor page: a rule that begins the page is never read as front matter" {
+  let md = "***\n\nNote: words\n\n---\n\nmore\n"
+  debug_assert(written(md) == md, written(md))
+  let out = worked("***\n\nNote: words\n", fn(e) {
+    e.select(e.doc.near(e.doc.size, side=-1), 0)
+    let _ = e.press("Enter", 0)
+    for c in ["-", "-", "-"] {
+      e.type_words(c, 0)
+    }
+  })
+  debug_assert(out == "***\n\nNote: words\n\n---\n", out)
+  debug_assert(document_page(out).0 == "", "front matter")
+}
+
+test "Document editor page: writing again after an edit writes the block it changed and keeps the others' words" {
+  let (front, doc) = document_page("a\n\nb\n\nc\n")
+  let e = pm_editor(doc, mac=true)
+  let last = page_writing()
+  debug_assert(page_markdown(front, e.doc, last~) == "a\n\nb\n\nc\n", "first")
+  let first = last.pieces[0]
+  e.after_words("b")
+  e.type_words("改", 0)
+  debug_assert(page_markdown(front, e.doc, last~) == "a\n\nb改\n\nc\n", "edited")
+  debug_assert(physical_equal(last.pieces[0].1, first.1), "a block that did not change was written again")
+  let _ = e.press("Mod-a", 0)
+  let _ = e.press("Backspace", 0)
+  debug_assert(page_markdown(front, e.doc, last~) == "", page_markdown(front, e.doc, last~))
+}
+
+test "Document editor page: an input method's words are one step back, whatever it tried on the way" {
+  let e = row_page("p(中|)", true)
+  e.compose()
+  e.put_composed("n", 2, 2, 0)
+  e.put_composed("ni", 2, 3, 700)
+  e.put_composed("你好🙂", 2, 4, 1400)
+  e.composed(1500)
+  debug_assert(e.row_said() == "p(中你好🙂|)", e.row_said())
+  let _ = e.press("Mod-z", 1600)
+  debug_assert(e.row_said() == "p(中|)", e.row_said())
+  let _ = e.press("Mod-Shift-z", 1700)
+  debug_assert(e.row_said() == "p(中你好🙂|)", e.row_said())
+}
+
+test "Document editor page: undo goes back over every block, a line joined and a list made" {
+  let e = row_page("p(one|) p(two)", true)
+  e.type_words("!", 1000)
+  e.select(e.doc.near(e.doc.size, side=-1), 3000)
+  e.type_words("?", 3000)
+  let _ = e.press("Mod-Shift-8", 5000)
+  debug_assert(e.row_said() == "p(one!) ul(li(p(two?|))) p()", e.row_said())
+  let _ = e.press("Mod-z", 6000)
+  debug_assert(e.row_said() == "p(one!) p(two?|)", e.row_said())
+  let _ = e.press("Mod-z", 6000)
+  debug_assert(e.row_said() == "p(one!) p(two|)", e.row_said())
+  let _ = e.press("Mod-z", 6000)
+  debug_assert(e.row_said() == "p(one|) p(two)", e.row_said())
+}
+
+test "Document editor page: words typed one after another are one step back, those after more than half a second another" {
+  let typed = fn(pause : Int) -> String {
+    let e = row_page("p(|)", true)
+    e.type_words("a", 1000)
+    e.type_words("b", 1000 + pause)
+    let _ = e.press("Mod-z", 9000)
+    e.row_said()
+  }
+  debug_assert(typed(500) == "p(|)", typed(500))
+  debug_assert(typed(501) == "p(a|)", typed(501))
+}
+
+test "Document editor page: a new edit leaves nothing to go forward to, a caret moved does" {
+  let e = row_page("p(|)", true)
+  e.type_words("a", 1000)
+  e.type_words("b", 3000)
+  let _ = e.press("Mod-z", 4000)
+  e.select(pm_caret(1), 4100)
+  debug_assert(e.can_redo(), "the caret alone moved")
+  e.select(pm_caret(2), 4200)
+  e.type_words("c", 5000)
+  debug_assert(!e.can_redo(), "nothing to go forward to")
+  let _ = e.press("Mod-Shift-z", 6000)
+  debug_assert(e.row_said() == "p(ac|)", e.row_said())
+}
+
+test "Document editor page: arrows out of a table's cell" {
+  let table = "table(tr(th(p(a)) th(p(b))) tr(td(p(c)) td(p(d)))) p(z)"
+  let at = fn(row : String, down : Bool, way : Int) -> String {
+    let e = row_page(row, true)
+    if e.leave_cell(down, way, 0) { e.row_said() } else { "stays" }
+  }
+  let below = at(table.replace("p(b)", "p(b|)"), true, 1)
+  debug_assert(below == table.replace("p(d)", "p(|d)"), below)
+  let out = at(table.replace("p(d)", "p(d|)"), true, 1)
+  debug_assert(out == table.replace("p(z)", "p(|z)"), out)
+  let next = at(table.replace("p(b)", "p(b|)"), false, 1)
+  debug_assert(next == table.replace("p(c)", "p(|c)"), next)
+  let back = at(table.replace("p(c)", "p(|c)"), false, -1)
+  debug_assert(back == table.replace("p(b)", "p(b|)"), back)
+  debug_assert(at(table.replace("p(z)", "p(z|)"), true, 1) == "stays", "outside a table")
+  debug_assert(at(table.replace("p(c)", "p(c) p(|e)"), false, -1) == "stays", "words of the cell are before it")
+}
+
+test "Document editor page: a table of uneven rows is made even by the first change in it" {
+  let e = row_page("table(tr(th(p(a)) th(p(b))) tr(td(p(c|)))) p(z)", true)
+  e.type_words("!", 0)
+  debug_assert(e.row_said() == "table(tr(th(p(a)) th(p(b))) tr(td(p(c!|)) td(p()))) p(z)", e.row_said())
+}
+
+test "Document editor page: numbered lines pasted are a list, and lines pasted over a selected item are one item's" {
+  let e = row_page("p(|)", true)
+  e.paste_words("3. three\n4. four", 0)
+  debug_assert(e.row_said().starts_with("ol@3(li(p(three)) li(p(four"), e.row_said())
+  let list = row_page("ul(li(p(a)) li(p(b)) li(p(c)))", true)
+  list.select(list.doc.one_at(6), 0)
+  debug_assert(list.sel.kind == PmSelKind::PmOne, "an item selected")
+  list.paste_words("x\ny", 0)
+  debug_assert(list.row_said() == "ul(li(p(a)) li(p(x) p(y|)) li(p(c))) p()", list.row_said())
+}
+
+test "Document editor page: words pasted in code wear code alone" {
+  let marks = [pm_mark(PmMarkKind::PmBold), pm_mark(PmMarkKind::PmCodeWords)]
+  let e = pm_editor(pm_node(PmKind::PmDoc, [pm_node(PmKind::PmParagraph, [pm_text("ab", marks~)])]), mac=true)
+  e.select(pm_caret(3), 0)
+  e.paste_words("**x**", 0)
+  debug_assert(e.row_said() == "p(<b,c>ab</><c>**x**</>|)", e.row_said())
+}
+
+test "a task keeps its box in a list of other items on a page to read, and is its words on one to edit" {
+  let source = "1. One\n2. [x] Two\n3. [ ] Three\n\n   - Under\n"
+  let kinds = fn(doc : PmNode) {
+    let list = doc.kids[0]
+    let out = [list.kind]
+    for item in list.kids {
+      out.push(item.kind)
+    }
+    out
+  }
+  let (front, read) = document_page(source, read=true)
+  debug_assert(kinds(read) == [PmKind::PmNumbers, PmKind::PmItem, PmKind::PmTask, PmKind::PmTask], "boxes among numbers")
+  debug_assert(read.kids[0].kids[1].num == 1 && read.kids[0].kids[2].num == 0, "one done, one open")
+  let (_, edited) = document_page(source)
+  debug_assert(kinds(edited) == [PmKind::PmNumbers, PmKind::PmItem, PmKind::PmItem, PmKind::PmItem], "words to edit")
+  debug_assert(page_markdown(front, read) == page_markdown(front, edited), "the same Markdown: \{page_markdown(front, read)}")
+  debug_assert(page_markdown(front, read).contains("[x] Two"), "its box in it")
+}
+
+test "a page to read names the pictures it does not draw, in a link and in a cell too, and draws its own between the words around them" {
+  let source = "[![build](https://img.example.com/b.svg)](https://example.com/ci) then ![](https://img.example.com/p.png)\n\nOver ![Map](map.png) under\n\n- ![](https://img.example.com/x.png)\n\n| ![Cell](https://img.example.com/c.png) |\n| --- |\n"
+  let named = fn(alt : String) -> String { "<" + alt + ">" }
+  let (_, doc) = document_page(source, read=true, named~)
+  let words = doc.kids[0]
+  debug_assert(page_line_words(words) == "<build> then <>", page_line_words(words))
+  debug_assert(pm_mark_in(words.kids[0].marks, PmMarkKind::PmLink) is Some(m) && m.value == "https://example.com/ci", "the link it is in")
+  debug_assert(page_line_words(doc.kids[1]).trim(" ").to_string() == "Over" && doc.kids[2].kind == PmKind::PmRaw && doc.kids[2].word == "![Map](map.png)" && page_line_words(doc.kids[3]).trim(" ").to_string() == "under", "its own, between its words")
+  debug_assert(page_line_words(doc.kids[4].kids[0].kids[0]) == "<>", "in an item")
+  debug_assert(page_line_words(doc.kids[5].kids[0].kids[0].kids[0]) == "<Cell>", "in a cell")
+  let (front, edited) = document_page(source, named~)
+  debug_assert(page_markdown(front, edited).contains("[![build](https://img.example.com/b.svg)](https://example.com/ci)"), "to edit, as written")
+}
+
+test "a page to read says what HTML holds, never its tags or a comment; the page to edit keeps them" {
+  let source = "Press <kbd>K</kbd> and H<sub>2</sub>O, <span style=\"color: red\">red</span><br>next <!-- in --> end ==lit==[^1]\n\n<!-- note -->\n\n<div>x</div>\n\n<p align=\"center\"><img src=\"map.png\" alt=\"Map\" width=\"200\"></p>\n\n<p align=\"center\"><img src=\"https://img.example.com/a.png\" alt=\"Far\"></p>\n\nLast\n"
+  let (front, doc) = document_page(source, read=true, named=fn(alt : String) -> String { "<" + alt + ">" })
+  debug_assert(page_line_words(doc.kids[0]) == "Press K and H2O, red\nnext  end lit[1]", page_line_words(doc.kids[0]))
+  debug_assert(doc.kids[1].kind == PmKind::PmRaw && doc.kids[1].word.contains("map.png"), "its own picture")
+  debug_assert(page_line_words(doc.kids[2]) == "<Far>" && page_line_words(doc.kids[3]) == "Last" && doc.kids.length() == 4, "and nothing else")
+  let lit = doc.kids[0].kids
+  let mut on = false
+  for k in lit {
+    on = on || (k.word == "lit" && pm_mark_in(k.marks, PmMarkKind::PmGround) is Some(_))
+  }
+  debug_assert(on, "on its ground")
+  let edited = document_page(source).1
+  debug_assert(page_markdown(front, edited).contains("<kbd>K</kbd>") && page_markdown(front, edited).contains("<!-- note -->"), "as written")
+}

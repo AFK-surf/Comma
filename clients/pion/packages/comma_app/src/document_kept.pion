@@ -1,0 +1,363 @@
+// What a document keeps as it is written (DocumentEditor.tsx's RawBlockView, `.comma-document-raw*`): an equation, HTML, a
+// footnote, a container, pictures of an address. It is drawn as the page draws it; two presses, or one just put in with
+// nothing in it, open its source, which is put away as the field is left. The document's own pictures are
+// document_picture.pion's.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+// (one the menu puts in, with nothing in it yet: `/^\$\$\s*\$\$$|^!\[[^\]]*\]\((?:https:\/\/)?\)$/`)
+fn opens_on_source(source : String) -> Bool {
+  let n = source.length()
+  if source.starts_with("$$") && source.ends_with("$$") && n >= 4 {
+    return source.slice(2, n - 2).to_string().trim(" \t\n\r").to_string() == ""
+  }
+  if !source.starts_with("![") {
+    return false
+  }
+  let mut at = 2
+  while at < n && source.code_unit_at(at) != 0x5D { at += 1 }
+  let rest = source.slice(at, n).to_string()
+  rest == "]()" || rest == "](https://)"
+}
+
+fn kept_block(parent : view::View, layer : Option[comma_ui::Layer], e : DocEditing, l : comma_app_state::PageLine) -> Unit {
+  let _ = parent.box(fn(v : view::View) -> Unit {
+    e.holds(l.key, v)
+    let _ = v.fills_across(view::Live::Is(true))
+    let mark = e.kept_mark(v, l)
+    match e.surface.v {
+      // (selected alone it has its ring; among what is selected, the selection's ground)
+      Some(s) => { let _ = ui::doc_atom(v, s, l.key, radius=comma_tokens::radius_sm, sel_color=fn() { if e.ed.sel.kind == comma_app_state::PmSelKind::PmOne { 0L } else { comma_ui::alpha(comma_ui::colors().fg_brand_primary, 0.25) } }) }
+      None => ()
+    }
+    // (its source; a picture of the document's own by its file, whose side and width are followed; else as it is written)
+    v.switch_by(fn() {
+      let _ = l.told.get()
+      if mark.open.get() {
+        (0, "")
+      } else {
+        match doc_picture_of(l.node.word) { Some(p) => (1, p.src); None => (2, l.node.word) }
+      }
+    }, fn(slot : view::View, what : (Int, String)) -> Unit {
+      if what.0 == 1 {
+        picture_block(slot, layer, e, l, what.1, mark.chosen)
+        return
+      }
+      if what.0 == 0 {
+        kept_source(slot, e, l, mark.open)
+      } else {
+        let _ = slot.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).points(view::Live::Is(true)).cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+        kept_drawn(slot, what.1)
+      }
+      // (`.comma-document-raw`: the writer's ring at 45%)
+      chosen_ring(slot, fn() { mark.chosen.get() }, fn() { comma_ui::alpha(comma_ui::colors().bg_brand_solid, 0.45) })
+    })
+  })
+}
+
+// (two presses on the block kept as written of line `key`: its source, but for a picture of the document's own)
+fn DocEditing::kept_opened(self : DocEditing, key : String) -> Unit {
+  if self.held() {
+    return
+  }
+  for k in self.kept {
+    if k.line.key == key && doc_picture_of(k.line.node.word) is None {
+      k.open.set(true)
+    }
+  }
+}
+
+// Blocks inside one another in what is kept are drawn this deep, a list or a quote past it as it is written: each list
+// in a list is laid out more than once, so a file of a few kilobytes 48 lists deep takes seconds, one of 80 minutes.
+let kept_deep : Int = 16
+
+// (whether `node` is drawn in `room` more levels: nothing in it is deeper, nor kept whole as too deep or too dear to read,
+// nor HTML, which a list or a quote has no place for)
+fn kept_fits(node : comma_app_state::MdNode, room : Int) -> Bool {
+  if room <= 0 {
+    return false
+  }
+  let all = fn(kids : Array[comma_app_state::MdNode]) -> Bool {
+    for k in kids { if !kept_fits(k, room - 1) { return false } }
+    true
+  }
+  match node {
+    comma_app_state::MdNode::MdKeptBlock(_) | comma_app_state::MdNode::MdHtml(_) => false
+    comma_app_state::MdNode::MdQuote(kids) | comma_app_state::MdNode::MdGroup(_, kids) | comma_app_state::MdNode::MdFootnote(_, kids) => all(kids)
+    comma_app_state::MdNode::MdList(_, items) => {
+      for it in items { if !all(it) { return false } }
+      true
+    }
+    _ => true
+  }
+}
+
+// (`source` as the page draws it, nothing in it followed or changed)
+fn kept_drawn(parent : view::View, source : String) -> Unit {
+  kept_nodes(parent, comma_app_state::document_tree(source), comma_tokens::type_scale_text_md, comma_tokens::space_lg, kept_deep)
+}
+
+// (blocks one under another, `gap` between; what stands plain between two that are drawn here is Markdown as anywhere)
+fn kept_nodes(parent : view::View, nodes : Array[comma_app_state::MdNode], role : comma_tokens::TypeRole, gap : Double, room : Int) -> Unit {
+  let mut first = true
+  let slot = fn(make : (view::View) -> Unit) -> Unit {
+    let top = if first { 0.0 } else { gap }
+    first = false
+    let _ = parent.box(fn(b : view::View) -> Unit {
+      let _ = b.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).margin(view::Live::Is((0.0, top, 0.0, 0.0)))
+      make(b)
+    })
+  }
+  for node in nodes {
+    match node {
+      comma_app_state::MdNode::MdMathBlock(tex) => slot(fn(b) { let _ = comma_ui::equation_block_node(b, tex, role~) })
+      // (`htmlPolicy="escape"`: the HTML itself, as code in a line)
+      comma_app_state::MdNode::MdHtml(html) => slot(fn(b) { kept_code(b, html, role) })
+      // (kept whole: past what is read, or a definition, which draws nothing and could not be pressed)
+      comma_app_state::MdNode::MdKeptBlock(source) => slot(fn(b) { kept_code(b, source, role) })
+      comma_app_state::MdNode::MdFootnote(id, kids) if room > 1 => slot(fn(b) { kept_footnote(b, id, kids, room - 1) })
+      comma_app_state::MdNode::MdGroup(written, kids) if room > 1 => slot(fn(b) { kept_group(b, written, kids, role, room - 1) })
+      comma_app_state::MdNode::MdGroup(written, _) => slot(fn(b) { kept_code(b, written, role) })
+      _ if !kept_fits(node, room) => slot(fn(b) { kept_code(b, comma_app_state::tree_markdown([node]).trim("\n").to_string(), role) })
+      _ => {
+        let named = match node { comma_app_state::MdNode::MdWords(kids) => pictures_named(kids); _ => None }
+        slot(fn(b) {
+          match named {
+            Some(names) => { let _ = words_node(b, fn() { names }, role, fn() { comma_ui::colors().markdown_text_primary }, wrap=true) }
+            None => { let _ = comma_ui::markdown_block_node(b, comma_app_state::tree_markdown([pictures_said(node)]), role~) }
+          }
+        })
+      }
+    }
+  }
+}
+
+// (pictures of an address are named and never loaded; None: there is more than pictures here)
+fn pictures_named(kids : Array[comma_app_state::MdNode]) -> Option[String] {
+  let out : Array[String] = []
+  for k in kids {
+    match k {
+      comma_app_state::MdNode::MdImage(_, alt, _) => out.push(picture_named(alt))
+      comma_app_state::MdNode::MdText(t) if t.trim(" \t\n\r").to_string() == "" => out.push(" ")
+      comma_app_state::MdNode::MdBreak => out.push("\n")
+      _ => return None
+    }
+  }
+  if out.length() > 0 { Some(out.join("")) } else { None }
+}
+
+// (`node` with each picture in it as its name: none is loaded)
+fn pictures_said(node : comma_app_state::MdNode) -> comma_app_state::MdNode {
+  let all = fn(kids : Array[comma_app_state::MdNode]) -> Array[comma_app_state::MdNode] {
+    let out : Array[comma_app_state::MdNode] = []
+    for k in kids { out.push(pictures_said(k)) }
+    out
+  }
+  match node {
+    comma_app_state::MdNode::MdImage(_, alt, _) => comma_app_state::MdNode::MdText(picture_named(alt))
+    comma_app_state::MdNode::MdSpan(mark, kids) => comma_app_state::MdNode::MdSpan(mark, all(kids))
+    comma_app_state::MdNode::MdLink(href, title, kids) => comma_app_state::MdNode::MdLink(href, title, all(kids))
+    comma_app_state::MdNode::MdHeading(level, kids) => comma_app_state::MdNode::MdHeading(level, all(kids))
+    comma_app_state::MdNode::MdWords(kids) => comma_app_state::MdNode::MdWords(all(kids))
+    comma_app_state::MdNode::MdQuote(kids) => comma_app_state::MdNode::MdQuote(all(kids))
+    comma_app_state::MdNode::MdList(start, items) => {
+      let out : Array[Array[comma_app_state::MdNode]] = []
+      for it in items { out.push(all(it)) }
+      comma_app_state::MdNode::MdList(start, out)
+    }
+    _ => node
+  }
+}
+
+fn kept_code(parent : view::View, code : String, role : comma_tokens::TypeRole) -> Unit {
+  let _ = parent.box(fn(w : view::View) -> Unit {
+    let _ = w.words_runs(view::Live::Is([text::code(code)]), look=comma_ui::words_in(role, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().markdown_text_primary }))
+    .runs_look(view::Live::By(fn() {
+      let c = comma_ui::colors()
+      view::RunsLook::{ link: c.markdown_text_link, pressed: c.markdown_text_link, code_ink: c.markdown_text_inline_code, code_ground: c.markdown_bg_inline_code, code_scale: 0.92, words: false, cjk: None, code_cjk: None }
+    }))
+  })
+}
+
+// (CommaFootnoteNode: `border-t-[0.5px] border-markdown-border-table pt-lg text-sm leading-5`, its name before its words)
+fn kept_footnote(parent : view::View, id : String, kids : Array[comma_app_state::MdNode], room : Int) -> Unit {
+  let role = comma_tokens::type_small
+  let _ = parent.box(fn(rule : view::View) -> Unit {
+    let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).margin(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_lg))).ground(view::Live::By(fn() { comma_ui::colors().markdown_border_table }))
+  })
+  let _ = words_node(parent, fn() { "[" + id + "]" }, role, fn() { comma_ui::colors().markdown_text_primary }, weight=comma_tokens::weight_medium)
+  // (CommaFootnoteAnchorNode: `^` after its last words, in a link's colour)
+  let told : Array[comma_app_state::MdNode] = []
+  for k in kids {
+    match k {
+      comma_app_state::MdNode::MdWords(w) => {
+        let words : Array[comma_app_state::MdNode] = []
+        for x in w {
+          match x {
+            comma_app_state::MdNode::MdNoteEnd => {
+              if words.length() > 0 { words.push(comma_app_state::MdNode::MdText(" ")) }
+              words.push(comma_app_state::MdNode::MdLink("#fnref-" + id, "", [comma_app_state::MdNode::MdText("^")]))
+            }
+            _ => words.push(x)
+          }
+        }
+        told.push(comma_app_state::MdNode::MdWords(words))
+      }
+      _ => told.push(k)
+    }
+  }
+  kept_nodes(parent, told, role, 0.0, room)
+}
+
+// (`ADMONITIONS`, parse.ts)
+let group_kinds : Array[String] = ["warning", "info", "note", "tip", "danger", "caution"]
+
+// (CommaAdmonitionNode, CommaVmrContainerNode: `border-[0.5px] border-markdown-border-table p-xl`, its title over what it
+// holds)
+fn kept_group(parent : view::View, written : String, kids : Array[comma_app_state::MdNode], role : comma_tokens::TypeRole, room : Int) -> Unit {
+  let name = group_name(written)
+  let known = group_kinds.contains(name)
+  let _ = parent.box(fn(s : view::View) -> Unit {
+    let pad = comma_tokens::space_xl
+    let _ = s.fills_across(view::Live::Is(true)).padding(view::Live::Is((pad, pad, pad, pad)))
+    comma_ui::face(s, fn() { comma_tokens::radius_xl }, fn() { let c = comma_ui::colors(); if known { c.markdown_bg_message } else { c.markdown_bg_tool } }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().markdown_border_table) })
+    // (`mb-lg text-sm font-semibold capitalize`)
+    let title = capitalized(if known { group_title(written, name) } else { name })
+    let t = words_node(s, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().markdown_text_tool_primary }, weight=comma_tokens::weight_semibold)
+    let _ = t.margin(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_lg)))
+    kept_nodes(s, kids, role, comma_tokens::space_lg, room)
+  })
+}
+
+// (a container's title, transformContainer and parse.ts: the names among what is said after its kind (`My title`,
+// `[Label]`, `{key=value}`), each once and numbers first, as an object's keys are; its kind where there are none)
+fn group_title(written : String, name : String) -> String {
+  let mut i = 3
+  while i < written.length() && written.code_unit_at(i) == 0x20 { i += 1 }
+  i += name.length()
+  let n = { let mut e = i; while e < written.length() && written.code_unit_at(e) != 0x0A { e += 1 }; e }
+  let numbers : Array[String] = []
+  let keys : Array[String] = []
+  while i < n {
+    let mut z = i
+    while z < n && is_name_letter(written.code_unit_at(z)) { z += 1 }
+    if z == i {
+      i += 1
+      continue
+    }
+    let key = written.slice(i, z).to_string()
+    // (its value: in quotes, or up to the next space)
+    if z < n && written.code_unit_at(z) == 0x3D { z += 1 }
+    let quote = if z < n { written.code_unit_at(z) } else { 0 }
+    let mut e = -1
+    if quote == 0x22 || quote == 0x27 {
+      e = z + 1
+      while e < n && written.code_unit_at(e) != quote { e += 1 }
+      e = if e < n { e + 1 } else { -1 }
+    }
+    if e < 0 {
+      e = z
+      while e < n && written.code_unit_at(e) != 0x20 { e += 1 }
+    }
+    i = e
+    if is_index(key) {
+      if !numbers.contains(key) {
+        let mut at = numbers.length()
+        while at > 0 && (numbers[at - 1].length() > key.length() || (numbers[at - 1].length() == key.length() && numbers[at - 1] > key)) { at -= 1 }
+        numbers.insert(at, key)
+      }
+    } else if !keys.contains(key) {
+      keys.push(key)
+    }
+  }
+  for k in keys { numbers.push(k) }
+  if numbers.length() > 0 { numbers.join(" ") } else { name }
+}
+
+// (an object's key that is a number: `0`, `12`, no `012`)
+fn is_index(key : String) -> Bool {
+  if key.length() > 9 || (key.length() > 1 && key.code_unit_at(0) == 0x30) {
+    return false
+  }
+  for i in 0..<key.length() {
+    let c = key.code_unit_at(i)
+    if c < 0x30 || c > 0x39 { return false }
+  }
+  true
+}
+
+// (`text-transform: capitalize`)
+fn capitalized(words : String) -> String {
+  let out : Array[String] = []
+  for w in words.split(" ") { out.push(ascii_upper_first(w.to_string())) }
+  out.join(" ")
+}
+
+fn is_name_letter(c : Int) -> Bool {
+  (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x2D || c == 0x5F
+}
+
+// (the word after its `:::`)
+fn group_name(written : String) -> String {
+  let mut a = 0
+  while a < written.length() && (written.code_unit_at(a) == 0x3A || written.code_unit_at(a) == 0x20) { a += 1 }
+  let mut z = a
+  while z < written.length() {
+    if !is_name_letter(written.code_unit_at(z)) { break }
+    z += 1
+  }
+  written.slice(a, z).to_string()
+}
+
+fn kept_source(parent : view::View, e : DocEditing, l : comma_app_state::PageLine, open : signals::Signal[Bool]) -> Unit {
+  let role = comma_tokens::type_small
+  let _ = parent.box(fn(code : view::View) -> Unit {
+    let pad = comma_tokens::space_lg
+    let _ = code.fills_across(view::Live::Is(true)).padding(view::Live::Is((pad, pad, pad, pad)))
+    comma_ui::face(code, fn() { comma_tokens::radius_sm }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+    let f = ui::Field::new(text=l.node.word)
+    let field = ui::field(
+      code,
+      f,
+      label=msg("file_preview_document_editor_source"),
+      min_lines=1,
+      max_lines=400,
+      enter_sends=false,
+      mono=true,
+      size_by=fn() { role.size },
+      line=role.line,
+      colors_by=fn() {
+        let c = comma_ui::colors()
+        (c.text_primary, c.text_placeholder, c.fg_brand_primary)
+      },
+      edited=fn(now : String) {
+        if e.held() {
+          f.set(l.node.word)
+          return
+        }
+        let _ = e.ed.set_kept(l.at(), now, e.now())
+        e.did(sight=false)
+      },
+    )
+    let _ = field.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).cursor(view::Live::Is(Some(view::Cursor::IBeam)))
+    // (its source changed by something else: an undo)
+    field.reacts(fn() { let _ = l.told.get(); l.node.word }, fn(now : String) -> Unit { if f.text() != now { f.set(now) } }, at_start=false)
+    // (`onBlur`, and Escape, which ends what is being composed first, as in every field: drawn again; the page's own keys
+    // do not reach it)
+    field.reacts(fn() { field.focus_within() }, fn(on : Bool) -> Unit { if !on { open.set(false) } }, at_start=false)
+    let _ = field.on_key_first(fn(k : view::Key) -> Bool {
+      if k.code == ui::key_escape {
+        open.set(false)
+        return true
+      }
+      false
+    })
+    let _ = ui::after(field, 1.0, fn() { f.focus() })
+  })
+}

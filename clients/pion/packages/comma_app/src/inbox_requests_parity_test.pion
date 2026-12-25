@@ -1,0 +1,344 @@
+// The Inbox's request rows held to the React app (InboxView.tsx, TaskRequestInbox.tsx, inboxFilters.ts,
+// InboxFilterMenu.tsx, CftReplyReview.tsx): a sent request's notification deleted on this device alone, the Request
+// filter by who asked and who was asked, the Trigger rule filter, someone joined, more requests to load under a filter,
+// a request no page read lists, and a reply's length and time.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn iq_row_menu(t : ui::Tester, row : String) -> Unit {
+  let r = t.get(view::Role::Button, label=row).rect
+  t.right_click(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  t.run_for(300.0)
+}
+
+// (a Task's row says its status too, so a row is looked for by the title drawn in it)
+fn iq_has_row(t : ui::Tester, row : String) -> Bool {
+  shows(t, row)
+}
+
+fn iq_load(m : comma_app_state::AppModel, feed : comma_app_state::SettingsFeed) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
+}
+
+fn iq_hides_on_server(fx : Array[comma_app_state::Effect]) -> Bool {
+  for c in rp_settings(fx) {
+    match c {
+      comma_app_state::SettingsCmd::HideSentRequest(_) => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+// (Kai asked, invited and joined; Mia and Noor were asked; two Tasks, one made of Kai's request)
+fn iq_people() -> comma_app_state::SettingsFeed {
+  let base = rp_feed(false, "published")
+  let sent : Array[comma_app_state::SentRequestRow] = []
+  for r in base.sent_requests.unwrap_or([]) {
+    sent.push(comma_app_state::SentRequestRow::{ ..r, to_id: "u-" + r.to })
+  }
+  let got : Array[comma_app_state::IncomingRequestRow] = []
+  for r in base.incoming_requests.unwrap_or([]) {
+    got.push(comma_app_state::IncomingRequestRow::{ ..r, sender_id: "u-" + r.sender })
+  }
+  comma_app_state::SettingsFeed::{
+    ..base,
+    incoming_requests: Some(got),
+    sent_requests: Some(sent),
+    collabs: Some([comma_app_state::CollabRow::{ id: "c1", invited: true, title: "Plan the launch", task: "t_c1", group: "g1", workspace: "ws_a", host: "u-Kai", host_name: "Kai", host_avatar: "", members: [], member_people: [], at_ms: comma_app_state::fixture_now_ms - 400000L, task_status: "" }]),
+    joined_grants: Some([("g-1", "u-Kai", "Kai")]),
+  }
+}
+
+fn iq_inbox(feed : comma_app_state::SettingsFeed) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = ib_model([ib_row("a", "Weekly report", comma_app_state::TaskState::NeedsReview, 60000L), ib_row("b", "Kai's audit", comma_app_state::TaskState::Done, 120000L)], [])
+  ib_fed(m, comma_app_state::MoreFeed::TaskMeta([ib_meta("a", "slack"), comma_app_state::TaskMeta::{ ..ib_meta("b", "task_request", requested_by="Kai"), requested_by_id: "u-Kai" }]))
+  let fx = effects_of(m)
+  iq_load(m, feed)
+  let t = page(m)
+  t.run_for(400.0)
+  (m, fx, t)
+}
+
+let IQ_JOINED_AT : Int64 = 1796500000000L
+
+// TaskRequestInbox.tsx InboxSentRowView `onDelete`, InboxView.tsx deleteItems
+test "Inbox: a sent request's row deletes its notification on this device alone; the request stays, and comes back once it changes" {
+  let (m, fx, t) = iq_inbox(iq_people())
+  t.click(view::Role::Button, label="Book a room")
+  t.run_for(400.0)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("task-request-sent:sr-1"), "open")
+  iq_row_menu(t, "Book a room")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("task_requests_delete_request")) is None, "the request itself is not deleted from here")
+  t.click(view::Role::MenuItem, label=msg("inbox_delete_notification"))
+  t.run_for(500.0)
+  debug_assert(!iq_hides_on_server(fx), "the server is asked to delete nothing")
+  debug_assert(!iq_has_row(t, "Book a room") && iq_has_row(t, "Review my draft"), "that row alone gone")
+  debug_assert(shows(t, count_words("inbox_deleted_count", 1)), "said: \{joined(drawn_words(t))}")
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "the open one closes")
+  // Read again as it was, it stays hidden; changed since, it is back.
+  iq_load(m, iq_people())
+  t.run_for(400.0)
+  debug_assert(!iq_has_row(t, "Book a room"), "still hidden")
+  let now = iq_people()
+  let sent : Array[comma_app_state::SentRequestRow] = []
+  for r in now.sent_requests.unwrap_or([]) {
+    sent.push(if r.id == "sr-1" { comma_app_state::SentRequestRow::{ ..r, updated_ms: r.updated_ms + 1000L } } else { r })
+  }
+  iq_load(m, comma_app_state::SettingsFeed::{ ..now, sent_requests: Some(sent) })
+  t.run_for(400.0)
+  debug_assert(iq_has_row(t, "Book a room"), "back once it changed")
+  t.dispose()
+}
+
+// InboxView.tsx deleteItems([...visibleItems, ...decidedSentRows]): one count of all
+test "Inbox: Delete all says how many it deleted, the sent requests and the joins with the Tasks, and closes the open one" {
+  let (m, fx, t) = iq_inbox(iq_people())
+  m.act(comma_app_state::AppAction::SetJoinedGrantTimes([("g-1", IQ_JOINED_AT)]))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label="Book a room")
+  t.run_for(400.0)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("task-request-sent:sr-1"), "open")
+  t.click(view::Role::Button, label=msg("inbox_actions"))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("inbox_delete_all"))
+  t.run_for(500.0)
+  debug_assert(shows(t, count_words("inbox_deleted_count", 4)), "2 Tasks, 1 decided request, 1 join: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, count_words("inbox_deleted_count", 2)) && !iq_hides_on_server(fx), "said once, nothing deleted on the server")
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "the open one closes")
+  debug_assert(iq_has_row(t, "Review my draft") && iq_has_row(t, "Audit release notes"), "what waits stays")
+  t.dispose()
+}
+
+// TaskRequestInbox.tsx InboxJoinedRowView `onDelete`
+test "Inbox: someone who joined has a row menu of Delete notification alone" {
+  let (m, _fx, t) = iq_inbox(iq_people())
+  m.act(comma_app_state::AppAction::SetJoinedGrantTimes([("g-1", IQ_JOINED_AT)]))
+  t.run_for(300.0)
+  let row = msg("people_joined", args=[("name", "Kai")])
+  iq_row_menu(t, row)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("inbox_mark_as_read")) is None && t.query(view::Role::MenuItem, label=msg("tasks_archive")) is None, "nothing else")
+  t.click(view::Role::MenuItem, label=msg("inbox_delete_notification"))
+  t.run_for(500.0)
+  debug_assert(!iq_has_row(t, row) && shows(t, count_words("inbox_deleted_count", 1)), "gone, and said")
+  t.dispose()
+}
+
+// inboxFilters.ts requestRowFacts, countInboxRequests, applyInboxRequestFilters; InboxFilterMenu.tsx requestOptions
+test "Inbox: the Request filter lists who asked and who was asked; one let go hides theirs alone, one kept keeps all of theirs" {
+  let (m, _fx, t) = iq_inbox(iq_people())
+  let joined_row = msg("people_joined", args=[("name", "Kai")])
+  ib_open_section(t, msg("tasks_filter_request"))
+  debug_assert(shows(t, msg("tasks_filter_from_request")) && shows(t, msg("task_panel_to")), "both headings: \{joined(drawn_words(t))}")
+  let options : Array[String] = []
+  for s in inbox_filter_sections(m) {
+    if s.id == comma_app_state::inbox_by_request {
+      for o in s.options {
+        options.push(o.group + "/" + o.label + "=\{o.count}")
+      }
+    }
+  }
+  let from = msg("tasks_filter_from_request")
+  let to = msg("task_panel_to")
+  // (Kai: his request, his invitation, his joining and the Task made of his request)
+  debug_assert(options == [from + "/Kai=4", to + "/Mia=1", to + "/Noor=1", "/" + msg("inbox_filter_not_request") + "=1"], "each person with theirs: \{joined(options)}")
+  // Not from a request let go: that Task alone goes, no request with it.
+  t.click(view::Role::MenuItemCheckbox, label=msg("inbox_filter_not_request"))
+  t.run_for(400.0)
+  debug_assert(!iq_has_row(t, "Weekly report"), "the Task of no request hidden")
+  for r in ["Kai's audit", "Audit release notes", "Plan the launch", "Book a room", "Review my draft", joined_row] {
+    debug_assert(iq_has_row(t, r), "kept: \{r}")
+  }
+  // Mia let go: the one sent to her.
+  t.click(view::Role::MenuItemCheckbox, label="Mia")
+  t.run_for(400.0)
+  debug_assert(!iq_has_row(t, "Book a room") && iq_has_row(t, "Review my draft") && iq_has_row(t, "Audit release notes"), "hers alone")
+  // Kai alone kept: all of his, whatever it is.
+  t.click(view::Role::MenuItemCheckbox, label="Noor")
+  t.run_for(400.0)
+  for r in ["Kai's audit", "Audit release notes", "Plan the launch", joined_row] {
+    debug_assert(iq_has_row(t, r), "Kai's: \{r}")
+  }
+  debug_assert(!iq_has_row(t, "Review my draft"), "no one else's")
+  ib_close_menus(t)
+  t.dispose()
+}
+
+// useTaskLoopRuleFilter in InboxView.tsx; InboxFiltersState.tsx (a workspace switch)
+test "Inbox: the Trigger rule filter keeps one rule's Tasks and leaves the requests out; All tasks lets go of it, and a workspace switch does" {
+  let (m, _fx, t) = iq_inbox(iq_people())
+  let looped = fn(id : String, c : comma_app_state::LoopCadence) {
+    comma_app_state::TaskMeta::{ ..ib_meta(id, "slack"), repeats: Some(comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: c, next_run_ms: 0L }) }
+  }
+  t.click(view::Role::Button, label=msg("inbox_filters_actions"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("tasks_filter_loop_rule")) is None, "none without a rule")
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  let every = comma_app_state::LoopCadence::EveryMinutes(30)
+  let events = comma_app_state::LoopCadence::Events("On new issues")
+  ib_fed(m, comma_app_state::MoreFeed::TaskMeta([looped("a", every), looped("b", events)]))
+  t.run_for(300.0)
+  ib_open_section(t, msg("tasks_filter_loop_rule"))
+  debug_assert(t.query(view::Role::MenuItemCheckbox, label=msg("tasks_all"), checked=view::Check::On) is Some(_), "All tasks chosen at first")
+  debug_assert(shows(t, count_words("inbox_filter_notification_count", 2)) && shows(t, count_words("inbox_filter_notification_count", 1)), "with their counts: \{joined(drawn_words(t))}")
+  t.click(view::Role::MenuItemCheckbox, label=rule_words(events))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::MenuItemCheckbox, label=msg("tasks_all"), checked=view::Check::Off) is Some(_), "one alone")
+  debug_assert(iq_has_row(t, "Kai's audit") && !iq_has_row(t, "Weekly report") && !iq_has_row(t, "Audit release notes") && !iq_has_row(t, "Plan the launch"), "that rule's Task alone, no request")
+  debug_assert(m.rt_inbox_narrowed(), "the threads left out of All too")
+  t.click(view::Role::MenuItemCheckbox, label=msg("tasks_all"))
+  t.run_for(400.0)
+  debug_assert(!m.inbox_filters.get().filtered() && iq_has_row(t, "Weekly report") && iq_has_row(t, "Audit release notes"), "all back")
+  ib_close_menus(t)
+  // Another workspace has other rules: that choice alone is let go.
+  let done = comma_app_state::inbox_unfiltered().put(comma_app_state::inbox_by_status, Some(["done"]))
+  m.act(comma_app_state::AppAction::SetInboxFilters(done.put(comma_app_state::inbox_by_loop_rule, Some(["interval:30"]))))
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  debug_assert(m.inbox_filters.get() == done, "the status kept, the rule not")
+  t.dispose()
+}
+
+// InboxView.tsx: InboxRequestLoadMore in the list and in the empty list, filtered or not
+test "Inbox: Load more requests stands while there are more, under a filter and with nothing listed too" {
+  let (m, fx, t) = iq_inbox(rp_feed(true, "pending_review"))
+  m.act(comma_app_state::AppAction::SetInboxFilters(comma_app_state::inbox_unfiltered().put(comma_app_state::inbox_by_status, Some(["done"]))))
+  t.run_for(400.0)
+  debug_assert(iq_has_row(t, "Kai's audit") && iq_has_row(t, msg("inbox_load_more_requests")), "under a filter")
+  let none = comma_app_state::inbox_unfiltered().put(comma_app_state::inbox_by_status, Some(["loops"]))
+  m.act(comma_app_state::AppAction::SetInboxFilters(none))
+  t.run_for(400.0)
+  debug_assert(!iq_has_row(t, "Kai's audit") && shows(t, msg("inbox_empty")) && shows(t, msg("inbox_clear_filters")), "nothing let through: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("inbox_load_more_requests"))
+  t.run_for(150.0)
+  debug_assert(rp_settings(fx).contains(comma_app_state::SettingsCmd::MoreTaskRequests), "asks for the next page")
+  t.dispose()
+}
+
+fn iq_result(feed : comma_app_state::SettingsFeed, id : Int, failed : String) -> comma_app_state::SettingsFeed {
+  comma_app_state::SettingsFeed::{ ..feed, request_results: [comma_app_state::RequestResultRow::{ id, place: "", key: "task_request_lookup:rq-far", failed, origins: [], invite: None }] }
+}
+
+// TaskRequestInbox.tsx InboxRequestPane: `taskRequests.getIncoming`, `close` where it fails
+test "Inbox: a request opened that no page read lists is read by its id; there, it opens; gone, the Inbox is back with nothing said" {
+  let lookups = fn(fx : Array[comma_app_state::Effect]) -> Int {
+    let mut n = 0
+    for c in rp_settings(fx) {
+      if c == comma_app_state::SettingsCmd::LookupTaskRequest("rq-far") {
+        n += 1
+      }
+    }
+    n
+  }
+  let feed = iq_people()
+  let (m, fx, t) = iq_inbox(comma_app_state::settings_feed_empty)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen("task-request:rq-far")))
+  t.run_for(300.0)
+  debug_assert(lookups(fx) == 0, "not before the lists are read")
+  iq_load(m, feed)
+  t.run_for(300.0)
+  iq_load(m, comma_app_state::SettingsFeed::{ ..feed, busy: ["task_request_lookup:rq-far"] })
+  t.run_for(300.0)
+  debug_assert(lookups(fx) == 1, "read once: \{lookups(fx)}")
+  let rows = feed.incoming_requests.unwrap_or([]).copy()
+  rows.push(comma_app_state::IncomingRequestRow::{ ..rows[0], id: "rq-far", title: "From far back", content: "An older request's words." })
+  iq_load(m, iq_result(comma_app_state::SettingsFeed::{ ..feed, incoming_requests: Some(rows) }, 1, ""))
+  t.run_for(400.0)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("task-request:rq-far") && shows(t, "An older request's words."), "it opens")
+  t.dispose()
+  let (m2, fx2, t2) = iq_inbox(feed)
+  m2.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen("task-request:rq-far")))
+  t2.run_for(300.0)
+  debug_assert(lookups(fx2) == 1, "read")
+  iq_load(m2, iq_result(feed, 2, "not_found"))
+  t2.run_for(400.0)
+  debug_assert(m2.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "back to the list")
+  debug_assert(!shows(t2, msg("task_requests_failed")), "nothing said")
+  t2.dispose()
+}
+
+fn iq_reply(draft : String, published : Option[String], at : Int64) -> comma_app_state::SettingsFeed {
+  let status = if published is Some(_) { "publishing" } else { "pending_review" }
+  let feed = rp_feed(false, status)
+  let rows : Array[comma_app_state::IncomingRequestRow] = []
+  for r in feed.incoming_requests.unwrap_or([]) {
+    rows.push(match r.cft {
+      Some(c) => comma_app_state::IncomingRequestRow::{ ..r, cft: Some(comma_app_state::CftView::{ ..c, reply: Some(comma_app_state::CftReplyView::{ status, draft, published, published_ms: at }) }) }
+      None => r
+    })
+  }
+  comma_app_state::SettingsFeed::{ ..feed, incoming_requests: Some(rows) }
+}
+
+// CftReplyReview.tsx: `published_at` as `dateStyle: "medium", timeStyle: "short"`; the draft counted in graphemes
+test "Inbox: a held reply says the day and time it was published; its limit counts characters as people see them" {
+  let (_m, _fx, t) = iq_inbox(iq_reply("Done", Some("Done"), comma_app_state::fixture_now_ms))
+  t.click(view::Role::Button, label="Refund question")
+  t.run_for(400.0)
+  debug_assert(shows(t, comma_app_state::deck_full_stamp(comma_app_state::fixture_now_ms, false)), "its day and time: \{joined(drawn_words(t))}")
+  t.dispose()
+  // (1,400 Chinese characters: 4,200 bytes)
+  let words = fn(n : Int) -> String {
+    let parts : Array[String] = []
+    for _i in 0..<n {
+      parts.push("好")
+    }
+    parts.join("")
+  }
+  let (_m2, _fx2, t2) = iq_inbox(iq_reply(words(1400), None, 0L))
+  t2.click(view::Role::Button, label="Refund question")
+  t2.run_for(400.0)
+  debug_assert(!shows(t2, msg("cft_review_limit")) && t2.query(view::Role::Button, label=msg("cft_review_publish"), disabled=false) is Some(_), "within the limit")
+  t2.dispose()
+  let (_m3, _fx3, t3) = iq_inbox(iq_reply(words(4001), None, 0L))
+  t3.click(view::Role::Button, label="Refund question")
+  t3.run_for(400.0)
+  debug_assert(shows(t3, msg("cft_review_limit")) && t3.query(view::Role::Button, label=msg("cft_review_publish"), disabled=true) is Some(_), "past it")
+  t3.dispose()
+}
+
+// TaskRequestInbox.tsx useRequestArrivalToasts: `people_joined_detail` and View; `toast.dismiss(arrivalToastId(id))`
+test "Inbox: someone joining is said with where they are, and View opens them; a request no longer waiting takes its toast away" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=1280.0, h=800.0)
+  let base = comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    team: true,
+    incoming_requests: Some([]),
+    joined_grants: Some([]),
+    people: Some([comma_app_state::PersonRow::{ id: "u-sam", name: "Sam Ortiz", email: "sam@example.com", sends: None, receives: "", blocked: false, avatar: "" }]),
+  }
+  iq_load(m, base)
+  let t = page(m, w=1280.0, h=800.0)
+  t.run_for(300.0)
+  let joins = comma_app_state::SettingsFeed::{ ..base, joined_grants: Some([("gr-1", "u-sam", "Sam Ortiz")]) }
+  iq_load(m, joins)
+  t.run_for(500.0)
+  debug_assert(shows(t, msg("people_joined", args=[("name", "Sam Ortiz")])) && shows(t, msg("people_joined_detail")), "said, with its line: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("task_requests_view"))
+  t.run_for(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::People) && m.person_open.get() == Some("u-sam"), "View opens them")
+  // (no name: said so, never blank)
+  iq_load(m, comma_app_state::SettingsFeed::{ ..base, joined_grants: Some([("gr-1", "u-sam", "Sam Ortiz"), ("gr-2", "u-x", "")]) })
+  t.run_for(500.0)
+  debug_assert(shows(t, msg("people_joined", args=[("name", msg("task_requests_unknown_person"))])), "an unknown person")
+  t.dispose()
+  let m2 = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=1280.0, h=800.0)
+  iq_load(m2, base)
+  let t2 = page(m2, w=1280.0, h=800.0)
+  t2.run_for(300.0)
+  let ask = fn(id : String, words : String, status : String) {
+    comma_app_state::IncomingRequestRow::{ avatar: "", id, sender_id: "", task: "", sender: "Kai", email: "kai@example.com", title: words, content: words, status, task_status: "", created_ms: comma_app_state::fixture_now_ms, decline_reason: "", cft: None }
+  }
+  iq_load(m2, comma_app_state::SettingsFeed::{ ..base, incoming_requests: Some([ask("q1", "Check the logs", "pending"), ask("q2", "Book the venue", "pending")]) })
+  t2.run_for(500.0)
+  toasts_opened(t2, 1280.0, 800.0)
+  debug_assert(shows(t2, "Check the logs") && shows(t2, "Book the venue"), "both arrive")
+  iq_load(m2, comma_app_state::SettingsFeed::{ ..base, incoming_requests: Some([ask("q1", "Check the logs", "withdrawn"), ask("q2", "Book the venue", "pending")]) })
+  t2.run_for(600.0)
+  debug_assert(!shows(t2, "Check the logs") && shows(t2, "Book the venue"), "the withdrawn one's gone, the other stays: \{joined(drawn_words(t2))}")
+  t2.dispose()
+}

@@ -313,6 +313,12 @@ fn primary_lock(w : World, dir : String) -> Bool {
   }
 }
 
+// What Home's deck still waits to dismiss goes as the quit begins (HomeFirstPrinciples.tsx, on `pagehide`): the net
+// worker runs until the quit's other workers have stopped, so the request has left by then.
+fn install_deck_hook(reg : QuitRegistry, bridge : comma_bridge::Bridge) -> Unit {
+  reg.on_quit("deck", fn() { bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FlushDeck)) })
+}
+
 fn install_draft_hooks(shell : Shell, reg : QuitRegistry, app : comma_host::NetApp) -> Unit {
   shell.draft_app = Some(app)
   reg.on_quit("drafts", fn() {
@@ -395,12 +401,25 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   // (the Electron app's own settings, read on each main launch of an inheriting build whatever the takeover came to,
   // before any window: legacy_settings_take.pion; the core adds them at start, once)
   let mut legacy_staged : Option[String] = None
+  // (what its core kept for each account, for this core to take as that account opens: legacy_core_take.pion)
+  let mut legacy_rows : Option[String] = None
+  // (the Electron app's data folder its local file snapshots are copied from, on the station's worker; "" none)
+  let mut legacy_files = ""
   let (station_hold, drive_hold) = if !role.main {
     ("loser", "loser")
   } else if handoff_refusal(info.identity, info.channel, opts.channel, opts.data_dir) == "" {
     let holds = run_electron_handoff(w, desktop_os(), info.channel, app_id(info), place.dir, comma_host::open_secret_store(place), bundled_synch(w, resources_dir(w)), log=say_early, until_ms=handoff_t0 + HANDOFF_RETRY_WINDOW_MS)
     legacy_staged = match legacy {
-      Some(p) => legacy_settings_take(p, if desktop_os() == DesktopOs::Windows { "\\" } else { "/" }, log=say_early)
+      Some(p) => {
+        let sep = if desktop_os() == DesktopOs::Windows { "\\" } else { "/" }
+        // (what the desktop keeps in files of its own, before anything here reads them, and what its core kept; none of
+        // it once the person reset this app: legacy_config_take.pion)
+        let electron = match p { LegacyProfile::ProfileThere(d) => d; _ => "" }
+        let taken = legacy_take(w, p, sep, place.dir, comma_host::open_secret_store(place), electron_sealed_opener(w, desktop_os(), info.channel, electron, sep), log=say_early)
+        legacy_files = taken.files
+        legacy_rows = taken.rows
+        taken.settings
+      }
       None => None
     }
     holds
@@ -409,6 +428,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   }
   // (a wait the handoff may end by itself: tried again within this launch (`follow_electron_handoff`, below), each
   // service let go as it is settled, through the same start a launch that was never held makes)
+  let legacy_files_from = legacy_files
   let handoff_retrying = role.main && handoff_waits((station_hold, drive_hold))
   if station_hold != "" || drive_hold != "" {
     say_early("handoff: the station " + (if station_hold == "" { "runs" } else { "waits (" + station_hold + ")" }) + ", the Drive node " + (if drive_hold == "" { "runs" } else { "waits (" + drive_hold + ")" }))
@@ -422,6 +442,13 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   )
   match legacy_staged {
     Some(t) => app.add_start_entry(comma_core::LEGACY_SETTINGS_ENTRY, t)
+    None => ()
+  }
+  match legacy_rows {
+    Some(t) => {
+      app.add_start_entry(comma_core::LEGACY_CORE_ENTRY, t)
+      app.on_legacy_core_settled(fn(dbs : Array[String]) { legacy_core_settled(place.dir, dbs) })
+    }
     None => ()
   }
   // (it reaches stations itself: `stationMesh`)
@@ -583,7 +610,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
     None => ()
   }
   // (this computer's productivity clues for the task-first onboarding: scanned on a thread of their own, put for the
-  // workspace open at most every 30 minutes: onboarding_discovery.pion)
+  // account's own workspace alone, never a team's: onboarding_discovery.pion)
   let (discovery_worker, discovery_ctx) : (ui::Worker[DiscoveryCmd, DiscoveryEv], ui::WorkerCtx[DiscoveryCmd, DiscoveryEv]) = ui::Worker::pair()
   let discovery_platform = match desktop_os() {
     DesktopOs::MacOS => "macos"
@@ -657,6 +684,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   let (proactivity_sse_worker, proactivity_sse_ctx) : (ui::Worker[ProactivitySseCmd, ProactivitySseEv], ui::WorkerCtx[ProactivitySseCmd, ProactivitySseEv]) = ui::Worker::pair()
   let proactivity_sse_interrupt = proactivity_sse_interrupt_slot()
   let (proactivity_fs_worker, proactivity_fs_ctx) : (ui::Worker[ProactivityFsCmd, ProactivityFsEv], ui::WorkerCtx[ProactivityFsCmd, ProactivityFsEv]) = ui::Worker::pair()
+  let (proactivity_prewarm_worker, proactivity_prewarm_ctx) : (ui::Worker[PrewarmCmd, PrewarmEv], ui::WorkerCtx[PrewarmCmd, PrewarmEv]) = ui::Worker::pair()
   // (the local run's calls to this computer's station, never on the render thread: proactivity_local_run.pion)
   let (proactivity_cli_worker, proactivity_cli_ctx) : (ui::Worker[LocalCliCmd, LocalCliEv], ui::WorkerCtx[LocalCliCmd, LocalCliEv]) = ui::Worker::pair()
   // (what the proactivity workers check as they work, kept by the render thread: `ProactivityLiveGate`)
@@ -669,7 +697,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   nearby.set_on_prompting(fn(active : Bool) { file_card_presenter.set_explicit_surface("nearby", active) })
   shell.file_card_presenter = Some(file_card_presenter)
   if mac { let cd = CallDeliveryPresenter::new(file_card_presenter, dir, worker=Some(call_delivery_worker)); cd.cleanup_expired(); shell.call_delivery = Some(cd) }
-  let proactivity_host = ProactivityHost::new(None, if mac { Some(proactivity_sensor_worker) } else { None }, presenter=Some(file_card_presenter), api_worker=if mac { Some(proactivity_api_worker) } else { None }, fs_worker=if mac { Some(proactivity_fs_worker) } else { None }, live=proactivity_live, local_cli_worker=if mac { Some(proactivity_cli_worker) } else { None }, sse_worker=if mac { Some(proactivity_sse_worker) } else { None }, sse_interrupt=proactivity_sse_interrupt, supported=mac, wall_ms=Some(fn() { clock_now_ms(w) }), mono_ms=Some(fn() { clock_monotonic_us() / 1000L }), home_directory=user_home(w), downloads_dir=downloads_dir(w), watch_has_events=ls_proactivity_watch_has_events, stat_probe=fn(p : String) { proactivity_stat(w, p) }, preview_ports=PreviewWindowPorts::{ ..preview_window_ports(), wake_at: fn(at : Int64) { preview_wake.wake_at(at) } })
+  let proactivity_host = ProactivityHost::new(None, if mac { Some(proactivity_sensor_worker) } else { None }, presenter=Some(file_card_presenter), api_worker=if mac { Some(proactivity_api_worker) } else { None }, fs_worker=if mac { Some(proactivity_fs_worker) } else { None }, prewarm_worker=if mac { Some(proactivity_prewarm_worker) } else { None }, live=proactivity_live, local_cli_worker=if mac { Some(proactivity_cli_worker) } else { None }, sse_worker=if mac { Some(proactivity_sse_worker) } else { None }, sse_interrupt=proactivity_sse_interrupt, supported=mac, wall_ms=Some(fn() { clock_now_ms(w) }), mono_ms=Some(fn() { clock_monotonic_us() / 1000L }), home_directory=user_home(w), tmp_directories=[node_tmpdir(comma_store::temp_dir())], downloads_dir=downloads_dir(w), watch_has_events=ls_proactivity_watch_has_events, stat_probe=fn(p : String) { proactivity_stat(w, p) }, preview_ports=PreviewWindowPorts::{ ..preview_window_ports(), wake_at: fn(at : Int64) { preview_wake.wake_at(at) } })
   if mac { let gp = dir + "/proactivity-governance.json"; proactivity_host.attach_governance_store(fs_read(w, gp).unwrap_or(""), fn(g) { let _ = fs_write_atomic(gp, encode_persisted_governance(g), mode_0600=true) }) }
   shell.proactivity = Some(proactivity_host)
   follow_site_permissions(desk.sites)
@@ -712,10 +740,10 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   // tray/last-window quit) enter `quit_ctl.begin()` uniformly via `hostapi::set_before_quit` (`install_before_quit`);
   // the tray's Quit and Velopack's restart also enter from the loop (`on_quit`), and a window close enters after
   // `ui::run` returns. On Windows, the built-in updater's "Restart now" enters via `on_update_quit` (`UpdateAtQuit`),
-  // running the installer once all services have stopped (within UPDATE_HAND_OVER_LIMIT_MS before the last resort).
+  // running the installer once all services have stopped, the process kept until the host has handed it the update (it
+  // ends the process then) or given it up, UPDATE_HAND_OVER_LIMIT_MS at most.
   // (told to the station worker before its Shutdown is sent: a tick that comes first starts no launcher)
   let station_quit = AtomicInt::new(0)
-  let apply_at_quit = fn() { quit_ctl.update_at_quit.apply_once(fn(v : String) { hostapi::update_apply("Comma " + v) }) }
   let begin_quit = fn() -> Bool {
     if diagnostics && !quit_ctl.quitting() { crash_tag("shutdown") }
     quit_ctl.begin()
@@ -724,11 +752,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   // before it tells the app, with the keyboard's focus, until this frame); once all registered workers have stopped, or
   // the time is up, the process ends)
   let _ = ui::on_before_frame(fn() {
-    quit_ctl.on_frame(fn() { hostapi::window_set_visible(0, false) }, fn() {
-      app.quit()
-      apply_at_quit()
-      hostapi::exit(0)
-    })
+    quit_ctl.on_frame(fn() { hostapi::window_set_visible(0, false) }, fn() { app.quit() }, fn() { hostapi::exit(0) })
   })
   shell.set_on_quit(fn() { let _ = begin_quit() })
   if desktop_os() == DesktopOs::Windows {
@@ -813,10 +837,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   desk.probe(resources_dir(w), "", env_get(w, "PATH").unwrap_or(""), inherit=inherited_layout)
   // (the main window as it was last kept: its size first, maximized again once it is up: main_window_size.pion)
   let saved_win_size = load_main_window_size(w, dir)
-  let (init_w, init_h) = match saved_win_size {
-    Some(s) => (s.width, s.height)
-    None => (MAIN_WINDOW_DEFAULT_W, MAIN_WINDOW_DEFAULT_H)
-  }
+  let (init_w, init_h) = main_window_first_size(saved_win_size)
   hostapi::window_setup(MAIN_WINDOW_MIN_W.to_double(), MAIN_WINDOW_MIN_H.to_double(), init_w.to_double(), init_h.to_double(), inset=true)
   let win_size = MainWindowSizeTracker::new(saved_win_size, MAIN_WINDOW_DEFAULT_W, MAIN_WINDOW_DEFAULT_H)
   let keep_win_size = fn(t : Option[String]) {
@@ -838,6 +859,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   // Managed workers spawned in `scope` below register their stop hooks and completion flags atomically via
   // `quit_ctl.reg.register_slot(...)`; `window_and_shell` runs before those slots so `shell.enter_quitting()`
   // disposes notch/proactivity/file_card helpers before their worker channels close.
+  install_deck_hook(quit_ctl.reg, bridge)
   install_draft_hooks(shell, quit_ctl.reg, app)
   let finish_diagnostics = install_diagnostics(bridge, if diagnostics { dir + "/crashes" } else { "" }, desk_worker)
   quit_ctl.reg.on_quit("analytics", fn() {
@@ -943,6 +965,8 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
       update_clock_run(update_clock, fn() { clock_monotonic_us() / 1000L }, fn() { ls_clock_now_ms() }, fn(ms : Int) { ls_sleep_ms(ms) }, fn() { ui::wake_now() })
     })
     let desk_slot = quit_ctl.reg.register_slot("desk", fn() {
+      // (what a document's page is still to write of what was typed)
+      comma_app::doc_editings_write()
       keep_win_size(win_size.flush())
       desk.release_crashes()
       desk_worker.close()
@@ -972,6 +996,9 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
         match bl_control {
           Some((_, port)) => st_state.connector.client_control = ("http://127.0.0.1:" + port.to_string(), bl_token)
           None => ()
+        }
+        if legacy_files_from != "" {
+          st_state.legacy_snapshots = Some(LegacySnapshots::new(legacy_files_from, dir, log=fn(line : String) { hostapi::log(line) }))
         }
         st_state.station.quit_asked = fn() { station_quit.load() == 1 }
         let emit = fn(ev : StationEv) { station_ctx.emit(ev) }
@@ -1055,6 +1082,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
         proactivity_sensor_worker.close()
         proactivity_api_worker.close()
         proactivity_fs_worker.close()
+        proactivity_prewarm_worker.close()
         proactivity_cli_worker.close()
         call_delivery_worker.close()
         ls_proactivity_watch_shutdown()
@@ -1071,6 +1099,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
       })
       spawn(s, fn() -> Unit { proactivity_api_worker_run(w, proactivity_api_ctx, opts.api(), place, proactivity_live) })
       spawn(s, fn() -> Unit { proactivity_fs_worker_run(w, proactivity_fs_ctx, proactivity_live) })
+      spawn(s, fn() -> Unit { proactivity_prewarm_worker_run(w, proactivity_prewarm_ctx, proactivity_live) })
       spawn(s, fn() -> Unit { local_cli_worker_run(w, proactivity_cli_ctx, proactivity_live, dir + "/station") })
       spawn(s, fn() -> Unit { call_delivery_ctx.run_loop(fn(cmd, emit) { call_delivery_worker_step(w, opts.api(), place, cmd, emit) }) })
       spawn(s, fn() -> Unit { while ls_proactivity_watch_wait() { ui::wake_now() } })
@@ -1199,10 +1228,11 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
         }
         // (the main window's size as a person makes it, kept: its first, the system's layout, is not)
         root.reacts(fn() -> MainWindowSeen {
-          let (ww, wh) = ui::window_size_now()
+          let (ww, wh) = window_size_unzoomed()
           MainWindowSeen::{ w: ww, h: wh, zoomed: hostapi::window_zoomed(), full: hostapi::full_screen(), shown: ui::window_visible_of(0), put_away: ui::window_put_away_of(0) }
         }, fn(seen : MainWindowSeen) {
           if seen.put_away {
+            comma_app::doc_editings_write()
             keep_win_size(win_size.flush())
           } else {
             keep_win_size(win_size.observe(seen.w, seen.h, seen.zoomed, seen.full, !seen.shown, clock_monotonic_us() / 1000L))
@@ -1211,6 +1241,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
             }
           }
         })
+        install_window_view(root, bridge, mac~)
         comma_bridge::render_app(root, bridge)
         shell.follow(root)
         nearby.mount(root)
@@ -1230,13 +1261,15 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
     )
     // The window closed, or the loop ended under it: enter the unified quit path if not already entered
     // (all subsystem teardown runs inside `begin_quit()` via `quit_ctl.reg.stop_all()`), wait for `quit_wait_all`,
-    // apply any pending "Restart now" update, then let the scope join cleanly.
+    // settle any pending "Restart now" update (the waiter bounds it), then let the scope join cleanly.
     let _ = begin_quit()
     let wait_until = clock_monotonic_us() / 1000L + QUIT_LIMIT_MS + 1000L
     while !quit_ctl.ready() && clock_monotonic_us() / 1000L < wait_until {
       sleep_ms(w, 20)
     }
-    apply_at_quit()
+    while !quit_ctl.settle_update() {
+      sleep_ms(w, 20)
+    }
     quit_ctl.close()
     if said_up {
       app.quit()
@@ -1322,7 +1355,7 @@ fn demo(w : World, run_app : String) -> Int {
       }
     }
   }
-  hostapi::window_setup(720.0, 520.0, 1280.0, 820.0, inset=true)
+  hostapi::window_setup(MAIN_WINDOW_MIN_W.to_double(), MAIN_WINDOW_MIN_H.to_double(), MAIN_WINDOW_DEFAULT_W.to_double(), MAIN_WINDOW_DEFAULT_H.to_double(), inset=true)
   configure_window_backdrop(desktop_os())
   ui::run(
     "Comma (demo)",
@@ -1462,7 +1495,7 @@ pub fn main(world : World) -> Int {
       } else {
         first
       }
-      io_println(handoff_report(fs_read(world, place.dir + "/electron-handoff.json").unwrap_or(""), secrets.get(comma_net::VAULT_KEY), station~, drive~))
+      io_println(handoff_report(fs_read(world, place.dir + "/electron-handoff.json").unwrap_or(""), comma_net::read_secret(secrets, comma_net::VAULT_KEY), station~, drive~))
       0
     }
     Mode::Shots(dir) => {

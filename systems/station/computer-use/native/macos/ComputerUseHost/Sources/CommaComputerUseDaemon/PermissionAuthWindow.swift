@@ -31,6 +31,7 @@ final class PermissionAuthWindowController {
         }
         guide.guidanceSteps = viewModel.rows.map { (pane: $0.pane, granted: $0.granted) }
         viewModel.onChosenAppsOnly = { [weak self] in self?.guide.chosenAppsOnly = $0 }
+        viewModel.onChecked = { [weak self] in self?.guide.checked($0, granted: $1, start: $2) }
         viewModel.onAuthorize = { [weak self] pane in
             guard let self else { return }
             guide.authorize(
@@ -238,6 +239,9 @@ final class PermissionAuthViewModel: ObservableObject {
     private let permissionProbe: (PermissionPane) -> Bool
     private let freshProbe: (@Sendable () -> FreshPermissions?)?
     private let showSuccess: @Sendable () async -> Void
+    private let now: () -> TimeInterval
+    /// This process can keep its old answer for about this long after a change of Accessibility.
+    static let ownAnswerDelay: TimeInterval = 1
     /// The last answers: this process's own, and a new process's, which counts once there is one.
     private var own: [PermissionPane: Bool]
     @Published private var fresh: [PermissionPane: Bool] = [:]
@@ -255,6 +259,8 @@ final class PermissionAuthViewModel: ObservableObject {
     var onRowsChanged: (([Row]) -> Void)?
     /// Told on every `refresh`: whether the user chose only some apps for Accessibility, as a new process says.
     var onChosenAppsOnly: ((Bool) -> Void)?
+    /// Told of every check of a grant and when it started, also when the answer is the same as before.
+    var onChecked: ((PermissionPane, Bool, TimeInterval) -> Void)?
 
     nonisolated static let systemFreshProbe: (@Sendable () -> FreshPermissions?)? = {
         guard PermissionGuideVariant.current == .steps else { return nil }
@@ -268,11 +274,13 @@ final class PermissionAuthViewModel: ObservableObject {
     init(
         permissionProbe: @escaping (PermissionPane) -> Bool = { PermissionStatusProbe.check($0) },
         freshProbe: (@Sendable () -> FreshPermissions?)? = PermissionAuthViewModel.systemFreshProbe,
-        showSuccess: @escaping @Sendable () async -> Void = { try? await Task.sleep(for: .milliseconds(1200)) }
+        showSuccess: @escaping @Sendable () async -> Void = { try? await Task.sleep(for: .milliseconds(1200)) },
+        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.permissionProbe = permissionProbe
         self.freshProbe = freshProbe
         self.showSuccess = showSuccess
+        self.now = now
         let rows = PermissionPane.allCases.map { Row(pane: $0, granted: permissionProbe($0)) }
         self.rows = rows
         own = Dictionary(uniqueKeysWithValues: rows.map { ($0.pane, $0.granted) })
@@ -357,6 +365,7 @@ final class PermissionAuthViewModel: ObservableObject {
         needsFreshCheck = false
         refreshesSinceCheck = 0
         let asked = own
+        let start = now()
         freshCheck = Task { @MainActor [weak self] in
             let answer = await Task.detached { freshProbe() }.value
             guard let self, !Task.isCancelled else { return nil }
@@ -366,6 +375,8 @@ final class PermissionAuthViewModel: ObservableObject {
                 needsFreshCheck = true
                 return nil
             }
+            // Before `refresh`, which can go to the next pane.
+            for (pane, granted) in answer.grants { onChecked?(pane, granted, start) }
             isAnswerStable = answer == FreshPermissions(grants: fresh, chosenAppsOnly: chosenAppsOnly)
             if !isAnswerStable {
                 fresh = answer.grants
@@ -407,6 +418,8 @@ final class PermissionAuthViewModel: ObservableObject {
             onRowsChanged?(next)
         }
         onChosenAppsOnly?(chosenAppsOnly)
+        // Without trust there is no access, and no new process is asked.
+        if own[.accessibility] == false { onChecked?(.accessibility, false, now() - Self.ownAnswerDelay) }
         // An open guide with no pane had finished, and a new process then said that a grant is gone.
         let isPaneDone = activePane.map { pane in next.contains { $0.pane == pane && $0.granted } }
             ?? (isGuideOpen && freshProbe != nil)

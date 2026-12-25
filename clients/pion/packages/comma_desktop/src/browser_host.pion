@@ -428,7 +428,10 @@ fn browser_view_at(bridge : comma_bridge::Bridge, tab : Int, url : String, files
         None => ()
       }
     },
-    media_ask=fn(ask : Int, origin : String, main_frame : Option[Bool], kinds : Array[String]) { media_asked(tab, ask, origin, main_frame, kinds) }, media_gone=fn(ask : Int) { media_gone(tab, ask) }, background=signals::untracked(fn() { browser_background() }), user_agent_app=browser_user_agent_app(platform), preload=browser_page_preload(platform, agent=browser_agent_nonce(tab)), said~, dialog_ask?=dialog_ask, dialog_gone?=dialog_gone)
+    media_ask=fn(ask : Int, origin : String, main_frame : Option[Bool], kinds : Array[String]) { media_asked(tab, ask, origin, main_frame, kinds) }, media_gone=fn(ask : Int) { media_gone(tab, ask) }, background=signals::untracked(fn() { browser_background() }), user_agent_app=browser_user_agent_app(platform), preload=browser_page_preload(platform, agent=browser_agent_nonce(tab)), said~, dialog_ask?=dialog_ask, dialog_gone?=dialog_gone,
+    // (another tab or panel shown over it, its sound goes on, as Electron's hidden view's does (browser-sidebar-view.ts
+    // `setVisible`); on Linux the web view cannot, and stops)
+    background_playback=true, muted=signals::untracked(fn() { ui::window_put_away_of(0) }))
   views.push(view)
   if !view.here() {
     hostapi::log("browser: no web view (" + view.page_error() + ")")
@@ -540,6 +543,18 @@ fn browser_tidy(bridge : comma_bridge::Bridge) -> Unit {
       }
     }
   }
+}
+
+///|
+/// Every tab's page, the one shown and those behind it, silent while the main window is closed with the app going on
+/// (in the tray, the menu bar), and heard again as it is back (`comma_host::silent_once_closed`, for pages that play on
+/// without a slot). `root`: that window's.
+pub fn browsers_silent_once_closed(root : view::View) -> Unit {
+  root.reacts(fn() { ui::window_put_away_of(0) }, fn(away : Bool) {
+    for v in browser_views {
+      v.view.set_muted(away)
+    }
+  })
 }
 
 ///|

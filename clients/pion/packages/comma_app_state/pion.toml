@@ -15,5 +15,10 @@ dmath = { workspace = true }
 json = { workspace = true }
 url = { workspace = true }
 utf16 = { workspace = true }
+# (character references and letters' classes, as every reader of Markdown has them)
+markdown = { workspace = true }
 ecma_string = { workspace = true }
 text = { workspace = true }
+# (a Loop's time zone told from the reader's: loop_zone.pion)
+time = { workspace = true }
+tzdb = { workspace = true }

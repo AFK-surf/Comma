@@ -71,22 +71,28 @@ services:
       context: selfhost
       dockerfile: Storage.Dockerfile
       target: minio
-    entrypoint:
-      [
-        "/bin/sh",
-        "-c",
-        "export MINIO_ROOT_USER=comma MINIO_ROOT_PASSWORD=$$(cat /config/storage-password); exec minio server /data",
-      ]
+    # The entrypoint corrects file owners as root, then runs MinIO as 10001.
+    user: "0:0"
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_READ_SEARCH, SETGID, SETUID]
+    entrypoint: ["/bin/sh", "/selfhost/storage-entrypoint.sh"]
     volumes:
       - objects:/data
       - config:/config:ro
+      - ./selfhost/storage-entrypoint.sh:/selfhost/storage-entrypoint.sh:ro
     depends_on:
       configure:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:9000/minio/health/live"]
+      # While the entrypoint shell corrects file owners, the check waits and does not fail.
+      # MinIO then has 3 seconds to answer each check.
+      test:
+        [
+          "CMD-SHELL",
+          'while [ "$$(cat /proc/1/comm)" = sh ]; do sleep 1; done; curl -fsS --max-time 3 http://localhost:9000/minio/health/live',
+        ]
       interval: 3s
-      timeout: 3s
+      timeout: 1h
       retries: 30
     restart: unless-stopped
 

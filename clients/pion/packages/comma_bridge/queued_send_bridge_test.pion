@@ -75,4 +75,5 @@ test "queued send: shown at once, one request with the file once it is in" {
   r.app.settle()
   r.b.sync()
   debug_assert(message_posts(r).length() == before + 1, "sent once")
+  r.b.assert_current()
 }

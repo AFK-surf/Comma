@@ -96,9 +96,9 @@ test "shortcuts: platform keycaps, Drive shortcut present, browser Cmd+N suppres
   debug_assert(key_step(keys_idle, key("KeyK", mods="ctrl"), 0.0, Platform::Linux).0 == Some(Shortcut::GoSearch), "Ctrl+K works on Linux")
 
   // Browser mode leaves Cmd/Ctrl+N to the browser, while allowing Cmd/Ctrl+K.
-  debug_assert(key_step(keys_idle, key("KeyN", mods="cmd"), 0.0, Platform::MacOS, browser=true).0 == None, "browser suppresses Cmd+N")
-  debug_assert(key_step(keys_idle, key("KeyN", mods="cmd"), 0.0, Platform::MacOS, browser=false).0 == Some(Shortcut::NewTask), "desktop allows Cmd+N")
-  debug_assert(key_step(keys_idle, key("KeyK", mods="cmd"), 0.0, Platform::MacOS, browser=true).0 == Some(Shortcut::GoSearch), "browser keeps Cmd+K")
+  debug_assert(key_step(keys_idle, key("KeyN", mods="cmd"), 0.0, Platform::MacOS, bindings=shortcut_bindings("", Platform::MacOS, browser=true)).0 == None, "browser suppresses Cmd+N")
+  debug_assert(key_step(keys_idle, key("KeyN", mods="cmd"), 0.0, Platform::MacOS).0 == Some(Shortcut::NewTask), "desktop allows Cmd+N")
+  debug_assert(key_step(keys_idle, key("KeyK", mods="cmd"), 0.0, Platform::MacOS, bindings=shortcut_bindings("", Platform::MacOS, browser=true)).0 == Some(Shortcut::GoSearch), "browser keeps Cmd+K")
 
   // Typing suppresses G sequences, but chords and Escape still fire.
   let (h_t, st_t) = key_step(keys_idle, key("KeyG"), 100.0, Platform::MacOS, typing=true)
@@ -167,21 +167,16 @@ test "model shortcuts & modals: Escape closes palette > new_task > settings > op
   let _ = out.dispatch(AppAction::OpenSettings(SettingsTab::General))
   debug_assert(out.palette.get().is_none() && out.settings.get().is_none(), "direct OpenPalette/OpenSettings blocked while signed out")
 
-  // Modal G* guard (P1-3): Settings and NewTask modals block G D sequence navigation behind them.
+  // Settings and the New Task window leave a letter sequence to the window while no field has the keys
+  // (useAppShortcutListener.ts looks at the field, never at a dialog); a field in them keeps its letters.
   let home = AppModel::new(route=Route::Home, platform=Platform::MacOS)
   let _ = home.dispatch(AppAction::OpenSettings(SettingsTab::General))
-  let _ = home.dispatch(AppAction::Key(key("KeyG"), 200.0, false))
-  let _ = home.dispatch(AppAction::Key(key("KeyD"), 220.0, false))
-  debug_assert(home.route.get() == Route::Home && home.keys.get() == keys_idle, "G D blocked while Settings open")
-  let _ = home.dispatch(AppAction::CloseSettings)
-  let _ = home.dispatch(AppAction::OpenNewTask)
+  let _ = home.dispatch(AppAction::Key(key("KeyG"), 200.0, true))
+  let _ = home.dispatch(AppAction::Key(key("KeyD"), 220.0, true))
+  debug_assert(home.route.get() == Route::Home && home.keys.get() == keys_idle, "G D typed in Settings' search")
   let _ = home.dispatch(AppAction::Key(key("KeyG"), 240.0, false))
   let _ = home.dispatch(AppAction::Key(key("KeyD"), 260.0, false))
-  debug_assert(home.route.get() == Route::Home && home.keys.get() == keys_idle, "G D blocked while NewTask open")
-  let _ = home.dispatch(AppAction::CloseNewTask)
-  let _ = home.dispatch(AppAction::Key(key("KeyG"), 280.0, false))
-  let _ = home.dispatch(AppAction::Key(key("KeyD"), 300.0, false))
-  debug_assert(home.route.get() == Route::Place(Nav::Drive), "G D works once modals are closed")
+  debug_assert(home.route.get() == Route::Place(Nav::Drive) && home.settings.get().is_none(), "G D from Settings")
 }
 
 test "resize settle & paused surface: quiet period, host settled, pointer down, selection stash" {

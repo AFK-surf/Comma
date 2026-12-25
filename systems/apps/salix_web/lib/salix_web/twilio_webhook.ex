@@ -315,6 +315,8 @@ defmodule SalixWeb.TwilioWebhook do
 
   @doc false
   def ws_url("https://" <> rest), do: "wss://" <> rest
+
+  # nosem: javascript.lang.security.detect-insecure-websocket -- the scheme follows the configured public URL (https gives wss://)
   def ws_url("http://" <> rest), do: "ws://" <> rest
   def ws_url(url), do: url
 

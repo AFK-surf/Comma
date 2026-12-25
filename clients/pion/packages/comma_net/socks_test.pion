@@ -1,0 +1,615 @@
+// SOCKS5 (RFC 1928, 1929): its words, and the app's connections through a real one on loopback sockets (HTTP, HTTPS,
+// WebSocket, a voice call): the tunnel opened to the name given, signed in when asked, a refusal told with its status,
+// a silent proxy given up on time, an absent one passed over. And the system's own run of a proxy script.
+
+import "comma_tls"
+
+fn hex(b : Bytes) -> String {
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  for i in 0..<b.length() {
+    let v = b[i].to_int()
+    sb.write_string(digits.slice(v / 16, v / 16 + 1) + digits.slice(v % 16, v % 16 + 1))
+  }
+  sb.to_string()
+}
+
+fn raw(vals : Array[Int]) -> Bytes {
+  let b = Bytes::new(vals.length())
+  for i, v in vals {
+    b[i] = v.to_byte()
+  }
+  b
+}
+
+test "socks5: the greeting offers a password only when there is one; the proxy's pick" {
+  debug_assert(hex(socks5_greeting("")) == "050100", "no sign-in")
+  debug_assert(hex(socks5_greeting("lin")) == "05020002", "none, or a user and password")
+  debug_assert(socks5_method(raw([5, 0]), "lin") == Ok(false), "none wanted")
+  debug_assert(socks5_method(raw([5, 2]), "lin") == Ok(true), "the password wanted")
+  debug_assert(socks5_method(raw([5, 2]), "") is Err(_), "a password wanted that there is not")
+  debug_assert(socks5_method(raw([5, 255]), "lin") is Err(_), "none accepted")
+  debug_assert(socks5_method(raw([72, 84]), "") is Err(_), "not SOCKS5")
+}
+
+fn long_word(n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n {
+    sb.write_string("a")
+  }
+  sb.to_string()
+}
+
+test "socks5: the sign-in, and CONNECT to a name, an IPv4 and an IPv6 address" {
+  match socks5_sign_in("lin", "p:w") {
+    Ok(b) => debug_assert(hex(b) == "01036c696e03703a77", "RFC 1929")
+    Err(e) => debug_assert(false, e)
+  }
+  debug_assert(socks5_sign_in(long_word(256), "") is Err(_), "a user too long")
+  debug_assert(socks5_signed_in(raw([1, 0])) is Ok(_) && socks5_signed_in(raw([1, 1])) is Err(_), "taken or refused")
+  let connect = fn(host : String, port : Int) -> String {
+    match socks5_connect(host, port) {
+      Ok(b) => hex(b)
+      Err(_) => "error"
+    }
+  }
+  debug_assert(connect("a.example", 443) == "0501000309612e6578616d706c6501bb", "a name, for the proxy to resolve")
+  debug_assert(connect("192.0.2.7", 8080) == "05010001c00002071f90", "IPv4")
+  debug_assert(connect("[2001:db8::1]", 443) == "0501000420010db800000000000000000000000101bb", "IPv6")
+  debug_assert(connect(long_word(256), 443) == "error", "a name too long")
+}
+
+test "socks5: the answer's length by its address kind; a refusal says its status" {
+  debug_assert(socks5_answer(raw([5, 0, 0, 1, 0]), "a.example") == Ok(5), "IPv4 bound")
+  debug_assert(socks5_answer(raw([5, 0, 0, 4, 0]), "a.example") == Ok(17), "IPv6 bound")
+  debug_assert(socks5_answer(raw([5, 0, 0, 3, 200]), "a.example") == Ok(202), "a name bound")
+  debug_assert(socks5_answer(raw([5, 0, 0, 9, 0]), "a.example") is Err(_), "an unknown kind")
+  for status in 1..<9 {
+    match socks5_answer(raw([5, status, 0, 1, 0]), "a.example") {
+      Err(e) => debug_assert(e.contains("a.example (" + status.to_string()), "status " + status.to_string() + ": " + e)
+      Ok(_) => debug_assert(false, "a refusal taken for a tunnel")
+    }
+  }
+}
+
+// ---- a SOCKS5 proxy and what stands behind it, on loopback ----
+
+enum Desk {
+  // (signs in with lin / pw when true, and carries each tunnel to the port asked for)
+  Carries(Bool)
+  // (refuses each tunnel with the status)
+  Refuses(Int)
+  // (takes the connection and says nothing until it is closed)
+  Silent
+  // (picks a way to sign in, then nothing)
+  Stalls
+}
+
+struct SocksDesk {
+  lfd : Int
+  port : Int
+  heard : Mutex[Array[String]]
+  stop : AtomicInt
+}
+
+fn SocksDesk::new(w : World) -> SocksDesk {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(lfd >= 0, "loopback listener")
+  let none : Array[String] = []
+  SocksDesk::{ lfd, port: tcp_local_port(w, lfd), heard: Mutex::new(move none), stop: AtomicInt::new(0) }
+}
+
+fn SocksDesk::say(self : SocksDesk, line : String) -> Unit {
+  self.heard.with_lock(fn(a : Array[String]) -> Unit { a.push(line) })
+}
+
+fn SocksDesk::said(self : SocksDesk) -> String {
+  let mut out = ""
+  self.heard.with_lock(fn(a : Array[String]) -> Unit { out = a.join(" ") })
+  out
+}
+
+fn SocksDesk::server(self : SocksDesk, user : String, pass : String) -> ProxyServer {
+  ProxyServer::{ host: "127.0.0.1", port: self.port, authorization: None, kind: ProxyKind::Socks5(user, pass) }
+}
+
+fn read_n(w : World, fd : Int, n : Int) -> Bytes {
+  let mut got = Bytes::new(0)
+  while got.length() < n {
+    let part = tcp_read(w, fd, n - got.length()).to_bytes()
+    if part.length() == 0 {
+      return Bytes::new(0)
+    }
+    got = got.concat(part)
+  }
+  got
+}
+
+fn reply(w : World, fd : Int, vals : Array[Int]) -> Unit {
+  let _ = tcp_write(w, fd, raw(vals).to_string())
+}
+
+// (both ways between two sockets until either ends)
+fn carry(w : World, a : Int, b : Int) -> Unit {
+  let cut = comma_tls::Interrupt::new()
+  let _ = cut.attach(a)
+  let _ = cut.attach_also(b)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { one_way(w, b, a, cut) })
+    one_way(w, a, b, cut)
+  })
+}
+
+fn one_way(w : World, from : Int, to : Int, cut : comma_tls::Interrupt) -> Unit {
+  while true {
+    let got = tcp_read(w, from, 65536)
+    if got.length() == 0 || tcp_write(w, to, got) < 0 {
+      break
+    }
+  }
+  cut.fire()
+}
+
+// (until the client closes; one still there after 3 s has not kept to its time limit of 200 ms)
+fn left_waiting(d : SocksDesk, c : Int) -> Unit {
+  if !comma_tls::plain_readable(c, 3000) {
+    d.say("still waiting")
+  }
+}
+
+fn desk_one(w : World, d : SocksDesk, how : Desk, c : Int) -> Unit {
+  let signs = match how {
+    Desk::Silent => {
+      let _ = tcp_read(w, c, 65536)
+      left_waiting(d, c)
+      return
+    }
+    Desk::Carries(s) => s
+    _ => false
+  }
+  let hello = read_n(w, c, 2)
+  if hello.length() == 0 || hello[0].to_int() != 5 {
+    return
+  }
+  let ways = read_n(w, c, hello[1].to_int())
+  if signs {
+    if !hex(ways).contains("02") {
+      d.say("anonymous")
+      reply(w, c, [5, 255])
+      return
+    }
+    reply(w, c, [5, 2])
+    let user = read_n(w, c, read_n(w, c, 2)[1].to_int()).to_string()
+    let pass = read_n(w, c, read_n(w, c, 1)[0].to_int()).to_string()
+    d.say(user + ":" + pass)
+    if user != "lin" || pass != "pw" {
+      reply(w, c, [1, 1])
+      return
+    }
+    reply(w, c, [1, 0])
+  } else {
+    reply(w, c, [5, 0])
+  }
+  if how is Desk::Stalls {
+    let _ = read_n(w, c, 10)
+    left_waiting(d, c)
+    return
+  }
+  let ask = read_n(w, c, 4)
+  let host = match ask[3].to_int() {
+    1 => {
+      let b = read_n(w, c, 4)
+      b[0].to_int().to_string() + "." + b[1].to_int().to_string() + "." + b[2].to_int().to_string() + "." + b[3].to_int().to_string()
+    }
+    _ => "name=" + read_n(w, c, read_n(w, c, 1)[0].to_int()).to_string()
+  }
+  let p = read_n(w, c, 2)
+  let port = p[0].to_int() * 256 + p[1].to_int()
+  d.say(host + ":" + port.to_string())
+  match how {
+    Desk::Refuses(status) => reply(w, c, [5, status, 0, 1, 0, 0, 0, 0, 0, 0])
+    _ => {
+      // (the name bound is one a client must read past)
+      let far = tcp_connect(w, "127.0.0.1", port)
+      reply(w, c, [5, 0, 0, 3, 3, 97, 46, 98, 0, 80])
+      carry(w, c, far)
+      tcp_close(w, far)
+    }
+  }
+}
+
+// (`run` with the proxy serving, each connection on its own thread, until it returns)
+fn with_desk(w : World, how : Desk, run : (SocksDesk) -> Unit) -> Unit {
+  let d = SocksDesk::new(w)
+  serving(w, d.lfd, d.port, Role::Proxy(d, how), fn() -> Unit { run(d) })
+}
+
+// What a listener is: a SOCKS5 proxy, an origin, a proxy that has the client cancelled once it is asked, a web server
+// with a proxy script (and `/silent`, which never answers, and lets go of who asked once the test is over).
+enum Role {
+  Proxy(SocksDesk, Desk)
+  Origin
+  Canceller(comma_tls::Interrupt)
+  Script
+}
+
+// (`stop` is not 0 once what the listener serves is over)
+fn play(w : World, role : Role, c : Int, stop : AtomicInt) -> Unit {
+  match role {
+    Role::Proxy(d, how) => desk_one(w, d, how, c)
+    Role::Origin => origin_one(w, c)
+    Role::Canceller(intr) => {
+      let _ = read_n(w, c, 3)
+      intr.fire()
+      let _ = tcp_read(w, c, 65536)
+    }
+    Role::Script => {
+      let head = read_head(w, c)
+      if head.starts_with("GET /silent") {
+        // (on Windows a service of the system's fetches the script, and holds on long after the caller gave up)
+        while stop.load() == 0 && !comma_tls::plain_readable(c, 50) {
+          ()
+        }
+      } else if head != "" {
+        let _ = tcp_write(w, c, "HTTP/1.1 200 OK\r\ncontent-type: application/x-ns-proxy-autoconfig\r\ncontent-length: " + pac_script.length().to_string() + "\r\nconnection: close\r\n\r\n" + pac_script)
+      }
+    }
+  }
+}
+
+fn serving(w : World, lfd : Int, port : Int, role : Role, run : () -> Unit) -> Unit {
+  let stop = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let c = tcp_accept(w, lfd)
+        if c < 0 {
+          break
+        }
+        if stop.load() != 0 {
+          tcp_close(w, c)
+          break
+        }
+        spawn(s, fn() -> Unit {
+          play(w, role, c, stop)
+          tcp_close(w, c)
+        })
+      }
+    })
+    run()
+    stop.store(1)
+    let wake = tcp_connect(w, "127.0.0.1", port)
+    if wake >= 0 {
+      tcp_close(w, wake)
+    }
+  })
+  tcp_close(w, lfd)
+}
+
+fn read_head(w : World, fd : Int) -> String {
+  let mut s = ""
+  while !s.ends_with("\r\n\r\n") {
+    let got = tcp_read(w, fd, 1)
+    if got.length() == 0 {
+      return ""
+    }
+    s = s + got
+  }
+  s
+}
+
+// (an origin that says back the request line it heard; a WebSocket's upgrade taken, then one message "hi")
+fn origin_one(w : World, c : Int) -> Unit {
+  let head = read_head(w, c)
+  if head == "" {
+    return
+  }
+  let mut key = ""
+  for line in head.split("\r\n") {
+    if line.starts_with("sec-websocket-key: ") {
+      key = line.slice(19, line.length())
+    }
+  }
+  if key != "" {
+    let _ = tcp_write(w, c, "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: " + ws_accept_key(key) + "\r\n\r\n")
+    let _ = tcp_write(w, c, raw([0x81, 2, 104, 105]).to_string())
+    let _ = tcp_read(w, c, 65536)
+    return
+  }
+  let body = head.split("\r\n")[0]
+  let _ = tcp_write(w, c, "HTTP/1.1 200 OK\r\ncontent-length: " + body.length().to_string() + "\r\nconnection: close\r\n\r\n" + body)
+}
+
+fn with_origin(w : World, run : (Int) -> Unit) -> Unit {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  serving(w, lfd, port, Role::Origin, fn() -> Unit { run(port) })
+}
+
+fn local(scheme : String, port : Int) -> Origin {
+  Origin::{ scheme, host: "127.0.0.1", port }
+}
+
+// (one GET by `route`: the body, or "error: " and why)
+fn fetched(w : World, o : Origin, route : ImmArray[ProxyChoice], timeout_ms~ : Int = 0, verify_cert~ : Bool = true) -> String {
+  let body = StringBuilder::new()
+  let r = exchange_routed(w, o, route, "GET /v1/x HTTP/1.1\r\nhost: " + o.host_header() + "\r\n\r\n", comma_tls::Interrupt::new(), fn(ev : ResponseEvent) -> Bool {
+    match ev {
+      ResponseEvent::Body(b) => body.write_string(b.to_string())
+      _ => ()
+    }
+    true
+  }, false, connect_timeout_ms=timeout_ms, verify_cert~)
+  match r {
+    Ok(_) => body.to_string()
+    Err(e) => "error: " + e
+  }
+}
+
+fn free_port(w : World) -> Int {
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  let p = tcp_local_port(w, l)
+  tcp_close(w, l)
+  p
+}
+
+test "socks5 tunnel: a request goes there and back through the proxy, in origin form; a user and password sign in" (w : World) {
+  with_origin(w, fn(port : Int) -> Unit {
+    with_desk(w, Desk::Carries(false), fn(d : SocksDesk) -> Unit {
+      let got = fetched(w, local("http", port), [ProxyChoice::Via(d.server("", ""))])
+      debug_assert(got == "GET /v1/x HTTP/1.1", "the origin's answer: " + got)
+      debug_assert(d.said() == "127.0.0.1:" + port.to_string(), "the tunnel asked for: " + d.said())
+    })
+    with_desk(w, Desk::Carries(true), fn(d : SocksDesk) -> Unit {
+      let got = fetched(w, local("http", port), [ProxyChoice::Via(d.server("lin", "pw"))])
+      debug_assert(got == "GET /v1/x HTTP/1.1", "signed in: " + got)
+      debug_assert(d.said() == "lin:pw 127.0.0.1:" + port.to_string(), "the credentials: " + d.said())
+    })
+  })
+}
+
+test "socks5 tunnel: a refusal fails the request and never goes direct: the credentials, none given, a status" (w : World) {
+  with_origin(w, fn(port : Int) -> Unit {
+    let o = local("http", port)
+    with_desk(w, Desk::Carries(true), fn(d : SocksDesk) -> Unit {
+      let wrong = fetched(w, o, [ProxyChoice::Via(d.server("lin", "no")), ProxyChoice::Direct])
+      debug_assert(wrong.starts_with("error: ") && wrong.contains("credentials"), "wrong credentials: " + wrong)
+      let none = fetched(w, o, [ProxyChoice::Via(d.server("", "")), ProxyChoice::Direct])
+      debug_assert(none.starts_with("error: ") && none.contains("credentials"), "none: " + none)
+    })
+    with_desk(w, Desk::Refuses(2), fn(d : SocksDesk) -> Unit {
+      let got = fetched(w, o, [ProxyChoice::Via(d.server("", "")), ProxyChoice::Direct])
+      debug_assert(got.starts_with("error: ") && got.contains("(2"), "its rules: " + got)
+    })
+  })
+}
+
+test "socks5 tunnel: the proxy is given the host's name, not an address looked up here" (w : World) {
+  with_desk(w, Desk::Refuses(4), fn(d : SocksDesk) -> Unit {
+    let intr = comma_tls::Interrupt::new()
+    match comma_tls::plain_connect(w, "127.0.0.1", d.port, intr) {
+      Ok(fd) => {
+        let r = tunnel_through(w, fd, d.server("", ""), Origin::{ scheme: "https", host: "only-there.example", port: 443 })
+        comma_tls::plain_close(w, fd, intr)
+        debug_assert(r is Err(_), "refused")
+        debug_assert(d.said() == "name=only-there.example:443", "the name: " + d.said())
+      }
+      Err(e) => debug_assert(false, e)
+    }
+  })
+}
+
+test "socks5 tunnel: a proxy that goes silent, at once or midway, is given up within the connect's time" (w : World) {
+  for how in [Desk::Silent, Desk::Stalls] {
+    with_desk(w, how, fn(d : SocksDesk) -> Unit {
+      let got = fetched(w, local("https", 443), [ProxyChoice::Via(d.server("", ""))], timeout_ms=200)
+      debug_assert(got == "error: proxy tunnel timed out", "HTTP: " + got)
+      let ws = ws_connect_impl(w, "ws://127.0.0.1:9/x", comma_tls::Interrupt::new(), [], [], 200, 200, 65536, true, route=Some([ProxyChoice::Via(d.server("", ""))]))
+      debug_assert(ws is Err("websocket proxy tunnel timeout"), "WebSocket")
+      debug_assert(d.said() == "", "the client's own time limit: " + d.said())
+    })
+  }
+}
+
+// (a deadline far past any test)
+let NEVER_US : Int64 = 9000000000000000L
+
+test "socks5 tunnel: cancelled while the proxy is asked, it ends at once" (w : World) {
+  let intr = comma_tls::Interrupt::new()
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  serving(w, lfd, port, Role::Canceller(intr), fn() -> Unit {
+    match comma_tls::plain_connect(w, "127.0.0.1", port, intr) {
+      Ok(fd) => {
+        let proxy = ProxyServer::{ host: "127.0.0.1", port, authorization: None, kind: ProxyKind::Socks5("", "") }
+        let r = tunnel_through_deadline(w, fd, proxy, local("https", 443), NEVER_US, intr)
+        comma_tls::plain_close(w, fd, intr)
+        debug_assert(r == Err("cancelled"), "cancelled")
+      }
+      Err(e) => debug_assert(false, e)
+    }
+  })
+}
+
+test "proxy list: a proxy that is not there is passed over for the next, then for the direct way" (w : World) {
+  with_origin(w, fn(port : Int) -> Unit {
+    let gone = ProxyChoice::Via(ProxyServer::{ host: "127.0.0.1", port: free_port(w), authorization: None, kind: ProxyKind::Http })
+    let none : Array[String] = []
+    let direct : Mutex[Array[String]] = Mutex::new(move none)
+    // (both at once: Windows takes about 2 s to say that nothing listens on a port)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let got = fetched(w, local("http", port), [gone])
+        direct.with_lock(fn(a : Array[String]) -> Unit { a.push(got) })
+      })
+      with_desk(w, Desk::Carries(false), fn(d : SocksDesk) -> Unit {
+        let got = fetched(w, local("http", port), [gone, ProxyChoice::Via(d.server("", ""))])
+        debug_assert(got == "GET /v1/x HTTP/1.1" && d.said() == "127.0.0.1:" + port.to_string(), "by the second: " + got + " " + d.said())
+      })
+    })
+    let mut noted = false
+    match gone {
+      ProxyChoice::Via(p) => proxies_down.with_lock(fn(m : Map[String, Int64]) -> Unit { noted = m.get(p.host + ":" + p.port.to_string()) is Some(_) })
+      _ => ()
+    }
+    debug_assert(noted, "remembered as not answering")
+    let mut said = ""
+    direct.with_lock(fn(a : Array[String]) -> Unit { said = a.join(" ") })
+    debug_assert(said == "GET /v1/x HTTP/1.1", "directly: " + said)
+  })
+}
+
+test "proxy list: a proxy spoken to over TLS is passed over, never spoken to in the clear" (w : World) {
+  with_origin(w, fn(port : Int) -> Unit {
+    with_desk(w, Desk::Carries(false), fn(d : SocksDesk) -> Unit {
+      let got = fetched(w, local("http", port), [ProxyChoice::Secure(d.server("", ""))])
+      debug_assert(got == "GET /v1/x HTTP/1.1" && d.said() == "", "directly: " + got + " " + d.said())
+    })
+  })
+}
+
+test "connection reuse: only by a request that goes the same way as the same user" {
+  let o = local("https", 443)
+  let socks = fn(user : String, pass : String) -> ProxyChoice {
+    ProxyChoice::Via(ProxyServer::{ host: "p.example", port: 1080, authorization: None, kind: ProxyKind::Socks5(user, pass) })
+  }
+  let http = fn(auth : Option[String]) -> ProxyChoice {
+    ProxyChoice::Via(ProxyServer::{ host: "p.example", port: 1080, authorization: auth, kind: ProxyKind::Http })
+  }
+  let ways : Array[ProxyChoice] = [ProxyChoice::Direct, socks("", ""), socks("lin", "a"), socks("lin", "b"), socks("lina", ""), http(None), http(Some("Basic eA=="))]
+  let keys : Array[String] = []
+  for c in ways {
+    let k = pool_key(o, [c])
+    debug_assert(k == pool_key(o, [c]) && !keys.contains(k), "a way of its own: " + k)
+    keys.push(k)
+  }
+}
+
+test "socks5 tunnel: a WebSocket and a voice call go through it" (w : World) {
+  with_origin(w, fn(port : Int) -> Unit {
+    with_desk(w, Desk::Carries(true), fn(d : SocksDesk) -> Unit {
+      let route : ImmArray[ProxyChoice] = [ProxyChoice::Via(d.server("lin", "pw"))]
+      let seen = "lin:pw 127.0.0.1:" + port.to_string()
+      match ws_connect_impl(w, "ws://127.0.0.1:" + port.to_string() + "/x", comma_tls::Interrupt::new(), [], [], 5000, 5000, 65536, true, route=Some(route)) {
+        Ok(c) => {
+          debug_assert(c.recv(w) is Ok(WsFrame::Text("hi")), "the server's message")
+          c.close(w)
+        }
+        Err(e) => debug_assert(false, "WebSocket: " + e)
+      }
+      debug_assert(d.said() == seen, "the WebSocket's tunnel: " + d.said())
+      let intr = comma_tls::Interrupt::new()
+      let waker = comma_tls::DuplexWaker::new()
+      match open_voice_transport(w, local("http", port), NEVER_US, intr, waker, false, route=Some(route)) {
+        Ok(VoiceTransport::Duplex(c)) => c.close()
+        Ok(VoiceTransport::MacTls(c)) => c.close()
+        Err(e) => debug_assert(false, "voice: " + e)
+      }
+      debug_assert(d.said() == seen + " " + seen, "the call's tunnel: " + d.said())
+    })
+  })
+}
+
+// (a self-signed certificate for localhost and 127.0.0.1, the voice tests')
+let socks_cert : String = "-----BEGIN CERTIFICATE-----\nMIIBnDCCAUGgAwIBAgIUeLfVBrd1+BhjjhikfKHNLFF8ALwwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwOTAwNDAwMFoYDzIxMjYxMTE1\nMDA0MDAwWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAShvpryfikFDviLXljepIGHslgH6twWOrONVMyfHouBEcKyIXphri//\n1+DcM4eh5mf4ZbFHRGh95tom9ilS5BQ0o28wbTAdBgNVHQ4EFgQUAtdAchsARn43\n8YcJaQqNkYq81Z4wHwYDVR0jBBgwFoAUAtdAchsARn438YcJaQqNkYq81Z4wDwYD\nVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZI\nzj0EAwIDSQAwRgIhAPdjaDWjqhqyFEYn8cBeDcmBV5H6d8dkIlGPW/zntef6AiEA\nl9LiDKrJ8j+3QphZJnp5gTkTF5MFapsp0ToOz4zTz2k=\n-----END CERTIFICATE-----\n"
+let socks_key : String = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgFwyp5PFxCv0DoDFf\nce21GPN9Cd8FG6f1U+HpVipL42KhRANCAAShvpryfikFDviLXljepIGHslgH6twW\nOrONVMyfHouBEcKyIXphri//1+DcM4eh5mf4ZbFHRGh95tom9ilS5BQ0\n-----END PRIVATE KEY-----\n"
+
+test "socks5 tunnel: TLS runs inside it, end to end with the server" (w : World) {
+  if comma_tls::secure_backend().starts_with("Windows Schannel") {
+    return
+  }
+  let dir = "/tmp/comma-socks-" + os_random_i64().abs().to_string()
+  let _ = fs_mkdir_p(w, dir)
+  let _ = fs_write(w, dir + "/cert.pem", socks_cert)
+  let _ = fs_write(w, dir + "/key.pem", socks_key)
+  let l = match comma_tls::test_tls_listen(w, "127.0.0.1", 0, dir + "/cert.pem", dir + "/key.pem") {
+    Ok(l) => l
+    Err(e) => panic("TLS listener: " + e)
+  }
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      match comma_tls::test_tls_accept(w, l) {
+        Ok(c) => {
+          let mut head = ""
+          while !head.ends_with("\r\n\r\n") {
+            let b = comma_tls::test_tls_read(w, c)
+            if b.length() == 0 {
+              break
+            }
+            head = head + b.to_string()
+          }
+          let _ = comma_tls::test_tls_write(w, c, "HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\nsealed".to_bytes())
+          comma_tls::test_tls_close(w, c)
+        }
+        Err(_) => ()
+      }
+    })
+    with_desk(w, Desk::Carries(false), fn(d : SocksDesk) -> Unit {
+      let got = fetched(w, local("https", l.port), [ProxyChoice::Via(d.server("", ""))], timeout_ms=5000, verify_cert=false)
+      debug_assert(got == "sealed", "the server's answer: " + got)
+      debug_assert(d.said() == "127.0.0.1:" + l.port.to_string(), "through the proxy: " + d.said())
+    })
+  })
+  comma_tls::test_tls_listener_close(w, l)
+  let _ = fs_remove(w, dir + "/cert.pem")
+  let _ = fs_remove(w, dir + "/key.pem")
+}
+
+let pac_script : String = "function FindProxyForURL(url, host) { if (host == 'bad.example') throw new Error('x'); if (host == 'direct.example') return 'DIRECT'; return 'PROXY a.example:8080; SOCKS b.example:1080; DIRECT'; }"
+
+test "proxy script: the system runs one for a host, in its order; one that cannot be had answers nothing in time" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let at = "http://127.0.0.1:" + port.to_string()
+  serving(w, lfd, port, Role::Script, fn() -> Unit {
+    let got = system_pac("https://api.example/", at + "/proxy.pac", 10000)
+    if !fs_exists(w, "/usr/sbin/scutil") && !on_windows() {
+      debug_assert(got is None, "no system run here")
+      return
+    }
+    let want : Array[ProxyChoice] = [
+      ProxyChoice::Via(ProxyServer::{ host: "a.example", port: 8080, authorization: None, kind: ProxyKind::Http }),
+      ProxyChoice::Via(ProxyServer::{ host: "b.example", port: 1080, authorization: None, kind: ProxyKind::Socks5("", "") }),
+      ProxyChoice::Direct,
+    ]
+    debug_assert(parse_proxy_choices(got.unwrap_or("")) == want, "the choices: " + got.unwrap_or("none"))
+    let direct = system_pac("https://direct.example/", at + "/proxy.pac", 10000).unwrap_or("none")
+    debug_assert(parse_proxy_choices(direct) == [ProxyChoice::Direct], "direct: " + direct)
+    debug_assert(system_pac("https://api.example/", at + "/silent.pac", 300) is None, "a script that never comes")
+  })
+}
+
+test "proxy script: the web server that never answers is silent while its test runs, then lets go of a client that holds on" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let held = tcp_connect(w, "127.0.0.1", port)
+  debug_assert(held >= 0 && tcp_write(w, held, "GET /silent.pac HTTP/1.1\r\n\r\n") > 0, "asked")
+  let let_go = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    serving(w, lfd, port, Role::Script, fn() -> Unit {
+      debug_assert(!comma_tls::plain_readable(held, 200), "no answer, and not hung up on")
+      spawn(s, fn() -> Unit {
+        if comma_tls::plain_readable(held, 3000) {
+          let_go.store(1)
+        }
+        tcp_close(w, held)
+      })
+    })
+  })
+  debug_assert(let_go.load() == 1, "let go of")
+}
+
+test "proxy script: the system's run of one that throws for the first host still gives the next its proxy" (w : World) {
+  if !fs_exists(w, "/usr/sbin/scutil") && !on_windows() {
+    return
+  }
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  serving(w, lfd, port, Role::Script, fn() -> Unit {
+    let script = AutoProxy::{ detect: false, url: "http://127.0.0.1:" + port.to_string() + "/throws.pac" }
+    let bad = pac_choices(script, Origin::{ scheme: "https", host: "bad.example", port: 443 }, 10000)
+    debug_assert(bad is None, "the script throws")
+    let other = pac_choices(script, Origin::{ scheme: "https", host: "other.example", port: 443 }, 10000).unwrap_or([])
+    debug_assert(other.length() == 3, "the next host's choices: " + other.length().to_string())
+  })
+}

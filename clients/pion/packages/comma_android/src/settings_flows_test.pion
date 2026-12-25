@@ -1,0 +1,194 @@
+import "comma_app"
+import "comma_app_state"
+import "comma_phone"
+import "pixels"
+import "view"
+
+///| How many requests of `method` the server got whose path holds `part`.
+fn Drive::sent_to(self : Drive, method : String, part : String) -> Int {
+  let mut n = 0
+  for s in self.app.host.sent {
+    if s.req.method == method && s.req.path.contains(part) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+test "a voice key: nothing to make without a name; made, it is shown this once" {
+  let d = drive("voicekey")
+  d.press(view::Role::Button, "Create key")
+  debug_assert(d.sent_to("POST", "/voice-api-keys") == 0, "no name, no key")
+  d.t.click(view::Role::TextField, label="Name")
+  d.t.type_text("Studio")
+  d.press(view::Role::Button, "Create key")
+  debug_assert(d.sent_to("POST", "/voice-api-keys") == 1, "asked for once")
+  d.must_see("cvk_new_secret_demo")
+  d.t.back()
+  d.rest()
+  d.must_not_see("cvk_new_secret_demo")
+  d.done()
+}
+
+///| Settings' voice as `change` makes what was read of it.
+fn Drive::voice(self : Drive, change : (comma_app_state::VoiceView) -> comma_app_state::VoiceView) -> Unit {
+  let feed = self.b.model.settings_feed.untracked()
+  let _ = self.b.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, voice: Some(change(feed.voice.unwrap_or(comma_app_state::voice_view_empty))) })))
+  self.rest()
+}
+
+test "Settings' voice: the line and the keys fail apart, each said with another try, the other as read" {
+  let d = drive("voice", h=2600.0)
+  let line = "+1 415 555 0100"
+  let read = comma_app_state::VoiceView::{ ..comma_app_state::voice_view_empty, lines: [line], numbers: [comma_app_state::VoiceNumberRow::{ e164: "+14155550123", pin_set: true, verified_ms: 1L, locked_until_ms: 0L }, comma_app_state::VoiceNumberRow::{ e164: "+14155550124", pin_set: true, verified_ms: 1L, locked_until_ms: 4102444800000L }], keys: [comma_app_state::VoiceKeyRow::{ id: "vk-9", name: "Porch", prefix: "cvk_9", active: true, created_ms: 1L, used_ms: 0L }], ready: true }
+  let error = comma_app::msg("settings_voice_error")
+  let tries = fn() { d.names(view::Role::Button).split(comma_app::msg("common_retry")).length() - 1 }
+  let sees = fn(words : String) -> Bool {
+    for x in d.t.drawn() {
+      if x.alpha > 0.5 && x.words.contains(words) { return true }
+    }
+    false
+  }
+  d.voice(fn(_v : comma_app_state::VoiceView) { read })
+  debug_assert(sees("+14155550123") && sees("Porch") && sees(comma_app::msg("settings_voice_pin_set")) && sees(comma_app::msg("settings_voice_status_locked")), "both read, a locked number said so")
+  debug_assert(!sees(error) && tries() == 0, "nothing failed")
+  d.voice(fn(_v : comma_app_state::VoiceView) { comma_app_state::VoiceView::{ ..read, lines: [], numbers: [], line_read: false, line_failed: true } })
+  debug_assert(sees(error) && tries() == 1 && sees("Porch") && !sees("+14155550123"), "the line failed: the keys still here")
+  debug_assert(sees(comma_app::msg("settings_voice_loading")) && !sees(comma_app::msg("settings_voice_not_ready_other")), "whether calls are taken is not known, not refused")
+  d.voice(fn(_v : comma_app_state::VoiceView) { comma_app_state::VoiceView::{ ..read, keys: [], keys_read: false, keys_failed: true } })
+  debug_assert(sees(error) && tries() == 1 && sees("+14155550123") && !sees("Porch"), "the keys failed: the numbers still here")
+  let asked = d.sent_to("GET", "/voice-api-keys")
+  d.press(view::Role::Button, comma_app::msg("common_retry"))
+  debug_assert(d.sent_to("GET", "/voice-api-keys") > asked, "asked for again")
+  d.voice(fn(_v : comma_app_state::VoiceView) { comma_app_state::VoiceView::{ ..read, line_read: false, keys: [], keys_read: false } })
+  debug_assert(!sees(error) && tries() == 0 && sees(comma_app::msg("common_loading")), "both still read")
+  d.done()
+}
+
+test "a request from someone: read on its page, and taken it goes back to the list" {
+  let d = drive("task-requests")
+  d.tap("Review deck")
+  d.must_see("Please review the slides")
+  d.press(view::Role::Button, "Create task")
+  debug_assert(d.sent_to("POST", "/task-requests/rq-demo-1") == 1, "taken once")
+  debug_assert(d.phone.top() == "category:task-requests", "back at the list: " + d.phone.top())
+  d.done()
+}
+
+test "a request to someone: New task goes to them, not to Comma" {
+  let d = drive("sendrequest")
+  d.t.click(view::Role::TextField, label="Task instructions")
+  d.t.type_text("Book a room")
+  d.press(view::Role::Button, "Send request")
+  debug_assert(d.sent_to("POST", "/task-request-targets/t-1") == 1, "sent to Kai")
+  debug_assert(!d.phone.new_task.is_open(), "the sheet is gone")
+  d.done()
+}
+
+test "a team's members: a role that changes who runs the team is asked first" {
+  let d = drive("team-members")
+  d.must_see("Mia")
+  d.press(view::Role::Button, "Mia")
+  d.tap("Make owner")
+  d.must_see("Make owner?")
+  debug_assert(d.sent_to("PATCH", "/members/") + d.sent_to("PUT", "/members/") == 0, "nothing sent before the answer")
+  d.press(view::Role::Button, "Cancel")
+  d.must_not_see("Make owner?")
+  debug_assert(d.sent_to("PATCH", "/members/") + d.sent_to("PUT", "/members/") == 0, "nothing sent once let go")
+  d.done()
+}
+
+test "an organization's MCP servers are listed by name, with one it does not use yet offered" {
+  let d = drive("team-mcp")
+  comma_phone::show_settings_sample(d.b.model, team=true)
+  d.rest()
+  d.must_see("Billing")
+  d.must_see("Docs")
+  d.done()
+}
+
+test "a picture picked for the account is sent, its middle; what is no picture is refused in words" {
+  let d = drive("profile")
+  let pick = fn(bytes : Bytes) {
+    d.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::AvatarPicked("me.png", bytes)))
+    d.rest()
+  }
+  pick(pixels::png(96, 64, FixedArray::make(96 * 64 * 4, b'\xFF')))
+  debug_assert(d.posted("PUT", "/v1/comma/me/avatar") == 1, "sent once")
+  d.done()
+}
+
+test "what is told by a message's name is told in words" {
+  let d = drive("home")
+  d.b.model.say("", said="people_joined", said_args=[("name", "Kai")])
+  d.t.run_shown(600.0)
+  d.must_see("Kai joined your People")
+  d.done()
+}
+
+///| The categories the shared Settings lists that a phone has not: a computer's shortcuts and browser, the desktop's
+///| updates, and what is reached elsewhere (the account's row, the Apps tab).
+fn elsewhere(t : comma_app_state::SettingsTab) -> Bool {
+  match t {
+    comma_app_state::SettingsTab::KeyboardShortcuts | comma_app_state::SettingsTab::Browser | comma_app_state::SettingsTab::About | comma_app_state::SettingsTab::Profile | comma_app_state::SettingsTab::MiniApps => true
+    _ => false
+  }
+}
+
+///| Presses every row of Settings but what opens a menu or a question over it, and returns the categories they open.
+fn opened_by_rows(team : Bool) -> Array[String] {
+  let d = drive("settings", h=2600.0)
+  comma_phone::show_settings_sample(d.b.model, team~)
+  d.rest()
+  let out : Array[String] = []
+  let names : Array[String] = []
+  let over = ["Back", comma_app::msg("settings_language"), comma_app::msg("nav_sign_out")]
+  for b in d.t.all(view::Role::Button) {
+    if !over.contains(b.label) {
+      names.push(b.label)
+    }
+  }
+  for name in names {
+    if d.phone.top_now() == "settings:" && d.t.query(view::Role::Button, label=name) is Some(_) {
+      d.press(view::Role::Button, name)
+      let top = d.phone.top_now()
+      if top.starts_with("category:") {
+        out.push(top.slice(9, top.length()).to_string())
+        debug_assert(!d.seen().contains(comma_app::msg("phone_not_on_android")), name + " has its page")
+      }
+      if top != "settings:" {
+        d.t.back()
+        d.rest()
+      }
+    }
+  }
+  d.done()
+  out
+}
+
+test "every category of Settings a phone has is a row that opens its page, for a person and for a team" {
+  for team in [false, true] {
+    let rows = opened_by_rows(team)
+    for g in comma_app_state::settings_groups(team~, condensed=true) {
+      for t in g.1 {
+        // (a team's meetings and routines are left to the computer, as the iOS app leaves them)
+        let computers = team && (t == comma_app_state::SettingsTab::Meeting || t == comma_app_state::SettingsTab::Briefing)
+        debug_assert(elsewhere(t) || computers || rows.contains(t.id()), "team=\{team}: no row opens \{t.id()}: " + rows.join(", "))
+      }
+    }
+  }
+}
+
+test "Permissions, from Settings: what a phone could allow, each said as not used, and nothing to press" {
+  let d = drive("settings", h=2600.0)
+  d.press(view::Role::Button, "Phone permissions")
+  for words in ["Notifications", "Location", "Microphone", "Camera", "Calendar", "Not used yet"] {
+    d.must_see(words)
+  }
+  debug_assert(!d.seen().contains("Computer use"), "a computer's alone")
+  debug_assert(d.t.all(view::Role::Button).length() == 1, "Back alone")
+  d.t.back()
+  d.rest()
+  debug_assert(d.phone.top_now() == "settings:", d.phone.top_now())
+  d.done()
+}

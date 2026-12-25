@@ -12,6 +12,20 @@ fn pta_connect(path : String, request : String) -> comma_tls::LocalIpcConn {
   c
 }
 
+// A line longer than the socket holds unread (8 KiB on macOS): `step` reads each part as it is sent.
+fn pta_send_long(path : String, request : String, step : () -> Unit) -> comma_tls::LocalIpcConn {
+  let c = match comma_tls::local_ipc_connect(path,1000) { Ok(v) => v; Err(e) => panic(e) }
+  let line = request + "\n"
+  let mut at = 0
+  while at < line.length() {
+    let end = if at + 4096 < line.length() { at + 4096 } else { line.length() }
+    debug_assert(c.write_bytes(line.slice(at,end).to_bytes(),1000).is_ok(),"write part")
+    step()
+    at = end
+  }
+  c
+}
+
 fn pta_read(c : comma_tls::LocalIpcConn) -> json::Json {
   let raw = match c.read(65536,1000) { Ok(b) => b.to_string(); Err(e) => panic(e) }
   c.close()
@@ -48,11 +62,9 @@ test "point bridge: Swift pairing, authentication, framing, FIFO, expiry and dis
   debug_assert(pta_read(invalid).get_str("error") == Some("unauthorized") && seen.length() == 0,"wrong last byte")
   let pad = StringBuilder::new()
   for _ in 0..<65536 { pad.write_string(" ") }
-  let exact = pta_connect(path,pad.to_string().slice(0,65534) + "{}")
-  step()
+  let exact = pta_send_long(path,pad.to_string().slice(0,65534) + "{}",step)
   debug_assert(pta_read(exact).get_str("error") == Some("unauthorized"),"exactly 64 KiB reaches auth")
-  let big = pta_connect(path,pad.to_string() + "X")
-  step()
+  let big = pta_send_long(path,pad.to_string() + "X",step)
   match big.read(1,1000) { Ok(b) => debug_assert(b.length() == 0,"oversize closed"); Err(e) => debug_assert(e != "timeout","not left open") }
   big.close()
   let first = ask("open"); step()

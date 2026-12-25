@@ -88,6 +88,21 @@ defmodule SalixIM.ConversationFleet do
   end
 
   @doc """
+  Tells the local conversation owner that an unknown Participant commit now has
+  an outcome, so it reads its memberships again. An owner that starts later
+  reads the settled rows itself.
+  """
+  @spec participant_settled(String.t(), String.t()) :: :ok
+  def participant_settled(group_id, conversation_id) do
+    key = ConversationActor.key(group_id, conversation_id)
+
+    for {pid, _} <- SystemsRuntime.Registry.lookup(SalixIM.ConversationRegistry, key),
+        do: Proc.send(pid, :participant_commit_settled)
+
+    :ok
+  end
+
+  @doc """
   Group collection, conversation, and participant owners registered on this
   node, as `{registry_key, pid}`. A node-local registry read with no storage
   or remote I/O.

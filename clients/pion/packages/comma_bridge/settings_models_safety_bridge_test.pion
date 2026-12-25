@@ -60,6 +60,7 @@ test "bridge round-trip: AddProfile 422 keeps the connect page, device-code poll
   let reauth_body = r.body("POST", MS_WS + "/subscription-accounts/oauth")
   debug_assert(reauth_body.contains("\"account_id\":\"pf_sub_new\"") && reauth_body.contains("\"version\":\"v7\""), "re-auth sends both non-empty account_id and version: " + reauth_body)
   r.t.dispose()
+  r.b.assert_current()
 }
 
 test "bridge round-trip: Voice delete key 500 preserves row and shows failure" {
@@ -76,12 +77,13 @@ test "bridge round-trip: Voice delete key 500 preserves row and shows failure" {
   r.answer("DELETE", MS_WS + "/voice-api-keys/vk_1", 500, "{\"error\":{\"code\":\"internal_error\",\"message\":\"boom\"}}")
   // Row must remain intact and dialog stays open with failure recorded.
   match r.b.model.settings_feed.get().voice {
-    Some(v) => debug_assert(v.keys.length() == 1 && v.keys[0].0 == "vk_1", "voice key row preserved on 500")
+    Some(v) => debug_assert(v.keys.length() == 1 && v.keys[0].id == "vk_1", "voice key row preserved on 500")
     None => debug_assert(false, "expected voice feed")
   }
   debug_assert(r.b.model.settings_dialog.get() == comma_app_state::SettingsDialog::VoiceDeleteKey("vk_1", "Desk CLI"), "delete key dialog stays open on 500")
   debug_assert(r.b.model.settings_failed("voicekey:vk_1"), "voice key delete failure recorded")
   r.t.dispose()
+  r.b.assert_current()
 }
 
 test "bridge round-trip: Plugins reconnect maps connection name for toast and carries accountLabels" {
@@ -119,4 +121,5 @@ test "bridge round-trip: Plugins reconnect maps connection name for toast and ca
     None => debug_assert(false, "unmapped reauthorized=true emits toast")
   }
   r.t.dispose()
+  r.b.assert_current()
 }

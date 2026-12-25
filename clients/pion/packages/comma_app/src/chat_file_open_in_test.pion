@@ -1,0 +1,172 @@
+// Open in on a message's file card (ChatPanelPreviewCard.tsx, ChatPanelFileOpenInMenu.tsx): the macOS app's alone, its
+// menu the system's applications then Reveal in Finder, "Opening…" while one is under way, its failure under it.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn foi_page(m : comma_app_state::AppModel, w~ : Double = 480.0, cards~ : Int = 1, seen~ : signals::Ref[Option[view::View]] = signals::ref_new(None)) -> ui::Tester {
+  let t = ui::Tester::tree(fn(root : view::View) {
+    seen.v = Some(root)
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    set_chat_layer(layer)
+    for _i in 0..<cards {
+      let _ = root.box(fn(p : view::View) { message_files_node(p, m, "reply") })
+    }
+  }, w~, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(300.0)
+  t
+}
+
+fn foi_files(m : comma_app_state::AppModel, xs : Array[comma_app_state::ChatFile]) -> Unit {
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles(xs))
+}
+
+let foi_notes : comma_app_state::ChatFile = comma_app_state::ChatFile::{ message: "reply", index: 0, name: "notes.md", mime: "text/markdown", kind: "file", path: "", size: 2048L, local: false, hosted: false }
+
+// (what the host lists for a file's name)
+fn foi_apps(names : Array[(String, String)]) -> Unit {
+  set_open_with(Some(OpenWith::{ apps: fn(_n : String) { names }, open: fn(_f : String, _a : String) { () } }))
+}
+
+fn foi_rows(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for r in t.all(view::Role::MenuItem) {
+    out.push(r.label)
+  }
+  out
+}
+
+fn foi_open(t : ui::Tester) -> Unit {
+  t.click(view::Role::Button, label=msg("ui_file_open_in"))
+  t.run_for(400.0)
+}
+
+test "a file card's Open in lists the system's applications, then Reveal in Finder; the one chosen gets the file" {
+  let m = comma_app_state::AppModel::new(tasks=[], platform=comma_app_state::Platform::MacOS)
+  let fx = effects_of(m)
+  let key = "att:reply:0"
+  foi_apps([("app.markup", "Markup"), ("app.words", "Words")])
+  foi_files(m, [foi_notes])
+  let t = foi_page(m)
+  debug_assert(t.query(view::Role::Button, label=msg("drive_preview_download", args=[("fileName", "notes.md")])) is None, "no Download on the card")
+  foi_open(t)
+  debug_assert(foi_rows(t) == ["Markup", "Words", msg("file_download_reveal_in_finder")], "its rows: \{foi_rows(t).join(", ")}")
+  let b = t.get(view::Role::Button, label=msg("ui_file_open_in")).rect
+  let row = t.get(view::Role::MenuItem, label="Markup").rect
+  debug_assert(row.1 >= b.1 + b.3 && row.0 + row.2 <= b.0 + b.2 + 1.0, "under it, at its end")
+  t.click(view::Role::MenuItem, label="Words")
+  t.run_for(400.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::OpenChatFile(key, "notes.md", "app.words", false)), "handed to the one chosen")
+  debug_assert(foi_rows(t).length() == 0, "its menu gone")
+  foi_open(t)
+  t.click(view::Role::MenuItem, label=msg("file_download_reveal_in_finder"))
+  t.run_for(400.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::OpenChatFile(key, "notes.md", "", false)), "shown in Finder")
+  // (the card itself still opens the preview)
+  t.click(view::Role::Button, label=msg("ui_file_preview", args=[("fileName", "notes.md")]))
+  t.run_for(200.0)
+  debug_assert(signals::untracked(fn() { m.sidebar_tab.get() }) == comma_app_state::SidebarTab::Files && signals::untracked(fn() { m.more.preview_tabs.get() }).active == Some(key), "the card previews it")
+  t.dispose()
+  set_open_with(None)
+}
+
+test "Open in says Opening… and takes no press while under way, then its failure on the card it was chosen on alone" {
+  let m = comma_app_state::AppModel::new(tasks=[], platform=comma_app_state::Platform::MacOS)
+  let fx = effects_of(m)
+  foi_apps([("app.words", "Words")])
+  let key = "att:reply:0"
+  foi_files(m, [foi_notes])
+  // (the same file shown twice: chosen on the first)
+  let t = foi_page(m, cards=2)
+  let buttons = fn(label : String) { t.all(view::Role::Button, label~) }
+  let first = buttons(msg("ui_file_open_in"))[0].rect
+  t.tap(first.0 + first.2 / 2.0, first.1 + first.3 / 2.0)
+  t.run_for(400.0)
+  t.click(view::Role::MenuItem, label="Words")
+  more_fed(m, comma_app_state::MoreFeed::FileOpen(key, comma_app_state::FileOpen::OpenBusy))
+  t.run_for(300.0)
+  let asked = fx.length()
+  let busy = buttons(msg("ui_file_open_in_opening"))
+  let rest = buttons(msg("ui_file_open_in"))
+  debug_assert(busy.length() == 1 && t.all(view::Role::Button, label=msg("ui_file_open_in_opening"), disabled=true).length() == 1 && rest.length() == 1 && busy[0].rect.1 < rest[0].rect.1, "Opening… on the first, held; the other as it was")
+  let r = busy[0].rect
+  t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  t.run_for(300.0)
+  debug_assert(foi_rows(t).length() == 0 && fx.length() == asked, "no menu while it is under way")
+  debug_assert(t.rect_of(msg("ui_file_open_failed")) is None, "no failure yet")
+  more_fed(m, comma_app_state::MoreFeed::FileOpen(key, comma_app_state::FileOpen::OpenFailed))
+  t.run_for(300.0)
+  let failed = t.all(view::Role::Status)
+  let bs = buttons(msg("ui_file_open_in"))
+  debug_assert(failed.length() == 1 && failed[0].label == msg("ui_file_open_failed") && bs.length() == 2, "said once, both to be pressed again: \{failed.length()}")
+  let (fx0, fy, fw, _) = failed[0].rect
+  let b = bs[0].rect
+  debug_assert(fy >= b.1 + b.3 && fy < bs[1].rect.1 && fx0 + fw <= b.0 + b.2 + 1.0, "under the first's: \{fx0},\{fy}")
+  // (tried again: its failure let go of)
+  more_fed(m, comma_app_state::MoreFeed::FileOpen(key, comma_app_state::FileOpen::OpenIdle))
+  t.run_for(300.0)
+  debug_assert(t.rect_of(msg("ui_file_open_failed")) is None, "gone once one is taken")
+  t.dispose()
+  set_open_with(None)
+}
+
+test "Open in with no application for the file says so, Reveal in Finder still there; with many its rows scroll" {
+  let m = comma_app_state::AppModel::new(tasks=[], platform=comma_app_state::Platform::MacOS)
+  foi_apps([])
+  foi_files(m, [foi_notes])
+  let t = foi_page(m)
+  foi_open(t)
+  debug_assert(foi_rows(t) == [msg("ui_file_open_in_unavailable"), msg("file_download_reveal_in_finder")], foi_rows(t).join(", "))
+  debug_assert(t.query(view::Role::MenuItem, label=msg("ui_file_open_in_unavailable"), disabled=true) is Some(_), "not to be chosen")
+  t.dispose()
+  let many : Array[(String, String)] = []
+  for i in 0..<20 {
+    many.push(("app." + i.to_string(), "Application " + i.to_string()))
+  }
+  foi_apps(many)
+  let seen : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = foi_page(m, seen~)
+  foi_open(t)
+  // (`fileApplicationsMaxHeight`: how far down its rows take a press)
+  let most = (comma_tokens::type_small.line + comma_tokens::space_sm * 2.0) * 9.5 + comma_tokens::space_sm
+  let b = t.get(view::Role::Button, label=msg("ui_file_open_in")).rect
+  let top = b.1 + b.3
+  let mut foot = top
+  guard seen.v is Some(root) else { return }
+  for dy in 0..<450 {
+    let y = top + dy.to_double()
+    match root.tree.target_at(b.0 + b.2 - 40.0, y) {
+      view::Target::Pressed(id) => match root.tree.said_of(id) { Some(s) if s.role == view::Role::MenuItem => foot = y; _ => () }
+      _ => ()
+    }
+  }
+  debug_assert(foot - top <= most + comma_tokens::space_xs && foot - top > most - comma_tokens::space_4xl, "its rows end at \{foot - top} of \{most}")
+  t.dispose()
+  set_open_with(None)
+}
+
+test "a file card has no control but its preview where there is no Open in: off macOS, with no host, a sender's own file" {
+  let only_preview = fn(m : comma_app_state::AppModel, f : comma_app_state::ChatFile, why : String) {
+    foi_files(m, [f])
+    let t = foi_page(m)
+    let bs = t.all(view::Role::Button)
+    let names : Array[String] = []
+    for b in bs {
+      names.push(b.label)
+    }
+    debug_assert(names == [msg("ui_file_preview", args=[("fileName", f.name)])], why + ": " + names.join(", "))
+    t.dispose()
+  }
+  foi_apps([("app.words", "Words")])
+  only_preview(comma_app_state::AppModel::new(tasks=[], platform=comma_app_state::Platform::Windows), foi_notes, "Windows")
+  let mac = comma_app_state::AppModel::new(tasks=[], platform=comma_app_state::Platform::MacOS)
+  only_preview(mac, comma_app_state::ChatFile::{ ..foi_notes, local: true, path: "/Users/lin/notes.md" }, "a file on the sender's computer")
+  set_open_with(None)
+  only_preview(mac, foi_notes, "no applications to ask for")
+}

@@ -61,23 +61,23 @@ fn Bridge::agent_browser_fx(self : Bridge, fx : comma_app_state::AgentBrowserFx)
     comma_app_state::AgentBrowserFx::Command(op) => send(comma_core::CoreCmd::BrowserViewCommand(op))
     comma_app_state::AgentBrowserFx::Navigate(url) => send(comma_core::CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::Navigate(url)))
     comma_app_state::AgentBrowserFx::SendText(text) => send(comma_core::CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::Text(text)))
-    comma_app_state::AgentBrowserFx::Mouse(kind, x, y, button) => {
+    comma_app_state::AgentBrowserFx::Mouse(kind, x, y, button, buttons, clicks, mods) => {
       let inp = if kind == "down" {
-        comma_protocol::BrowserViewInput::MousePressed(x, y, button, 1, 1, 0)
+        comma_protocol::BrowserViewInput::MousePressed(x, y, button, clicks, buttons, mods)
       } else if kind == "up" {
-        comma_protocol::BrowserViewInput::MouseReleased(x, y, button, 0, 1, 0)
+        comma_protocol::BrowserViewInput::MouseReleased(x, y, button, clicks, buttons, mods)
       } else {
-        comma_protocol::BrowserViewInput::MouseMoved(x, y, button, 0, 0, 0)
+        comma_protocol::BrowserViewInput::MouseMoved(x, y, button, clicks, buttons, mods)
       }
       send(comma_core::CoreCmd::BrowserViewInput(inp))
     }
-    comma_app_state::AgentBrowserFx::Wheel(x, y, dx, dy) =>
-      send(comma_core::CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MouseWheel(x, y, dx, dy, 0)))
-    comma_app_state::AgentBrowserFx::Key(kind, key, mods) => {
+    comma_app_state::AgentBrowserFx::Wheel(x, y, dx, dy, mods) =>
+      send(comma_core::CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MouseWheel(x, y, dx, dy, mods)))
+    comma_app_state::AgentBrowserFx::Key(kind, key, code, key_code, mods) => {
       let inp = if kind == "up" {
-        comma_protocol::BrowserViewInput::KeyUp(key, key, 0, mods)
+        comma_protocol::BrowserViewInput::KeyUp(key, code, key_code, mods)
       } else {
-        comma_protocol::BrowserViewInput::KeyDown(key, key, 0, mods)
+        comma_protocol::BrowserViewInput::KeyDown(key, code, key_code, mods)
       }
       send(comma_core::CoreCmd::BrowserViewInput(inp))
     }

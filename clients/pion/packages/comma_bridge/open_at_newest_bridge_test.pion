@@ -368,4 +368,5 @@ test "B23 Home: a send from history is visible before the host responds" {
   }
   debug_assert(y >= a.1 && y + 24.0 <= a.1 + a.3 && !oan_back_shown(t), "after 150ms: y=\{y} a=(\{a.1}..\{a.1 + a.3}) pill=\{oan_back_shown(t)}")
   t.dispose()
+  b.assert_current()
 }

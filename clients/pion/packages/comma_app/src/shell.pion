@@ -579,6 +579,12 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
   let is_nav = root.selected(fn() { match m.route.get().nav() { Some(n) => Some(n.message_key()); None => None } })
   let _ = root.box(fn(win : view::View) -> Unit {
     let _ = win.fill().ground(view::Live::By(fn() { comma_ui::window_ground() }))
+    // (home-reel.css `.comma-ig-reel-overlay`, `position: fixed; inset: 0`: `backdrop-filter: blur(24px) saturate(0.6)` over
+    // the whole window, its bar and rail with it, as the scrim comes and goes; the reel itself is in the layer above)
+    let veil = comma_ui::opening(win, fn() { m.ui.deck_open.get() }, reel_scrim_ms, reel_close_ms, in_ease=reel_ease_out, out_ease=reel_ease_out)
+    let _ = win
+    .blur(view::Live::By(fn() { comma_tokens::space_3xl * veil.shown(win) }))
+    .saturation(view::Live::By(fn() { 1.0 - (1.0 - reel_backdrop_saturate) * veil.shown(win) }))
     let binding_caps = fn(s : comma_app_state::Shortcut) {
       fn() {
         comma_app_state::binding_caps(comma_app_state::binding_in(signals::untracked(fn() { m.shortcut_table() }), s), m.platform)
@@ -586,7 +592,7 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
     }
     let _ = comma_ui::window_bar_node(
       win,
-      fn() { msg("shell_search_hint", args=[("shortcut", search_keys(m))]) },
+      fn() { search_hint(m) },
       fn() { m.act(comma_app_state::AppAction::Back) },
       fn() { m.act(comma_app_state::AppAction::Forward) },
       traffic_lights=traffic_lights,
@@ -746,6 +752,7 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
   app_reset_dialog(frame)
   lost_workspace_dialog(frame)
   onboarding_node(frame)
+  window_install_dialogs(frame)
   notices_node(frame, owner=Some(root))
 }
 
@@ -868,7 +875,14 @@ pub fn notices_node(f : Frame, owner~ : Option[view::View] = None) -> Unit {
           actions.push((msg(words), fn() { m.act(act) }))
         }
         let stays = if x.stays { Some(comma_ui::toast_stays_on) } else { None }
-        toaster.show(title, description=if x.said_detail != "" { msg(x.said_detail) } else if x.detail_zh != "" && locale() == comma_i18n::Locale::ZhCn { x.detail_zh } else { x.detail }, intent=match x.tone { comma_app_state::NoticeTone::NoticeDone => comma_ui::Intent::Success; comma_app_state::NoticeTone::NoticeFailed => comma_ui::Intent::Error; comma_app_state::NoticeTone::NoticeWarning => comma_ui::Intent::Warning; _ => comma_ui::Intent::Info }, stays?=stays, actions~, tertiary=x.tertiary, key=x.key, file_name=x.file_name, progress?=x.progress)
+        // (whose toast it is: their face leads it, `UserAvatar size="compact"`)
+        let (who, picture) = x.person
+        let leading : Option[(view::View) -> Unit] = if who != "" {
+          Some(fn(slot : view::View) { let _ = keyed_face(slot, m, fn() { who }, fn() { picture }, size=comma_ui::AvatarSize::AvatarCompact) })
+        } else {
+          None
+        }
+        toaster.show(title, leading?=leading, description=if x.said_detail != "" { msg(x.said_detail) } else if x.detail_zh != "" && locale() == comma_i18n::Locale::ZhCn { x.detail_zh } else { x.detail }, intent=match x.tone { comma_app_state::NoticeTone::NoticeDone => comma_ui::Intent::Success; comma_app_state::NoticeTone::NoticeFailed => comma_ui::Intent::Error; comma_app_state::NoticeTone::NoticeWarning => comma_ui::Intent::Warning; _ => comma_ui::Intent::Info }, stays?=stays, actions~, tertiary=x.tertiary, key=x.key, file_name=x.file_name, progress?=x.progress)
       }
     }
     if last != signals::untracked(fn() { seen.get() }) {
@@ -890,22 +904,20 @@ pub fn notices_node(f : Frame, owner~ : Option[view::View] = None) -> Unit {
 }
 
 ///|
-/// The search hint's keys (formatAppKeybinding: "Ctrl+K", or "⌘K" on macOS).
+/// The search hint's keys as this device keeps them (formatAppKeybinding: "Ctrl+K", "⌘K" on macOS, a sequence "G S";
+/// "" none).
 pub fn search_keys(m : comma_app_state::AppModel) -> String {
-  let caps = comma_app_state::keycaps(comma_app_state::Shortcut::GoSearch, m.platform)
-  if m.platform == comma_app_state::Platform::MacOS {
-    let mut s = ""
-    for c in caps {
-      s = s + c
-    }
-    s
-  } else {
-    let mut s = ""
-    for c in caps {
-      s = if s == "" { c } else { s + "+" + c }
-    }
-    s
-  }
+  let b = comma_app_state::binding_in(m.shortcut_table(), comma_app_state::Shortcut::GoSearch)
+  let caps = comma_app_state::binding_caps(b, m.platform)
+  let sequence = b is comma_app_state::Binding::Sequence(_, _, _)
+  caps.join(if sequence { " " } else if m.platform == comma_app_state::Platform::MacOS { "" } else { "+" })
+}
+
+///|
+/// The window bar's search hint (WindowBar.tsx `WindowBarSearch`): with its keys, or Search alone where it has none.
+pub fn search_hint(m : comma_app_state::AppModel) -> String {
+  let keys = search_keys(m)
+  if keys == "" { msg("nav_search") } else { msg("shell_search_hint", args=[("shortcut", keys)]) }
 }
 
 // (`comma_ui::page_enter` plus `chat_in_motion`: while a page or workspace fades in, overlays inside an embedded chat
@@ -1064,6 +1076,7 @@ pub fn app_root(root : view::View, m : comma_app_state::AppModel, traffic_lights
     // stage's exit on surface-smooth-out))
     page_enter_chat(root, v, ms=comma_tokens::ms_login_stage_exit)
     app_frame(v, m, route_page, traffic_lights~, layer~)
+    people_results_node(v, m)
     // (someone nearby asked to connect: the connect card, nearby.pion)
     nearby_card_node(layer, m)
   })

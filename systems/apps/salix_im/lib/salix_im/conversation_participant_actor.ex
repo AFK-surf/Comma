@@ -1010,6 +1010,7 @@ defmodule SalixIM.ConversationParticipantActor do
 
       _known ->
         {:noreply, recovered} = handle_continue(:recover, %{state | active_delivery: nil})
+        SalixIM.ConversationFleet.participant_settled(state.group_id, state.conversation_id)
         if not recovered.deleted?, do: SystemsRuntime.Server.cast(Proc.self(), :drain)
         {:noreply, recovered}
     end

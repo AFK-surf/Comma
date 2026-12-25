@@ -1,11 +1,10 @@
 // Home's desk (packages/app home/HomeFirstPrinciples.tsx, HomeReviewContent.tsx, styles/home-desk.css,
 // shell-layout.css `.comma-home-layout`): Router Chat in the center (its empty mark and words, or its thread, over the
 // compact composer), and the decision deck in a popup: "To decide" with its count, its
-// snoozed link and Refresh; the settled note with Undo; the snoozed tray; and the feed of the briefing's cards, each
-// 1px-edged and opening its source (on its platform's tint, or bare as a decision brief with its options and editable
-// draft; a drafted reply, field changes, an automation, or the source's words). A Task's card (`deck_task_card`: its
-// result, a diff table where it proposes field changes; Mark as done accepts its review on the server) is no part of
-// the deck: Tasks waiting for review and running ones live in the composer's ChatTaskPanel (RouteScreens.tsx).
+// snoozed link and Refresh; the settled note with Undo; the snoozed tray; and the briefing's cards, each opening its
+// source (a decision brief with its options and editable draft, a drafted reply, field changes, an automation, or the
+// source's words) and, in a team workspace, the Tasks waiting for review (`deck_task_card`: its result; Mark as done
+// accepts its review on the server). `home_card_head.pion` holds what a card and its glance share.
 
 import "comma_app_state"
 import "comma_icons"
@@ -26,155 +25,29 @@ fn card_bg() -> Int64 {
   if comma_ui::is_dark() { comma_ui::mix(c.bg_popup_secondary, 0.42, c.bg_popup_primary) } else { c.bg_popup_primary }
 }
 
-// (`--fp-card-pad-x: spacing-2xl`; spacing-xl on a deck narrower than 400 (`@container comma-fp-deck (width < 400px)`))
-let card_pad_x : Double = comma_tokens::space_2xl
-
-// (`--fp-card-badge-size: spacing-3xl`)
-let card_badge : Double = comma_tokens::space_3xl
-
-// (`--fp-card-inset: spacing-lg`: the text inside a card's boxes (chips, draft, main button) one inset in from its axis)
-let card_inset : Double = comma_tokens::space_lg
-
-// (a card's side padding on the deck now: `xl` under 400)
-fn pad_of(lc : DeckLocal) -> Double {
-  if (lc.narrow)() { comma_tokens::space_xl } else { card_pad_x }
-}
-
-// (`--fp-card-axis`: a briefed card's one content axis, past its logo column (pad-x + badge + lg), where its title,
-// summary, choices, draft and main action all start; under 400 no logo column to hang from: the card's own edge)
-fn axis_of(lc : DeckLocal) -> Double {
-  if (lc.narrow)() { comma_tokens::space_xl } else { card_pad_x + card_badge + comma_tokens::space_lg }
-}
-
-// (`--fp-card-ring`: border-primary; dark, 7% text-primary into it. Under the pointer (`--fp-card-ring-hover`), 16%
+// (`--fp-card-ring`: border-primary; dark, 9% text-primary into it. Under the pointer (`--fp-card-ring-hover`), 16%
 // text-primary into border-primary)
 fn card_ring(lifted : Double) -> Int64 {
   let c = comma_ui::colors()
-  let rest = if comma_ui::is_dark() { comma_ui::mix(c.text_primary, 0.07, c.border_primary) } else { c.border_primary }
+  let rest = if comma_ui::is_dark() { comma_ui::mix(c.text_primary, 0.09, c.border_primary) } else { c.border_primary }
   comma_ui::mix(comma_ui::mix(c.text_primary, 0.16, c.border_primary), lifted, rest)
 }
 
-// (`--fp-choice-bg`: the chosen chip's wash, text-primary at 6% (dark 9%))
-fn choice_bg() -> Int64 {
-  comma_ui::alpha(comma_ui::colors().text_primary, if comma_ui::is_dark() { 0.09 } else { 0.06 })
-}
-
-// (`--fp-well-bg` and `--fp-well-ring`: a briefed card's draft well, bg-secondary with no ring; dark, a well cut into
-// the sheet: 38% bg-primary into the card's ground, its own 5% text-primary hairline)
+// (`--fp-well-bg` and `--fp-well-ring`: what a card holds to be read or edited stands in a well: bg-secondary in a
+// border-primary hairline; dark, cut into the sheet: 45% bg-primary into the card's ground, its hairline 8%
+// text-primary)
 fn well_bg() -> Int64 {
   let c = comma_ui::colors()
-  if comma_ui::is_dark() { comma_ui::mix(c.bg_primary, 0.38, card_bg()) } else { c.bg_secondary }
+  if comma_ui::is_dark() { comma_ui::mix(c.bg_primary, 0.45, card_bg()) } else { c.bg_secondary }
 }
 
 fn well_ring() -> Int64 {
-  if comma_ui::is_dark() { comma_ui::alpha(comma_ui::colors().text_primary, 0.05) } else { 0L }
+  let c = comma_ui::colors()
+  if comma_ui::is_dark() { comma_ui::alpha(c.text_primary, 0.08) } else { c.border_primary }
 }
 
 // (`--fp-label-col: 88px`: a two-word label ("Yearly price") on one line)
 let label_col : Double = 88.0
-
-// (`.comma-fp-feed-card`: a 0.5px `--fp-card-ring`, rounded 2xl, card ground, shadow-xs; a card that opens lifts to
-// shadow-sm under the pointer (its ring to `--fp-card-ring-hover`), unless the pointer is on its footer or its editable
-// text, over `box-shadow 150ms ease`. Its ring is `card_edge`'s, drawn over what it holds)
-fn card_face(v : view::View, lifted~ : () -> Bool = fn() { false }) -> Unit {
-  let lift = comma_ui::eased_by(v, lifted, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-  comma_ui::face(v, fn() { comma_tokens::radius_2xl }, card_bg, shadow=fn() {
-    blend_layers(comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs), comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm), lift.shown(v))
-  })
-}
-
-// (the card's 0.5px ring over what it holds, its last part: the head's tinted ground stays inside it, as
-// `.comma-fp-feed-card`'s `overflow: hidden` clips it; dark, light on its top edge (`--fp-card-sheen`: a 0.5px line of
-// text-primary at 9%))
-fn card_edge(v : view::View, lifted~ : () -> Bool = fn() { false }) -> Unit {
-  let lift = comma_ui::eased_by(v, lifted, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-  let _ = v.box(fn(sheen : view::View) -> Unit {
-    let _ = sheen
-    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
-    .height(view::Live::Is(Some(comma_tokens::border_width_0_5)))
-    .points(view::Live::Is(false))
-    .ground(view::Live::By(fn() { if comma_ui::is_dark() { comma_ui::alpha(comma_ui::colors().text_primary, 0.09) } else { 0L } }))
-  })
-  let _ = v.box(fn(e : view::View) -> Unit {
-    let _ = e
-    .over(view::Live::Is(true))
-    .points(view::Live::Is(false))
-    .radius(view::Live::Is(comma_tokens::radius_2xl))
-    .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, card_ring(lift.shown(v))) }))
-  })
-}
-
-// (a shadow `t` of the way from `a` to `b`, layer by layer: one a lacks comes in from none (its colour clear))
-fn blend_layers(a : Array[comma_tokens::ShadowLayer], b : Array[comma_tokens::ShadowLayer], t : Double) -> Array[comma_tokens::ShadowLayer] {
-  if t <= 0.0 {
-    return a
-  }
-  if t >= 1.0 {
-    return b
-  }
-  let n = if a.length() > b.length() { a.length() } else { b.length() }
-  let out : Array[comma_tokens::ShadowLayer] = []
-  for i in 0..<n {
-    let to = if i < b.length() { b[i] } else { comma_tokens::ShadowLayer::{ ..a[i], color: a[i].color & 0xFFFFFF00L } }
-    let from = if i < a.length() { a[i] } else { comma_tokens::ShadowLayer::{ ..to, color: to.color & 0xFFFFFF00L } }
-    let at = fn(x : Double, y : Double) { x + (y - x) * t }
-    out.push(comma_tokens::ShadowLayer::{ x: at(from.x, to.x), y: at(from.y, to.y), blur: at(from.blur, to.blur), spread: at(from.spread, to.spread), color: comma_ui::mix(to.color, t, from.color) })
-  }
-  out
-}
-
-///|
-/// A card head's ground (home-desk.css `.comma-fp-feed-card-head`): a platform's colour at `--fp-tint` (6.5%, dark
-/// 11%) into the card's ground (`[data-brand]`), else bg-secondary at 70% into it.
-pub fn card_head_ground(app_id : String) -> Int64 {
-  match comma_app_state::card_brand_color(comma_app_state::card_header_brand(app_id)) {
-    Some(brand) => comma_ui::mix(brand, if comma_ui::is_dark() { 0.11 } else { 0.065 }, card_bg())
-    None => comma_ui::mix(comma_ui::colors().bg_secondary, 0.7, card_bg())
-  }
-}
-
-// (`.comma-fp-quiet-primary-btn` / `.comma-fp-quiet-icon-btn`: 32 high, rounded lg, the card's ground on a 0.5px
-// border-primary ring and shadow-xs; the main action's words text-sm medium primary `--fp-card-inset` in, or a tertiary
-// glyph in a 32 square; under the pointer bg-secondary-hover with the ring at `--fp-card-ring-hover` (the glyph
-// primary). `bare` a briefed card's icon buttons: no ring, no ground, no shadow, quaternary; bg-secondary-hover and
-// primary under the pointer. `active` lit as `[data-active="true"]`: brand-500 at 10% over the card's ground, its ring
-// brand-500 at 48% (bare: none), its glyph brand-500 (Edit in chat while its text is staged).)
-fn quiet_button(parent : view::View, label : () -> String, press : () -> Unit, icon? : comma_icons::Icon, bare~ : Bool = false, disabled~ : () -> Bool = fn() { false }, active~ : () -> Bool = fn() { false }, can_shrink~ : Bool = false, reel~ : Bool = false) -> view::View {
-  let side = if reel { comma_tokens::space_5xl } else { comma_tokens::space_4xl }
-  let radius = if reel { comma_tokens::radius_full } else { comma_tokens::radius_lg }
-  plain_button(parent, label, press, fn(b : view::View) {
-    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { !disabled() }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
-    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).height(view::Live::Is(Some(side))).shrink(view::Live::Is(if can_shrink { 1.0 } else { 0.0 })).min_width(view::Live::Is(if can_shrink { Some(0.0) } else { None })).alpha(view::Live::By(fn() { if disabled() { 0.5 } else { 1.0 } }))
-    if bare {
-      comma_ui::face(b, fn() { radius }, fn() {
-        if active() { comma_ui::mix(comma_tokens::palette_brand_500, 0.1, card_bg()) } else { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) }
-      })
-    } else {
-      comma_ui::face(b, fn() { radius }, fn() { if active() { comma_ui::mix(comma_tokens::palette_brand_500, 0.1, card_bg()) } else { comma_ui::mix(comma_ui::colors().bg_secondary_hover, hand.shown(b), card_bg()) } }, edge=fn() {
-        (comma_tokens::border_width_0_5, if active() { comma_ui::alpha(comma_tokens::palette_brand_500, 0.48) } else { card_ring(hand.shown(b)) })
-      }, shadow=fn() { if active() { [] } else { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } })
-    }
-    comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
-    match icon {
-      Some(i) => {
-        let _ = b.width(view::Live::Is(Some(side)))
-        let _ = comma_ui::icon_node(b, i, comma_tokens::space_xl, fn() { let c = comma_ui::colors(); if active() { comma_tokens::palette_brand_500 } else { comma_ui::mix(c.text_primary, hand.shown(b), if bare { c.text_quaternary } else { c.text_tertiary }) } })
-      }
-      None => {
-        let _ = b.padding(view::Live::Is((card_inset, 0.0, card_inset, 0.0)))
-        if can_shrink {
-          let _ = b.clips(view::Live::Is(true))
-          let _ = b.box(fn(w : view::View) -> Unit {
-            let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-            let _ = words_node(w, label, role_of(comma_tokens::type_scale_text_sm.size, comma_tokens::type_scale_text_sm.size), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-          })
-        } else {
-          let _ = words_node(b, label, role_of(comma_tokens::type_scale_text_sm.size, comma_tokens::type_scale_text_sm.size), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-        }
-      }
-    }
-  }, disabled~)
-}
 
 // (a quiet text button: its words in `role`, `ink` lighting to text-primary under the pointer, a `wash` ground under it
 // (none: transparent); its icon after them leaning `nudge` out under the pointer (`.comma-fp-card-ref-arrow`'s
@@ -232,14 +105,14 @@ fn author_initial(author : String) -> String {
   if t == "" { "?" } else { t.slice(0, 1) }
 }
 
-// (`.comma-fp-origin-avatar`: 20 round (compact 16), 0.5px border-primary at 70%, bg-secondary, the author's initial
-// 10.5px semibold (compact 9px) secondary; a picture, where the host can read its link-preview avatar, in its place)
-fn origin_avatar(parent : view::View, author : String, compact~ : Bool = false) -> Unit {
-  let side = if compact { 16.0 } else { 20.0 }
+// (`.comma-fp-origin-avatar`: 20 round, 0.5px border-primary, bg-secondary, the author's initial 10.5px semibold
+// secondary; a picture, where the host can read its link-preview avatar, in its place)
+fn origin_avatar(parent : view::View, author : String) -> Unit {
+  let side = 20.0
   let _ = parent.box(fn(a : view::View) -> Unit {
     let _ = a.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).clips(view::Live::Is(true))
-    comma_ui::face(a, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::alpha(comma_ui::colors().border_primary, 0.7)) })
-    let size = if compact { 9.0 } else { 10.5 }
+    comma_ui::face(a, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+    let size = 10.5
     let _ = words_node(a, fn() { author_initial(author) }, role_of(size, size), fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_semibold)
   })
 }
@@ -367,30 +240,21 @@ fn origin_meta(parent : view::View, m : comma_app_state::AppModel, o : comma_app
   })
 }
 
-// (`HomeReviewProse`: a plain excerpt as one paragraph (`plain` its role and ink; folded at 5 lines when `clamped`); a
-// structured one by its blocks (13px/1.55 secondary, `md` apart: a subject medium primary, `Key: value` facts xs, a
-// labelled paragraph its label medium, lists, rules, and a footnote xs tertiary below a rule; folded at six lines and
-// faded when `clamped`))
-fn prose_node(parent : view::View, text : String, clamped~ : () -> Bool = fn() { false }, plain_role~ : comma_tokens::TypeRole = role_of(13.5, 13.5 * 1.6), plain_ink~ : () -> Int64 = fn() { comma_ui::colors().text_secondary }, role~ : comma_tokens::TypeRole = role_of(13.0, 13.0 * 1.55), ink~ : () -> Int64 = fn() { comma_ui::colors().text_secondary }) -> Unit {
+// (`HomeReviewProse`, read whole: a plain excerpt as one paragraph (`plain_role`, `plain_ink`); a structured one by its
+// blocks (`role`, `ink`: 13px/1.55 secondary; `md` apart: a subject medium primary, `Key: value` facts xs, a labelled
+// paragraph its label medium primary, lists, rules, and a footnote xs tertiary below a rule))
+fn prose_node(parent : view::View, text : String, plain_role : comma_tokens::TypeRole, plain_ink : () -> Int64, role~ : comma_tokens::TypeRole = role_of(13.0, 13.0 * 1.55), ink~ : () -> Int64 = fn() { comma_ui::colors().text_secondary }) -> Unit {
   let p = comma_app_state::read_home_prose(text)
   if comma_app_state::is_plain_prose(p) {
-    // (`data-clamped`: five lines)
     let _ = parent.box(fn(w : view::View) -> Unit {
-      let _ = w.min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).max_height(view::Live::By(fn() { if clamped() { Some(plain_role.line * 5.0) } else { None } }))
+      let _ = w.min_width(view::Live::Is(Some(0.0)))
       let _ = ui::words_picked(w)
-      let _ = w.box(fn(inner : view::View) -> Unit {
-        let _ = inner.shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0)))
-        let _ = words_node(inner, fn() { text.trim(" \t\r\n").to_string() }, plain_role, plain_ink, wrap=true)
-      })
+      let _ = words_node(w, fn() { text.trim(" \t\r\n").to_string() }, plain_role, plain_ink, wrap=true)
     })
     return
   }
-  let fold = role.line * 6.0 + 2.0 * comma_tokens::space_md
   let _ = parent.box(fn(outer : view::View) -> Unit {
-    let _ = outer.min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
-    .max_height(view::Live::By(fn() { if clamped() { Some(fold) } else { None } }))
-    .fades(view::Live::By(fn() { if clamped() { (0.0, 0.0, 0.0, fold * 0.35) } else { (0.0, 0.0, 0.0, 0.0) } }))
-    // (the blocks keep their own height: a fold cuts them, never squeezes them)
+    let _ = outer.min_width(view::Live::Is(Some(0.0)))
     let b = outer.box(fn(inner : view::View) -> Unit {
       let _ = inner.shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_md)).min_width(view::Live::Is(Some(0.0)))
     })
@@ -422,11 +286,14 @@ fn prose_node(parent : view::View, text : String, clamped~ : () -> Bool = fn() {
             // (its lead-in label medium, then a colon (`：` after Han), the words run on after it)
             let last = label.slice(label.length() - (if label.length() >= 3 { 3 } else { label.length() }), label.length())
             let colon = if last.length() == 3 && last.code_unit_at(0) >= 0xE3 && last.code_unit_at(0) <= 0xE9 { "：" } else { ": " }
+            // (in the footnote the label keeps the words' own colour)
             let _ = host.box(fn(w : view::View) -> Unit {
-              let _ = w.min_width(view::Live::Is(Some(0.0))).words_runs(view::Live::Is([
-                text::Run::{ ..text::plain(label + colon), weight: comma_tokens::weight_medium },
-                text::plain(t),
-              ]), look=comma_ui::words_in(r, wrap=true)).ink(view::Live::By(words_ink))
+              let _ = w.min_width(view::Live::Is(Some(0.0))).words_runs(view::Live::By(fn() {
+                [
+                  text::Run::{ ..text::plain(label + colon), weight: comma_tokens::weight_medium, color: if small { words_ink() } else { comma_ui::colors().text_primary } },
+                  text::plain(t),
+                ]
+              }), look=comma_ui::words_in(r, wrap=true)).ink(view::Live::By(words_ink))
             })
           }
         }
@@ -501,20 +368,23 @@ fn field_diff_table(parent : view::View, rows : Array[comma_app_state::FieldDiff
   })
 }
 
-// (`.comma-fp-card-field-label`: 11.5px/16 regular tertiary)
-fn field_label(parent : view::View, words : String) -> Unit {
-  let _ = words_node(parent, fn() { words }, role_of(11.5, 16.0), fn() { comma_ui::colors().text_tertiary })
-}
-
-// (`HomeEditableDraft` / `.comma-fp-editable`: text the card proposes, edited where it stands. At rest it reads as the
-// card's body (13.5px/1.6 primary on no ground, a wash of bg-secondary at 52% under the pointer, a hairline once
-// focused, rounded lg); on a briefed card (`soft`) a soft box: bg-secondary, a 0.5px edge under the pointer, rounded xl,
-// `padding 9px 10px`, 13px/1.55. `edited` hears each change. An empty one (none proposed) waits as a quiet dashed Add a
+// (`HomeEditableDraft` / `.comma-fp-editable`: words the card proposes, edited where they stand: a well (`padding md lg`,
+// rounded xl, 13px on 1.6) whose hairline is the card's under the pointer; focused, the sheet's own ground, its hairline
+// 28% text-primary into border-primary and a 3px halo of text-primary at 6%. Its box never changes size as the caret
+// lands. `fills`: it takes the height its place has, its words scrolling inside; else as tall as they are, 16 lines at
+// most. `edited` hears each change; `box_ref` is told its box. An empty one (none proposed) waits as a quiet dashed Add a
 // note.)
-fn editable_draft(parent : view::View, value : String, label : String, edited : (String) -> Unit, soft~ : Bool = false, field_view_ref? : signals::Ref[Option[view::View]], proposed_fn? : () -> String, is_dirty? : () -> Bool, label_fn? : () -> String) -> Unit {
+fn editable_draft(parent : view::View, value : String, label : String, edited : (String) -> Unit, fills~ : Bool = false, box_ref? : signals::Ref[Option[view::View]], field_view_ref? : signals::Ref[Option[view::View]], proposed_fn? : () -> String, is_dirty? : () -> Bool, label_fn? : () -> String) -> Unit {
   let adding = signals::signal(false)
+  let fill = fn(v : view::View) {
+    if fills {
+      let _ = v.grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))
+    }
+  }
   let _ = parent.box(fn(host : view::View) -> Unit {
+    fill(host)
     host.switch_by(fn() { value.trim(" \t\r\n").to_string() == "" && !adding.get() }, fn(slot : view::View, empty : Bool) -> Unit {
+      fill(slot)
       if empty {
         let _ = plain_button(slot, fn() { msg("home_review_add_note") }, fn() { comma_ui::cause(fn() { adding.set(true) }) }, fn(b : view::View) {
           let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
@@ -543,6 +413,11 @@ fn editable_draft(parent : view::View, value : String, label : String, edited : 
       }
       let typed : signals::Ref[Option[view::View]] = signals::ref_new(None)
       let _ = slot.box(fn(box : view::View) -> Unit {
+        fill(box)
+        match box_ref {
+          Some(r) => r.v = Some(box)
+          None => ()
+        }
         let focused = fn() {
           match typed.v {
             Some(t) => t.focused()
@@ -550,39 +425,28 @@ fn editable_draft(parent : view::View, value : String, label : String, edited : 
           }
         }
         let hand = comma_ui::eased_by(box, fn() { comma_ui::lit(box, fn() { true }) && !focused() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-        // (a briefed card's well (`.comma-fp-feed-card[data-brief="true"] .comma-fp-editable`): text-sm on its 20px
-        // line, `padding 9px --fp-card-inset`, at least the line and `md` each side and its rings tall, rounded xl, the
-        // well's ground and ring; under the pointer a border-primary ring; focused, the sheet's own ground, a ring 28%
-        // text-primary into border-primary and a 3px halo of text-primary at 6%. Its box never changes size.)
-        let size = if soft { comma_tokens::type_scale_text_sm.size } else { 13.5 }
-        let line = if soft { comma_tokens::type_scale_text_sm.line } else { 13.5 * 1.6 }
-        let _ = box.padding(view::Live::Is(if soft { (card_inset, 9.0, card_inset, 9.0) } else { (8.0, 6.0, 8.0, 6.0) })).margin(view::Live::Is(if soft { (0.0, 0.0, 0.0, 0.0) } else { (-8.0, -6.0, -8.0, -6.0) })).min_height(view::Live::Is(Some(if soft { line + comma_tokens::space_md * 2.0 + 2.0 } else { line + 12.0 }))).cursor(view::Live::Is(Some(view::Cursor::IBeam))).on_menu(fn(_ev : view::Menu) { () })
-        comma_ui::face(box, fn() { if soft { comma_tokens::radius_xl } else { comma_tokens::radius_lg } }, fn() {
+        let role = comma_ui::with_line(comma_tokens::type_scale_text_sm, comma_tokens::type_scale_text_sm.size * 1.6)
+        let _ = box.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).cursor(view::Live::Is(Some(view::Cursor::IBeam))).on_menu(fn(_ev : view::Menu) { () })
+        if !fills {
+          let _ = box.min_height(view::Live::Is(Some(comma_tokens::type_scale_text_sm.line + comma_tokens::space_md * 2.0 + 2.0)))
+        }
+        comma_ui::face(box, fn() { comma_tokens::radius_xl }, fn() { if focused() { card_bg() } else { well_bg() } }, edge=fn() {
           let c = comma_ui::colors()
-          if focused() { card_bg() } else if soft { well_bg() } else { comma_ui::alpha(comma_ui::mix(c.bg_secondary, 0.52, 0L), hand.shown(box)) }
-        }, edge=fn() {
-          let c = comma_ui::colors()
-          if focused() {
-            (if soft { comma_tokens::border_width_0_5 } else { comma_tokens::border_width_default }, comma_ui::mix(c.text_primary, if soft { 0.28 } else { 0.22 }, c.border_primary))
-          } else if soft {
-            (comma_tokens::border_width_0_5, if comma_ui::is_dark() { comma_ui::mix(c.border_primary, hand.shown(box), well_ring()) } else { comma_ui::alpha(c.border_primary, hand.shown(box)) })
-          } else {
-            (comma_tokens::border_width_default, 0L)
-          }
+          (comma_tokens::border_width_0_5, if focused() { comma_ui::mix(c.text_primary, 0.28, c.border_primary) } else { comma_ui::mix(card_ring(1.0), hand.shown(box), well_ring()) })
         }, shadow=fn() {
-          if soft && focused() { [comma_tokens::ShadowLayer::{ x: 0.0, y: 0.0, blur: 0.0, spread: 3.0, color: comma_ui::alpha(comma_ui::colors().text_primary, 0.06) }] } else { [] }
+          if focused() { [comma_tokens::ShadowLayer::{ x: 0.0, y: 0.0, blur: 0.0, spread: 3.0, color: comma_ui::alpha(comma_ui::colors().text_primary, 0.06) }] } else { [] }
         })
         let t = ui::field(
           box,
           field,
           label=match label_fn { Some(lf) => signals::untracked(lf); None => label },
           min_lines=1,
-          max_lines=16,
+          max_lines=if fills { 3 } else { 16 },
           enter_sends=false,
           edited~,
           submitted=fn(_s : String) { () },
-          size_by=fn() { size },
-          line~,
+          size_by=fn() { role.size },
+          line=role.line,
           colors_by=fn() {
             let c = comma_ui::colors()
             (c.text_primary, c.text_placeholder, c.fg_brand_primary)
@@ -595,7 +459,19 @@ fn editable_draft(parent : view::View, value : String, label : String, edited : 
           }
           None => ()
         }
+        // (HomeReviewContent.tsx `onKeyDown`: Escape leaves the field; the surface around it, a queue, stays)
+        let _ = t.on_focused_key_first(fn(k : view::Key) -> Bool {
+          if k.code != ui::key_escape || field.composing() {
+            return false
+          }
+          field.let_go()
+          true
+        })
         typed.v = Some(t)
+        // (HomeReviewContent.tsx: Add a note opens the field with the focus)
+        if signals::untracked(fn() { adding.get() }) {
+          let _ = t.ask_focus()
+        }
         match field_view_ref {
           Some(r) => r.v = Some(t)
           None => ()
@@ -606,21 +482,19 @@ fn editable_draft(parent : view::View, value : String, label : String, edited : 
 }
 
 // What the deck keeps for its cards while Home shows it (HomeFirstPrinciples.tsx's own state, by card): the option
-// chosen, the words edited (by card and option), the cards whose Original is open and whose words are shown in full,
-// one more `reset` each time a card's words go back to its own, whether the deck is narrow (under 400: a card's
-// actions fold into More), and what leaving the deck for Router Chat does (Edit in chat closes the deck's sheet).
+// chosen, the words edited (by card and option), one more `reset` each time a card's words go back to its own, the last
+// act of bringing a card to the reader its wash answered, and what leaving the deck for Router Chat does (Edit in chat
+// closes the deck's sheet).
 pub struct DeckLocal {
   option : signals::Signal[Array[(String, Int)]]
   edits : signals::Signal[Array[(String, String)]]
-  originals : signals::Signal[Array[String]]
-  unfolded : signals::Signal[Array[String]]
   resets : signals::Signal[Array[(String, Int)]]
-  narrow : () -> Bool
+  flashed : signals::Ref[Int]
   leave : () -> Unit
 }
 
-fn DeckLocal::new(narrow : () -> Bool, leave~ : () -> Unit = fn() { () }) -> DeckLocal {
-  DeckLocal::{ option: signals::signal([]), edits: signals::signal([]), originals: signals::signal([]), unfolded: signals::signal([]), resets: signals::signal([]), narrow, leave }
+fn DeckLocal::new(leave~ : () -> Unit = fn() { () }) -> DeckLocal {
+  DeckLocal::{ option: signals::signal([]), edits: signals::signal([]), resets: signals::signal([]), flashed: signals::ref_new(0), leave }
 }
 
 fn pair_get[T](xs : Array[(String, T)], key : String) -> Option[T] {
@@ -653,20 +527,6 @@ fn pair_drop[T](s : signals::Signal[Array[(String, T)]], key : String) -> Unit {
   s.set(next)
 }
 
-fn toggle_in(s : signals::Signal[Array[String]], id : String) -> Unit {
-  let now = signals::untracked(fn() { s.get() })
-  let next : Array[String] = []
-  for x in now {
-    if x != id {
-      next.push(x)
-    }
-  }
-  if !now.contains(id) {
-    next.push(id)
-  }
-  s.set(next)
-}
-
 // (the option chosen on a card, held to its brief's options)
 fn DeckLocal::chosen(self : DeckLocal, id : String, count : Int) -> Int {
   let i = pair_get(self.option.get(), id).unwrap_or(0)
@@ -679,56 +539,49 @@ fn draft_key(id : String, brief : Bool, option : Int) -> String {
 }
 
 ///|
-/// A Task's card in the deck (HomeFirstPrinciples.tsx renderCard for a Task: `.comma-fp-feed-card`), `t` the task: the
-/// whole card opens it (not its footer); its head (the bubble-alert badge, its title, Details 12px/18); its result (a
-/// Worker's `Field: old -> new` lines as the diff table, else Markdown folded at about seven lines with Show more); Mark
-/// as done (its review accepted on the server, `tasks.accept`) and the snooze bell.
-pub fn deck_task_card(parent : view::View, f : Frame, t : comma_app_state::TaskItem, open_task~ : (String) -> Unit = fn(_id : String) { () }, eager~ : Bool = true, in_reel~ : Bool = false, head_drag? : (view::Drag) -> Unit, drag_suppressed? : signals::Ref[Bool]) -> view::View {
+/// A Task's card in the deck (HomeFirstPrinciples.tsx `renderFeedCard` for a Task, as it stands in the reel), `t` the
+/// task: the whole card opens it (not its footer); its head (the bubble-alert glyph, where it comes from, when it last
+/// changed, its title); its result under Context (a Worker's `Field: old -> new` lines as the diff table, else Markdown,
+/// whole: the card's body scrolls); Details and Mark as done (its review accepted on the server, `tasks.accept`).
+pub fn deck_task_card(parent : view::View, f : Frame, t : comma_app_state::TaskItem, open_task~ : (String) -> Unit = fn(_id : String) { () }, eager~ : Bool = true, local? : DeckLocal, body_scroll? : view::Scroll, head_drag? : (view::Drag) -> Unit, grabs~ : () -> Bool = fn() { false }, drag_suppressed? : signals::Ref[Bool]) -> view::View {
   let m = f.model
   let tid = t.id
-  // (Show more unfolds the whole report; Show less folds it again)
-  let unfolded = signals::signal(false)
+  let lc = match local {
+    Some(l) => l
+    None => DeckLocal::new()
+  }
   let asked = signals::signal(false)
   let foot_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
-  let inline_open = fn(host : view::View) {
-    let _ = text_button(host, fn() { msg("home_review_task_open_conversation") }, fn() { open_task(tid) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, pad=(comma_tokens::space_xs, 2.0, comma_tokens::space_xs, 2.0), wash=fn() { comma_ui::colors().bg_quaternary }, icon=(ic("ArrowRightIcon"), 12.0), nudge=ref_arrow_nudge)
+  // (`.comma-fp-card-inline-open`: 13px/20 tertiary, primary under the pointer, its arrow 13, 4 apart, 2px further on)
+  let inline_open = fn(host : view::View, label : () -> String, go : () -> Unit) {
+    let _ = text_button(host, label, go, role_of(13.0, 20.0), fn() { comma_ui::colors().text_tertiary }, icon=(ic("ArrowRightIcon"), 13.0), nudge=ref_arrow_nudge)
   }
-  let draw_markdown = fn(host : view::View, text : String) {
-    let mut line_breaks = 0
-    for i in 0..<text.length() {
-      if text.code_unit_at(i) == 0x0A {
-        line_breaks += 1
-      }
-    }
-    let can_fold = text.length() > 280 || line_breaks >= 7
-    // (the result's body section `padding 0 18px`, `gap 6px`)
-    let _ = host.box(fn(secs : view::View) -> Unit {
-      let _ = secs.padding(view::Live::Is((card_pad_x, 0.0, card_pad_x, 0.0))).gap(view::Live::Is(6.0))
-      // (`.comma-fp-card-markdown`: 13.5px on 1.6, text-secondary, strong text-primary; folded at 13.5 × 1.6 × 7 and
-      // faded from 70% of it when overflowing)
-      let role = role_of(13.5, 13.5 * 1.6)
-      let doc = markdown::parse_document(text, comma_ui::markdown_options())
-      let _ = secs.box(fn(md : view::View) -> Unit {
-        let _ = md.max_height(view::Live::By(fn() { if !can_fold || unfolded.get() { None } else { Some(13.5 * 1.6 * 7.0) } })).clips(view::Live::Is(true)).fades(view::Live::By(fn() { if !can_fold || unfolded.get() { (0.0, 0.0, 0.0, 0.0) } else { (0.0, 0.0, 0.0, 13.5 * 1.6 * 7.0 * 0.3) } }))
-        let _ = ui::words_picked(md)
-        md_blocks(md, doc.blocks, role~, heading_role=role_of(13.5, 13.5 * 1.5), model=m)
-      })
-      if can_fold {
-        // (`.comma-fp-expand-prose-btn`: text-xs medium tertiary, `margin-top xs`, `-sm` left, `2px sm`)
-        let _ = secs.box(fn(more : view::View) -> Unit {
-          let _ = more.row(view::Live::Is(true)).margin(view::Live::Is((-comma_tokens::space_sm, comma_tokens::space_xs, 0.0, 0.0)))
-          let label = fn() { if unfolded.get() { msg("home_review_show_less") } else { msg("home_review_show_more") } }
-          let _ = text_button(more, label, fn() { comma_ui::cause(fn() { unfolded.set(!signals::untracked(fn() { unfolded.get() })) }) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, pad=(comma_tokens::space_sm, 2.0, comma_tokens::space_sm, 2.0), wash=fn() { comma_ui::colors().sidebar_bg_item })
-        })
-      }
+  let open_conversation = fn(host : view::View) { inline_open(host, fn() { msg("home_review_task_open_conversation") }, fn() { open_task(tid) }) }
+  // (`.comma-fp-task-preview-note`: words and what to do about them on one wrapping row, 13px/20 tertiary, 10 apart)
+  let note_row = fn(host : view::View, body : (view::View) -> Unit) {
+    let _ = host.box(fn(note : view::View) -> Unit {
+      let _ = note.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0)).min_width(view::Live::Is(Some(0.0)))
+      body(note)
+    })
+  }
+  let note_words = fn(note : view::View, words : () -> String) {
+    let _ = words_node(note, words, role_of(13.0, 20.0), fn() { comma_ui::colors().text_tertiary }, wrap=true)
+  }
+  let markdown_of = fn(host : view::View, text : String, foot : Double) {
+    // (`.comma-fp-card-markdown`: 13.5px on 1.6, text-secondary, strong text-primary, its headings 13.5px semibold)
+    let doc = markdown::parse_document(text, comma_ui::markdown_options())
+    let _ = host.box(fn(md : view::View) -> Unit {
+      let _ = md.min_width(view::Live::Is(Some(0.0))).margin(view::Live::Is((0.0, 0.0, 0.0, foot)))
+      let _ = ui::words_picked(md)
+      md_blocks(md, doc.blocks, role=role_of(13.5, 13.5 * 1.6), heading_role=role_of(13.5, 13.5 * 1.5), model=m)
     })
   }
   // (`HomeReviewResult`: two or more `Field: old -> new` lines are the diff table (five at most), the lines around them
-  // a note above it; else the folded Markdown)
+  // a note above it; else its Markdown)
   let draw_report = fn(host : view::View, text : String) {
     let diffs = comma_app_state::parse_field_diff_lines(text)
     if diffs.length() < 2 {
-      draw_markdown(host, text)
+      markdown_of(host, text, 0.0)
       return
     }
     let keep : Array[String] = []
@@ -750,26 +603,16 @@ pub fn deck_task_card(parent : view::View, f : Frame, t : comma_app_state::TaskI
       }
     }
     let _ = host.box(fn(sec : view::View) -> Unit {
-      let _ = sec.padding(view::Live::Is((card_pad_x, 0.0, card_pad_x, 0.0))).gap(view::Live::Is(comma_tokens::space_md))
+      let _ = sec.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_md))
       if note != "" {
-        let doc = markdown::parse_document(note, comma_ui::markdown_options())
-        let _ = sec.box(fn(md : view::View) -> Unit {
-          let _ = md.margin(view::Live::Is((0.0, 0.0, 0.0, 2.0)))
-          md_blocks(md, doc.blocks, role=role_of(13.5, 13.5 * 1.6), heading_role=role_of(13.5, 13.5 * 1.5), model=m)
-        })
+        // (`.comma-fp-card-result-note { margin-bottom: 2px }`)
+        markdown_of(sec, note, 2.0)
       }
       field_diff_table(sec, rows)
     })
   }
   parent.box(fn(card : view::View) -> Unit {
-    let _ = card.clips(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
-    if in_reel {
-      let _ = card.fill()
-    } else {
-      card_face(card, lifted=fn() {
-        card.pointed_in() && !(match foot_ref.v { Some(ft) => ft.pointed() || ft.pointed_in(); None => false })
-      })
-    }
+    let _ = card.fill().clips(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
     // (the card's surface opens the Task, as its Details does; its footer never does)
     let _ = card.presses(view::Live::Is(true)).on_press(fn() {
       match drag_suppressed {
@@ -782,125 +625,90 @@ pub fn deck_task_card(parent : view::View, f : Frame, t : comma_app_state::TaskI
       }
       open_task(tid)
     })
-    // (head: `gap 10px; padding 12px 18px`, badge/title/meta share the title's first-line vertical midpoint)
-    let _ = card.box(fn(head : view::View) -> Unit {
-      match head_drag {
-        Some(hd) => { let _ = head.on_drag(hd) }
-        None => ()
-      }
-      let _ = head
-      .row(view::Live::Is(true))
-      .lines_up_first_line(view::Live::Is(true))
-      .gap(view::Live::Is(10.0))
-      .padding(view::Live::Is((card_pad_x, comma_tokens::space_lg, card_pad_x, comma_tokens::space_lg)))
-      .ground(view::Live::By(fn() { card_head_ground("") }))
-      // (`.comma-fp-card-icon-badge`: 22, 0.5px border-primary at 75%, rounded 6px, card ground, shadow-xs; a Task's
-      // glyph (`comma-review-glyph-task`: BubbleAlertIcon) 14, text-secondary)
-      let _ = head.box(fn(badge : view::View) -> Unit {
-        let _ = badge.width(view::Live::Is(Some(card_badge))).height(view::Live::Is(Some(card_badge))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-        comma_ui::face(badge, fn() { 6.0 }, card_bg, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::alpha(comma_ui::colors().border_primary, 0.75)) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
-        let _ = comma_ui::icon_node(badge, ic("BubbleAlertIcon"), 14.0, fn() { comma_ui::colors().text_secondary })
-      })
-      let _ = head.box(fn(ti : view::View) -> Unit {
-        let _ = ti.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        let _ = words_node(ti, fn() { t.title }, role_of(13.0, 19.0), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true, max_lines=2)
-      })
-      // (`.comma-fp-card-time`: 13px/20 tabular-nums quaternary, beside Details; full time on hover)
-      if t.updated_ms > 0L {
-        let time_look = view::WordsLook::{ ..comma_ui::words_in(role_of(13.0, 20.0), max_lines=1), tabular: Some(true) }
-        let tm = head.box(fn(tv : view::View) -> Unit {
-          let _ = tv.shrink(view::Live::Is(0.0))
-          let _ = tv.words(view::Live::By(fn() { comma_app_state::deck_relative_date(t.updated_ms, m.clock.get(), locale() == comma_i18n::Locale::ZhCn) }), look=time_look).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
-        })
-        comma_ui::tooltip_node(f.layer, tm, fn() { comma_app_state::deck_full_stamp(t.updated_ms, locale() == comma_i18n::Locale::ZhCn) })
-      }
-      // (`.comma-fp-card-details-btn`: 12px/18 tertiary, text-primary under the pointer)
-      let _ = text_button(head, fn() { msg("home_review_task_details") }, fn() { open_task(tid) }, role_of(12.0, 18.0), fn() { comma_ui::colors().text_tertiary })
-    })
-    // (sections: `padding-block 14px 2px`)
-    let _ = card.box(fn(secs : view::View) -> Unit {
-      let _ = secs.padding(view::Live::Is((0.0, 14.0, 0.0, 2.0))).gap(view::Live::Is(comma_tokens::space_lg))
-      if in_reel {
-        let _ = secs.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))
-      }
-      let report = t.report.trim(" \t\r\n").to_string()
-      if report != "" {
-        draw_report(secs, report)
-      } else {
-        // (HomeTaskReviewPreview.tsx: fetch lightweight 20-message preview eagerly for the first 8 cards, or on demand)
+    let _ = card_head_node(
+      card,
+      m,
+      fn() { t.title },
+      fn() { task_card_source() },
+      at=fn() { t.updated_ms },
+      layer=f.layer,
+      drag?=head_drag,
+      grabs~,
+    )
+    card_body_node(card, scroll?=body_scroll, fn(secs : view::View) {
+      card_block(secs, fn(sec : view::View) {
+        block_label(sec, fn() { msg("home_deck_context") })
+        let report = t.report.trim(" \t\r\n").to_string()
+        if report != "" {
+          draw_report(sec, report)
+          return
+        }
+        // (HomeTaskReviewPreview.tsx: a light 20-message preview read at once, or on demand)
         let requested = signals::signal(false)
-        secs.reacts(fn() { eager || asked.get() }, fn(go : Bool) -> Unit {
+        sec.reacts(fn() { eager || asked.get() }, fn(go : Bool) -> Unit {
           if go && !signals::untracked(fn() { requested.get() }) && signals::untracked(fn() { m.task_preview_of(tid) }) == None {
             requested.set(true)
             m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadTaskPreview(tid))))
           }
         })
-        let _ = secs.box(fn(slot : view::View) -> Unit {
-          slot.switch_by(fn() { (m.task_preview_of(tid), asked.get()) }, fn(pv : view::View, st : (Option[comma_app_state::TaskPreviewState], Bool)) -> Unit {
-            match st.0 {
-              Some(comma_app_state::TaskPreviewState::PreviewReady(txt)) => {
-                let clean = txt.trim(" \t\r\n").to_string()
-                if clean != "" {
-                  draw_report(pv, clean)
-                } else {
-                  let _ = pv.box(fn(note : view::View) -> Unit {
-                    let _ = note.padding(view::Live::Is((card_pad_x, 0.0, card_pad_x, 0.0))).gap(view::Live::Is(comma_tokens::space_xs))
-                    let _ = words_node(note, fn() { msg("home_review_task_result_empty") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, wrap=true)
-                    let _ = note.box(fn(row : view::View) -> Unit {
-                      let _ = row.row(view::Live::Is(true)).margin(view::Live::Is((-comma_tokens::space_xs, 0.0, 0.0, 0.0)))
-                      inline_open(row)
-                    })
-                  })
-                }
-              }
-              Some(comma_app_state::TaskPreviewState::PreviewFailed) => {
-                let _ = pv.box(fn(note : view::View) -> Unit {
-                  let _ = note.padding(view::Live::Is((card_pad_x, 0.0, card_pad_x, 0.0))).gap(view::Live::Is(comma_tokens::space_xs))
-                  let _ = words_node(note, fn() { msg("home_review_task_result_failed") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-                  let _ = note.box(fn(acts : view::View) -> Unit {
-                    let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).margin(view::Live::Is((-comma_tokens::space_xs, 0.0, 0.0, 0.0)))
-                    let _ = text_button(acts, fn() { msg("common_retry") }, fn() {
-                      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadTaskPreview(tid))))
-                    }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, pad=(comma_tokens::space_xs, 2.0, comma_tokens::space_xs, 2.0), wash=fn() { comma_ui::colors().bg_quaternary })
-                    inline_open(acts)
-                  })
-                })
-              }
-              None if !eager && !st.1 => {
-                let _ = pv.box(fn(note : view::View) -> Unit {
-                  let _ = note.row(view::Live::Is(true)).padding(view::Live::Is((card_pad_x - comma_tokens::space_xs, 0.0, card_pad_x, 0.0)))
-                  let _ = text_button(note, fn() { msg("home_review_task_result_show") }, fn() { comma_ui::cause(fn() { asked.set(true) }) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, pad=(comma_tokens::space_xs, 2.0, comma_tokens::space_xs, 2.0), wash=fn() { comma_ui::colors().bg_quaternary }, icon=(ic("ArrowRightIcon"), 12.0), nudge=ref_arrow_nudge)
-                })
-              }
-              _ => {
-                // (`.comma-fp-task-preview-skeleton` in `HomeTaskReviewPreview.tsx`: two subtle rounded lines while loading)
-                let _ = pv.box(fn(sk : view::View) -> Unit {
-                  let _ = sk.padding(view::Live::Is((card_pad_x, 2.0, card_pad_x, 0.0))).gap(view::Live::Is(9.0)).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("home_review_task_result_loading")))))
-                  let _ = sk.box(fn(l1 : view::View) -> Unit {
-                    let _ = l1.height(view::Live::Is(Some(12.0))).radius(view::Live::Is(comma_tokens::radius_sm)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
-                  })
-                  let _ = sk.box(fn(l2 : view::View) -> Unit {
-                    let _ = l2.width(view::Live::By(fn() { let (_x, _y, w, _h) = sk.rect(); Some((w - 2.0 * card_pad_x) * 0.62) })).height(view::Live::Is(Some(12.0))).radius(view::Live::Is(comma_tokens::radius_sm)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
-                  })
+        sec.switch_by(fn() { (m.task_preview_of(tid), asked.get()) }, fn(pv : view::View, st : (Option[comma_app_state::TaskPreviewState], Bool)) -> Unit {
+          let _ = pv.min_width(view::Live::Is(Some(0.0)))
+          match st.0 {
+            Some(comma_app_state::TaskPreviewState::PreviewReady(txt)) => {
+              let clean = txt.trim(" \t\r\n").to_string()
+              if clean != "" {
+                draw_report(pv, clean)
+              } else {
+                note_row(pv, fn(note : view::View) {
+                  note_words(note, fn() { msg("home_review_task_result_empty") })
+                  open_conversation(note)
                 })
               }
             }
-          })
+            Some(comma_app_state::TaskPreviewState::PreviewFailed) => {
+              note_row(pv, fn(note : view::View) {
+                note_words(note, fn() { msg("home_review_task_result_failed") })
+                // (`.comma-fp-task-preview-retry`: 13px/20 medium secondary, primary under the pointer)
+                let _ = text_button(note, fn() { msg("common_retry") }, fn() {
+                  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadTaskPreview(tid))))
+                }, role_of(13.0, 20.0), fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+                open_conversation(note)
+              })
+            }
+            None if !eager && !st.1 => {
+              note_row(pv, fn(note : view::View) {
+                inline_open(note, fn() { msg("home_review_task_result_show") }, fn() { comma_ui::cause(fn() { asked.set(true) }) })
+              })
+            }
+            _ => {
+              // (`.comma-fp-task-preview-skeleton`: two lines 12 high, 9 apart, the second 62%, `padding-block 16px 14px`)
+              let _ = pv.box(fn(sk : view::View) -> Unit {
+                let _ = sk.padding(view::Live::Is((0.0, 16.0, 0.0, 14.0))).gap(view::Live::Is(9.0)).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("home_review_task_result_loading")))))
+                let bar = fn(share : Double) {
+                  let _ = sk.box(fn(l : view::View) -> Unit {
+                    let _ = l.width(view::Live::By(fn() { match sk.laid_size_told() { Some((w, _)) => Some(w * share); None => None } })).height(view::Live::Is(Some(12.0))).radius(view::Live::Is(comma_tokens::radius_sm)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
+                  })
+                }
+                bar(1.0)
+                bar(0.62)
+              })
+            }
+          }
         })
-      }
+      })
     })
-    // (footer: `gap 8px; padding 14px 18px`; Mark as done (busy while the server takes it))
-    let foot = card.box(fn(foot : view::View) -> Unit {
-      let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((card_pad_x, 14.0, card_pad_x, 14.0))).presses(view::Live::Is(true)).on_press(fn() { () }).cursor(view::Live::Is(None))
-      let busy = fn() { m.ui.accepting.get().contains(tid) }
-      let _ = quiet_button(foot, fn() { msg("home_review_action_approve_task") }, fn() {
+    // (a Task is done by its main action; dismissing it would only hide it until the next read. It is talked to in its
+    // own conversation: Details)
+    let foot = card_foot_node(card, fn(foot : view::View) {
+      let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+      let _ = deck_action_node(foot, ic("ArrowUpRightIcon"), fn() { msg("home_review_task_details") }, fn() { open_task(tid) })
+      let _ = spring_node(foot)
+      let _ = deck_primary_node(foot, fn() { msg("home_review_action_approve_task") }, fn() {
         m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AcceptReview(tid)))
-      }, disabled=busy)
+      }, disabled=fn() { m.ui.accepting.get().contains(tid) })
     })
     foot_ref.v = Some(foot)
-    if !in_reel {
-      card_edge(card)
-    }
+    card_flash_node(card, m, "task:" + tid, lc.flashed)
   })
 }
 
@@ -949,6 +757,7 @@ fn settle_kind(p : comma_app_state::ReviewPrimary) -> comma_app_state::SettleKin
     comma_app_state::ReviewPrimary::PrimaryApplyChanges => comma_app_state::SettleKind::SettledApplied
     comma_app_state::ReviewPrimary::PrimaryCreateAutomation => comma_app_state::SettleKind::SettledCreated
     comma_app_state::ReviewPrimary::PrimaryApproveTask => comma_app_state::SettleKind::SettledApproved
+    comma_app_state::ReviewPrimary::PrimaryStartTask(_) => comma_app_state::SettleKind::SettledHanded
     _ => comma_app_state::SettleKind::SettledStarted
   }
 }
@@ -998,16 +807,22 @@ fn preview_line(text : String, max : Int) -> String {
   }
 }
 
-// (Link context menu for Home cards and daily meeting links: Open in External Browser, Open in Comma, Copy link)
-fn home_link_menu(layer : comma_ui::Layer, anchor : view::View, m : comma_app_state::AppModel, url : String, allow~ : () -> Bool = fn() { true }) -> Unit {
+// (an address Home shows opened inside Comma, read through the connection it was found in ("" not known))
+fn open_in_comma(m : comma_app_state::AppModel, url : String, source_id : String) -> Unit {
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenInComma(url, source_id)))
+}
+
+// (Link context menu for Home cards and daily meeting links: Open in External Browser, Open in Comma (`in_comma` where
+// it does more than that), Copy link)
+fn home_link_menu(layer : comma_ui::Layer, anchor : view::View, m : comma_app_state::AppModel, url : String, source_id~ : String = "", allow~ : () -> Bool = fn() { true }) -> Unit {
   if url == "" {
     return
   }
-  home_link_menu_live(layer, anchor, m, fn() { url }, allow~)
+  home_link_menu_live(layer, anchor, m, fn() { url }, allow~, in_comma=fn(u : String) { open_in_comma(m, u, source_id) })
 }
 
 // (Reactive link context menu: reads current URL on open and on each menu item click, covering both URL updates and `"" -> url`)
-fn home_link_menu_live(layer : comma_ui::Layer, anchor : view::View, m : comma_app_state::AppModel, url_fn : () -> String, allow~ : () -> Bool = fn() { true }) -> Unit {
+fn home_link_menu_live(layer : comma_ui::Layer, anchor : view::View, m : comma_app_state::AppModel, url_fn : () -> String, allow~ : () -> Bool = fn() { true }, in_comma~ : (String) -> Unit) -> Unit {
   let cm = comma_ui::ContextMenu::new()
   let _ = anchor.on_menu(fn(ev : view::Menu) {
     if signals::untracked(url_fn) != "" && allow() {
@@ -1029,13 +844,10 @@ fn home_link_menu_live(layer : comma_ui::Layer, anchor : view::View, m : comma_a
       if url == "" {
         return
       }
-      if what == "open-external-browser" {
-        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(url)))
-      } else if what == "open-in-comma" {
-        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab(url)))
-      } else if what == "copy-link" {
-        ui::clipboard_set(url)
-        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("common_copied"), "", comma_app_state::NoticeTone::NoticeDone)))
+      if what == "open-in-comma" {
+        in_comma(url)
+      } else {
+        link_menu_act(m, url, what)
       }
     }, open_external=msg("chat_open_in_external_browser"), open_in_comma=msg("chat_open_in_comma"), copy_link=msg("chat_copy_link"))
   }, label=msg("chat_link_menu"), ground_first=true)
@@ -1057,6 +869,7 @@ pub fn deck_routine_card_live(
   body_scroll? : view::Scroll,
   primary_ref? : signals::Ref[Option[() -> Unit]],
   head_drag? : (view::Drag) -> Unit,
+  grabs~ : () -> Bool = fn() { false },
   drag_suppressed? : signals::Ref[Bool],
   reel_card_w? : () -> Double,
 ) -> view::View {
@@ -1070,11 +883,14 @@ pub fn deck_routine_card_live(
     }
   }
   let source_fn = fn() -> String { item_fn().1.detail.source_name }
-  deck_review_card_live(parent, f, r_fn, local?=local, source_fn~, on_ask?=on_ask, ask_field_ref?=ask_field_ref, ask_view_ref?=ask_view_ref, draft_view_ref?=draft_view_ref, body_scroll?=body_scroll, primary_ref?=primary_ref, head_drag?=head_drag, drag_suppressed?=drag_suppressed, reel_card_w?=reel_card_w)
+  deck_review_card_live(parent, f, r_fn, local?=local, source_fn~, on_ask?=on_ask, ask_field_ref?=ask_field_ref, ask_view_ref?=ask_view_ref, draft_view_ref?=draft_view_ref, body_scroll?=body_scroll, primary_ref?=primary_ref, head_drag?=head_drag, grabs~, drag_suppressed?=drag_suppressed, reel_card_w?=reel_card_w)
 }
 
 ///|
-/// Fine-grained reactive decision card mounted ONCE per card identity (`r_fn` provides latest `RoutineReview`).
+/// Fine-grained reactive decision card mounted ONCE per card identity (`r_fn` provides latest `RoutineReview`): its head,
+/// its body (it alone scrolls) and its foot (HomeFirstPrinciples.tsx `renderFeedCard`, as it stands in the reel, which
+/// draws the sheet under it). `on_ask` gives it the line to Comma, else Edit in chat stands there; `grabs` whether
+/// dragging its head turns the deck.
 pub fn deck_review_card_live(
   parent : view::View,
   f : Frame,
@@ -1088,6 +904,7 @@ pub fn deck_review_card_live(
   body_scroll? : view::Scroll,
   primary_ref? : signals::Ref[Option[() -> Unit]],
   head_drag? : (view::Drag) -> Unit,
+  grabs~ : () -> Bool = fn() { false },
   drag_suppressed? : signals::Ref[Bool],
   reel_card_w? : () -> Double,
 ) -> view::View {
@@ -1096,21 +913,20 @@ pub fn deck_review_card_live(
   let id = r0.id
   let lc = match local {
     Some(l) => l
-    None => DeckLocal::new(fn() { false })
+    None => DeckLocal::new()
   }
   let option_count_fn = fn() { match r_fn().brief { Some(b) => b.options.length(); None => 0 } }
   let is_brief_fn = fn() { option_count_fn() > 0 }
   let is_brief0 = signals::untracked(is_brief_fn)
-  let more_open = signals::signal(false)
   let foot_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
-  let source_link_of = fn(r : comma_app_state::RoutineReview) -> String {
-    match r.body {
-      comma_app_state::ReviewBody::BodyDraftReply(d) => if d.original_url != "" { d.original_url } else { r.source_url }
-      _ => r.source_url
-    }
-  }
-  let source_link_fn = fn() { source_link_of(r_fn()) }
+  let source_link_fn = fn() { review_source_link(r_fn()) }
   let clickable_fn = fn() { source_link_fn() != "" }
+  // (HomeFirstPrinciples.tsx `handleOpenReference`: the source opens beside Home, the window stepping out of its way)
+  let open_source = fn(url : String) {
+    let source_id = signals::untracked(r_fn).connection_for(url)
+    (lc.leave)()
+    open_in_comma(m, url, source_id)
+  }
   let opt_count_memo = parent.memo_by(option_count_fn, fn(a, b) { a == b })
   let chosen = parent.memo_by(fn() { lc.chosen(id, opt_count_memo()) }, fn(a, b) { a == b })
   let current_words = fn(option : Int) -> String {
@@ -1133,7 +949,8 @@ pub fn deck_review_card_live(
     match r.primary {
       comma_app_state::ReviewPrimary::PrimaryOpenUrl(h) => {
         if h != "" {
-          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(h)))
+          // (the deck stays: this card leaves it and the next comes, as `handleExecute` does)
+          open_in_comma(m, h, r.action_connection_id)
         }
         m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::MarkReviewDone(routine_key(id))))
       }
@@ -1188,204 +1005,49 @@ pub fn deck_review_card_live(
     let r = signals::untracked(r_fn)
     m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DismissDeck(id, r.title)))
   }
-  let in_reel = on_ask is Some(_)
+  let editor_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  // (the footer and the words being edited are controls of their own (`isInteractiveCardTarget`): the card opens nothing
+  // from them, nor shows it would)
+  let on_control = fn() -> Bool {
+    (match foot_ref.v { Some(ft) => pointer_over(ft); None => false }) || (match editor_ref.v { Some(ed) => pointer_over(ed); None => false })
+  }
   parent.box(fn(card : view::View) -> Unit {
-    let _ = card.clips(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
-    if in_reel {
-      let _ = card.fill()
-    } else {
-      card_face(card, lifted=fn() {
-        m.ui.deck_focus_id.get().1 == id || (clickable_fn() && card.pointed_in() && !(match foot_ref.v { Some(ft) => ft.pointed() || ft.pointed_in(); None => false }))
-      })
-    }
+    let _ = card.fill().clips(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
     let _ = card.cursor(view::Live::By(fn() { if clickable_fn() { comma_ui::interactive_cursor() } else { None } })).presses(view::Live::Is(true)).on_press(fn() {
       match drag_suppressed {
         Some(ds) => if ds.v { ds.v = false; return }
         None => ()
       }
-      match foot_ref.v {
-        Some(ft) => if pointer_over(ft) { return }
-        None => ()
+      if on_control() {
+        return
       }
       let link = signals::untracked(source_link_fn)
       if link != "" {
-        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(link)))
+        open_source(link)
       }
     })
-    home_link_menu_live(f.layer, card, m, source_link_fn, allow=fn() {
-      !(match foot_ref.v { Some(ft) => pointer_over(ft); None => false })
+    home_link_menu_live(f.layer, card, m, source_link_fn, allow=fn() { !on_control() }, in_comma=open_source)
+    let _ = card_head_node(
+      card,
+      m,
+      fn() { r_fn().title },
+      fn() { review_card_source(r_fn()) },
+      layer=f.layer,
+      open=fn() { open_source(signals::untracked(source_link_fn)) },
+      lit=fn() {
+        let inside = fn(v : Option[view::View]) { match v { Some(x) => x.alive() && (x.pointed() || x.pointed_in()); None => false } }
+        clickable_fn() && card.pointed_in() && !inside(foot_ref.v) && !inside(editor_ref.v)
+      },
+      drag?=head_drag,
+      grabs~,
+    )
+    card_body_node(card, scroll?=body_scroll, fn(secs : view::View) {
+      routine_card_body_live(secs, f, lc, r_fn, chosen, current_words, editor_ref, draft_view_ref?=draft_view_ref)
     })
-    // (head: `gap 10px; padding 12px pad-x` on the platform's tint; briefed: `gap lg; padding 2xl pad-x 0`, no ground,
-    // badge/title/source share the title's first-line vertical midpoint via `lines_up_first_line`)
-    let px = fn() { pad_of(lc) }
-    let _ = card.box(fn(head : view::View) -> Unit {
-      match head_drag {
-        Some(hd) => { let _ = head.on_drag(hd) }
-        None => ()
-      }
-      let _ = head
-      .padding(view::Live::By(fn() { if is_brief0 { (px(), comma_tokens::space_2xl, px(), 0.0) } else { (px(), comma_tokens::space_lg, px(), comma_tokens::space_lg) } }))
-      if !is_brief0 {
-        let _ = head.ground(view::Live::By(fn() { card_head_ground(r_fn().app_id) }))
-      }
-      // (its row in the room its padding leaves, which the source's `max-width: 48%` reads)
-      let _ = head.by_room(fn(head : view::View, room : view::Room) {
-        let _ = head
-        .row(view::Live::Is(true))
-        .lines_up_first_line(view::Live::Is(true))
-        .gap(view::Live::Is(if is_brief0 { comma_tokens::space_lg } else { 10.0 }))
-        // (`.comma-fp-card-icon-badge`: `--fp-card-badge-size` square, rounded sm, the card's ground on a 0.5px
-        // border-primary ring and shadow-xs; aligned to the title's first-line vertical midpoint via `lines_up_first_line`)
-        let _ = head.box(fn(badge : view::View) -> Unit {
-          let _ = badge.width(view::Live::Is(Some(card_badge))).height(view::Live::Is(Some(card_badge))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-          comma_ui::face(badge, fn() { comma_tokens::radius_sm }, card_bg, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
-          let glyph = match r0.body {
-            comma_app_state::ReviewBody::BodyAutomation(_) => Some(ic("CalendarRepeatIcon"))
-            _ => None
-          }
-          let sn0 = if r0.source_label != "" { r0.source_label } else { msg("settings_devices_fact_source") }
-          match glyph {
-            Some(g) => { let _ = comma_ui::icon_node(badge, g, 14.0, fn() { comma_ui::colors().text_secondary }) }
-            None => {
-              let mark = if r0.app_id != "" { r0.app_id } else { sn0 }
-              match comma_ui::brand_logo_node(badge, mark, 14.0, ink=fn() { comma_ui::colors().text_secondary }) {
-                Some(_) => ()
-                None =>
-                match comma_ui::brand_logo_node(badge, sn0, 14.0, ink=fn() { comma_ui::colors().text_secondary }) {
-                  Some(_) => ()
-                  None => { let _ = comma_ui::icon_node(badge, ic("PuzzleIcon"), 14.0, fn() { comma_ui::colors().text_secondary }) }
-                }
-              }
-            }
-          }
-        })
-        // (`.comma-fp-feed-card-title { flex: 1; min-width: 0 }`: from nothing, the room the source leaves it)
-        let _ = head.box(fn(ti : view::View) -> Unit {
-          let _ = ti.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
-          if is_brief0 {
-            let _ = words_node(ti, fn() { r_fn().title }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true, max_lines=2)
-          } else {
-            let _ = words_node(ti, fn() { r_fn().title }, role_of(13.0, 19.0), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true, max_lines=2)
-          }
-        })
-        head.switch_by(fn() {
-          let r = r_fn()
-          let sn = if r.source_label != "" { r.source_label } else { msg("settings_devices_fact_source") }
-          (sn, r.origin.channel, source_link_of(r), r.origin.author)
-        }, fn(sh : view::View, src_st : (String, String, String, String)) -> Unit {
-          let (source_name, channel, source_link, orig_author) = src_st
-          if source_name == "" {
-            return
-          }
-          let short_name = comma_app_state::short_source_name(source_name)
-          let accessible = if channel != "" { source_name + " (" + channel + ")" } else { source_name }
-          let cut = fn(v : view::View, words : String, ink : () -> Int64, keeps : Bool) {
-            let _ = v.box(fn(c : view::View) -> Unit {
-              let _ = c.shrink(view::Live::Is(if keeps { 0.0 } else { 1.0 })).min_width(view::Live::Is(Some(0.0)))
-              let _ = words_node(c, fn() { words }, if is_brief0 { comma_ui::with_line(comma_tokens::type_scale_text_xs, comma_tokens::type_scale_text_sm.line) } else { role_of(12.0, 18.0) }, ink, max_lines=1)
-            })
-          }
-          let label = fn(v : view::View, lit : () -> Bool) {
-            let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(if is_brief0 { comma_tokens::space_sm } else { 5.0 })).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).max_width(view::Live::By(fn() { Some(room.width() * 0.48) }))
-            if is_brief0 {
-              let _ = v.height(view::Live::Is(Some(comma_tokens::type_scale_text_sm.line)))
-            }
-            let base = fn() { let c = comma_ui::colors(); if lit() { c.text_primary } else if is_brief0 { c.text_quaternary } else { c.text_tertiary } }
-            if is_brief0 {
-              if orig_author != "" {
-                origin_avatar(v, orig_author, compact=true)
-              }
-              let target = if channel != "" { channel } else if orig_author != "" { orig_author } else { short_name }
-              cut(v, target, base, false)
-            } else {
-              // (`.comma-fp-card-source-name` keeps its width (`flex: 0 0 auto`); the channel gives way)
-              cut(v, short_name, base, channel != "")
-              if channel != "" {
-                cut(v, channel, fn() { if lit() { comma_ui::colors().text_primary } else { comma_ui::colors().text_secondary } }, false)
-              }
-            }
-          }
-          if source_link != "" {
-            let _ = plain_button(sh, fn() { msg("mail_preview_open_in", args=[("provider", accessible)]) }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(source_link))) }, fn(b : view::View) {
-              let lit = fn() { comma_ui::lit(b, fn() { true }) || (clickable_fn() && card.pointed_in() && !(match foot_ref.v { Some(ft) => ft.pointed() || ft.pointed_in(); None => false })) }
-              label(b, lit)
-              let lean = comma_ui::eased_by(b, lit, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-              let arrow = comma_ui::icon_node(b, ic("ArrowUpRightIcon"), 13.0, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, lean.shown(b), c.text_tertiary) })
-              let _ = arrow.offset(view::Live::By(fn() { let k = if ui::reduced_motion() { 0.0 } else { lean.shown(b) }; (k, -k) }))
-            }, hover_ground=false)
-          } else {
-            let _ = sh.box(fn(l : view::View) -> Unit { label(l, fn() { false }) })
-          }
-        })
-      })
-    })
-    // (sections: `gap lg; padding-block 14px 2px`; briefed `padding-block xxs 0`; in HomeReel body grows/scrolls above pinned footer)
-    if in_reel {
-      let _ = card.box(fn(body_wrap : view::View) -> Unit {
-        let _ = body_wrap.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))
-        match body_scroll {
-          Some(sc) => {
-            let _ = comma_ui::scroll_area_node(body_wrap, fn(secs : view::View) {
-              let _ = secs.gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((0.0, if is_brief0 { comma_tokens::space_xxs } else { 14.0 }, 0.0, comma_tokens::space_lg)))
-              routine_card_body_live(secs, f, lc, r_fn, chosen, current_words, draft_view_ref?=draft_view_ref, in_reel=true)
-            }, scroll=sc)
-          }
-          None => {
-            let _ = comma_ui::scroll_area_node(body_wrap, fn(secs : view::View) {
-              let _ = secs.gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((0.0, if is_brief0 { comma_tokens::space_xxs } else { 14.0 }, 0.0, comma_tokens::space_lg)))
-              routine_card_body_live(secs, f, lc, r_fn, chosen, current_words, draft_view_ref?=draft_view_ref, in_reel=true)
-            })
-          }
-        }
-      })
-    } else {
-      let _ = card.box(fn(secs : view::View) -> Unit {
-        let _ = secs.gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((0.0, if is_brief0 { comma_tokens::space_xxs } else { 14.0 }, 0.0, if is_brief0 { 0.0 } else { 2.0 })))
-        routine_card_body_live(secs, f, lc, r_fn, chosen, current_words, draft_view_ref?=draft_view_ref)
-      })
-    }
-    if in_reel {
-      let _ = card.box(fn(hr : view::View) -> Unit {
-        let _ = hr.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
-      })
-    }
-    // (footer: `gap 8px; padding 14px pad-x`; briefed, the main button on the axis and the icon buttons' glyphs ending
-    // on the content edge: `padding xl (pad-x - md) 2xl axis`. With Ask Comma (`#7402`): wide card `>= 496pt` caps
-    // primary group at `max-width: 48%`; narrow card `< 496pt` gives Ask Comma its own top row and primary group 100%.)
-    let build_primary_group = fn(host : view::View, cap_48 : Bool) {
+    // (`.comma-fp-card-primary-group`: at the footer's end, Reset once the words were reworded, then the main action)
+    let primary_group = fn(host : view::View, most : () -> Option[Double]) {
       let _ = host.box(fn(group : view::View) -> Unit {
-        let _ = group
-        .row(view::Live::Is(true))
-        .lines_up(view::Live::Is(Some(view::Along::Middle)))
-        .gap(view::Live::Is(2.0))
-        .shrink(view::Live::Is(if cap_48 { 1.0 } else { 0.0 }))
-        .min_width(view::Live::Is(Some(0.0)))
-        if cap_48 {
-          let _ = group.max_width(view::Live::By(fn() {
-            let cw = match reel_card_w { Some(wf) => wf(); None => 560.0 }
-            let inner = cw - 2.0 * comma_tokens::space_3xl
-            Some(if inner > 0.0 { inner * 0.48 } else { 0.0 })
-          }))
-        }
-        let primary = quiet_button(group, fn() { primary_label(r_fn(), chosen()) }, execute, can_shrink=in_reel, reel=in_reel)
-        // (the exact message sent into Router Chat, so the button is never a black box; disabled reactively for non-send actions)
-        comma_ui::tooltip_node(
-          f.layer,
-          primary,
-          fn() {
-            let r = r_fn()
-            let o = chosen()
-            let zh = locale() == comma_i18n::Locale::ZhCn
-            msg("home_review_send_to_comma") + "\n" + preview_line(comma_app_state::review_execute_prompt(r, edited_now(r, o), o, zh), 160)
-          },
-          disabled=fn() {
-            match r_fn().primary {
-              comma_app_state::ReviewPrimary::PrimaryStartTask(_) | comma_app_state::ReviewPrimary::PrimarySendReply(_) | comma_app_state::ReviewPrimary::PrimaryApplyChanges => false
-              _ => true
-            }
-          },
-        )
-        // (`.comma-fp-card-reset-btn`: 32 high, `padding 0 10px`, rounded 10px, 13px medium tertiary)
+        let _ = group.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).max_width(view::Live::By(most))
         group.show(fn() {
           let r = r_fn()
           let o = chosen()
@@ -1394,7 +1056,10 @@ pub fn deck_review_card_live(
             (Some(p), Some(e)) => e != p
             _ => false
           }
-        }, fn(rb : view::View) -> Unit {
+        }, at_once=true, fn(rb : view::View) -> Unit {
+          let _ = rb.shrink(view::Live::Is(0.0))
+          // (`.comma-fp-card-reset-btn`: `padding 0 lg`, text-sm medium tertiary; bg-secondary-hover and primary under the
+          // pointer; as tall and round as the main action)
           let reset = text_button(rb, fn() { msg("home_review_edit_reset") }, fn() {
             let o = signals::untracked(chosen)
             let is_b = signals::untracked(is_brief_fn)
@@ -1402,156 +1067,177 @@ pub fn deck_review_card_live(
               pair_drop(lc.edits, draft_key(id, is_b, o))
               pair_set(lc.resets, id, pair_get(signals::untracked(fn() { lc.resets.get() }), id).unwrap_or(0) + 1)
             })
-          }, role_of(13.0, 32.0), fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, pad=(10.0, 0.0, 10.0, 0.0), wash=fn() { comma_ui::colors().bg_secondary_hover })
-          if in_reel {
-            let _ = reset.height(view::Live::Is(Some(comma_tokens::space_5xl))).radius(view::Live::Is(comma_tokens::radius_full))
-          }
+          }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, pad=(comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0), wash=fn() { comma_ui::colors().bg_secondary_hover })
+          let _ = reset.height(view::Live::Is(Some(comma_tokens::space_5xl))).radius(view::Live::Is(comma_tokens::radius_full))
         })
+        let _ = deck_primary_node(group, fn() { primary_label(r_fn(), chosen()) }, execute)
       })
     }
-    let foot = card.box(fn(foot : view::View) -> Unit {
-      let _ = foot
-      .padding(view::Live::By(fn() { if in_reel { (comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_2xl) } else if is_brief0 { (axis_of(lc), comma_tokens::space_xl, px() - comma_tokens::space_md, comma_tokens::space_2xl) } else { (px(), 14.0, px(), 14.0) } }))
-      .presses(view::Live::Is(true))
-      .on_press(fn() { () })
-      .cursor(view::Live::Is(None))
+    let done_action = fn(host : view::View) {
+      let done = deck_action_node(host, ic("CheckLargeIcon"), fn() { msg("home_deck_action_done") }, dismiss)
+      comma_ui::tooltip_node(f.layer, done, fn() { msg("home_deck_action_done_hint") })
+    }
+    let line = fn(v : view::View) {
+      let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).min_width(view::Live::Is(Some(0.0)))
+    }
+    let foot = card_foot_node(card, fn(foot : view::View) {
       match on_ask {
         Some(send_ask) => {
-          let ask_narrow = fn() {
-            match reel_card_w {
-              Some(wf) => wf() < 496.0
-              None => false
-            }
-          }
-          foot.switch_by(ask_narrow, fn(fl : view::View, is_narrow : Bool) -> Unit {
+          // (`@container comma-fp-deck (width < 31rem)`)
+          let narrow = fn() { match reel_card_w { Some(wf) => wf() < 496.0; None => false } }
+          foot.switch_by(narrow, fn(fl : view::View, is_narrow : Bool) -> Unit {
             if is_narrow {
-              // Narrow card (`< 31rem` / `496pt`, `#7402`): Ask Comma occupies top full row; actions below with full width.
-              let _ = fl.gap(view::Live::Is(comma_tokens::space_md))
+              // (the line to Comma on a row of its own, Leave it and the main action under it)
+              let _ = fl.gap(view::Live::Is(comma_tokens::space_xs))
               let _ = fl.box(fn(ask_row : view::View) -> Unit {
-                let _ = ask_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_width(view::Live::Is(Some(0.0)))
+                line(ask_row)
                 let _ = home_card_ask_node(ask_row, send_ask, field_ref?=ask_field_ref, view_ref?=ask_view_ref)
               })
               let _ = fl.box(fn(act_row : view::View) -> Unit {
-                let _ = act_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_width(view::Live::Is(Some(0.0)))
-                build_primary_group(act_row, false)
+                line(act_row)
+                done_action(act_row)
                 let _ = spring_node(act_row)
-                let _ = quiet_button(act_row, fn() { msg("home_deck_action_done") }, dismiss, icon=ic("CheckLargeIcon"), bare=is_brief0, reel=in_reel)
+                primary_group(act_row, fn() { None })
               })
             } else {
-              // Wide card (`>= 496pt`, `#7402`): single row, primary group capped at 48% so Ask Comma keeps stable space.
-              let _ = fl.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_width(view::Live::Is(Some(0.0)))
-              build_primary_group(fl, true)
-              let _ = quiet_button(fl, fn() { msg("home_deck_action_done") }, dismiss, icon=ic("CheckLargeIcon"), bare=is_brief0, reel=in_reel)
-              let _ = home_card_ask_node(fl, send_ask, field_ref?=ask_field_ref, view_ref?=ask_view_ref)
+              line(fl)
+              let _ = fl.box(fn(ways : view::View) -> Unit {
+                line(ways)
+                let _ = ways.gap(view::Live::Is(comma_tokens::space_xxs)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+                done_action(ways)
+                let _ = home_card_ask_node(ways, send_ask, field_ref?=ask_field_ref, view_ref?=ask_view_ref)
+              })
+              // (`max-width: 48%` of the footer inside its padding: a long name never takes the line to Comma's room)
+              primary_group(fl, fn() {
+                match reel_card_w {
+                  Some(wf) => {
+                    let room = wf() - comma_tokens::space_md - comma_tokens::space_xl
+                    Some(if room > 0.0 { room * 0.48 } else { 0.0 })
+                  }
+                  None => None
+                }
+              })
             }
           })
         }
         None => {
-          let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
-          build_primary_group(foot, false)
-          let _ = spring_node(foot)
-          foot.switch_by(lc.narrow, fn(acts : view::View, narrow : Bool) -> Unit {
-            if narrow {
-              // (narrow: Edit in chat and Leave it fold into one More menu)
-              let more = quiet_button(acts, fn() { msg("home_review_more_actions") }, fn() { comma_ui::cause(fn() { more_open.set(!signals::untracked(fn() { more_open.get() })) }) }, icon=ic("MoreHorizontalIcon"), bare=is_brief0)
-              comma_ui::menu_node(f.layer, more, more_open, fn() {
-                [
-                  comma_ui::menu_item(msg("home_review_edit_in_chat"), discuss, icon=ic("ChatBubbleIcon")),
-                  comma_ui::menu_item(msg("home_deck_action_done"), dismiss, icon=ic("CheckLargeIcon"), divided=true),
-                ]
-              }, label=msg("home_review_more_actions"), width=comma_ui::tw(64.0))
-              return
-            }
-            let _ = acts.box(fn(row : view::View) -> Unit {
-              let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(if is_brief0 { comma_tokens::space_xxs } else { 6.0 })).shrink(view::Live::Is(0.0))
-              // (Edit in chat: staged in Home's composer to edit, never sent from here)
-              let _ = quiet_button(row, fn() { msg("home_review_edit_in_chat") }, discuss, icon=ic("ChatBubbleIcon"), bare=is_brief0, active=staged)
-              // (Leave it: off the deck at once, dismissed once its Undo window ends)
-              let _ = quiet_button(row, fn() { msg("home_deck_action_done") }, dismiss, icon=ic("CheckLargeIcon"), bare=is_brief0)
-            })
+          line(foot)
+          let _ = foot.box(fn(ways : view::View) -> Unit {
+            line(ways)
+            let _ = ways.gap(view::Live::Is(comma_tokens::space_xxs)).shrink(view::Live::Is(0.0))
+            done_action(ways)
+            // (Edit in chat: staged in Home's composer to edit, never sent from here)
+            let _ = deck_action_node(ways, ic("ChatBubbleIcon"), fn() { msg("home_review_edit_in_chat") }, discuss, active=staged)
           })
+          let _ = spring_node(foot)
+          primary_group(foot, fn() { None })
         }
       }
     })
     foot_ref.v = Some(foot)
-    if !in_reel {
-      card_edge(card, lifted=fn() { clickable_fn() && card.pointed_in() && !(match foot_ref.v { Some(ft) => ft.pointed() || ft.pointed_in(); None => false }) })
-    }
+    card_flash_node(card, m, id, lc.flashed)
   })
 }
 
-///|
-/// Where a `w` × `h` part that follows `words` inline goes, `gap` past the end of their last line as they wrap at
-/// `width` in `look` (CSS's inline-flex at a paragraph's end, `vertical-align: middle; translate: 0 -1px`): its x and
-/// y over the words' box, and whether it stands on a line of its own under them (the last line has no room for it).
-/// The words' last line is what is left of them past the longest start that wraps to one line fewer.
-pub fn inline_end_place(words : String, look : view::WordsLook, width : Double, w : Double, gap : Double, h : Double) -> (Double, Double, Bool) {
-  let line = look.line
-  let lines_of = fn(s : String) {
-    let (_w, th) = ui::host_words_measure(s, look, width, 1.0)
-    let n = (th / line + 0.5).to_int()
-    if n < 1 { 1 } else { n }
-  }
-  let centre = (line - h) / 2.0 - 1.0
-  if width <= 0.0 || words == "" {
-    return (0.0, centre, false)
-  }
-  let n = lines_of(words)
-  let last = if n <= 1 {
-    words
-  } else {
-    // (the longest start of the words laid on n - 1 lines, cut only where a line may break (after a space, or beside a
-    // wide character such as CJK's, never inside a word or a character): what follows it is the last line)
-    let cuts : Array[Int] = []
-    for i in 1..<words.length() {
-      let at = words.code_unit_at(i)
-      let before = words.code_unit_at(i - 1)
-      if (at & 0xC0) != 0x80 && (before == 0x20 || at >= 0xE0 || before >= 0x80) {
-        cuts.push(i)
-      }
-    }
-    let mut lo = -1
-    let mut hi = cuts.length()
-    while hi - lo > 1 {
-      let mid = (lo + hi) / 2
-      if lines_of(words.view(0, cuts[mid]).to_string()) <= n - 1 { lo = mid } else { hi = mid }
-    }
-    if lo < 0 { words } else { words.view(cuts[lo], words.length()).to_string().trim(" ").to_string() }
-  }
-  let (end, _h) = ui::host_words_measure(last, view::WordsLook::{ ..look, wrap: false, max_lines: 0 }, -1.0, 1.0)
-  if end + gap + w <= width {
-    (end + gap, (n - 1).to_double() * line + centre, false)
-  } else {
-    (0.0, n.to_double() * line + centre, true)
+// (where a briefing row's card comes from (`cardSourceOf`): its source's short name and the channel; it opens where the
+// source has a page)
+fn review_card_source(r : comma_app_state::RoutineReview) -> CardSource {
+  let name = if r.source_label != "" { r.source_label } else { msg("settings_devices_fact_source") }
+  CardSource::{
+    kind: match r.body {
+      comma_app_state::ReviewBody::BodyAutomation(_) => CardKind::AutomationCard
+      _ => CardKind::SourceCard
+    },
+    app_id: r.app_id,
+    name,
+    channel: r.origin.channel,
+    opens: review_source_link(r) != "",
   }
 }
 
-// (a card's body sections (between its head and footer) by what it holds — reactive `r_fn` so same-ID refreshes
-// update text/meta/options in place without ever unmounting or unfocusing `editable_draft`)
-fn routine_card_body_live(secs : view::View, f : Frame, lc : DeckLocal, r_fn : () -> comma_app_state::RoutineReview, chosen : () -> Int, current_words : (Int) -> String, draft_view_ref? : signals::Ref[Option[view::View]], in_reel~ : Bool = false) -> Unit {
+// (a Task's: Comma's own Tasks, opening nothing from its head)
+fn task_card_source() -> CardSource {
+  CardSource::{ kind: CardKind::TaskCard, app_id: "", name: msg("home_review_task_source"), channel: "", opens: false }
+}
+
+// (the page a card's source opens: a drafted reply's original message first)
+fn review_source_link(r : comma_app_state::RoutineReview) -> String {
+  match r.body {
+    comma_app_state::ReviewBody::BodyDraftReply(d) => if d.original_url != "" { d.original_url } else { r.source_url }
+    _ => r.source_url
+  }
+}
+
+// (between a card's head and foot (`.comma-fp-card-scroll`): it alone scrolls, its content at least as tall as it
+// (`min-height: 100%`), padded `xl 2xl 2xl`, its blocks `3xl` apart)
+fn card_body_node(card : view::View, body : (view::View) -> Unit, scroll? : view::Scroll) -> Unit {
+  let _ = card.box(fn(wrap : view::View) -> Unit {
+    let _ = wrap.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0)))
+    let _ = comma_ui::scroll_area_node(wrap, scroll?=scroll, fn(content : view::View) {
+      let _ = content.min_height(view::Live::By(fn() { match wrap.laid_size_told() { Some((_, h)) => Some(h); None => None } }))
+      let _ = content.box(fn(secs : view::View) -> Unit {
+        let _ = secs.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_3xl)).padding(view::Live::Is((comma_tokens::space_2xl, comma_tokens::space_xl, comma_tokens::space_2xl, comma_tokens::space_2xl)))
+        body(secs)
+      })
+    })
+  })
+}
+
+// (`.comma-fp-card-footer`: under one border-secondary hairline, `padding lg xl lg md`; a press on it is never the
+// card's)
+fn card_foot_node(card : view::View, body : (view::View) -> Unit) -> view::View {
+  let _ = card.box(fn(hr : view::View) -> Unit {
+    let _ = hr.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+  })
+  card.box(fn(foot : view::View) -> Unit {
+    let _ = foot.shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg))).presses(view::Live::Is(true)).on_press(fn() { () }).cursor(view::Live::Is(None))
+    body(foot)
+  })
+}
+
+// (`.comma-fp-card-block`, `.comma-fp-card-field`: a label and what it names, `md` apart)
+fn card_block(parent : view::View, body : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_md))
+    body(b)
+  })
+}
+
+// (`.comma-fp-card-block-label`: text-xs medium tertiary)
+fn block_label(parent : view::View, words : () -> String) -> Unit {
+  let _ = words_node(parent, words, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium)
+}
+
+// (a card's body (HomeFirstPrinciples.tsx `renderFeedCard`'s sections) by what it holds: context, then what will be
+// done. `r_fn` is read where it is shown, so a refresh of the same card updates it in place and never unmounts or
+// unfocuses `editable_draft`; `editor_ref` is told the words' box)
+fn routine_card_body_live(secs : view::View, f : Frame, lc : DeckLocal, r_fn : () -> comma_app_state::RoutineReview, chosen : () -> Int, current_words : (Int) -> String, editor_ref : signals::Ref[Option[view::View]], draft_view_ref? : signals::Ref[Option[view::View]]) -> Unit {
   let m = f.model
   let r0 = signals::untracked(r_fn)
   let id = r0.id
   let is_brief = match r0.brief { Some(b) => b.options.length() > 0; None => false }
+  let context_label = fn() { msg("home_deck_context") }
   let task_prose_of = fn(r : comma_app_state::RoutineReview) -> String {
     match r.body {
       comma_app_state::ReviewBody::BodyTaskAction(s) => comma_app_state::strip_duplicate_author_prefix(s, r.origin.author)
       _ => ""
     }
   }
-  let px = fn() { pad_of(lc) }
-  let ax = fn() { axis_of(lc) }
   // (a card's editable words, made again ONLY when its option changes or it is reset; same-ID refreshes update default
   // text in place via `proposed_fn` when `!dirty` and never unmount or drop focus)
-  let draft = fn(host : view::View, label_fn : () -> String, soft : Bool) {
+  let draft = fn(host : view::View, label_fn : () -> String, fills : Bool) {
     host.switch_by(fn() { (chosen(), pair_get(lc.resets.get(), id).unwrap_or(0)) }, fn(slot : view::View, key : (Int, Int)) -> Unit {
       let o = key.0
+      if fills {
+        let _ = slot.grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))
+      }
       editable_draft(
         slot,
         current_words(o),
         signals::untracked(label_fn),
         fn(s : String) { pair_set(lc.edits, draft_key(id, is_brief, o), s) },
-        soft~,
+        fills~,
+        box_ref=editor_ref,
         field_view_ref?=draft_view_ref,
         proposed_fn=fn() { proposed_text(r_fn(), o).unwrap_or("") },
         is_dirty=fn() { pair_get(lc.edits.get(), draft_key(id, is_brief, o)) is Some(_) },
@@ -1559,250 +1245,220 @@ fn routine_card_body_live(secs : view::View, f : Frame, lc : DeckLocal, r_fn : (
       )
     })
   }
-  match r0.brief {
-    Some(b0) =>
-    if b0.options.length() > 0 {
-      // (`.comma-fp-brief-context`: on the card's axis, `gap md`: the understanding and the original message shown in full
-      // directly underneath — no "Original" toggle (#7112 `d4b3369244`))
-      body_section(secs, gap=comma_tokens::space_md, pad=px, axis=ax, fn(s : view::View) {
-        let _ = s.box(fn(u : view::View) -> Unit {
-          let _ = u.min_width(view::Live::Is(Some(0.0)))
-          let _ = words_node(u, fn() { match r_fn().brief { Some(b) => b.understanding; None => "" } }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_primary }, wrap=true)
-        })
-        s.switch_by(fn() {
-          let r = r_fn()
-          (r.origin.author, r.origin.occurred_at, task_prose_of(r))
-        }, fn(orig_slot : view::View, ost : (String, Int64, String)) -> Unit {
-          let (author, occurred_at, task_prose) = ost
-          if task_prose != "" {
-            let _ = orig_slot.box(fn(o : view::View) -> Unit {
-              let _ = o.gap(view::Live::Is(comma_tokens::space_xs)).min_width(view::Live::Is(Some(0.0)))
-              let time = origin_time_label(occurred_at, signals::untracked(fn() { m.clock.get() }))
-              if author != "" || time != "" {
-                let _ = o.box(fn(meta : view::View) -> Unit {
-                  let _ = meta.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
-                  if author != "" {
-                    origin_avatar(meta, author)
-                    let _ = words_node(meta, fn() { author }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-                  }
-                  if time != "" {
-                    let _ = words_node(meta, fn() { if author != "" { "· " + time } else { time } }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_tertiary })
-                  }
-                })
-              }
-              quote_rail(o, author != "", fn(w : view::View) {
-                prose_node(w, task_prose, plain_role=comma_tokens::type_scale_text_xs, plain_ink=fn() { comma_ui::colors().text_secondary }, role=comma_tokens::type_scale_text_xs, ink=fn() { comma_ui::colors().text_secondary })
-              })
-            })
-          }
-        })
-      })
-      // (`.comma-fp-brief-action`: `gap md`: the option chips (more than one), the editable draft, or the single
-      // option's words where they say more than the title)
-      let says_more = fn(o : comma_app_state::RoutineBriefOption, title : String) { lower_ascii(o.label.trim(" ").to_string()) != lower_ascii(title.trim(" ").to_string()) }
-      body_section(secs, gap=comma_tokens::space_md, pad=px, axis=ax, fn(s : view::View) {
-        // Option chips update reactively on label/count changes without touching the draft field below
-        s.switch_by(fn() {
-          match r_fn().brief {
-            Some(b) =>
-              if b.options.length() > 1 {
-                let labels : Array[String] = []
-                for o in b.options {
-                  labels.push(o.label)
-                }
-                labels
-              } else {
-                []
-              }
-            None => []
-          }
-        }, fn(chips_host : view::View, labels : Array[String]) -> Unit {
-          if labels.length() > 1 {
-            let _ = chips_host.box(fn(chips : view::View) -> Unit {
-              let _ = chips.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_sm))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
-              for i, lbl in labels {
-                let at = i
-                let _ = plain_button(chips, fn() { lbl }, fn() { comma_ui::cause(fn() { pair_set(lc.option, id, at) }) }, fn(c : view::View) {
-                  let picked = fn() { chosen() == at }
-                  let hand = comma_ui::eased_by(c, fn() { comma_ui::lit(c, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-                  let _ = c.height(view::Live::Is(Some(28.0))).padding(view::Live::Is((card_inset, 0.0, card_inset, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0)))
-                  comma_ui::face(c, fn() { comma_tokens::radius_md }, fn() {
-                    let k = comma_ui::colors()
-                    if picked() { choice_bg() } else { comma_ui::alpha(k.bg_secondary_hover, hand.shown(c)) }
-                  }, edge=fn() {
-                    let k = comma_ui::colors()
-                    (comma_tokens::border_width_0_5, if picked() { comma_ui::alpha(k.text_primary, 0.18) } else { k.border_primary })
-                  })
-                  comma_ui::press_scale(c, 0.98)
-                  let _ = words_node(c, fn() { lbl }, comma_tokens::type_scale_text_xs, fn() { let k = comma_ui::colors(); if picked() { k.text_primary } else { comma_ui::mix(k.text_primary, hand.shown(c), k.text_tertiary) } }, weight=comma_tokens::weight_medium, max_lines=1)
-                })
-              }
-            })
-          }
-        })
-        // Draft / single-option label: keyed ONLY on `(chosen, mode)` (never `effect`!) so `reply <-> task`
-        // updates only the accessible label without ever unmounting `editable_draft` or dropping focus!
-        // In HomeReel with options (`#7402` `home-reel.css:233-244`), reserve a fixed `7rem` (`112pt`) scrollable
-        // editor well under the option chips so switching between short/long replies moves the chips by 0.0 DIP.
-        let mount_draft_switch = fn(host : view::View) {
-          host.switch_by(fn() {
-            let r = r_fn()
-            let o = chosen()
-            match r.brief {
-              Some(b) if o < b.options.length() => {
-                let opt = b.options[o]
-                if opt.draft != "" {
-                  (o, 1)
-                } else if b.options.length() == 1 && says_more(opt, r.title) {
-                  (o, 2)
-                } else {
-                  (o, 0)
-                }
-              }
-              _ => (o, 0)
-            }
-          }, fn(d : view::View, dkey : (Int, Int)) -> Unit {
-            let (o, mode) = dkey
-            if mode == 1 {
-              draft(d, fn() {
-                match r_fn().brief {
-                  Some(b) if o < b.options.length() && b.options[o].effect == "reply" => msg("home_review_brief_draft_label")
-                  _ => msg("home_review_brief_plan_label")
-                }
-              }, true)
-            } else if mode == 2 {
-              let _ = words_node(d, fn() {
-                match r_fn().brief {
-                  Some(b) if o < b.options.length() => b.options[o].label
-                  _ => ""
-                }
-              }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_primary }, wrap=true)
-            }
-          })
-        }
-        if in_reel && b0.options.length() > 1 {
-          let _ = s.box(fn(well : view::View) -> Unit {
-            let _ = well.height(view::Live::Is(Some(112.0))).shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
-            let _ = comma_ui::scroll_area_node(well, fn(inner : view::View) {
-              mount_draft_switch(inner)
-            })
-          })
-        } else {
-          mount_draft_switch(s)
-        }
-      })
-      return
+  let primary_ink = fn() { comma_ui::colors().text_primary }
+  let secondary_ink = fn() { comma_ui::colors().text_secondary }
+  if is_brief {
+    let brief_now = fn() -> comma_app_state::RoutineBrief {
+      match r_fn().brief {
+        Some(b) => b
+        None => match r0.brief { Some(b) => b; None => comma_app_state::RoutineBrief::{ delivery_mode: "", understanding: "", options: [] } }
+      }
     }
-    None => ()
+    // (`.comma-fp-brief-context`, `gap xl`: Comma's reading in the text's own colour, then the words it comes from, whole)
+    let _ = secs.box(fn(s : view::View) -> Unit {
+      let _ = s.shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xl))
+      let _ = words_node(s, fn() { squash_spaces(brief_now().understanding) }, card_words(), primary_ink, wrap=true)
+      s.switch_by(fn() {
+        let r = r_fn()
+        (r.origin.author, r.origin.occurred_at, task_prose_of(r))
+      }, fn(orig_slot : view::View, ost : (String, Int64, String)) -> Unit {
+        let (author, occurred_at, task_prose) = ost
+        if task_prose == "" {
+          return
+        }
+        let _ = orig_slot.box(fn(o : view::View) -> Unit {
+          let _ = o.gap(view::Live::Is(comma_tokens::space_xs)).min_width(view::Live::Is(Some(0.0)))
+          let time = origin_time_label(occurred_at, signals::untracked(fn() { m.clock.get() }))
+          if author != "" || time != "" {
+            // (`.comma-fp-brief-original-meta`: who wrote it, then a dot and when, `sm` apart, on the line over them)
+            let _ = o.box(fn(meta : view::View) -> Unit {
+              let _ = meta.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
+              if author != "" {
+                let _ = meta.box(fn(who : view::View) -> Unit {
+                  let _ = who.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                  origin_avatar(who, author)
+                  let _ = words_node(who, fn() { author }, comma_tokens::type_scale_text_sm, primary_ink, weight=comma_tokens::weight_medium, max_lines=1)
+                })
+              }
+              if time != "" {
+                let ink = fn() { comma_ui::colors().text_tertiary }
+                let _ = words_node(meta, fn() { "·" }, comma_tokens::type_scale_text_sm, ink)
+                let _ = words_node(meta, fn() { time }, comma_tokens::type_scale_text_sm, ink, tabular=true)
+              }
+            })
+          }
+          quote_rail(o, author != "", fn(w : view::View) { prose_node(w, task_prose, card_words(), secondary_ink, role=card_words()) })
+        })
+      })
+    })
+    // (`.comma-fp-brief-action`, `gap 2xl`, at the foot of the page next to the buttons that carry it out
+    // (`margin-top: auto`): the options where there is a choice, then the words that go out, or the one option where it
+    // says more than the title; nothing where the title says it all)
+    let says_more = fn(o : comma_app_state::RoutineBriefOption, title : String) { lower_ascii(o.label.trim(" ").to_string()) != lower_ascii(title.trim(" ").to_string()) }
+    let labels_of = fn() -> Array[String] {
+      let labels : Array[String] = []
+      for o in brief_now().options {
+        labels.push(o.label)
+      }
+      labels
+    }
+    let many = fn() { brief_now().options.length() > 1 }
+    // (0 nothing more to say, 1 the words that go out, 2 the one option's own)
+    let mode_of = fn() -> Int {
+      let r = r_fn()
+      let opts = brief_now().options
+      let o = chosen()
+      if o >= opts.length() {
+        0
+      } else if opts[o].draft != "" {
+        1
+      } else if opts.length() == 1 && says_more(opts[o], r.title) {
+        2
+      } else {
+        0
+      }
+    }
+    secs.show(fn() { many() || mode_of() != 0 }, at_once=true, fn(act : view::View) -> Unit {
+      let _ = act.grow(view::Live::Is(1.0)).shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0))).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(comma_tokens::space_2xl))
+      // (the options change with their own words; the words under them stay mounted)
+      act.show(many, at_once=true, fn(field : view::View) -> Unit {
+        let _ = field.shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_md))
+        block_label(field, fn() { msg("home_review_brief_options_label") })
+        field.switch_by(labels_of, fn(host : view::View, labels : Array[String]) -> Unit {
+          brief_options_node(host, labels, chosen, fn(at : Int) { pair_set(lc.option, id, at) })
+        })
+      })
+      // (`grid-template-rows: auto 7rem`: with options the words keep one height, so a longer or shorter reply never moves
+      // the options over them)
+      act.switch_by(fn() { (many(), chosen(), mode_of()) }, fn(d : view::View, key : (Bool, Int, Int)) -> Unit {
+        let (fixed, o, mode) = key
+        let _ = d.shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_md))
+        if fixed {
+          let _ = d.height(view::Live::Is(Some(112.0)))
+        }
+        if mode == 1 {
+          let label = fn() {
+            let opts = brief_now().options
+            msg(if o < opts.length() && opts[o].effect == "reply" { "home_review_brief_draft_label" } else { "home_review_brief_plan_label" })
+          }
+          block_label(d, label)
+          draft(d, label, fixed)
+        } else if mode == 2 {
+          block_label(d, fn() { msg("home_deck_prompt") })
+          let _ = card_well_node(d, fn() { let opts = brief_now().options; if o < opts.length() { opts[o].label } else { "" } }, primary_ink)
+        }
+      })
+    })
+    return
   }
   match r0.body {
     comma_app_state::ReviewBody::BodyDraftReply(_) => {
-      // Meta + context update reactively OUTSIDE the draft editor below
-      secs.switch_by(fn() {
-        let r = r_fn()
-        match r.body {
-          comma_app_state::ReviewBody::BodyDraftReply(d) =>
-            (d.recipient, d.cc, d.subject, d.channel_label, d.context_sender, r.origin.author, r.origin.occurred_at, d.context_excerpt)
-          _ => ("", "", "", "", "", "", 0L, "")
-        }
-      }, fn(ms : view::View, mst : (String, String, String, String, String, String, Int64, String)) -> Unit {
-        let (recipient, cc, subject, channel_label, ctx_sender, orig_author, _occurred_at, ctx_excerpt) = mst
-        let author = if ctx_sender != "" { ctx_sender } else { orig_author }
-        let has_meta = recipient != "" || subject != "" || channel_label != ""
-        let _ = ms.gap(view::Live::Is(comma_tokens::space_lg))
-        if has_meta {
-          body_section(ms, gap=6.0, pad=px, fn(s : view::View) {
-            let meta_row = fn(label : String, body : (view::View) -> Unit) {
-              let _ = s.box(fn(row : view::View) -> Unit {
-                let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(12.0)).min_width(view::Live::Is(Some(0.0)))
-                let _ = row.box(fn(l : view::View) -> Unit {
-                  let _ = l.width(view::Live::Is(Some(label_col))).shrink(view::Live::Is(0.0))
-                  let _ = words_node(l, fn() { label }, role_of(13.0, 20.0), fn() { comma_ui::colors().text_tertiary })
+      card_block(secs, fn(sec : view::View) {
+        block_label(sec, context_label)
+        // (what it answers changes in place, apart from the draft below)
+        sec.switch_by(fn() {
+          let r = r_fn()
+          match r.body {
+            comma_app_state::ReviewBody::BodyDraftReply(d) => (d.recipient, d.cc, d.subject, d.channel_label, d.context_sender, r.origin.author, r.origin.occurred_at, d.context_excerpt)
+            _ => ("", "", "", "", "", "", 0L, "")
+          }
+        }, fn(ms : view::View, mst : (String, String, String, String, String, String, Int64, String)) -> Unit {
+          let (recipient, cc, subject, channel_label, ctx_sender, orig_author, _, ctx_excerpt) = mst
+          let author = if ctx_sender != "" { ctx_sender } else { orig_author }
+          let _ = ms.gap(view::Live::Is(comma_tokens::space_md)).min_width(view::Live::Is(Some(0.0)))
+          if recipient != "" || subject != "" {
+            // (`.comma-fp-meta-grid`: rows 6 apart, 13px/20, the label's column 88 and 12 from its value)
+            let _ = ms.box(fn(s : view::View) -> Unit {
+              let _ = s.gap(view::Live::Is(6.0)).min_width(view::Live::Is(Some(0.0)))
+              let meta_row = fn(label : String, body : (view::View) -> Unit) {
+                let _ = s.box(fn(row : view::View) -> Unit {
+                  let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(12.0)).min_width(view::Live::Is(Some(0.0)))
+                  let _ = row.box(fn(l : view::View) -> Unit {
+                    let _ = l.width(view::Live::Is(Some(label_col))).shrink(view::Live::Is(0.0))
+                    let _ = words_node(l, fn() { label }, role_of(13.0, 20.0), fn() { comma_ui::colors().text_tertiary })
+                  })
+                  let _ = row.box(fn(v : view::View) -> Unit {
+                    let _ = v.row(view::Live::Is(true)).wraps(view::Live::Is(Some(0.0))).gap(view::Live::Is(10.0)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                    body(v)
+                  })
                 })
-                let _ = row.box(fn(v : view::View) -> Unit {
-                  let _ = v.row(view::Live::Is(true)).gap(view::Live::Is(10.0)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                  body(v)
+              }
+              if recipient != "" {
+                meta_row(msg("home_review_field_to"), fn(v : view::View) {
+                  let _ = words_node(v, fn() { recipient }, role_of(13.0, 20.0), primary_ink, wrap=true)
+                  if cc != "" {
+                    let _ = words_node(v, fn() { msg("home_review_field_cc", args=[("value", cc)]) }, role_of(13.0, 20.0), fn() { comma_ui::colors().text_tertiary }, wrap=true)
+                  }
                 })
-              })
-            }
-            if recipient != "" {
-              meta_row(msg("home_review_field_to"), fn(v : view::View) {
-                let _ = words_node(v, fn() { recipient }, role_of(13.0, 20.0), fn() { comma_ui::colors().text_primary }, wrap=true)
-                if cc != "" {
-                  let _ = words_node(v, fn() { msg("home_review_field_cc", args=[("value", cc)]) }, role_of(13.0, 20.0), fn() { comma_ui::colors().text_tertiary }, wrap=true)
-                }
-              })
-            }
-            if subject != "" {
-              meta_row(msg("home_card_subject"), fn(v : view::View) {
-                let _ = words_node(v, fn() { subject }, role_of(13.0, 20.0), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
-              })
-            } else if channel_label != "" {
-              let _ = words_node(s, fn() { channel_label }, role_of(13.5, 13.5 * 1.4), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
-            }
-          })
-        }
-        if ctx_excerpt != "" {
-          body_section(ms, gap=6.0, pad=px, top=if has_meta { -comma_tokens::space_xs } else { 0.0 }, fn(s : view::View) {
-            origin_meta(s, m, signals::untracked(r_fn).origin, author~)
-            quote_rail(s, author != "", fn(w : view::View) {
-              prose_node(w, comma_app_state::strip_duplicate_author_prefix(ctx_excerpt, author), plain_role=role_of(12.0, 18.0), plain_ink=fn() { comma_ui::colors().text_tertiary })
+              }
+              if subject != "" {
+                meta_row(msg("home_card_subject"), fn(v : view::View) {
+                  let _ = words_node(v, fn() { subject }, role_of(13.0, 20.0), primary_ink, weight=comma_tokens::weight_medium, wrap=true)
+                })
+              }
             })
-          })
-        }
+          }
+          if subject == "" && channel_label != "" {
+            let _ = words_node(ms, fn() { channel_label }, role_of(13.5, 13.5 * 1.4), primary_ink, weight=comma_tokens::weight_medium, max_lines=1)
+          }
+          if ctx_excerpt != "" {
+            // (`.comma-fp-card-context-section`, `gap 6px`; a plain excerpt a step quieter than a structured one)
+            let _ = ms.box(fn(s : view::View) -> Unit {
+              let _ = s.gap(view::Live::Is(6.0)).min_width(view::Live::Is(Some(0.0)))
+              origin_meta(s, m, signals::untracked(r_fn).origin, author~)
+              quote_rail(s, author != "", fn(w : view::View) {
+                prose_node(w, comma_app_state::strip_duplicate_author_prefix(ctx_excerpt, author), card_words(), fn() { comma_ui::colors().text_tertiary })
+              })
+            })
+          }
+        })
       })
-      // Draft editor mounted ONCE per card identity (outside meta switch_by)
-      let has_above0 = match r0.body {
-        comma_app_state::ReviewBody::BodyDraftReply(d) => d.recipient != "" || d.subject != "" || d.channel_label != "" || d.context_excerpt != ""
-        _ => false
-      }
-      body_section(secs, gap=5.0, pad=px, top=if has_above0 { comma_tokens::space_xs } else { 0.0 }, fn(s : view::View) {
-        field_label(s, msg("home_review_draft_reply_tag"))
+      card_block(secs, fn(s : view::View) {
+        block_label(s, fn() { msg("home_review_draft_reply_tag") })
         draft(s, fn() { msg("home_review_draft_editor_label") }, false)
       })
     }
     comma_app_state::ReviewBody::BodyFieldDiff(rows, comment) => {
-      body_section(secs, pad=px, fn(s : view::View) { field_diff_table(s, rows) })
-      match comment {
-        Some(c) =>
-          body_section(secs, gap=5.0, pad=px, fn(s : view::View) {
-            if c.trim(" \t\r\n").to_string() != "" {
-              field_label(s, msg("home_review_comment_label"))
-            }
-            draft(s, fn() { msg("home_review_comment_label") }, false)
-          })
-        None => ()
+      card_block(secs, fn(s : view::View) {
+        block_label(s, context_label)
+        field_diff_table(s, rows)
+      })
+      if comment is Some(_) {
+        card_block(secs, fn(s : view::View) {
+          // (with no comment yet, the add button says it all)
+          let words = fn() { pair_get(lc.edits.get(), id).unwrap_or(proposed_text(r_fn(), 0).unwrap_or("")).trim(" \t\r\n").to_string() }
+          s.show(fn() { words() != "" }, at_once=true, fn(l : view::View) -> Unit { block_label(l, fn() { msg("home_review_comment_label") }) })
+          draft(s, fn() { msg("home_review_comment_label") }, false)
+        })
       }
     }
     comma_app_state::ReviewBody::BodyAutomation(_) => {
-      body_section(secs, pad=px, fn(s : view::View) {
+      let spec = fn(pick : (comma_app_state::AutomationSpec) -> String) -> () -> String {
+        fn() { match r_fn().body { comma_app_state::ReviewBody::BodyAutomation(sp) => pick(sp); _ => "" } }
+      }
+      card_block(secs, fn(s : view::View) {
+        block_label(s, context_label)
         let _ = s.box(fn(t : view::View) -> Unit {
-          let _ = t.gap(view::Live::Is(10.0))
-          let row = fn(label : String, value : () -> String, strong : Bool) {
-            let _ = t.box(fn(rw : view::View) -> Unit {
+          // (the diff table's rows, 10 apart: 13.5px on 1.45, the label 13px tertiary; the name medium primary)
+          let _ = t.gap(view::Live::Is(10.0)).min_width(view::Live::Is(Some(0.0)))
+          let row = fn(label : () -> String, value : () -> String, strong : Bool) {
+            t.show(fn() { value() != "" }, at_once=true, fn(rw : view::View) -> Unit {
               let _ = rw.row(view::Live::Is(true)).gap(view::Live::Is(12.0)).min_width(view::Live::Is(Some(0.0)))
               let _ = rw.box(fn(l : view::View) -> Unit {
                 let _ = l.width(view::Live::Is(Some(label_col))).shrink(view::Live::Is(0.0))
-                let _ = words_node(l, fn() { label }, role_of(13.0, 13.5 * 1.45), fn() { comma_ui::colors().text_tertiary })
+                let _ = words_node(l, label, role_of(13.0, 13.5 * 1.45), fn() { comma_ui::colors().text_tertiary })
               })
-              let _ = words_node(rw, value, role_of(13.5, 13.5 * 1.45), fn() { if strong { comma_ui::colors().text_primary } else { comma_ui::colors().text_secondary } }, weight=if strong { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, wrap=true)
+              let _ = words_node(rw, value, role_of(13.5, 13.5 * 1.45), if strong { primary_ink } else { secondary_ink }, weight=if strong { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, wrap=true)
             })
           }
-          row(msg("home_review_spec_name"), fn() { match r_fn().body { comma_app_state::ReviewBody::BodyAutomation(sp) => sp.name; _ => "" } }, true)
-          t.show(fn() { match r_fn().body { comma_app_state::ReviewBody::BodyAutomation(sp) => sp.reach != ""; _ => false } }, fn(rs : view::View) -> Unit {
-            let _ = rs.row(view::Live::Is(true)).gap(view::Live::Is(12.0)).min_width(view::Live::Is(Some(0.0)))
-            let _ = rs.box(fn(l : view::View) -> Unit {
-              let _ = l.width(view::Live::Is(Some(label_col))).shrink(view::Live::Is(0.0))
-              let _ = words_node(l, fn() { msg("home_review_spec_scope") }, role_of(13.0, 13.5 * 1.45), fn() { comma_ui::colors().text_tertiary })
-            })
-            let _ = words_node(rs, fn() { match r_fn().body { comma_app_state::ReviewBody::BodyAutomation(sp) => sp.reach; _ => "" } }, role_of(13.5, 13.5 * 1.45), fn() { comma_ui::colors().text_secondary }, wrap=true)
-          })
-          row(msg("home_review_spec_schedule"), fn() { match r_fn().body { comma_app_state::ReviewBody::BodyAutomation(sp) => sp.schedule; _ => "" } }, false)
+          row(fn() { msg("home_review_spec_name") }, spec(fn(sp) { sp.name }), true)
+          row(fn() { msg("home_review_spec_scope") }, spec(fn(sp) { sp.reach }), false)
+          row(fn() { msg("home_review_spec_schedule") }, spec(fn(sp) { sp.schedule }), false)
         })
       })
-      body_section(secs, gap=5.0, pad=px, fn(s : view::View) {
-        field_label(s, msg("home_review_spec_prompt"))
-        let _ = words_node(s, fn() { match r_fn().body { comma_app_state::ReviewBody::BodyAutomation(sp) => sp.prompt; _ => "" } }, role_of(13.5, 13.5 * 1.6), fn() { comma_ui::colors().text_secondary }, wrap=true)
+      card_block(secs, fn(s : view::View) {
+        block_label(s, fn() { msg("home_review_spec_prompt") })
+        let _ = card_well_node(s, spec(fn(sp) { sp.prompt }), secondary_ink)
       })
     }
     comma_app_state::ReviewBody::BodyTaskAction(_) => {
@@ -1810,32 +1466,70 @@ fn routine_card_body_live(secs : view::View, f : Frame, lc : DeckLocal, r_fn : (
         let r = r_fn()
         (r.origin.author, r.origin.occurred_at, task_prose_of(r))
       }, fn(ts : view::View, tst : (String, Int64, String)) -> Unit {
-        let (author, _occurred_at, task_prose) = tst
+        let (author, _, task_prose) = tst
         if task_prose != "" {
-          let long = scalar_count(task_prose) > 260
-          body_section(ts, gap=5.0, pad=px, fn(s : view::View) {
+          card_block(ts, fn(s : view::View) {
+            block_label(s, context_label)
             origin_meta(s, m, signals::untracked(r_fn).origin)
-            quote_rail(s, author != "", fn(w : view::View) { prose_node(w, task_prose, clamped=fn() { long && !lc.unfolded.get().contains(id) }) })
-            if long {
-              let _ = s.box(fn(more : view::View) -> Unit {
-                let _ = more.row(view::Live::Is(true)).margin(view::Live::Is((-comma_tokens::space_sm, comma_tokens::space_xs, 0.0, 0.0)))
-                let label = fn() { if lc.unfolded.get().contains(id) { msg("home_review_show_less") } else { msg("home_review_show_more") } }
-                let _ = text_button(more, label, fn() { comma_ui::cause(fn() { toggle_in(lc.unfolded, id) }) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, pad=(comma_tokens::space_sm, 2.0, comma_tokens::space_sm, 2.0), wash=fn() { comma_ui::colors().sidebar_bg_item })
-              })
-            }
+            quote_rail(s, author != "", fn(w : view::View) { prose_node(w, task_prose, card_words(), secondary_ink) })
           })
         }
+      })
+      // (what the main button sends, read before it is pressed: the reader decides on the words, not on a label)
+      let sends = secs.memo_by(fn() {
+        comma_app_state::review_execute_prompt(r_fn(), "", 0, locale() == comma_i18n::Locale::ZhCn).trim(" \t\r\n").to_string()
+      }, fn(a, b) { a == b })
+      secs.show(fn() { r_fn().brief is None && sends() != "" }, at_once=true, fn(pv : view::View) -> Unit {
+        card_block(pv, fn(s : view::View) {
+          block_label(s, fn() { msg("home_deck_prompt") })
+          let _ = card_well_node(s, sends, secondary_ink)
+        })
       })
     }
   }
 }
 
-// (a card's body section (`.comma-fp-card-section` / `-body-section`): `padding 0 pad-x` (from `indent` more), `gap`; a
-// briefed card's from its axis (`padding-inline: var(--fp-card-axis) var(--fp-card-pad-x)`))
-fn body_section(secs : view::View, body : (view::View) -> Unit, gap~ : Double = 8.0, indent~ : Double = 0.0, top~ : Double = 0.0, pad~ : () -> Double = fn() { card_pad_x }, axis? : () -> Double) -> Unit {
-  let _ = secs.box(fn(s : view::View) -> Unit {
-    let _ = s.gap(view::Live::Is(gap)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::By(fn() { (match axis { Some(a) => a(); None => pad() + indent }, 0.0, pad(), 0.0) })).margin(view::Live::Is((0.0, top, 0.0, 0.0)))
-    body(s)
+// (`.comma-fp-brief-options` in the reel: the options are one control, a track (`padding 2px`, `gap 2px`, round,
+// bg-quaternary) no wider than they need, scrolling across with no bar past the card's width; the chosen one is raised
+// in it (main-panel-bg, a 0.5px border-primary ring, `0 1px 2px` at 8%), its words primary)
+fn brief_options_node(host : view::View, labels : Array[String], chosen : () -> Int, choose : (Int) -> Unit) -> Unit {
+  let role = comma_tokens::type_scale_text_sm
+  let pad = 2.0
+  let natural = fn() {
+    let look = view::WordsLook::{ ..comma_ui::words_in(role, max_lines=1), weight: comma_tokens::weight_medium }
+    let mut w = 2.0 * pad + 2.0 * (labels.length() - 1).to_double()
+    for l in labels {
+      w += ui::host_words_measure(l, look, -1.0, 1.0).0.ceil() + 2.0 * comma_tokens::space_xl
+    }
+    w
+  }
+  let _ = host.box(fn(track : view::View) -> Unit {
+    let _ = track.height(view::Live::Is(Some(comma_tokens::space_4xl + 2.0 * pad))).shrink(view::Live::Is(0.0)).clips(view::Live::Is(true)).width(view::Live::By(fn() {
+      let want = natural()
+      match host.laid_size_told() {
+        Some((room, _)) if room > 0.0 && room < want => Some(room)
+        _ => Some(want)
+      }
+    }))
+    comma_ui::face(track, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_quaternary })
+    let _ = track.scrolls(view::Scroll::across(), fn(row : view::View) {
+      let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(pad)).padding(view::Live::Is((pad, pad, pad, pad)))
+      for i, label in labels {
+        let at = i
+        let picked = fn() { chosen() == at }
+        let chip = plain_button(row, fn() { label }, fn() { comma_ui::cause(fn() { choose(at) }) }, fn(c : view::View) {
+          let hand = comma_ui::eased_by(c, fn() { comma_ui::lit(c, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+          let _ = c.height(view::Live::Is(Some(comma_tokens::space_4xl))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).shrink(view::Live::Is(0.0))
+          comma_ui::face(c, fn() { comma_tokens::radius_full }, fn() { if picked() { comma_ui::colors().main_panel_bg } else { 0L } }, edge=fn() {
+            (comma_tokens::border_width_0_5, if picked() { comma_ui::colors().border_primary } else { 0L })
+          }, shadow=fn() {
+            if picked() { [comma_tokens::ShadowLayer::{ x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: 0x00000014L }] } else { [] }
+          })
+          let _ = words_node(c, fn() { label }, role, fn() { let k = comma_ui::colors(); if picked() { k.text_primary } else { comma_ui::mix(k.text_primary, hand.shown(c), k.text_secondary) } }, weight=comma_tokens::weight_medium, max_lines=1)
+        }, hover_ground=false)
+        let _ = chip.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label~, pressed=picked())) }))
+      }
+    }, slop=ui::touch_slop())
   })
 }
 
@@ -1873,17 +1567,6 @@ pub fn pick_action_label(own : String, title : String, fallback : String) -> Str
   }
 }
 
-// (how many scalars `s` holds)
-fn scalar_count(s : String) -> Int {
-  let mut n = 0
-  for i in 0..<s.length() {
-    if (s.code_unit_at(i) & 0xC0) != 0x80 {
-      n += 1
-    }
-  }
-  n
-}
-
 // (`\n{3,}` as two)
 fn collapse_blank_runs(t : String) -> String {
   let sb = StringBuilder::new()
@@ -1916,6 +1599,7 @@ pub fn settled_summary(r : comma_app_state::DeckSettled) -> String {
     comma_app_state::SettleKind::SettledSent => msg("home_review_done_sent", args=t)
     comma_app_state::SettleKind::SettledApplied => msg("home_review_done_applied", args=t)
     comma_app_state::SettleKind::SettledCreated => msg("home_review_done_created", args=t)
+    comma_app_state::SettleKind::SettledHanded => msg("home_review_done_handed", args=t)
     comma_app_state::SettleKind::SettledStarted => msg("home_review_done_started", args=t)
     comma_app_state::SettleKind::SettledDismissed => msg("home_review_marked_done", args=t)
     comma_app_state::SettleKind::SettledSnoozed => msg("home_review_snoozed_toast", args=[("time", r.time)])
@@ -1962,31 +1646,27 @@ fn briefing_sources(m : comma_app_state::AppModel) -> Array[comma_app_state::Rou
   m.recommendations.get().sources
 }
 
-// (RecommendationsEmptyState: `gap md; padding lg md`, centred: a row of the apps' marks (each on a 20 round tile,
-// hairline border-primary and shadow-xs, bg-primary (dark: bg-tertiary), `padding xxs`, `-xxs` over the one before:
-// the sources' own, else Linear, Slack, GitHub and Google Drive), one line of copy (text-sm quaternary) and, with no
-// source, Connect apps; RoutinesCleared: the celebrate mark 24 tertiary, its title text-sm medium tertiary, its detail
-// text-xs quaternary `max-w 260px`)
+// (`.comma-fp-deck-empty`, centred, `padding 5xl 4xl`: before the first briefing (RecommendationsNoBriefing) the apps'
+// marks (`sm` apart, each on a 20 round tile, hairline border-primary and shadow-xs, bg-primary (dark: bg-tertiary),
+// `padding xxs`: the sources' own, else Linear, Slack, GitHub and Google Drive), one line of copy (text-sm on 1.55,
+// secondary, 340 at most) and, with no source, Connect apps, `md` apart; cleared, its words alone)
 fn deck_empty_node(e : view::View, m : comma_app_state::AppModel, which : Int, celebrate~ : Bool = false) -> Unit {
-  let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg)))
+  let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_4xl, comma_tokens::space_5xl, comma_tokens::space_4xl, comma_tokens::space_5xl)))
   if which == 5 {
     let _ = cleared_node(e, msg("home_deck_cleared_title"), msg("home_deck_cleared_detail"), celebrate)
     return
   }
   let names = { let own = daily_source_logos(m); if own.length() > 0 { own } else { ["Linear", "Slack", "GitHub", "Google Drive"] } }
   let _ = e.box(fn(logos : view::View) -> Unit {
-    let _ = logos.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
-    let mut first = true
+    let _ = logos.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
     let mut n = 0
     for name in names {
       if n >= 4 {
         break
       }
       n += 1
-      let lead = first
-      first = false
       let _ = logos.box(fn(tile : view::View) -> Unit {
-        let _ = tile.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).shrink(view::Live::Is(0.0)).margin(view::Live::Is((if lead { 0.0 } else { -comma_tokens::space_xxs }, 0.0, 0.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = tile.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
         comma_ui::face(tile, fn() { comma_tokens::radius_full }, fn() { if comma_ui::is_dark() { comma_ui::colors().bg_tertiary } else { comma_ui::colors().bg_primary } }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
         match comma_ui::brand_logo_node(tile, name, comma_tokens::space_2xl - 2.0 * comma_tokens::space_xxs) {
           Some(_) => ()
@@ -1996,7 +1676,7 @@ fn deck_empty_node(e : view::View, m : comma_app_state::AppModel, which : Int, c
     }
   })
   let copy = if which == 1 { msg("recommendations_generating") } else if which == 2 { msg("recommendations_discovering_sources") } else if which == 3 { msg("recommendations_ready") } else { msg("recommendations_empty") }
-  let _ = words_node(e, fn() { copy }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true).words_centered(view::Live::Is(true))
+  let _ = words_node(e, fn() { copy }, comma_ui::with_line(comma_tokens::type_scale_text_sm, comma_tokens::type_scale_text_sm.size * 1.55), fn() { comma_ui::colors().text_secondary }, wrap=true).words_centered(view::Live::Is(true)).max_width(view::Live::Is(Some(340.0)))
   if which == 4 {
     let _ = comma_ui::button_node(e, fn() { msg("recommendations_connect_apps") }, fn() { m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins))) }, size=comma_ui::Size::Medium, hierarchy=comma_ui::Hierarchy::SecondaryGray)
   }
@@ -2132,14 +1812,11 @@ fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::M
   // live updates)
   let _ = composer_zone(col, fn(s : String) {
     follow_send(ts)
-    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterInteract))
     m.act(comma_app_state::AppAction::SendTo("home", s))
   }, above=fn(a : view::View) {
-    let _ = running_bar(a, fn() { home_dock_tasks(m.tasks.get(), messages()) }, open_task=fn(id : String) {
-      m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some(id))))
-    }, archive_task=fn(id : String) {
+    let _ = running_bar(a, fn() { home_dock_tasks(m.tasks.get(), messages()) }, open_task=fn(id : String) { open_task_in(Some(m), id) }, archive_task=fn(id : String) {
       m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask(id))))
-    }, layer=f.layer, cards=questions, now=fn() { m.ask_now() }, dismissed=fn(id : String) { m.panel_task_dismissed(id) }, dismiss_task=fn(id : String) {
+    }, can_archive=fn(id : String) { m.archive_ban(id) is None }, layer=f.layer, cards=questions, now=fn() { m.ask_now() }, dismissed=fn(id : String) { m.panel_task_dismissed(id) }, dismiss_task=fn(id : String) {
       m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DismissPanelTask(id, signals::untracked(fn() { m.task_run_version(id) })))))
     }, dismiss_all_tasks=fn(ids : Array[String]) {
       let entries : Array[(String, Int64)] = []
@@ -2152,19 +1829,17 @@ fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::M
     }, reveal_card=fn(c : AttentionCard) {
       // (beside Router threads (ChatTaskDock.tsx `opensThread`): only a card inside a folded thread opens that thread
       // beside the chat (`openMessageReplyThread`); a card the chat shows itself (a question, label proposals, a request
-      // outside a folded thread) is shown where it is, brought `3xl` under the thread's top and lit as a reply preview's
-      // target is (`revealMessageHandle`), even on a root whose thread holds a card of its own. Without threads, Answer
-      // brings the question's message `3xl` under the thread's top, as before them)
-      if signals::untracked(fn() { m.rt_enabled() }) {
-        if !(c.in_folded_thread && m.rt_reveal_card(c.message)) && c.message != "" {
-          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::RevealStep("home", c.message)))
-        }
-      } else {
-        ts.place.bring("id:" + c.message, offset=-comma_tokens::space_3xl)
+      // outside a folded thread) is shown where it is, brought `3xl` under the thread's top and lit in
+      // place (`revealMessageHandle`), even on a root whose thread holds a card of its own. Without threads, Answer
+      // shows and lights the question's message the same way (`revealTurnHandle`))
+      let threaded = signals::untracked(fn() { m.rt_enabled() }) && c.in_folded_thread && m.rt_reveal_card(c.message)
+      if !threaded && c.message != "" {
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::RevealStep("home", c.message)))
       }
     })
     composer_drop_room(a, held)
   }, model=m, field=field)
+  router_attended_node(col, m)
   // (a Router thread opened or stepped to: its root marked and brought into view in the chat, ConversationView.tsx
   // `revealThreadRoot`)
   col.reacts(fn() { match m.rt.open.get() { Some(o) => (o.seq, o.root); None => (0, "") } }, fn(k : (Int, String)) -> Unit {
@@ -2183,6 +1858,48 @@ fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::M
       field.focus()
     }
   }, at_start=false)
+}
+
+// (a press going down, a key or the wheel anywhere in Router Chat's column `col` reads its newest reply:
+// useMarkHomeRouterRead.ts `acknowledgeOnInteraction`. A key counts where the keyboard is in the column, a letter typed and
+// Shift alone too; a press where the column is what it lands on (`surface.contains(event.target)`), not what floats over
+// it. None of them is taken: the press goes on to what it went down on
+// (words to pick, the card's blank room), the wheel is seen by a pane over the column that passes it on, since the
+// thread's scroll keeps it from what holds it)
+fn router_attended_node(col : view::View, m : comma_app_state::AppModel) -> Unit {
+  let hand = fn() {
+    if m.ui.router_read_due.v {
+      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterInteract))
+    }
+  }
+  col.reacts(fn() { col.window_downs() }, fn(_n : Int) -> Unit {
+    let (px, py) = col.window_down_point()
+    let (x, y, w, h) = col.placed_window_now()
+    if !m.ui.router_read_due.v || px < x || py < y || px >= x + w || py >= y + h {
+      return
+    }
+    let own = fn(id : view::NodeId) { col.tree.holds(col.id(), id) || col.tree.holds(id, col.id()) }
+    let here = match col.tree.target_at(px, py) {
+      view::Target::Pressed(id) | view::Target::Dragged(id) | view::Target::Hosted(id) | view::Target::TopRow(id) => own(id)
+      // (its blank room, or that of what lies in a layer over it: a dialog, a menu, a card)
+      view::Target::Nothing => match col.tree.topmost_at(px, py) { Some(id) => col.tree.stack_of(id) <= col.tree.stack_of(col.id()); None => true }
+    }
+    if here {
+      hand()
+    }
+  }, at_start=false)
+  let key = fn() { if signals::untracked(fn() { col.focus_within() }) { hand() } }
+  let _ = col.owns(m.on_key_down(key))
+  // (Shift, ⌘ and the rest alone: another of them down)
+  let mods = signals::ref_new(signals::untracked(ui::key_modifiers))
+  col.reacts(fn() { ui::key_modifiers() }, fn(now : Int) -> Unit {
+    let more = (now | mods.v) != mods.v
+    mods.v = now
+    if more { key() }
+  }, at_start=false)
+  let _ = col.box(fn(over : view::View) -> Unit {
+    let _ = over.over(view::Live::Is(true)).points(view::Live::Is(false)).wheel_passes().on_wheel_moves(fn(_w : view::Wheel) -> Bool { hand(); false })
+  })
 }
 
 ///|
@@ -2318,10 +2035,16 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
     // Decisions open as a horizontal row of cards (`HomeReel`, `#7112` `d4b3369244`); Home keeps its two-column layout
     // (greeting rail + Router Chat, matching `HomeFirstPrinciples.tsx:1169-1170`).
     let reel_open : signals::Signal[Bool] = signals::signal(false)
-    // home-reel.css backdrop-filter: blur(24px). The reel lives in the separate root layer.
+    // (said to the window, which blurs behind it: shell.pion `app_frame`; this Home's own signal, as one just left may
+    // still be on its way out as the next is made)
+    desk.reacts(fn() { reel_open.get() }, fn(on : Bool) { m.ui.deck_open.set(on) }, at_start=false)
+    let _ = desk.owns(fn() {
+      if signals::untracked(fn() { reel_open.get() }) {
+        m.ui.deck_open.set(false)
+      }
+    })
     let reel_shown = fn() { reel_open.get() }
     let scrim = comma_ui::opening(desk, reel_shown, reel_scrim_ms, reel_close_ms, in_ease=reel_ease_out, out_ease=reel_ease_out)
-    let _ = desk.blur(view::Live::By(fn() { comma_tokens::space_3xl * scrim.shown(desk) }))
     let reel_active_id : signals::Signal[String] = signals::signal("")
     let reel_just_cleared : signals::Signal[Bool] = signals::signal(false)
     let reel_prev_count : signals::Ref[Int] = signals::ref_new(signals::untracked(fn() { deck_count(m) }))
@@ -2362,13 +2085,20 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
     // (the cards' drafts and choices, Home's own (HomeFirstPrinciples.tsx's state), one set per workspace)
     let drafts = desk.memo_by(fn() {
       let _ = (m.ui.workspace_gen.get(), m.ui.workspace_id.get(), m.workspace_team.get())
-      DeckLocal::new(fn() { false })
+      DeckLocal::new(leave=fn() { comma_ui::cause(fn() { reel_open.set(false) }) })
     }, fn(_a, _b) { false })
     desk.reacts(active, fn(on : Bool) -> Unit {
       if !on {
         reel_open.set(false)
       }
     }, at_start=false)
+    // (homeDeskCollapse.ts `subscribeHomeDeckOpen`: the decisions asked for from elsewhere, once Home is the page shown)
+    desk.reacts(fn() { active() && m.ui.deck_open_asked.get() }, fn(asked : Bool) -> Unit {
+      if asked {
+        m.ui.deck_open_asked.set(false)
+        reel_open.set(true)
+      }
+    })
     let inner_w = fn() -> Double { route_w() - 2.0 * comma_tokens::space_xl }
     // (Greeting rail fold spring matching HomeRailFolds.tsx / railFoldSpring.ts / shell-layout.css:
     // reader toggles play motionRailFold (stiffness 275, damping 30) and preserve velocity on mid-fold reversal;
@@ -2439,7 +2169,6 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
             f,
             false,
             route_w,
-            deck_folded=fn() { true },
             deck_shown=fn() { reel_open.get() },
             expand_deck=fn() {
               comma_ui::cause(fn() {

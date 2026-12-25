@@ -1,0 +1,271 @@
+// The menu of blocks under a `/` (DocumentEditor.tsx `SlashMenu` and `blocks`, documentPreview.css
+// `.comma-document-slash`): typed at a line's start or after a space, it lists what can be put in there, narrowed by what
+// is typed on; Up and Down move in it, Enter or Tab or a press takes one, Escape puts it away for that `/`. The caret
+// stays in the page, whose keys it takes first. In a table's cell only what goes in a line of text.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "text"
+import "ui"
+import "utf16"
+import "view"
+
+///|
+/// What a block of the `/` menu does.
+#derive(Eq)
+pub enum SlashBlock {
+  SlashText
+  SlashHeading(Int)
+  SlashBullets
+  SlashNumbers
+  SlashTasks
+  SlashQuote
+  SlashRule
+  SlashCode
+  SlashTable
+  SlashImage
+  SlashEquation
+  SlashLink
+  SlashDate
+}
+
+///|
+/// A row of the `/` menu: what it puts in, its glyph ("" where its mark is words, `H4`), its name, what a person may type
+/// to find it besides, the Markdown that makes it when typed ("" none), whether it goes in a line of text, and the group
+/// it is in.
+pub struct SlashRow {
+  block : SlashBlock
+  icon : String
+  label : String
+  words : String
+  hint : String
+  inline : Bool
+  group : Int
+}
+
+///|
+/// All the `/` menu's rows, in their order.
+pub fn document_slash_rows() -> Array[SlashRow] {
+  let row = fn(block : SlashBlock, icon : String, name : String, words : String, hint : String, group : Int) -> SlashRow {
+    SlashRow::{ block, icon, label: msg("file_preview_document_block_" + name), words, hint, inline: false, group }
+  }
+  let heading = fn(n : Int, icon : String) -> SlashRow {
+    SlashRow::{ block: SlashBlock::SlashHeading(n), icon, label: msg("file_preview_document_block_heading", args=[("level", "\{n}")]), words: "heading h\{n} 标题", hint: "####".slice(0, n).to_string(), inline: false, group: 0 }
+  }
+  [
+    row(SlashBlock::SlashText, "TextIcon", "text", "text paragraph 正文 文本", "", 0),
+    heading(1, "HeadingOneIcon"),
+    heading(2, "HeadingTwoIcon"),
+    heading(3, "HeadingThreeIcon"),
+    // (the glyph set stops at the third level)
+    heading(4, ""),
+    row(SlashBlock::SlashBullets, "ListBulletsIcon", "bulleted", "bulleted list unordered 无序 列表", "-", 0),
+    row(SlashBlock::SlashNumbers, "NumberedListIcon", "numbered", "numbered ordered list 有序 编号 列表", "1.", 0),
+    row(SlashBlock::SlashTasks, "ChecklistIcon", "todo", "todo task checklist 待办 任务", "[]", 0),
+    row(SlashBlock::SlashQuote, "OpenQuoteIcon", "quote", "quote blockquote 引用", ">", 0),
+    row(SlashBlock::SlashRule, "DividerIcon", "divider", "divider rule line hr 分割线", "---", 0),
+    row(SlashBlock::SlashCode, "CodeIcon", "code", "code block 代码", "```", 1),
+    row(SlashBlock::SlashTable, "TableIcon", "table", "table grid 表格", "", 1),
+    row(SlashBlock::SlashImage, "ImageIcon", "image", "image picture photo 图片", "", 1),
+    row(SlashBlock::SlashEquation, "FormulaIcon", "equation", "equation math formula latex 公式", "$$", 1),
+    SlashRow::{ ..row(SlashBlock::SlashLink, "ChainLinkIcon", "link", "link url address web 链接 网址", "", 1), inline: true },
+    SlashRow::{ ..row(SlashBlock::SlashDate, "CalendarIcon", "date", "date today 日期 今天", "", 1), inline: true },
+  ]
+}
+
+// (the rows for what is typed now, none where no `/` is or its menu was put away; followed)
+fn DocEditing::slash_rows(self : DocEditing) -> Array[SlashRow] {
+  let _ = self.picked.get()
+  let out : Array[SlashRow] = []
+  if self.saving.get() {
+    return out
+  }
+  match self.ed.slash() {
+    Some((query, from, cell)) if from != self.slash_shut.get() => {
+      for r in document_slash_rows() {
+        if (!cell || r.inline) && (query == "" || utf16::to_lower(r.label).contains(query) || r.words.contains(query)) {
+          out.push(r)
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+// (a key while the menu is open; whether it took it)
+fn DocEditing::slash_key(self : DocEditing, code : Int, mods : Int) -> Bool {
+  if code != ui::key_code_up && code != ui::key_code_down && code != ui::key_enter && code != ui::key_tab && code != ui::key_escape {
+    return false
+  }
+  let _ = mods
+  let rows = signals::untracked(fn() { self.slash_rows() })
+  let n = rows.length()
+  if n == 0 {
+    return false
+  }
+  let at = signals::untracked(fn() { self.slash_at.get() })
+  if code == ui::key_code_down {
+    self.slash_at.set((at + 1) % n)
+  } else if code == ui::key_code_up {
+    self.slash_at.set((at + n - 1) % n)
+  } else if code == ui::key_escape {
+    comma_ui::cause(fn() { self.slash_shut.set(self.slash_was.1) })
+  } else if at < n {
+    self.slash_take(rows[at].block)
+  }
+  true
+}
+
+///|
+/// What a row of the `/` menu does: the `/` and what was typed after it taken away, the block put in where they were.
+pub fn DocEditing::slash_take(self : DocEditing, block : SlashBlock) -> Unit {
+  let from = match self.ed.slash() { Some((_, from, _)) => from; None => return }
+  if self.held() {
+    return
+  }
+  let to = self.ed.sel.from()
+  let now = self.now()
+  let node = fn(kind : comma_app_state::PmKind) { comma_app_state::pm_node(kind, []) }
+  let raw = fn(md : String) { [comma_app_state::pm_node(comma_app_state::PmKind::PmRaw, [], word=md)] }
+  let _ = self.ed.run(now, fn(a) {
+    a.tr.delete(from, to)
+    true
+  })
+  let link = msg("file_preview_document_block_link")
+  let _ = self.ed.run(now, fn(a) {
+    match block {
+      SlashBlock::SlashText => a.set_block(node(comma_app_state::PmKind::PmParagraph))
+      SlashBlock::SlashHeading(n) => a.set_block(comma_app_state::pm_node(comma_app_state::PmKind::PmHeading, [], num=n))
+      SlashBlock::SlashBullets => a.toggle_list(node(comma_app_state::PmKind::PmBullets))
+      SlashBlock::SlashNumbers => a.toggle_list(node(comma_app_state::PmKind::PmNumbers))
+      SlashBlock::SlashTasks => a.toggle_list(node(comma_app_state::PmKind::PmTasks))
+      SlashBlock::SlashQuote => a.wrap_in(node(comma_app_state::PmKind::PmQuote))
+      SlashBlock::SlashRule => a.put_rule()
+      SlashBlock::SlashCode => a.set_block(node(comma_app_state::PmKind::PmCode))
+      SlashBlock::SlashTable => a.put_table(3, 3)
+      SlashBlock::SlashImage => a.put(raw("![](https://)"))
+      SlashBlock::SlashEquation => a.put(raw("$$\n\n$$"))
+      SlashBlock::SlashDate => a.put([comma_app_state::pm_text(doc_today(ui::wall_ms()))])
+      SlashBlock::SlashLink => {
+        let done = a.put([comma_app_state::pm_text(link)])
+        a.tr.select(comma_app_state::pm_caret(from, head=from + utf16::len(link)))
+        done
+      }
+    }
+  })
+  self.did()
+  self.focus()
+  if block == SlashBlock::SlashLink {
+    // (the link's words are in and selected: the toolbar asks for its address)
+    comma_ui::cause(fn() { self.linking.set(true) })
+  }
+}
+
+///|
+/// The date at `ms` (UTC) on this machine's calendar, as YYYY-MM-DD.
+pub fn doc_today(ms : Double) -> String {
+  let local = ms.to_int64() + ui::utc_offset_min(ms).to_int64() * 60000L
+  let days = (if local >= 0L { local } else { local - 86399999L }) / 86400000L
+  let z = days + 719468L
+  let era = (if z >= 0L { z } else { z - 146096L }) / 146097L
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let d = doy - (153L * mp + 2L) / 5L + 1L
+  let m = if mp < 10L { mp + 3L } else { mp - 9L }
+  let y = yoe + era * 400L + (if m <= 2L { 1L } else { 0L })
+  let two = fn(n : Int64) { if n < 10L { "0\{n}" } else { "\{n}" } }
+  "\{y}-" + two(m) + "-" + two(d)
+}
+
+// --- The menu ----------------------------------------------------------------------------------------------------
+
+// `--container-xxs`, its width (the page's at most); `--container-xs`, the most it is tall (theme.css).
+let slash_width : Double = 320.0
+
+let slash_most : Double = 384.0
+
+// (the menu over `page`, in `layer`, under the `/` where it fits there)
+fn slash_menu(page : view::View, layer : comma_ui::Layer, e : DocEditing) -> Unit {
+  layer.holder(page).show(fn() { e.slash_rows().length() > 0 }, fn(p : view::View) -> Unit {
+    let pad = comma_tokens::space_sm
+    let _ = p.over(view::Live::Is(true))
+    p.reacts(fn() { let _ = e.picked.get(); e.ed.slash() is Some(_) }, fn(_on : Bool) -> Unit {
+      let _ = p.beside(page.id(), side=view::Side::Bottom, along=view::Along::Start, offset=comma_tokens::space_sm, padding=comma_tokens::space_md, piece=fn(_w, _h) {
+        let (_, from, _) = e.ed.slash()?
+        let (x, y, _, h) = e.place_rect(canvas_pos(e.view.spot(from)?))?
+        let (px, py, _, _) = page.rect()
+        Some((x - px, y - py, 0.0, h))
+      }, while_seen=true)
+    })
+    let _ = p.width(view::Live::By(fn() { let w = page.rect().2; Some(if w < slash_width { w } else { slash_width }) })).max_height(view::Live::Is(Some(slash_most))).clips(view::Live::Is(true))
+    .says(view::Live::Is(Some(view::said(view::Role::Listbox, label=msg("file_preview_document_blocks")))))
+    comma_ui::face(p, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+    let scroll = view::Scroll::new()
+    let _ = p.scrolls(scroll, fn(s : view::View) -> Unit {
+      s.switch_by(fn() {
+        let ids : Array[String] = []
+        for r in e.slash_rows() { ids.push(r.label) }
+        ids
+      }, fn(l : view::View, _ids : Array[String]) -> Unit {
+        let _ = l.padding(view::Live::Is((pad, pad, pad, pad)))
+        let rows = signals::untracked(fn() { e.slash_rows() })
+        let mut i = 0
+        while i < rows.length() {
+          let group = rows[i].group
+          let first = i == 0
+          let _ = l.box(fn(g : view::View) -> Unit {
+            if !first {
+              // (`.comma-document-slash-group + .comma-document-slash-group`)
+              let _ = g.padding(view::Live::Is((0.0, pad, 0.0, pad))).box(fn(rule : view::View) -> Unit {
+                let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+              })
+            }
+          })
+          while i < rows.length() && rows[i].group == group {
+            slash_row(l, e, rows[i], i)
+            i += 1
+          }
+        }
+      })
+    }, slop=ui::touch_slop(), bar=ui::tree_scroll_bar())
+    let _ = p.fades(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+  }, at_once=true)
+}
+
+fn slash_row(parent : view::View, e : DocEditing, r : SlashRow, i : Int) -> Unit {
+  let on = fn() { e.slash_at.get() == i }
+  let b = comma_ui::plain_button_node(parent, fn() { r.label }, fn() { e.slash_take(r.block) }, fn(b : view::View) -> Unit {
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_sm))
+    .ground(view::Live::By(fn() { if on() { comma_ui::colors().button_tertiary_bg_hover } else { 0L } }))
+    // (a pointer that moves over a row takes it; one that rests where the menu opens does not)
+    .on_pointer_moved(fn() { if !signals::untracked(on) { e.slash_at.set(i) } })
+    let _ = b.box(fn(m : view::View) -> Unit {
+      let _ = m.width(view::Live::Is(Some(comma_tokens::space_2xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let ink = fn() { comma_ui::colors().fg_tertiary }
+      if r.icon != "" {
+        let _ = comma_ui::icon_node(m, ic(r.icon), comma_tokens::space_xl, ink)
+      } else {
+        let _ = words_node(m, fn() { match r.block { SlashBlock::SlashHeading(n) => "H\{n}"; _ => "" } }, comma_tokens::type_mini, ink, weight=comma_tokens::weight_semibold)
+      }
+    })
+    let _ = b.box(fn(w : view::View) -> Unit {
+      let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(w, fn() { r.label }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+    })
+    if r.hint != "" {
+      let _ = b.box(fn(h : view::View) -> Unit {
+        let ink = fn() { comma_ui::colors().text_quaternary }
+        let _ = h.shrink(view::Live::Is(0.0)).words_runs(view::Live::By(fn() { [text::Run::{ ..text::plain(r.hint), mono: true, color: ink() }] }), look=comma_ui::words_in(comma_tokens::type_mini)).ink(view::Live::By(ink))
+      })
+    }
+  }, hover_ground=false)
+  let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Option, label=r.label, selected=on())) }))
+  // (the row the keys are on brought into the menu's sight)
+  b.reacts(on, fn(now : Bool) -> Unit { if now { b.tree.show_in_sight(b.id()) } }, at_start=false)
+}

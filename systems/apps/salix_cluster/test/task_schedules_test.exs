@@ -320,7 +320,7 @@ defmodule SalixCluster.TaskSchedulesTest do
       group_context: SystemsRuntime.get_env(:salix_agent, :group_context_mod)
     }
 
-    # The pause gate reads each Task's Group through the bound Group port.
+    # Group records are read from the fake store.
     SalixAgent.TestSupport.configure_control_fixtures!()
 
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
@@ -1322,43 +1322,73 @@ defmodule SalixCluster.TaskSchedulesTest do
     assert {:ok, %{fired: [], already_fired: []}} = Schedules.run_once(now: due)
   end
 
-  # An AI colleague's pause skips a Task's recurring window without
-  # changing the Task; the resume fires from the next window.
-  test "a paused AI colleague's Task window is skipped, and the next window fires once", %{
-    group_id: group_id,
-    router: router,
-    worker: worker
-  } do
-    alias SalixAgent.TestSupport.OperatorPause
-
+  test "a Task window whose Group record is gone keeps its Schedule and fires once the record is back",
+       %{group_id: group_id, router: router, worker: worker} do
     {conversation_id, schedule} = create_scheduled_task(group_id, router, worker)
     schedule_id = schedule["id"]
     due = Schedules.next_fire_ms(schedule)
-    OperatorPause.install!()
-    SalixAgent.TestSupport.create_control_group!(group_id, %{"operator" => true})
-    OperatorPause.set(:paused)
+    {:ok, group} = SalixStore.CasRecord.get(Keys.ctl_group(group_id))
+    :ok = SalixStore.S3.delete(Keys.ctl_group(group_id))
 
-    assert {:ok, %{skipped: [^schedule_id], fired: [], paused: [], failed: []}} =
+    test_pid = SystemsRuntime.Proc.self()
+
+    SystemsRuntime.put_env(:salix_cluster, :schedule_diagnostic_sink, fn diagnostic ->
+      SystemsRuntime.Proc.send(test_pid, {:schedule_diagnostic, diagnostic})
+    end)
+
+    windows = fn ->
+      {:ok, messages} =
+        Conversations.list_group_conversation_messages(group_id, conversation_id, limit: 10)
+
+      for message <- messages,
+          at = get_in(message, ["metadata", "task_schedule", "scheduled_for"]),
+          do: at
+    end
+
+    # Every sweep tries the same window again; none moves or deletes it.
+    for _sweep <- 1..2 do
+      assert {:ok, %{blocked: [^schedule_id], fired: [], inactive: [], failed: []}} =
+               Schedules.run_once(now: due)
+
+      settle_receive({:schedule_diagnostic, diagnostic})
+      assert %{status: "blocked", reason_class: "target_missing"} = diagnostic
+
+      assert {:ok, ^schedule} = Schedules.get(schedule_id)
+      assert windows.() == []
+    end
+
+    {:ok, _} = SalixStore.CasRecord.create(Keys.ctl_group(group_id), group)
+    assert {:ok, %{failed: [], blocked: []}} = Schedules.run_once(now: due)
+    assert {:ok, %{"last_run" => ^due}} = Schedules.get(schedule_id)
+    assert windows.() == [due]
+  end
+
+  test "a Task window whose Group record cannot be read keeps its Schedule and its window",
+       %{group_id: group_id, router: router, worker: worker} do
+    {_conversation_id, schedule} = create_scheduled_task(group_id, router, worker)
+    schedule_id = schedule["id"]
+    due = Schedules.next_fire_ms(schedule)
+    SalixStore.S3.Fake.blackhole({:fail, 503, :get, Keys.ctl_group(group_id)})
+
+    assert {:ok, %{failed: [{^schedule_id, _reason}], fired: [], inactive: []}} =
              Schedules.run_once(now: due)
 
+    assert {:ok, ^schedule} = Schedules.get(schedule_id)
+    SalixStore.S3.Fake.clear_blackhole()
+    assert {:ok, %{failed: []}} = Schedules.run_once(now: due)
     assert {:ok, %{"last_run" => ^due}} = Schedules.get(schedule_id)
+  end
 
-    assert {:ok, %{"status" => "active"}} =
-             Conversations.get_group_conversation(group_id, conversation_id)
+  test "a window of a Task that is gone deletes its Schedule",
+       %{group_id: group_id, router: router, worker: worker} do
+    {conversation_id, schedule} = create_scheduled_task(group_id, router, worker)
+    schedule_id = schedule["id"]
+    :ok = ConversationServer.delete_group_conversation(group_id, conversation_id)
 
-    assert {:ok, [_dry_run]} =
-             Conversations.list_group_conversation_messages(group_id, conversation_id, limit: 10)
+    assert {:ok, %{inactive: [^schedule_id], blocked: [], failed: []}} =
+             Schedules.run_once(now: Schedules.next_fire_ms(schedule))
 
-    OperatorPause.set(:working)
-    assert {:ok, %{fired: [], skipped: []}} = Schedules.run_once(now: due)
-    next = due + 5 * 60_000
-    assert {:ok, %{fired: [^schedule_id], failed: []}} = Schedules.run_once(now: next)
-    assert {:ok, %{fired: [], already_fired: []}} = Schedules.run_once(now: next)
-
-    assert {:ok, [_dry_run, scheduled]} =
-             Conversations.list_group_conversation_messages(group_id, conversation_id, limit: 10)
-
-    assert message_text(scheduled) == "Run this complete command on every window."
+    assert {:error, :not_found} = Schedules.get(schedule_id)
   end
 
   test "a claimed stale Task window resumes after its canonical Participant is restored", %{

@@ -1,0 +1,47 @@
+// Home's decision cards in the reel, a window 1440 by 900, light and dark: a brief with its choices, a drafted reply, a
+// Task to review, and what is said under the card once one was settled.
+//
+//   home-card-{brief,mail,task,settled}-{light,dark}.png
+
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "film"
+import "view"
+
+fn home_card_page(root : view::View, id : String) -> Unit {
+  comma_app::set_web_views(None)
+  let task = comma_app_state::TaskItem::{ id: "t-notes", title: "Draft the release notes", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 7200000L, report: "The notes are drafted and cover the six changes of this release. The two breaking changes come first, each with what to do about it." }
+  let m = comma_app_state::AppModel::new(tasks=[task], w=1440.0, h=900.0)
+  shot_home_desk(m, 138)
+  // (Tasks to review are among a Team workspace's decisions)
+  m.workspace_team.set(id == "task:t-notes")
+  if comma_ui::is_dark() {
+    let _ = m.dispatch(comma_app_state::AppAction::SetThemeChoice(comma_app_state::ThemeChoice::Dark))
+  }
+  comma_ui::set_theme(None)
+  comma_app::app_root(root, m)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FocusDeckItem(id)))
+}
+
+fn home_card_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  for dark in [false, true] {
+    for s in [("brief", "r-brief", ""), ("mail", "r-mail", ""), ("task", "task:t-notes", ""), ("settled", "r-brief", "tap " + comma_app::msg("home_deck_action_done") + "\nwait 900")] {
+      let (what, id, script) = s
+      let name = "home-card-\{what}-\{if dark { "dark" } else { "light" }}"
+      if !wanted(name) {
+        continue
+      }
+      comma_ui::set_dark(Some(dark))
+      let path = "\{dir}/\{name}.png"
+      // (past the wash of a card brought to the reader)
+      let ok = film::picture(fn(root : view::View) { home_card_page(root, id) }, path~, w=1440.0, h=900.0, scale=2.0, dark~, script~, at=2000.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+  }
+  failed
+}

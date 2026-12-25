@@ -1,0 +1,206 @@
+// Settings › Devices on the desktop app (useDeviceSettingsCategory.tsx `card(current, true)`, DeviceSettings.tsx): this
+// computer's card is there whatever the workspace lists, its page holds what it hosts, and its access goes to its own
+// connection; the list's next page is read as its end comes near; the dialogs' ways out.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn lc_row(id : String, name : String, connected : Bool) -> comma_app_state::DeviceRow {
+  comma_app_state::DeviceRow::{ id, name, kind: "computer", connected, access: "read", station_id: "", link: "", screen_view: false, tasks_readiness: "", task_models: [], os: "darwin", source: "comma", hostname: "", cpu_model: "", memory_gb: 0, os_version: "", disconnected_at: 0L, runtimes: [] }
+}
+
+fn lc_feed(m : comma_app_state::AppModel, t : ui::Tester, feed : comma_app_state::DevicesFeed) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(feed)))
+  t.run_for(300.0)
+}
+
+fn lc_this(available : Bool, access : String) -> Option[comma_app_state::LocalComputer] {
+  Some(comma_app_state::LocalComputer::{ available, access, pending: false })
+}
+
+fn lc_open_row(t : ui::Tester, name : String) -> Unit {
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", name)]))
+  t.run_for(400.0)
+}
+
+let lc_loaded : comma_app_state::DevicesFeed = comma_app_state::DevicesFeed::{ ..comma_app_state::devices_feed_empty, workspace: "ws_1", loaded: true, loading: false }
+
+test "devices: this computer's card is first with nothing listed, with the list failed, and before the others; none where the app runs on no computer" {
+  let (m, t, _) = opened(comma_app_state::SettingsTab::Devices)
+  let mine = msg("settings_devices_open", args=[("name", msg("settings_this_device"))])
+  lc_feed(m, t, lc_loaded)
+  debug_assert(t.query(view::Role::Button, label=mine) is None && shows(t, msg("settings_devices_empty")), "in a browser: none")
+  lc_feed(m, t, { ..lc_loaded, this_app: lc_this(false, "full") })
+  debug_assert(t.query(view::Role::Button, label=mine) is Some(_) && !shows(t, msg("settings_devices_empty")), "nothing listed: its card")
+  debug_assert(shows(t, msg("settings_devices_connecting")) && shows(t, msg("settings_devices_local_label")), "connecting, and what it is")
+  let marks = fn(name : String) { marks_in(t, t.get(view::Role::Button, label=msg("settings_devices_open", args=[("name", name)])).rect) }
+  let spinning = marks(msg("settings_this_device"))
+  lc_feed(m, t, { ..lc_loaded, this_app: lc_this(true, "full"), failed: true })
+  debug_assert(t.query(view::Role::Button, label=mine) is Some(_) && shows(t, msg("settings_devices_online")) && shows(t, msg("settings_devices_unavailable")), "the list failed: its card, online")
+  lc_feed(m, t, { ..lc_loaded, this_app: lc_this(true, "full"), rows: [lc_row("pc-3", "Studio", true)] })
+  let y = fn(name : String) { t.get(view::Role::Button, label=msg("settings_devices_open", args=[("name", name)])).rect.1 }
+  debug_assert(y(msg("settings_this_device")) < y("Studio"), "first")
+  // (listed: its own row takes the card's place, online as its own connection is)
+  lc_feed(m, t, { ..lc_loaded, local: "mac-1", this_app: lc_this(false, "full"), rows: [lc_row("pc-3", "Studio", true), lc_row("mac-1", "Lin Mac", true)] })
+  debug_assert(t.query(view::Role::Button, label=mine) is None && y("Lin Mac") < y("Studio") && shows(t, msg("settings_devices_connecting")), "listed: one card, by its name")
+  debug_assert(spinning == marks("Lin Mac") + 1, "the spinner beside Connecting is the unlisted one's: \{spinning}, \{marks("Lin Mac")}")
+  t.dispose()
+}
+
+test "devices: the unlisted computer's page holds its coding tools and access, nothing to manage and no facts; its access goes to its own connection, held till it answers" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Devices)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ProactivityLoaded(comma_app_state::ProactivityRuntime::{
+    ..comma_app_state::proactivity_runtime_none,
+    reported: true,
+    local_cli: Some(comma_app_state::ProactivityLocalCli::{ ..comma_app_state::proactivity_local_cli_empty, loaded: true }),
+  })))
+  let feed = { ..lc_loaded, this_app: lc_this(true, "read") }
+  lc_feed(m, t, feed)
+  lc_open_row(t, msg("settings_this_device"))
+  debug_assert(shows(t, msg("settings_proactivity_local_cli")), "its coding tools")
+  debug_assert(!shows(t, msg("settings_devices_manage")) && !shows(t, msg("settings_devices_rename")) && !shows(t, msg("settings_devices_details")), "nothing to manage, no facts")
+  let access = fn() { t.get(view::Role::Button, label=msg("settings_this_device") + " " + msg("settings_devices_access") + ": " + msg("settings_devices_access_" + (match m.devices.get().this_app { Some(l) => l.access; None => "" }))) }
+  debug_assert(!access().disabled, "its access can be set")
+  let set = fn(level : String) {
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetDeviceAccess(comma_app_state::unlisted_local_id, level))))
+    t.run_for(200.0)
+  }
+  set("off")
+  debug_assert(shows(t, msg("settings_devices_permission_failed")), "Off is refused here")
+  set("full")
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::SetLocalConnectorScope("")) && access().disabled, "asked of its connection, held")
+  set("full")
+  let mut asked = 0
+  for e in fx { if e == comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetLocalConnectorScope("")) { asked = asked + 1 } }
+  debug_assert(asked == 1, "one at a time")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalDeviceAccessResult("", "full", "")))
+  t.run_for(200.0)
+  debug_assert(!access().disabled && shows(t, msg("settings_devices_access_full_description")), "answered: Full")
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetDeviceAccess(_, _)) => abort("never sent to the server")
+      _ => ()
+    }
+  }
+  lc_feed(m, t, { ..feed, this_app: lc_this(false, "read") })
+  debug_assert(access().disabled, "its connection not up: held")
+  t.dispose()
+}
+
+test "devices: the access menu says what each choice allows" {
+  let (m, t, _) = opened(comma_app_state::SettingsTab::Devices)
+  lc_feed(m, t, { ..lc_loaded, rows: [lc_row("pc-3", "Studio", true)] })
+  lc_open_row(t, "Studio")
+  let off = msg("settings_devices_access_off_description")
+  debug_assert(!shows(t, off), "only the one in force on the row")
+  t.click(view::Role::Button, label="Studio " + msg("settings_devices_access") + ": " + msg("settings_devices_access_read"))
+  t.run_for(400.0)
+  debug_assert(shows(t, off) && shows(t, msg("settings_devices_access_full_description")), "each with its line")
+  // (the list as wide as its longest line takes: none cut)
+  let (_, _, w, _) = t.get(view::Role::Option, label=msg("settings_devices_access_full")).rect
+  let line = ui::host_words_measure(msg("settings_devices_access_full_description"), comma_ui::words_in(comma_tokens::type_mini), -1.0, 1.0).0
+  debug_assert(w > line, "\{w} for a line of \{line}")
+  t.dispose()
+}
+
+test "devices: the next page is read as the list's end comes near, once each; a long list waits for the scroll; a failure is asked again only by Retry or a return to the end" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Devices)
+  let more = fn() {
+    let mut n = 0
+    for e in fx { if e == comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::MoreDevices) { n = n + 1 } }
+    n
+  }
+  let rows = fn(n : Int) {
+    let out : Array[comma_app_state::DeviceRow] = []
+    for i in 0..<n {
+      out.push(lc_row("pc-\{i}", "Box \{i}", true))
+    }
+    out
+  }
+  lc_feed(m, t, { ..lc_loaded, rows: rows(2), has_more: true })
+  debug_assert(more() == 1, "a short list reads on: \{more()}")
+  debug_assert(t.query(view::Role::Button, label=msg("common_load_more")) is None, "no button")
+  lc_feed(m, t, { ..lc_loaded, rows: rows(2), has_more: true, more_loading: true })
+  debug_assert(more() == 1 && t.query(view::Role::Status, label=msg("common_loading_more")) is Some(_), "one at a time, its mark")
+  lc_feed(m, t, { ..lc_loaded, rows: rows(60), has_more: true })
+  debug_assert(more() == 1, "the end far off: not asked, \{more()}")
+  t.wheel(1000.0, 500.0, 9000.0)
+  t.run_for(800.0)
+  debug_assert(more() == 2, "scrolled to its end: asked once, \{more()}")
+  lc_feed(m, t, { ..lc_loaded, rows: rows(2), has_more: true, more_loading: true })
+  lc_feed(m, t, { ..lc_loaded, rows: rows(2), has_more: true, failed: true })
+  debug_assert(more() == 2, "failed: not by itself, \{more()}")
+  t.click(view::Role::Button, label=msg("common_retry"))
+  t.run_for(200.0)
+  debug_assert(more() == 3, "Retry asks")
+  lc_feed(m, t, { ..lc_loaded, rows: rows(2) })
+  debug_assert(more() == 3 && t.query(view::Role::Button, label=msg("common_retry")) is None, "no more pages: nothing")
+  t.dispose()
+}
+
+test "devices: Rename has a close button that goes while it is sent; Add device closes by its own Close alone" {
+  let (m, t, _) = opened(comma_app_state::SettingsTab::Devices)
+  let feed = { ..lc_loaded, rows: [lc_row("pc-3", "Studio", true)] }
+  lc_feed(m, t, feed)
+  lc_open_row(t, "Studio")
+  t.click(view::Role::Button, label=msg("settings_devices_rename"))
+  t.run_for(600.0)
+  let x = msg("common_close")
+  let closes = fn() { t.all(view::Role::Button, label=x).length() }
+  let settings_own = closes() - 1
+  lc_feed(m, t, { ..feed, manage_busy: "pc-3" })
+  debug_assert(closes() == settings_own, "none while it is sent")
+  lc_feed(m, t, feed)
+  debug_assert(closes() == settings_own + 1, "back after it")
+  t.key(ui::key_escape)
+  t.run_for(600.0)
+  let _ = settings_pop_subpage()
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("settings_devices_add"))
+  t.run_for(600.0)
+  let (_, dy, _, dh) = t.get(view::Role::Dialog, label=msg("settings_devices_add")).rect
+  let mut inside = 0
+  for b in t.all(view::Role::Button, label=x) {
+    if b.rect.1 > dy && b.rect.1 < dy + dh {
+      inside = inside + 1
+      debug_assert(b.rect.1 > dy + dh / 2.0, "at its foot")
+    }
+  }
+  debug_assert(inside == 1, "one way out: \{inside}")
+  t.dispose()
+}
+
+test "devices: a list's end kept as its pages come (ScrollAreaLoadMore): a page read asks for the next, a failed one waits for Retry" {
+  let paging : signals::Signal[(Bool, Bool, Bool)] = signals::signal((true, false, false))
+  let asked : signals::Ref[Int] = signals::ref_new(0)
+  let t = ui::Tester::tree(fn(r : view::View) {
+    let _ = r.box(fn(content : view::View) -> Unit {
+      let _ = content.fill()
+      let scroll = view::Scroll::new()
+      settings_scroll_here.provide(content, view::Live::Is(Some((content, scroll))))
+      let _ = settings_scroll_area_node(content, scroll~, fn(s : view::View) {
+        settings_load_more(s, fn() { paging.get() }, fn() { asked.v = asked.v + 1 })
+      }, label="list")
+    })
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0, loc="settings_load_more")
+  let now = fn(p : (Bool, Bool, Bool)) {
+    paging.set(p)
+    t.run_for(200.0)
+  }
+  t.run_for(200.0)
+  debug_assert(asked.v == 1, "its end in view: asked, \{asked.v}")
+  now((true, true, false))
+  now((true, false, false))
+  debug_assert(asked.v == 2, "read, the end still in view: the next one, \{asked.v}")
+  now((true, true, false))
+  now((true, false, true))
+  debug_assert(asked.v == 2, "failed: not by itself, \{asked.v}")
+  t.click(view::Role::Button, label=msg("common_retry"))
+  t.run_for(100.0)
+  debug_assert(asked.v == 3, "Retry asks")
+  t.dispose()
+}

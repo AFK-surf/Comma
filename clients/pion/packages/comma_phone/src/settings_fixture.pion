@@ -1,0 +1,104 @@
+// What the demo's Settings pages show without a server: whom a request may go to and, for a Team Workspace, its
+// organization. All of it made up.
+
+import "comma_app_state"
+import "signals"
+
+let team_workspace : String = "ws-smoke"
+
+fn sample_feed(was : comma_app_state::SettingsFeed) -> comma_app_state::SettingsFeed {
+  comma_app_state::SettingsFeed::{
+    ..was,
+    targets: [comma_app_state::TargetRow::{ grant: "t-1", owner_id: "p-kai", owner: "Kai", workspace: "Kai's workspace", sent_today: 2, daily_limit: 20, full: false }],
+    sent_requests: Some([comma_app_state::SentRequestRow::{ id: "s-1", to_id: "p-kai", to: "Kai", email: "kai@example.com", avatar: "", title: "Share the venue contract", content: "Please send the signed contract.", status: "accepted", sender_status: "", decline_reason: "", task_status: "working", reply: "", updated_ms: 1764579600000L }]),
+    catalog: Some([
+      comma_app_state::CatalogRow::{ id: "swift-3", name: "Swift 3", family: "Swift", vendor: "other", listed: true },
+      comma_app_state::CatalogRow::{ id: "deep-2", name: "Deep 2", family: "Deep", vendor: "other", listed: true },
+      comma_app_state::CatalogRow::{ id: "lite-1", name: "Lite 1", family: "Lite", vendor: "other", listed: true },
+    ]),
+  }
+}
+
+fn sample_member(id : String, name : String, role : String, binding_status : String, used : Option[Int64], cap : Option[Int64]) -> comma_app_state::TeamMemberRow {
+  comma_app_state::TeamMemberRow::{ ..comma_app_state::team_member_none, id, name, email: id + "@example.com", role, is_self: id == "lin", pending: binding_status != "active", binding_status, monthly_used_credits: used, cap_credits: cap, cap_is_custom: cap is Some(_) }
+}
+
+fn sample_team() -> comma_app_state::TeamFeed {
+  let members = [
+    sample_member("lin", "Lin", "owner", "active", Some(42500000L), None),
+    sample_member("mia", "Mia", "admin", "active", Some(18200000L), Some(50000000L)),
+    sample_member("kai", "Kai", "member", "pending_acceptance", None, None),
+    sample_member("noor", "Noor", "member", "suspended", None, None),
+  ]
+  comma_app_state::TeamFeed::{
+    ..comma_app_state::team_none,
+    workspace: team_workspace,
+    name: "Smoke Studio",
+    slug: "smoke-studio",
+    role: "owner",
+    can_manage: true,
+    member_count: 4,
+    can_invite: true,
+    billing_tier: "managed",
+    console_url: "https://console.example.com",
+    default_cap: Some(100000000L),
+    members,
+    page_view: "admin",
+    page_total: 4,
+    page_limit: 20,
+    pool_balance: Some(640000000L),
+    pool_expiring: Some(120000000L),
+    my_used: Some(42500000L),
+    my_cap: Some(100000000L),
+    sso_enabled: true,
+    sso_provider: "Okta",
+    sso_domains: ["example.com"],
+    sso_default_role: "member",
+    sso_secret_configured: true,
+    sso_last_verified_at: "2026-12-01T10:00:00Z",
+    sso_manage_url: "https://console.example.com/security",
+    loaded: true,
+  }
+}
+
+fn sample_admin() -> comma_app_state::TeamAdminView {
+  let swift = comma_app_state::team_catalog_choice("swift-3", "Swift 3")
+  let deep = comma_app_state::team_catalog_choice("deep-2", "Deep 2", paid=true)
+  comma_app_state::TeamAdminView::{
+    ..comma_app_state::team_admin_none,
+    workspace: team_workspace,
+    loaded: true,
+    name: "Smoke Studio",
+    slug: "smoke-studio",
+    locale: "en",
+    role: "owner",
+    can_update_org: true,
+    can_manage_members: true,
+    can_manage_models: true,
+    is_sole_owner: true,
+    policy: Some(([swift, deep], Some(swift), None)),
+    period_start: "2026-12-01",
+    period_end: "2026-12-31",
+    console_url: "https://console.example.com",
+    mcp_read: "ready",
+    plugins_read: "ready",
+  }
+}
+
+///|
+/// Gives `m` what its Settings pages show; `team` where the workspace is a team's.
+pub fn show_settings_sample(m : comma_app_state::AppModel, team~ : Bool) -> Unit {
+  let settings = fn(a : comma_app_state::SettingsAction) { m.act(comma_app_state::AppAction::Settings(a)) }
+  let more = fn(f : comma_app_state::MoreFeed) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f))) }
+  settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("condensedWorkspaceSettingsVisible", "true")))
+  settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..sample_feed(signals::untracked(fn() { m.settings_feed.get() })), team }))
+  more(comma_app_state::MoreFeed::Channels(comma_app_state::ChannelsFeed::{
+    ..signals::untracked(fn() { m.more.channels.get() }),
+    definitions: if team { [comma_app_state::McpDefinition::{ id: "d-1", name: "Docs", url: "https://mcp.example.com/sse", transport: "sse", bound: true, groups: 3 }, comma_app_state::McpDefinition::{ id: "d-2", name: "Billing", url: "https://billing.example.com/mcp", transport: "streamable-http", bound: false, groups: 0 }] } else { [] },
+  }))
+  if team {
+    m.act(comma_app_state::AppAction::McpServersLoaded([comma_app_state::McpServerItem::{ id: "x-1", name: "Docs", url: "https://mcp.example.com/sse", status: "connected", tools: 12 }]))
+    settings(comma_app_state::SettingsAction::TeamAdminLoaded(sample_admin()))
+    more(comma_app_state::MoreFeed::Team(sample_team()))
+  }
+}

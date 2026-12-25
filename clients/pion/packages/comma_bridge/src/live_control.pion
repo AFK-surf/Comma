@@ -46,6 +46,7 @@ fn lc_sanitize_display(s : String) -> String {
   let mut i = 0
   while i < n1 {
     let rem = low1.slice(i, n1)
+    // nosem: javascript.lang.security.detect-insecure-websocket -- replaces a URL in text with [link], no connection
     if rem.starts_with("https://") || rem.starts_with("http://") || rem.starts_with("wss://") || rem.starts_with("ws://") {
       sb1.write_string("[link]"); while i < n1 && !lc_is_ws(s.code_unit_at(i)) { i = i + 1 }
     } else { sb1.write_byte(s.code_unit_at(i).to_byte()); i = i + 1 }

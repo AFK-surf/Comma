@@ -107,7 +107,8 @@ pub fn palette_groups_now(m : comma_app_state::AppModel) -> Array[comma_app_stat
 fn palette_groups_for(m : comma_app_state::AppModel, q : String) -> Array[comma_app_state::PaletteGroup] {
   let menus : Array[(comma_app_state::MenuCommand, String, String)] = []
   for c in m.palette_menus() { menus.push((c, msg(c.title_key()), english_of(c.title_key()))) }
-  comma_app_state::palette_groups(q, m.salix_tasks(), m.files.get(), shortcut_title, english=shortcut_english, menus~, found=m.more.palette_found.get(), task_groups=m.more.task_groups.get(), current_group=m.more.current_group.get())
+  let on = fn(s : comma_app_state::Shortcut) { s != comma_app_state::Shortcut::NewTask || m.shortcut_on(s) }
+  comma_app_state::palette_groups(q, m.salix_tasks(), m.files.get(), shortcut_title, english=shortcut_english, menus~, found=m.more.palette_found.get(), task_groups=m.more.task_groups.get(), current_group=m.more.current_group.get(), on~)
 }
 
 ///|
@@ -700,7 +701,7 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
             let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
           })
           let hints = [(msg("search_palette_navigate_hint"), ["↑", "↓"]), (msg("search_palette_select_hint"), ["↵"])]
-          let search_keys = comma_app_state::keycaps(comma_app_state::Shortcut::GoSearch, m.platform)
+          let search_keys = comma_app_state::binding_caps(comma_app_state::binding_in(signals::untracked(fn() { m.shortcut_table() }), comma_app_state::Shortcut::GoSearch), m.platform)
           if search_keys.length() > 0 {
             hints.push((msg("search_palette_command_hint"), search_keys))
           }

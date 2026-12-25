@@ -108,14 +108,14 @@ fn Bridge::router_notices_from_core(self : Bridge) -> Unit {
 }
 
 // (Home's chat as RouteScreens.tsx WorkspaceResolutionFeedback tells it apart: a failure the account may not read
-// (`unauthorized`: 401 or 403) or one with no workspace to hold it (`hidden`) is said on its own; any other `failed`)
+// (`unauthorized`: 401) or one with no workspace to hold it (`hidden`: 403 or 404) is said on its own; any other `failed`)
 fn home_resolution_said(status : String, error : Option[String]) -> String {
   if status != "failed" {
     return status
   }
   match error {
-    Some("unauthorized") | Some("forbidden") | Some("http_401") | Some("http_403") => "unauthorized"
-    Some("no_workspace") | Some("workspace_not_found") => "hidden"
+    Some("unauthorized") => "unauthorized"
+    Some("no_workspace") => "hidden"
     _ => status
   }
 }
@@ -196,6 +196,148 @@ fn Bridge::home_from_core(self : Bridge) -> Unit {
   let shown = self.model.router_chat_shown()
   // WatchRequests is for interactive Agent requests only. OpenHomeChat keeps the conversation SSE alive.
   self.watch_home((if shown && conv != "" { group } else { "" }), (if shown && group != "" { conv } else { "" }))
+  // (a background window never acknowledges a reply)
+  let focused = ui::window_focused_of(0)
+  if core.is_phone() {
+    self.home_read_on_phone(v, shown && focused, thread_changed)
+  } else {
+    self.home_unread(v, shown && focused)
+    self.home_read_attended(v, shown && group != "", focused)
+  }
+}
+
+// The badge's count (CommaCenterStatusContext.tsx `useHomeTabUnreadCount`): the Router's replies that came while the
+// person was not viewing Router Chat, told from the history held here, whatever the server counts. The first history read
+// is where it starts from.
+struct HomeBadge {
+  // The conversation it counts in, and the version of the chat it was counted at.
+  conversation : String
+  mut version : Int
+  // The latest reply in the history (`RouterReplyMark.seen`; "": none), once the history was read (`known`).
+  mut known : Bool
+  mut seen : String
+  mut unread : Int64
+}
+
+fn HomeBadge::none(conversation~ : String = "") -> HomeBadge {
+  HomeBadge::{ conversation, version: -1, known: false, seen: "", unread: 0L }
+}
+
+// The history as it is now: each reply after the latest one seen counts. One gone (deleted, or an older history in its
+// place) makes none before it new (`advanceRouterReplyMark`).
+fn HomeBadge::advance(self : HomeBadge, rows : Array[comma_core::ChatRow]) -> Unit {
+  let mut latest = ""
+  let mut after = 0
+  let mut found = self.seen == ""
+  let mut i = rows.length() - 1
+  while i >= 0 {
+    match rows[i] {
+      comma_core::ChatRow::Message(msg) => {
+        if msg.message_id == self.seen {
+          found = true
+        }
+        if is_router_reply(msg) {
+          if latest == "" { latest = msg.message_id }
+          if self.seen == "" || !found { after = after + 1 }
+        }
+      }
+      _ => ()
+    }
+    if self.seen != "" && found && latest != "" {
+      break
+    }
+    i = i - 1
+  }
+  if self.known && found && after > 0 {
+    self.unread = self.unread + after.to_int64()
+  }
+  self.known = true
+  self.seen = latest
+}
+
+// (CommaCenterStatusContext.tsx `isRouterReply`: the Router's own words, files or cards, not a platform's)
+fn is_router_reply(msg : comma_protocol::SalixMessage) -> Bool {
+  if msg.is_effective_user() || msg.from_platform() || !msg.shown_in_transcript() {
+    return false
+  }
+  for p in msg.content {
+    match p {
+      comma_protocol::ContentPart::Text(_) => ()
+      _ => return true
+    }
+  }
+  comma_protocol::strip_comma_protocol_markers(msg.visible_text()).trim(" \t\r\n").to_string() != ""
+}
+
+fn Bridge::home_unread(self : Bridge, v : comma_core::HomeChatView, viewing : Bool) -> Unit {
+  let conv = v.conversation_id.unwrap_or("")
+  if conv != self.home_badge.conversation {
+    self.home_badge = HomeBadge::none(conversation=conv)
+  }
+  let badge = self.home_badge
+  let version = self.ports.core.home_chat_version()
+  match v.chat {
+    Some(c) if c.history_known && version != badge.version => {
+      badge.version = version
+      badge.advance(c.rows)
+    }
+    _ => ()
+  }
+  if viewing {
+    badge.unread = 0L
+  }
+  if self.model.router_unread.untracked() != badge.unread {
+    self.model_do(comma_app_state::AppAction::RouterUnread(badge.unread))
+  }
+}
+
+// The newest reply the chat shows and the scope it is shown in, as one read of it is told from another ("": none yet).
+fn Bridge::home_read_key(self : Bridge, v : comma_core::HomeChatView) -> String {
+  let reply = home_latest_reply(v)
+  if reply == "" { "" } else { reply + ":" + self.model.rt_scope() }
+}
+
+fn home_latest_reply(v : comma_core::HomeChatView) -> String {
+  match v.chat {
+    Some(c) => {
+      let mut i = c.rows.length() - 1
+      while i >= 0 {
+        match c.rows[i] {
+          comma_core::ChatRow::Message(msg) if msg.shown_in_transcript() && !msg.is_effective_user() && comma_protocol::member_change_of(msg) is None => return msg.message_id
+          _ => ()
+        }
+        i = i - 1
+      }
+      ""
+    }
+    None => ""
+  }
+}
+
+// Router Chat read up to its newest reply as the person attends to it (useMarkHomeRouterRead.ts): as it comes to be shown
+// (`surface`), as the window regains the focus unless another chat holds the keyboard, and by a press, a key or the wheel
+// in it (`router_interact_rev`); in a focused window alone, each reply once per scope, again only after a failure. A reply
+// that comes while it stands open unattended stays unread, for the server's other ways to deliver it.
+fn Bridge::home_read_attended(self : Bridge, v : comma_core::HomeChatView, surface : Bool, focused : Bool) -> Unit {
+  let ui = self.model.ui
+  let hand = ui.router_interact_rev.untracked()
+  let came = (surface && !self.home_shown_seen) || (focused && !self.home_front_seen && ui.other_chat_focused.v == "") || hand != self.home_read_focus_req
+  self.home_shown_seen = surface
+  self.home_front_seen = focused
+  self.home_read_focus_req = hand
+  let key = self.home_read_key(v)
+  let due = surface && key != "" && (key != self.home_read_for || v.read_error != None)
+  ui.router_read_due.v = due
+  if due && focused && came {
+    self.home_read_for = key
+    ui.router_read_due.v = false
+    (self.ports.dispatch)(comma_core::CoreCmd::MarkHomeRead(home_latest_reply(v)))
+  }
+}
+
+// The phone's Router Chat, as the iOS and Android apps have it (RouterChatModel.swift, RouterReadSync.kt): a reply is read
+// as it is shown.
+fn Bridge::home_read_on_phone(self : Bridge, v : comma_core::HomeChatView, viewing : Bool, thread_changed : Bool) -> Unit {
   let latest = v.latest_message_id.unwrap_or("")
   let count_changed = v.unread_count != self.home_unread_seen || latest != self.home_latest_seen
   if count_changed {
@@ -203,22 +345,13 @@ fn Bridge::home_from_core(self : Bridge) -> Unit {
     self.home_latest_seen = latest
     self.model_do(comma_app_state::AppAction::RouterUnread(v.unread_count))
   }
-  // A background window never acknowledges a reply. A count by itself does not
-  // establish that the reply reached the conversation on screen.
-  let viewing = shown && ui::window_focused_of(0)
-  let interact_rev = signals::untracked(fn() { self.model.ui.router_interact_rev.get() })
   let newly_shown = viewing && !self.home_shown_seen
-  let interacted = viewing && interact_rev != self.home_read_focus_req
   self.home_shown_seen = viewing
-  if interacted {
-    self.home_read_focus_req = interact_rev
-  }
   if !viewing {
     self.home_read_for = ""
   }
   if !viewing || v.unread_count == 0L { return }
-  let activated = newly_shown || interacted
-  if latest == self.home_read_for && !(activated && v.read_error != None) { return }
+  if latest == self.home_read_for && !(newly_shown && v.read_error != None) { return }
   // A streaming draft or an outgoing message can follow the committed reply.
   let mut seen_reply = false
   if latest != "" && (thread_changed || count_changed) {
@@ -226,10 +359,10 @@ fn Bridge::home_from_core(self : Bridge) -> Unit {
       if row.id == latest { seen_reply = true; break }
     }
   }
-  if activated || seen_reply {
+  if newly_shown || seen_reply {
     if seen_reply { self.model_do(comma_app_state::AppAction::RouterUnread(0L)) }
     self.home_read_for = latest
-    (self.ports.dispatch)(comma_core::CoreCmd::MarkHomeRead)
+    (self.ports.dispatch)(comma_core::CoreCmd::MarkHomeRead(latest))
   }
 }
 
@@ -671,7 +804,8 @@ fn cli_brand(alias : String) -> String {
 
 // An Agent's request as its card (AgentRequestCard): what it asks and how the server says it stands, with what the core
 // knows of the person's answer to it (on its way, refused) and, for a plugin, what the Plugins page's install is at.
-// Whatever more this reads goes into `home_from_core`'s key too, or Home keeps the old answer.
+// Whatever more this reads goes into `home_from_core`'s key, `rt_from_core`'s gate and `side_chat_from_core`'s too, or
+// Home, the dock, a thread's pane and the Chat Sidebar's Task keep the old answer (the route's chat has no gate).
 fn Bridge::request_card(self : Bridge, r : comma_protocol::AgentRequest, cards : comma_core::ChatCards) -> comma_app_state::AgentAsk {
   let id = "rq:" + r.id
   let base = match r.kind {
@@ -1367,12 +1501,12 @@ fn prefix(parts : Array[String], n : Int) -> Array[String] {
   out
 }
 
-// Drive as the model lists it: the core's spaces (the Task Files space by its name), its files with their folders
+// Drive as the model lists it: the core's spaces (System Files and Task Files by their names), its files with their folders
 // (a folder entry for each path the files sit under) and the text of the files read.
 pub fn drive_listing(v : comma_core::DriveView, text : Map[String, String]) -> (Array[comma_app_state::DriveSpace], Array[comma_app_state::DriveFile]) {
   let spaces : Array[comma_app_state::DriveSpace] = []
   for sp in v.spaces {
-    let name = if sp.name != "" { sp.name } else { comma_app::msg("drive_task_files_space") }
+    let name = if sp.name != "" { sp.name } else if sp.id == comma_protocol::DRIVE_SYSTEM_FILES_SPACE { comma_app::msg("drive_system_files_space") } else { comma_app::msg("drive_task_files_space") }
     spaces.push(comma_app_state::DriveSpace::{ id: sp.id, name, remote: sp.remote, synced: sp.remote, writable: sp.writable })
   }
   let files : Array[comma_app_state::DriveFile] = []
@@ -1449,7 +1583,7 @@ fn Bridge::drive_from_core(self : Bridge) -> Unit {
     match core.drive_read(f.id) {
       Some(comma_core::DriveRead::Read(b, _)) =>
         if text && !self.drive_text.contains(f.id) && b.length().to_int64() <= PREVIEW_MAX_BYTES {
-          self.drive_text.set(f.id, b.to_string())
+          self.drive_text.set(f.id, comma_app_state::file_text(b))
         }
       Some(_) => ()
       None => {
@@ -1490,6 +1624,8 @@ fn Bridge::drive_from_core(self : Bridge) -> Unit {
   for pair in keep {
     self.surf.drive_uploads.push(pair)
   }
+  self.send_drive_uploads()
+  self.drive_deletes_from_core()
   // (documents saved over their files: told once written, or why not)
   let saving : Array[(String, (Int, String) -> Unit)] = []
   for ds in self.surf.doc_saves {
@@ -1542,13 +1678,34 @@ fn Bridge::drive_from_model(self : Bridge) -> Unit {
 
 ///|
 /// A Drive file the core read for the host's document view (a PDF previewed): its bytes and media type, or why it
-/// could not be read; None while it is read (or was never asked for).
+/// could not be read; None while it is read (or was never asked for). A System File's (`comma_app_state::system_file_tab`)
+/// are its text's, `text/markdown` whatever its name (drive/index.ts `read`).
 pub fn Bridge::document(self : Bridge, id : String) -> Option[Result[(Bytes, String), String]] {
+  match comma_app_state::system_file_path(id) {
+    Some(p) => {
+      if self.ports.core.system_file_read_failed(p) is Some(why) {
+        return Some(Err(why))
+      }
+      return match self.ports.core.system_file(p) {
+        Some((text, _)) => Some(Ok((text.to_bytes(), "text/markdown")))
+        None => None
+      }
+    }
+    None => ()
+  }
   match self.ports.core.drive_read(id) {
     Some(comma_core::DriveRead::Read(b, media)) => Some(Ok((b, media)))
     Some(comma_core::DriveRead::ReadFailed(why)) => Some(Err(why))
     _ => None
   }
+}
+
+// (a file's bytes asked of the core: a Drive file's, or a System File's text)
+fn Bridge::read_file(self : Bridge, id : String) -> Unit {
+  (self.ports.dispatch)(match comma_app_state::system_file_path(id) {
+    Some(p) => comma_core::CoreCmd::Team(comma_core::TeamCmd::ReadSystemFile(p))
+    None => comma_core::CoreCmd::ReadDriveFile(id)
+  })
 }
 
 // (whether the core holds the file's bytes now: a read that failed or was let go is not)
@@ -1882,8 +2039,9 @@ pub fn together_refusal_words(code : String, detail : String) -> String {
   if code == "invite_daily_limit_reached" {
     comma_app::msg("people_start_failed_invite_daily_limit")
   } else if comma_core::start_billing_refusal(code) {
-    if detail == "insufficient_credits" || code == "budget_exhausted" {
-      comma_app::msg("people_start_failed_credits")
+    let (detail, of) = comma_core::start_billing_said(code, detail)
+    if detail == "insufficient_credits" {
+      team_exhaustion_words(of, "people_start_failed_credits")
     } else if detail == "account_inactive" {
       comma_app::msg("people_start_failed_account_inactive")
     } else if detail == "missing_account" {
@@ -1902,6 +2060,15 @@ pub fn together_refusal_words(code : String, detail : String) -> String {
   }
 }
 
+// (`teamExhaustionCopy`, billingError.ts: the member's cap or the Team's pool, else `other`'s words)
+fn team_exhaustion_words(of : String, other : String) -> String {
+  comma_app::msg(match of {
+    "team_member_cap" => "billing_team_member_cap_detail"
+    "team_pool_exhausted" | "org_spend_cap_exceeded" => "billing_team_pool_exhausted_detail"
+    _ => other
+  })
+}
+
 fn start_refusal_words(code : String, detail : String) -> String {
   if (code == "refused" || code == "machine_offline") && detail != "" {
     detail
@@ -1909,8 +2076,9 @@ fn start_refusal_words(code : String, detail : String) -> String {
     comma_app::msg("station_task_machine_offline")
   } else if comma_core::start_billing_refusal(code) {
     // (`taskCreateBillingFailure`, billingError.ts:43)
-    if detail == "insufficient_credits" || code == "budget_exhausted" {
-      comma_app::msg("station_task_create_insufficient_credits")
+    let (detail, of) = comma_core::start_billing_said(code, detail)
+    if detail == "insufficient_credits" {
+      team_exhaustion_words(of, "station_task_create_insufficient_credits")
     } else if detail == "account_inactive" {
       comma_app::msg("station_task_create_account_inactive")
     } else if detail == "missing_account" {
@@ -2006,6 +2174,7 @@ fn Bridge::record_task_refs(self : Bridge, group : String, rows : Array[comma_co
                   }
                   if should_update {
                     self.task_ref_snapshots.set(cid, candidate)
+                    self.task_ref_archived.set(cid, task_ref_ended(status))
                     changed = true
                   }
                 }
@@ -2029,7 +2198,30 @@ fn Bridge::record_task_refs(self : Bridge, group : String, rows : Array[comma_co
     }
   }
   self.dispatch_summaries(batches)
-  if changed { self.publish_task_refs() }
+  if changed {
+    self.publish_task_refs()
+    self.publish_archived_refs()
+  }
+}
+
+// (whether a Task in `status` is archived)
+fn task_ref_ended(status : String) -> Bool {
+  comma_protocol::task_status_bucket(status, None) is comma_protocol::TaskBucket::Archived
+}
+
+// Which of the Tasks messages name are archived (MessageInlineElements.tsx): as the account's summary of one says, over
+// what its message said of it; until that is read, its message.
+fn Bridge::publish_archived_refs(self : Bridge) -> Unit {
+  let out : Array[String] = []
+  for id in self.task_ref_snapshots.keys() {
+    let archived = match self.ports.core.task_summary(self.task_ref_groups.get(id).unwrap_or(""), id) {
+      Some(t) => task_ref_ended(t.status)
+      None => self.task_ref_archived.get(id).unwrap_or(false)
+    }
+    if archived { out.push(id) }
+  }
+  out.sort()
+  self.fed(comma_app_state::MoreFeed::TaskRefArchived(out))
 }
 
 fn queue_summary(batches : Map[String, Array[String]], group : String, id : String) -> Unit {
@@ -2086,6 +2278,7 @@ fn Bridge::summary_updates(self : Bridge) -> Unit {
   }
   self.dispatch_summaries(batches)
   self.fed(comma_app_state::MoreFeed::TaskRefMisses(misses))
+  self.publish_archived_refs()
   if changed { self.publish_task_refs() }
 }
 

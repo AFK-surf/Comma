@@ -1,0 +1,31 @@
+# Comma on Android: the phone app's pages in invar-ui's mobile components (mobile_ui, solid surfaces, Invar's icons)
+# over comma_app_state's model, with the behavior of the iOS app (comma_mobile; what both list and say is comma_phone's). No
+# IO and no native host: `pionc test packages/comma_android` runs it on Linux without a GPU. The app entry with Invar's
+# native host is the nested package `app/` (scripts/build-android-apk.sh).
+[package]
+name = "comma_android"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+comma_tokens = { workspace = true }
+comma_i18n = { workspace = true }
+comma_ui = { workspace = true }
+comma_app_state = { workspace = true }
+comma_app = { workspace = true }
+comma_phone = { workspace = true }
+comma_bridge = { workspace = true }
+hostapi = { workspace = true }
+mobile_tokens = { workspace = true }
+mobile_ui = { workspace = true }
+nav = { workspace = true }
+signals = { workspace = true }
+view = { workspace = true }
+ui = { workspace = true }
+
+[render_thread]
+enabled = true
+
+[dev-dependencies]
+mobile_audit = { workspace = true }
+pixels = { workspace = true }

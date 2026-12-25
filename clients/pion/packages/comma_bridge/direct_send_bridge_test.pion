@@ -28,4 +28,5 @@ test "bridge direct send: Home's question goes apart from the composer; taken or
   r.b.act(comma_app_state::AppAction::SendDirect("t-nowhere", "Why?", "qa-b2", ""))
   r.b.sync()
   debug_assert(signals::untracked(fn() { m.direct_send_state("qa-b2") }) == Some((2, "refused")), "nothing to send into: refused")
+  r.b.assert_current()
 }

@@ -101,6 +101,7 @@ test "agent browser ready binding reaches task header from dedicated task stream
   r.b.sync()
   debug_assert(r.b.model.agent_browser.get().binding is None, "binding cleared in model")
   debug_assert(r.b.model.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Closed, "docked panel closed on authoritative server empty")
+  r.b.assert_current()
 }
 
 test "station local task opens zero Salix foreground participant streams" {
@@ -112,6 +113,7 @@ test "station local task opens zero Salix foreground participant streams" {
     debug_assert(!p.contains("conversation_id=station:") && !p.contains("conversation_id=station%3A") && !p.contains("conversation_id=station%3a"), "station local task must never open a Salix foreground participant stream: " + p)
   }
   debug_assert(!r.app.host.stream_open("/v1/comma/groups/g_demo/conversations/events?wait=30000&conversation_id=station:"), "no station Salix participant stream opened")
+  r.b.assert_current()
 }
 
 test "agent browser independent app instances receive distinct server-admissible viewer ids" {
@@ -128,6 +130,8 @@ test "agent browser independent app instances receive distinct server-admissible
     }
     _ => debug_assert(false, "both views exist")
   }
+  first.b.assert_current()
+  second.b.assert_current()
 }
 
 test "agent browser open view reuses stable viewer id per session and uses distinct ids across sessions" {
@@ -150,6 +154,7 @@ test "agent browser open view reuses stable viewer id per session and uses disti
     None => ""
   }
   debug_assert(v3.length() >= 16 && v3.length() <= 64 && v3 != v1, "distinct session generates distinct viewer id")
+  r.b.assert_current()
 }
 
 fn ab_projected_frame(data : String) -> comma_app_state::AgentBrowserFrame {
@@ -197,6 +202,7 @@ test "drive picker uploads into server-writable hosted Drive space" {
     comma_app_state::TransferStage::Moved(_) => ()
     _ => debug_assert(false, "transfer marked Moved")
   }
+  r.b.assert_current()
 }
 
 test "drive Task Files hides hosted Drive truncation banner and hosted rail hides dead New folder" {
@@ -213,6 +219,7 @@ test "drive Task Files hides hosted Drive truncation banner and hosted rail hide
   let leaked = t.query(view::Role::Status, label="drive-listing-truncated") is Some(_)
   t.dispose()
   debug_assert(!leaked, "hosted truncation notice must not appear in Task Files")
+  r.b.assert_current()
 }
 
 test "drive delete confirmation sends the ETag frozen when the dialog opened" {
@@ -240,6 +247,7 @@ test "drive delete confirmation sends the ETag frozen when the dialog opened" {
   t.run_shown(300.0)
   t.dispose()
   debug_assert(asked(r, "DELETE", "/v1/comma/groups/g_demo/drive/file?path=audit.txt&expected_etag=original") == 1, "DELETE sent with frozen original ETag")
+  r.b.assert_current()
 }
 
 test "Home discovers its Router browser from participant SSE and stops watching off Home" {
@@ -269,6 +277,7 @@ test "Home discovers its Router browser from participant SSE and stops watching 
   debug_assert(h.respond("GET", path, 200, "{\"browsers\":[]}"), "empty discovery response")
   r.b.sync()
   debug_assert(m.agent_browser.get().header_binding is None, "empty discovery hides the trigger")
+  r.b.assert_current()
 }
 
 // useSessionBrowser #4710: a new send clears a stopped/error banner, not the browser it identified.
@@ -317,6 +326,7 @@ test "Home browser survives sending after stopped and forgets the participant on
   r.b.sync()
   debug_assert(r.app.host.core.home_chat().conversation_id == Some("r-demo"), "same Home in a new session")
   debug_assert(r.b.model.agent_browser.get().header_binding is None && asked(r, "GET", "/v1/comma/workspaces/ws_demo/browsers") == 2, "no participant inherited across login")
+  r.b.assert_current()
 }
 
 test "Home browser survives sending after error and forgets the participant on workspace change" {
@@ -329,4 +339,32 @@ test "Home browser survives sending after error and forgets the participant on w
   r.app.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws_demo"))
   r.b.sync()
   debug_assert(r.app.host.core.current_workspace() == Some("ws_demo") && r.b.model.agent_browser.get().header_binding is None && asked(r, "GET", "/v1/comma/workspaces/ws_demo/browsers") == 2, "returning after a workspace switch needs fresh status")
+  r.b.assert_current()
+}
+
+// (one after another, each when the one before is answered; the numbers are the browser's own for the same events, as
+// `browserInput.ts` sends them)
+test "agent browser sends a key's code and keyCode and a press's count, buttons and modifiers as they are" {
+  let r = signed_in()
+  let h = r.app.host
+  let path = "/v1/comma/workspaces/ws_demo/browsers/ag_1/s_1"
+  let binding = "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"human\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-09T10:00:00Z\""
+  h.cmd(comma_core::CoreCmd::OpenBrowserView("ws_demo", "ag_1", "s_1", "11111111-1111-4111-8111-111111111111"))
+  debug_assert(h.respond("POST", path, 200, binding + ",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"Docs\",\"url\":\"https://example.com\"}]}"), "tabs answered")
+  h.cmd(comma_core::CoreCmd::BrowserViewCommand("take_control"))
+  debug_assert(h.respond("POST", path, 200, binding + "}"), "in control")
+  let sends = fn(fx : comma_app_state::AgentBrowserFx, want : Array[String]) {
+    r.b.agent_browser_fx(fx)
+    let body = match h.find("POST", path) { Some(q) => q.req.body.unwrap_or(""); None => "" }
+    for w in want {
+      debug_assert(body.contains(w), "wanted " + w + " in " + body)
+    }
+    debug_assert(h.respond("POST", path, 200, binding + "}"), "answered")
+  }
+  sends(comma_app_state::AgentBrowserFx::Key("down", "Backspace", "Backspace", 8, 0), ["\"keyDown\"", "\"key\":\"Backspace\"", "\"code\":\"Backspace\"", "\"keyCode\":8", "\"modifiers\":0"])
+  sends(comma_app_state::AgentBrowserFx::Key("up", "a", "KeyA", 65, 2), ["\"keyUp\"", "\"key\":\"a\"", "\"code\":\"KeyA\"", "\"keyCode\":65", "\"modifiers\":2"])
+  sends(comma_app_state::AgentBrowserFx::Mouse("down", 10.0, 20.0, "right", 2, 2, 8), ["\"mousePressed\"", "\"right\"", "\"clickCount\":2", "\"buttons\":2", "\"modifiers\":8"])
+  sends(comma_app_state::AgentBrowserFx::Mouse("up", 10.0, 20.0, "left", 0, 3, 0), ["\"mouseReleased\"", "\"left\"", "\"clickCount\":3", "\"buttons\":0"])
+  sends(comma_app_state::AgentBrowserFx::Mouse("move", 10.0, 20.0, "none", 0, 1, 1), ["\"mouseMoved\"", "\"none\"", "\"clickCount\":1", "\"buttons\":0", "\"modifiers\":1"])
+  sends(comma_app_state::AgentBrowserFx::Wheel(10.0, 20.0, 0.0, 40.0, 2), ["\"mouseWheel\"", "\"modifiers\":2"])
 }

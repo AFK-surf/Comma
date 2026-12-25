@@ -991,15 +991,9 @@ defmodule BridgeForTeamsWeb.CLIController do
     end
   end
 
-  # An AI coworker's new Slack connect does not auto-join public channels
-  # (`ProjectIMConnects`).
-  defp slack_channel_step(project) do
-    if BridgeForTeams.Operators.operator?(project),
-      do:
-        "Invite the bot to the target channels; new AI colleague Slack connects do not automatically join newly created public channels unless auto-join is turned on, and existing connects keep their saved auto-join setting.",
-      else:
-        "Invite the bot to private target channels; after installation, it automatically joins newly created public channels and can join an existing public channel on request."
-  end
+  defp slack_channel_step(_project),
+    do:
+      "Invite the bot to private target channels; after installation, it automatically joins newly created public channels and can join an existing public channel on request."
 
   def meeting_calendar_status(conn, params) do
     with {:ok, org} <- require_org(params),

@@ -16,6 +16,13 @@ test "new task refusal mapping: billing reasons, machine_offline, rate limit, cu
   // Billing error codes and details.
   debug_assert(start_refusal_words("budget_exhausted", "") == comma_app::msg("station_task_create_insufficient_credits"), "budget exhausted")
   debug_assert(start_refusal_words("http_402", "insufficient_credits") == comma_app::msg("station_task_create_insufficient_credits"), "insufficient credits")
+  // (what of a Team Workspace ran out, its own words: a New task's and a Task together's)
+  for refuse in [start_refusal_words, together_refusal_words] {
+    debug_assert(refuse("http_402", "insufficient_credits:team_member_cap") == comma_app::msg("billing_team_member_cap_detail"), "the member's cap")
+    debug_assert(refuse("http_402", "insufficient_credits:team_pool_exhausted") == comma_app::msg("billing_team_pool_exhausted_detail"), "the team's pool")
+    debug_assert(refuse("budget_exhausted", "insufficient_credits:org_spend_cap_exceeded") == comma_app::msg("billing_team_pool_exhausted_detail"), "the organization's cap")
+  }
+  debug_assert(start_refusal_words("http_402", "account_inactive:team_member_cap") == comma_app::msg("station_task_create_account_inactive"), "another reason keeps its own")
   debug_assert(start_refusal_words("http_402", "account_inactive") == comma_app::msg("station_task_create_account_inactive"), "account inactive")
   debug_assert(start_refusal_words("http_402", "missing_account") == comma_app::msg("station_task_create_account_missing"), "missing account")
   debug_assert(start_refusal_words("billing_unavailable", "sandbox_restricted") == comma_app::msg("sandbox_task_create_restricted"), "sandbox restricted")
@@ -153,4 +160,6 @@ test "extra & settings: late responses across tab switches, and WeChat disconnec
   debug_assert(!r.cmds.contains("DisconnectWeChat"), "no plugin's uninstall disconnects a channel")
   r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DisconnectWeChat)))
   debug_assert(r.cmds.contains("DisconnectWeChat"), "wechat disconnect command sent")
+  r.b.assert_current()
+  b.assert_current()
 }

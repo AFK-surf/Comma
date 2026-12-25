@@ -1,6 +1,7 @@
 import CoreGraphics
 import CUShared
 import Foundation
+import SwiftUI
 
 /// How the guide asks for a grant. From macOS 27.3 the lists in System Settings take no dropped apps, and Accessibility
 /// is "System & App Protection Override", with several dialogs before the grant.
@@ -62,65 +63,84 @@ struct PermissionGuidePlacement: Equatable {
     }
 }
 
-/// The step guide's words. Button names are the ones macOS 27.3 shows in that language. An app with only chosen apps
-/// must be removed first: macOS offers full access only when the app is added.
+/// The step guide's words. Between `**` is what to click or choose, with the name that macOS 27.3 shows in that language.
 struct PermissionGuideSteps: Equatable {
     let title: String
-    let steps: [String]
     let copyAction: String
     let copiedHint: String
+    /// What VoiceOver says of a step that is done.
+    let done: String
+    /// In place of the `override` step after a click on the blue button. The removal that follows is the `remove` step.
+    let astray: String
+    private let words: [PermissionGuideProgress.Step: String]
 
-    static func make(
-        pane: PermissionPane, appDisplayName app: String, localeIdentifier: String?, chosenAppsOnly: Bool = false
-    ) -> PermissionGuideSteps {
+    subscript(step: PermissionGuideProgress.Step) -> String { words[step] ?? "" }
+
+    static func make(pane: PermissionPane, appDisplayName app: String, localeIdentifier: String?) -> PermissionGuideSteps {
         let locale = (localeIdentifier ?? Locale.preferredLanguages.first ?? "en").lowercased()
         let hongKong = locale.hasPrefix("zh-hk") || locale.hasPrefix("zh-mo")
             || locale.hasPrefix("zh-hant-hk") || locale.hasPrefix("zh-hant-mo")
         if hongKong || locale.hasPrefix("zh-hant") || locale.hasPrefix("zh-tw") {
             return PermissionGuideSteps(
-                title: pane == .accessibility ? "允許 \(app) 控制這台 Mac" : "允許 \(app) 錄製螢幕",
-                steps: pane == .accessibility ? (chosenAppsOnly ? ["在列表中點擊 \(app)，再點擊 − 將它移除"] : []) + [
-                    "點擊 +，在「最近要求」中選擇 \(app)。沒有的話，點擊「選擇\(hongKong ? "" : " ")App⋯」",
-                    "在下一個視窗點擊「覆蓋系統\(hongKong ? "保護" : "防護")」，不要點擊藍色的「選擇App」",
-                    "閱讀每則警告並點擊「好」，再點擊底部的允許按鈕並輸入密碼",
-                ] : [
-                    "如果出現系統提示，點擊「打開系統設定」",
-                    "在上方的列表中開啟 \(app)，並按提示輸入密碼。沒有的話，點擊該列表的 +",
-                    "如果系統要求結束 App，點擊「稍後」",
-                ],
+                title: pane == .accessibility ? "允許控制 Mac" : "允許錄製螢幕",
                 copyAction: "列表中沒有？複製 App 路徑",
-                copiedHint: "已複製。在選檔視窗按 ⇧⌘G 貼上"
+                copiedHint: pane == .accessibility
+                    ? "點 + › 選擇\(hongKong ? "" : " ")App⋯，按 ⇧⌘G 貼上" : "點 +，按 ⇧⌘G 貼上",
+                done: "已完成",
+                astray: "點錯了：先點「**完成**」，再移除它",
+                words: [
+                    .remove: "選取 **\(app)**，點 **−**",
+                    .add: "點 **+**，選 **\(app)**",
+                    .override: "點「**覆蓋系統\(hongKong ? "保護" : "防護")**」，別點藍色按鈕",
+                    .allow: "逐條點「**好**」，再點底部的「**允許⋯**」",
+                    .answer: "系統詢問時，點「**打開系統設定**」",
+                    .turnOn: "打開 **\(app)**",
+                    .later: "問是否結束時，點「**稍後**」",
+                ]
             )
         }
         if locale.hasPrefix("zh") {
             return PermissionGuideSteps(
-                title: pane == .accessibility ? "允许 \(app) 控制这台 Mac" : "允许 \(app) 录制屏幕",
-                steps: pane == .accessibility ? (chosenAppsOnly ? ["在列表中点击 \(app)，再点击 − 将它移除"] : []) + [
-                    "点击 +，在“最近请求”中选择 \(app)。没有的话，点击“选取App…”",
-                    "在下一个窗口点击“覆盖系统保护”，不要点击蓝色的“选取App”",
-                    "阅读每条警告并点击“好”，再点击底部的允许按钮并输入密码",
-                ] : [
-                    "如果出现系统提示，点击“打开系统设置”",
-                    "在上方的列表中打开 \(app)，并按提示输入密码。没有的话，点击该列表的 +",
-                    "如果系统要求退出 App，点击“以后”",
-                ],
+                title: pane == .accessibility ? "允许控制 Mac" : "允许录制屏幕",
                 copyAction: "列表中没有？复制 App 路径",
-                copiedHint: "已复制。在选文件窗口按 ⇧⌘G 粘贴"
+                copiedHint: pane == .accessibility ? "点 + › 选取App…，按 ⇧⌘G 粘贴" : "点 +，按 ⇧⌘G 粘贴",
+                done: "已完成",
+                astray: "点错了：先点“**完成**”，再移除它",
+                words: [
+                    .remove: "选中 **\(app)**，点 **−**",
+                    .add: "点 **+**，选 **\(app)**",
+                    .override: "点“**覆盖系统保护**”，别点蓝色按钮",
+                    .allow: "逐条点“**好**”，再点底部的“**允许…**”",
+                    .answer: "系统询问时，点“**打开系统设置**”",
+                    .turnOn: "打开 **\(app)**",
+                    .later: "问是否退出时，点“**以后**”",
+                ]
             )
         }
         return PermissionGuideSteps(
-            title: pane == .accessibility ? "Allow \(app) to control your Mac" : "Allow \(app) to record your screen",
-            steps: pane == .accessibility ? (chosenAppsOnly ? ["Click \(app) in the list, then click − to remove it"] : []) + [
-                "Click +, then choose \(app) under Recently Requested. If it is not there, click Choose App…",
-                "In the next dialog, click Override System Protections, not the blue Choose Apps",
-                "Read each warning and click OK, then click the Allow button at the bottom and enter your password",
-            ] : [
-                "If macOS shows a message, click Open System Settings",
-                "Turn on \(app) in the upper list, and enter your password if asked. If it is not there, click + below that list",
-                "If macOS asks to quit the app, click Later",
-            ],
+            title: pane == .accessibility ? "Allow control of this Mac" : "Allow screen recording",
             copyAction: "Not in the list? Copy app path",
-            copiedHint: "Copied. Press ⇧⌘G in the file window"
+            copiedHint: pane == .accessibility ? "+ › Choose App…, then ⇧⌘G and paste" : "Click +, then ⇧⌘G and paste",
+            done: "Done",
+            astray: "Undo that: **Done**, then remove it",
+            words: [
+                .remove: "Select **\(app)**, click **−**",
+                .add: "Click **+**, choose **\(app)**",
+                .override: "Click **Override…**, not the blue button",
+                .allow: "Click **OK** on each, then **Allow…**",
+                .answer: "When asked, **Open System Settings**",
+                .turnOn: "Turn on **\(app)**",
+                .later: "If asked to quit, click **Later**",
+            ]
         )
+    }
+
+    /// `words` with the parts between `**` in `emphasis`.
+    static func text(_ words: String, emphasis: Font.Weight) -> AttributedString {
+        words.components(separatedBy: "**").enumerated().reduce(into: AttributedString()) { text, part in
+            var run = AttributedString(part.element)
+            if !part.offset.isMultiple(of: 2) { run.font = .system(size: PermissionGuideLook.textSize, weight: emphasis) }
+            text += run
+        }
     }
 }

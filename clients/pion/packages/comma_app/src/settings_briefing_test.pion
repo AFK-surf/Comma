@@ -1,0 +1,119 @@
+// Settings › Briefing as AppSettingsRoute.tsx's `recommendations` category: its delivery times
+// (`recommendationDeliveryTimeItems`), its rows before the settings are read and while one is saved, and its sources.
+
+fn bt_feed(hour : Int, minute : Int) -> comma_app_state::SettingsFeed {
+  comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    briefing: Some(comma_app_state::BriefingView::{ member: true, auto_sources: true, schedule_on: true, hour, minute, timezone: "Asia/Shanghai", sources: [] }),
+    briefing_sources_checked: true,
+  }
+}
+
+fn bt_label(time : String) -> String {
+  msg("settings_recommendations_time") + ": " + time
+}
+
+// (the times its open list has, in order)
+fn bt_listed(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for n in t.semantics() {
+    if n.role == view::Role::Option && n.label.length() == 5 && n.label.contains(":") {
+      out.push(n.label)
+    }
+  }
+  out
+}
+
+test "Briefing: Delivery time lists all 24 hours, midnight and 23:00 with them, and saves the one picked" {
+  set_locale(comma_i18n::Locale::En)
+  let (_, t, fx) = opened(comma_app_state::SettingsTab::Briefing, feed=bt_feed(23, 0))
+  t.act(view::Role::Button, view::Action::Activate, label=bt_label("23:00"))
+  t.run_for(300.0)
+  let listed = bt_listed(t)
+  debug_assert(listed.length() == 24 && listed[0] == "00:00" && listed[23] == "23:00", "24 hours in order: " + listed.join(" "))
+  t.act(view::Role::Option, view::Action::Activate, label="00:00")
+  t.run_for(200.0)
+  let mut saved = ""
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetBriefing("time", v)) => saved = v
+      _ => ()
+    }
+  }
+  debug_assert(saved == "00:00", "midnight saved: " + saved)
+  t.dispose()
+}
+
+test "Briefing: a delivery time saved off the hour is shown and stays in the list, in its place" {
+  set_locale(comma_i18n::Locale::En)
+  let (_, t, _) = opened(comma_app_state::SettingsTab::Briefing, feed=bt_feed(7, 30))
+  t.act(view::Role::Button, view::Action::Activate, label=bt_label("07:30"))
+  t.run_for(300.0)
+  let listed = bt_listed(t)
+  debug_assert(listed.length() == 25 && listed[7] == "07:00" && listed[8] == "07:30" && listed[9] == "08:00", "07:30 between 07:00 and 08:00: " + listed.join(" "))
+  t.dispose()
+}
+
+let bt_switches : Array[String] = ["settings_routine_member_mode", "settings_routine_proactive", "settings_recommendations_schedule", "settings_recommendations_auto_sources"]
+
+fn bt_all(t : ui::Tester, disabled : Bool) -> Bool {
+  for k in bt_switches {
+    match t.query(view::Role::Switch, label=msg(k)) {
+      Some(n) => if n.disabled != disabled { return false }
+      None => return false
+    }
+  }
+  true
+}
+
+fn bt_disabled(t : ui::Tester, role : view::Role, label : String) -> Bool {
+  match t.query(role, label~) { Some(n) => n.disabled; None => false }
+}
+
+test "Briefing: before its settings are read every row stands with its control disabled, at 08:00, one dash for its sources" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Briefing, feed=comma_app_state::settings_feed_empty)
+  debug_assert(!shows(t, msg("common_loading")) && bt_all(t, true), "every row, disabled: " + joined(drawn_words(t)))
+  debug_assert(bt_disabled(t, view::Role::Button, bt_label("08:00")) && bt_disabled(t, view::Role::Button, "—"), "the time and the dash disabled")
+  debug_assert(shows(t, msg("settings_recommendations_time_description")) && shows(t, msg("settings_recommendations_no_sources")), "no timezone yet, no source")
+  // (the read failed: said in the sources' card, the rows as they were)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, briefing_failed: "network" })))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("settings_recommendations_load_failed")) && !shows(t, msg("settings_recommendations_no_sources")) && bt_all(t, true), "said, still disabled")
+  let _ = fx
+  t.dispose()
+}
+
+test "Briefing: while one control is being saved all of them are disabled" {
+  set_locale(comma_i18n::Locale::En)
+  let feed = comma_app_state::SettingsFeed::{ ..bt_feed(9, 0), proactive: "on" }
+  let (m, t, _) = opened(comma_app_state::SettingsTab::Briefing, feed~)
+  debug_assert(bt_all(t, false) && !bt_disabled(t, view::Role::Button, bt_label("09:00")), "read: enabled")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: ["briefing:time"] })))
+  t.run_for(300.0)
+  let off = fn(k : String) { bt_disabled(t, view::Role::Switch, msg(k)) }
+  debug_assert(off("settings_routine_member_mode") && off("settings_recommendations_schedule") && off("settings_recommendations_auto_sources") && bt_disabled(t, view::Role::Button, bt_label("09:00")), "saving: disabled")
+  debug_assert(!off("settings_routine_proactive"), "Proactive messages are saved on their own")
+  t.dispose()
+}
+
+test "Briefing: each source has its app's mark and what is read of it; an app without a logo shows its connection's picture" {
+  set_locale(comma_i18n::Locale::En)
+  let src = fn(app_id : String, name : String, icon_url : String) { comma_app_state::BriefingSourceRow::{ id: "c-" + app_id, app_id, name, icon_url, on: true } }
+  let url = "https://example.com/acme.png"
+  let base = bt_feed(9, 0)
+  guard base.briefing is Some(b) else { return }
+  let feed = comma_app_state::SettingsFeed::{ ..base, briefing: Some(comma_app_state::BriefingView::{ ..b, sources: [src("github", "GitHub", ""), src("googlecalendar", "Google Calendar", ""), src("acme", "Acme", url)] }) }
+  let (_, t, fx) = opened(comma_app_state::SettingsTab::Briefing, feed~)
+  debug_assert(shows(t, msg("settings_recommendations_source_github")) && shows(t, msg("settings_recommendations_source_googlecalendar")), "what is read: " + joined(drawn_words(t)))
+  debug_assert(!shows(t, "—") && !shows(t, msg("settings_recommendations_no_sources")), "no empty row")
+  let mut asked = false
+  for e in fx {
+    if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(web_picture_key(url))) { asked = true }
+  }
+  debug_assert(asked, "the connection's picture asked for")
+  t.act(view::Role::Switch, view::Action::Activate, label="GitHub")
+  t.run_for(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::SetBriefing("source:c-github", "false")), "one source turned off")
+  t.dispose()
+}

@@ -21,6 +21,7 @@ pub enum DocKind {
   DocNumbered
   DocTodo(Bool)
   DocQuote
+  // What its fence says after its marks as written: its language (`code_language`), and any words after it.
   DocCode(String)
   DocDivider
   DocTable
@@ -29,7 +30,7 @@ pub enum DocKind {
 
 ///|
 /// A block of the document: what it is, its words (inline Markdown; a code block's code; a raw block's Markdown), the
-/// colour of its text and of its ground ("" none), a list item's depth, a table's cells (its first row the header) and
+/// colour of its text and of its ground ("" none), a list item's depth, a table's cells (its first row the header; a row may hold more than it, which no column shows) and
 /// its columns' alignments ("", "left", "center", "right").
 #derive(Eq)
 pub struct DocBlock {
@@ -43,12 +44,14 @@ pub struct DocBlock {
   // (a numbered item's number as written where it is not 1 (0 included): the number its list starts at; -1 for 1, as
   // for every other block)
   start : Int
+  // (a list item that starts a list of its own right after another list of its kind)
+  opens : Bool
 }
 
 ///|
 /// A block of `kind` holding `text`, no colour, at the top level.
 pub fn doc_block(kind : DocKind, text : String) -> DocBlock {
-  DocBlock::{ kind, text, color: "", ground: "", depth: 0, cells: [], aligns: [], start: -1 }
+  DocBlock::{ kind, text, color: "", ground: "", depth: 0, cells: [], aligns: [], start: -1, opens: false }
 }
 
 ///|
@@ -178,6 +181,13 @@ fn FrontScan::line(self : FrontScan, line : String) -> Bool {
 }
 
 ///|
+/// A text file's bytes as text, as a browser reads them (`Blob.text()`, `TextDecoder`): the byte order mark some
+/// editors write first is no part of it.
+pub fn file_text(b : Bytes) -> String {
+  if b.length() >= 3 && b[0].to_int() == 0xEF && b[1].to_int() == 0xBB && b[2].to_int() == 0xBF { b.slice(3, b.length()).to_string() } else { b.to_string() }
+}
+
+///|
 /// A document's front matter as written (with its closing line and the line break after it) and its page.
 pub fn document_parts(markdown : String) -> (String, String) {
   if !(markdown.starts_with("---\n") || markdown.starts_with("---\r\n")) {
@@ -205,180 +215,6 @@ pub fn document_parts(markdown : String) -> (String, String) {
     i = line_end + 1
   }
   ("", markdown)
-}
-
-// (a fence's marker and its language: "```js" -> ("```", "js"); None for no fence)
-fn fence_of(line : String) -> Option[(String, String)] {
-  let t = trim_start(line)
-  if indent_of(line) > 3 {
-    return None
-  }
-  for ch in ["`", "~"] {
-    let mut n = 0
-    while n < t.length() && t.slice(n, n + 1) == ch {
-      n += 1
-    }
-    if n >= 3 {
-      let lang = t.slice(n, t.length()).trim(" \t").to_string()
-      let word = {
-        let mut e = 0
-        while e < lang.length() && lang.code_unit_at(e) != 0x20 {
-          e += 1
-        }
-        lang.slice(0, e)
-      }
-      return Some((t.slice(0, n), word))
-    }
-  }
-  None
-}
-
-fn heading_of(line : String) -> Option[(Int, String)] {
-  if indent_of(line) > 3 {
-    return None
-  }
-  let t = trim_start(line)
-  let mut n = 0
-  while n < t.length() && t.code_unit_at(n) == 0x23 {
-    n += 1
-  }
-  if n < 1 || n > 6 {
-    return None
-  }
-  if n == t.length() {
-    return Some((n, ""))
-  }
-  if t.code_unit_at(n) != 0x20 && t.code_unit_at(n) != 0x09 {
-    return None
-  }
-  let mut words = t.slice(n, t.length()).trim(" \t").to_string()
-  // (closing hashes dropped)
-  let mut e = words.length()
-  while e > 0 && words.code_unit_at(e - 1) == 0x23 {
-    e -= 1
-  }
-  if e < words.length() && (e == 0 || words.code_unit_at(e - 1) == 0x20) {
-    words = words.slice(0, e).trim(" ").to_string()
-  }
-  Some((n, words))
-}
-
-fn rule_of(line : String) -> Bool {
-  if indent_of(line) > 3 {
-    return false
-  }
-  let t = line.trim(" \t").to_string()
-  if t.length() < 3 {
-    return false
-  }
-  let c = t.code_unit_at(0)
-  if c != 0x2D && c != 0x2A && c != 0x5F {
-    return false
-  }
-  let mut count = 0
-  for i in 0..<t.length() {
-    let d = t.code_unit_at(i)
-    if d == c {
-      count += 1
-    } else if d != 0x20 && d != 0x09 {
-      return false
-    }
-  }
-  count >= 3
-}
-
-// (a list item: its kind, its depth (two spaces a level), its words; None for no item)
-fn item_of(line : String) -> Option[(DocKind, Int, String)] {
-  let ind = indent_of(line)
-  let t = trim_start(line)
-  let depth = ind / 2
-  if t.length() >= 2 && (t.code_unit_at(0) == 0x2D || t.code_unit_at(0) == 0x2A || t.code_unit_at(0) == 0x2B) && (t.code_unit_at(1) == 0x20 || t.code_unit_at(1) == 0x09) {
-    let rest = t.slice(2, t.length())
-    if rest.starts_with("[ ] ") || rest == "[ ]" {
-      return Some((DocKind::DocTodo(false), depth, if rest.length() > 4 { rest.slice(4, rest.length()) } else { "" }))
-    }
-    if rest.starts_with("[x] ") || rest.starts_with("[X] ") || rest == "[x]" || rest == "[X]" {
-      return Some((DocKind::DocTodo(true), depth, if rest.length() > 4 { rest.slice(4, rest.length()) } else { "" }))
-    }
-    return Some((DocKind::DocBullet, depth, rest))
-  }
-  if t.length() == 1 && (t == "-" || t == "*" || t == "+") {
-    return Some((DocKind::DocBullet, depth, ""))
-  }
-  let mut n = 0
-  while n < t.length() && n < 9 && t.code_unit_at(n) >= 0x30 && t.code_unit_at(n) <= 0x39 {
-    n += 1
-  }
-  if n > 0 && n + 1 <= t.length() && (t.code_unit_at(n) == 0x2E || t.code_unit_at(n) == 0x29) && (n + 1 == t.length() || t.code_unit_at(n + 1) == 0x20) {
-    return Some((DocKind::DocNumbered, depth, if n + 2 <= t.length() { t.slice(n + 2, t.length()) } else { "" }))
-  }
-  None
-}
-
-// (a numbered item's number as written, where it is not 1: the number its list starts at (-1 for 1, or no number))
-fn item_number(line : String) -> Int {
-  let t = trim_start(line)
-  let mut n = 0
-  let mut v = 0
-  while n < t.length() && n < 9 && t.code_unit_at(n) >= 0x30 && t.code_unit_at(n) <= 0x39 {
-    v = v * 10 + (t.code_unit_at(n) - 0x30)
-    n += 1
-  }
-  if n == 0 || v == 1 { -1 } else { v }
-}
-
-// (a table row's cells, its outer pipes dropped and `\|` read as a pipe)
-fn row_cells(line : String) -> Array[String] {
-  let t = line.trim(" \t").to_string()
-  let s = if t.starts_with("|") { t.slice(1, t.length()) } else { t }
-  let body = if s.ends_with("|") && !s.ends_with("\\|") { s.slice(0, s.length() - 1) } else { s }
-  let out : Array[String] = []
-  let cell = StringBuilder::new()
-  let mut i = 0
-  while i < body.length() {
-    let c = body.code_unit_at(i)
-    if c == 0x5C && i + 1 < body.length() && body.code_unit_at(i + 1) == 0x7C {
-      cell.write_string("|")
-      i += 2
-      continue
-    }
-    if c == 0x7C {
-      out.push(cell.to_string().trim(" \t").to_string())
-      cell.reset()
-      i += 1
-      continue
-    }
-    cell.write_string(body.slice(i, i + 1))
-    i += 1
-  }
-  out.push(cell.to_string().trim(" \t").to_string())
-  out
-}
-
-// (a delimiter row's alignments; None where the line is none)
-fn delimiter_of(line : String) -> Option[Array[String]] {
-  if !line.contains("-") {
-    return None
-  }
-  let out : Array[String] = []
-  for c in row_cells(line) {
-    if c.length() == 0 {
-      return None
-    }
-    let left = c.starts_with(":")
-    let right = c.ends_with(":")
-    let mid = c.slice(if left { 1 } else { 0 }, if right { c.length() - 1 } else { c.length() })
-    if mid.length() == 0 {
-      return None
-    }
-    for i in 0..<mid.length() {
-      if mid.code_unit_at(i) != 0x2D {
-        return None
-      }
-    }
-    out.push(if left && right { "center" } else if right { "right" } else if left { "left" } else { "" })
-  }
-  Some(out)
 }
 
 ///|
@@ -446,163 +282,154 @@ pub fn doc_colored(words : String, color : String, ground : String) -> String {
   w
 }
 
-fn colored_block(kind : DocKind, words : String, depth : Int) -> DocBlock {
+// (the block a list item, a heading, a paragraph or a quote is, its words' colour taken from around them)
+fn colored_block(kind : DocKind, words : String) -> DocBlock {
   let (w, color, ground) = doc_color_of(words)
-  DocBlock::{ ..doc_block(kind, w), color, ground, depth }
+  DocBlock::{ ..doc_block(kind, w), color, ground }
 }
 
-// (whether a table starts at line `i`: a row of pipes over a delimiter row of as many cells)
-fn table_starts(lines : Array[String], i : Int) -> Bool {
-  if i + 1 >= lines.length() || !lines[i].contains("|") {
-    return false
+// (what is in a line, each line break in its source a space where that is all it is)
+fn line_source(src : String) -> String {
+  let t = src.trim(" \t\n").to_string()
+  if !t.contains("\n") {
+    return t
   }
-  match delimiter_of(lines[i + 1]) {
-    Some(aligns) => row_cells(lines[i]).length() == aligns.length()
-    None => false
+  let lines : Array[String] = []
+  for l in t.split("\n") {
+    let line = l.to_string()
+    if lines.length() > 0 && (lines[lines.length() - 1].ends_with("\\") || lines[lines.length() - 1].ends_with("  ")) {
+      return t
+    }
+    lines.push(part(line, if lines.length() > 0 { skip_blanks(line, 0) } else { 0 }, line.length()))
+  }
+  for i in 0..<(lines.length() - 1) {
+    let l = lines[i]
+    // (one space or tab: two are a hard break)
+    if l.ends_with(" ") || l.ends_with("\t") {
+      lines[i] = part(l, 0, l.length() - 1)
+    }
+  }
+  lines.join(" ")
+}
+
+// (the Markdown of blocks inside another)
+fn blocks_source(toks : Array[BlockTok]) -> String {
+  let out : Array[String] = []
+  for t in toks {
+    match t.kind {
+      BlockKind::BSpace => ()
+      BlockKind::BWords => out.push(line_source(t.words.src))
+      _ => out.push(trim_newlines(t.raw))
+    }
+  }
+  out.join("\n\n")
+}
+
+fn list_blocks(t : BlockTok, depth : Int, after : Bool, out : Array[DocBlock]) -> Unit {
+  let mut tasks = t.items.length() > 0
+  for item in t.items {
+    tasks = tasks && item.task >= 0
+  }
+  for i, item in t.items {
+    // (the item's words are the blocks before its lists; all of it where something comes after one)
+    let mut first = item.kids.length()
+    let mut plain = true
+    for k, kid in item.kids {
+      if kid.kind is BlockKind::BList {
+        first = if k < first { k } else { first }
+      } else if k > first && !(kid.kind is BlockKind::BSpace) {
+        plain = false
+      }
+    }
+    let own : Array[BlockTok] = []
+    for k in 0..<(if plain { first } else { item.kids.length() }) {
+      own.push(item.kids[k])
+    }
+    let words = blocks_source(own)
+    let kind = if tasks { DocKind::DocTodo(item.task == 1) } else if t.start >= 0 { DocKind::DocNumbered } else { DocKind::DocBullet }
+    let boxed = if !tasks && item.task >= 0 { (if item.task == 1 { "[x] " } else { "[ ] " }) + words } else { words }
+    out.push(DocBlock::{ ..colored_block(kind, boxed), depth, start: if tasks || t.start == 1 { -1 } else { t.start }, opens: after && i == 0 })
+    if plain {
+      let mut nested = false
+      for k in first..<item.kids.length() {
+        if item.kids[k].kind is BlockKind::BList {
+          list_blocks(item.kids[k], depth + 1, nested, out)
+          nested = true
+        }
+      }
+    }
+  }
+}
+
+fn token_blocks(t : BlockTok, out : Array[DocBlock]) -> Unit {
+  match t.kind {
+    BlockKind::BSpace | BlockKind::BFoot => ()
+    BlockKind::BWords => out.push(colored_block(DocKind::DocParagraph, line_source(t.words.src)))
+    BlockKind::BHeading => out.push(colored_block(DocKind::DocHeading(t.depth), line_source(t.words.src)))
+    BlockKind::BRule => out.push(doc_block(DocKind::DocDivider, ""))
+    BlockKind::BQuote => out.push(colored_block(DocKind::DocQuote, blocks_source(t.kids)))
+    BlockKind::BCode => out.push(doc_block(DocKind::DocCode(t.label), t.text))
+    BlockKind::BList => list_blocks(t, 0, match last_of(out) { Some(b) => list_kind(b.kind) != 0; None => false }, out)
+    BlockKind::BTable => {
+      let cells : Array[Array[String]] = []
+      for row in t.cells {
+        let words : Array[String] = []
+        for cell in row {
+          words.push(cell.src.trim(" \t").to_string())
+        }
+        cells.push(words)
+      }
+      out.push(DocBlock::{ ..doc_block(DocKind::DocTable, ""), cells, aligns: t.aligns.copy() })
+    }
+    BlockKind::BMath | BlockKind::BHtml | BlockKind::BGroup | BlockKind::BDef | BlockKind::BKept => out.push(doc_block(DocKind::DocRaw, trim_newlines(t.raw)))
   }
 }
 
 ///|
 /// A document's page as blocks (documentEditorModel.ts `documentToEditor`), its front matter set aside; at least one
-/// (an empty paragraph).
+/// (an empty paragraph). A block's words are its source where that source, read by itself, is the same words; else
+/// (a link by a definition elsewhere in the page) they are the Markdown the page's save writes of it.
 pub fn document_blocks(markdown : String) -> (String, Array[DocBlock]) {
   let (front, page) = document_parts(markdown)
-  let lines = doc_lines(page)
+  let (toks, reading) = page_tokens(page)
   let out : Array[DocBlock] = []
-  let mut i = 0
-  let n = lines.length()
-  while i < n {
-    let line = lines[i]
-    if blank(line) {
-      i += 1
+  for pair in reading.page(toks) {
+    let (t, node) = pair
+    let written = editor_blocks([node])
+    if written.length() == 0 {
       continue
     }
-    match fence_of(line) {
-      Some((marker, lang)) => {
-        let code : Array[String] = []
-        i += 1
-        while i < n {
-          let t = lines[i].trim(" \t").to_string()
-          if t.starts_with(marker) && t.slice(marker.length(), t.length()).trim(marker.slice(0, 1)).to_string() == "" {
-            i += 1
-            break
-          }
-          code.push(lines[i])
-          i += 1
-        }
-        out.push(doc_block(DocKind::DocCode(lang), code.join("\n")))
+    if written.length() == 1 {
+      if written[0] is MdNode::MdKeptBlock(source) {
+        out.push(doc_block(DocKind::DocRaw, source))
         continue
       }
-      None => ()
     }
-    match heading_of(line) {
-      Some((level, words)) => {
-        out.push(colored_block(DocKind::DocHeading(level), words, 0))
-        i += 1
-        continue
+    let want = tree_markdown(written)
+    let own : Array[DocBlock] = []
+    token_blocks(t, own)
+    if tree_markdown(blocks_tree(own)) != want {
+      own.clear()
+      for again in Lex::new(defs=false).read(want) {
+        token_blocks(again, own)
       }
-      None => ()
-    }
-    if rule_of(line) {
-      out.push(doc_block(DocKind::DocDivider, ""))
-      i += 1
-      continue
-    }
-    if trim_start(line).starts_with(">") {
-      let quote : Array[String] = []
-      while i < n && trim_start(lines[i]).starts_with(">") {
-        let t = trim_start(lines[i])
-        quote.push(if t.starts_with("> ") { t.slice(2, t.length()) } else { t.slice(1, t.length()) })
-        i += 1
-      }
-      out.push(colored_block(DocKind::DocQuote, quote.join("\n"), 0))
-      continue
-    }
-    match item_of(line) {
-      Some((kind, depth, words)) => {
-        // (an item's lazy continuation lines join its words)
-        let parts = [words]
-        i += 1
-        while i < n && !blank(lines[i]) && item_of(lines[i]) is None && fence_of(lines[i]) is None && heading_of(lines[i]) is None && indent_of(lines[i]) >= 2 {
-          parts.push(trim_start(lines[i]))
-          i += 1
-        }
-        out.push(DocBlock::{ ..colored_block(kind, parts.join(" "), depth), start: item_number(line) })
-        continue
-      }
-      None => ()
-    }
-    // (a table: a row of pipes over a delimiter row)
-    if line.contains("|") && i + 1 < n {
-      match delimiter_of(lines[i + 1]) {
-        Some(aligns) => {
-          let head = row_cells(line)
-          if head.length() == aligns.length() {
-            let cells : Array[Array[String]] = [head]
-            i += 2
-            while i < n && !blank(lines[i]) && lines[i].contains("|") {
-              let row = row_cells(lines[i])
-              while row.length() < head.length() {
-                row.push("")
-              }
-              let fitted : Array[String] = []
-              for c in 0..<head.length() {
-                fitted.push(row[c])
-              }
-              cells.push(fitted)
-              i += 1
-            }
-            out.push(DocBlock::{ ..doc_block(DocKind::DocTable, ""), cells, aligns })
-            continue
-          }
-        }
-        None => ()
+      if tree_markdown(blocks_tree(own)) != want {
+        own.clear()
+        own.push(doc_block(DocKind::DocRaw, trim_newlines(want)))
       }
     }
-    // (a block equation: `$$` alone on its line, read to the `$$` that closes it, blank lines and all)
-    let t = trim_start(line)
-    if t.trim(" \t").to_string() == "$$" {
-      let raw : Array[String] = [line]
-      i += 1
-      while i < n {
-        raw.push(lines[i])
-        i += 1
-        if lines[i - 1].trim(" \t").to_string() == "$$" {
-          break
-        }
-      }
-      out.push(doc_block(DocKind::DocRaw, raw.join("\n")))
-      continue
+    // (a list right after another of its kind is a list of its own)
+    let mut before = out.length() - 1
+    while before > 0 && out[before].depth > 0 {
+      before -= 1
     }
-    // (HTML or a picture alone: kept as written)
-    if t.starts_with("<") || t.starts_with("![") || t.starts_with("$$") {
-      let raw : Array[String] = []
-      while i < n && !blank(lines[i]) {
-        raw.push(lines[i])
-        i += 1
-      }
-      let joined = raw.join("\n")
-      // (a coloured paragraph is inline HTML around words: a paragraph with its colour)
-      let (w, color, ground) = doc_color_of(joined)
-      if (color != "" || ground != "") && !w.contains("\n") {
-        out.push(DocBlock::{ ..doc_block(DocKind::DocParagraph, w), color, ground })
-      } else {
-        out.push(doc_block(DocKind::DocRaw, joined))
-      }
-      continue
+    let parted = own.length() > 0 && before >= 0 && list_kind(own[0].kind) != 0 && list_kind(own[0].kind) == list_kind(out[before].kind)
+    for i, b in own {
+      out.push(if i == 0 && parted { DocBlock::{ ..b, opens: true } } else { b })
     }
-    // (a paragraph: its lines, a line break in the source a space in the page)
-    let para : Array[String] = []
-    while i < n && !blank(lines[i]) && fence_of(lines[i]) is None && heading_of(lines[i]) is None && !rule_of(lines[i]) && !trim_start(lines[i]).starts_with(">") && item_of(lines[i]) is None && !(para.length() > 0 && table_starts(lines, i)) {
-      para.push(lines[i].trim(" \t").to_string())
-      i += 1
-    }
-    if para.length() == 0 {
-      out.push(doc_block(DocKind::DocRaw, line))
-      i += 1
-    } else {
-      out.push(colored_block(DocKind::DocParagraph, para.join(" "), 0))
-    }
+  }
+  for n in editor_blocks(reading.notes) {
+    out.push(doc_block(DocKind::DocRaw, trim_newlines(tree_markdown([n]))))
   }
   if out.length() == 0 {
     out.push(doc_block(DocKind::DocParagraph, ""))
@@ -611,21 +438,6 @@ pub fn document_blocks(markdown : String) -> (String, Array[DocBlock]) {
 }
 
 // --- Writing -----------------------------------------------------------------------------------------------------
-
-fn cell_text(c : String) -> String {
-  let sb = StringBuilder::new()
-  for i in 0..<c.length() {
-    let ch = c.code_unit_at(i)
-    if ch == 0x7C {
-      sb.write_string("\\|")
-    } else if ch == 0x0A || ch == 0x0D {
-      sb.write_string(" ")
-    } else {
-      sb.write_string(c.slice(i, i + 1))
-    }
-  }
-  sb.to_string()
-}
 
 fn list_kind(k : DocKind) -> Int {
   match k {
@@ -640,7 +452,7 @@ fn list_kind(k : DocKind) -> Int {
 /// Each block's number in its list (0 for a block that is no numbered item), as the page, its save and its copy all
 /// count them: each depth's list its kind and the number it is at; a list's first item its number as written (`start`)
 /// or 1, each after it one more; a list of another kind at a depth, or a block that is no list item, starts that
-/// depth's (and every deeper one's) count again, so a parent's 3 goes on to 4 over its children's own 1.
+/// depth's (and every deeper one's) count again, as one that `opens` a list does, so a parent's 3 goes on to 4 over its children's own 1.
 pub fn doc_list_numbers(blocks : Array[DocBlock]) -> Array[Int] {
   let out : Array[Int] = []
   // (each depth: its list's kind, and the number it is at (None before its first numbered item))
@@ -658,7 +470,7 @@ pub fn doc_list_numbers(blocks : Array[DocBlock]) -> Array[Int] {
     }
     if levels.length() == d {
       levels.push((lk, None))
-    } else if levels[d].0 != lk {
+    } else if levels[d].0 != lk || b.opens {
       levels[d] = (lk, None)
     }
     if b.kind == DocKind::DocNumbered {
@@ -675,200 +487,242 @@ pub fn doc_list_numbers(blocks : Array[DocBlock]) -> Array[Int] {
   out
 }
 
-///|
-/// The Markdown of `blocks` (documentExport.ts `documentMarkdown` over documentEditorModel.ts `editorToDocument`):
-/// `front` as it was, then each block, a blank line between blocks and one line break between items of one list; an
-/// empty paragraph is no paragraph of the document.
-pub fn document_markdown(front : String, blocks : Array[DocBlock]) -> String {
-  let parts : Array[String] = []
-  let mut prev_list = 0
-  // (each numbered item's number, as every view of the document counts them)
-  let numbers = doc_list_numbers(blocks)
-  for bi, b in blocks {
-    let lk = list_kind(b.kind)
-    let words = doc_colored(b.text, b.color, b.ground)
-    let piece = match b.kind {
-      DocKind::DocParagraph => if b.text.trim(" \t").to_string() == "" { "" } else { words }
-      DocKind::DocHeading(l) => {
-        let level = if l < 1 { 1 } else if l > 6 { 6 } else { l }
-        let hashes = StringBuilder::new()
-        for _k in 0..<level {
-          hashes.write_string("#")
-        }
-        hashes.to_string() + " " + words
-      }
-      DocKind::DocBullet | DocKind::DocNumbered | DocKind::DocTodo(_) => {
-        let pad = StringBuilder::new()
-        for _k in 0..<b.depth {
-          pad.write_string("  ")
-        }
-        let marker = match b.kind {
-          DocKind::DocNumbered => "\{numbers[bi]}. "
-          DocKind::DocTodo(done) => if done { "- [x] " } else { "- [ ] " }
-          _ => "- "
-        }
-        pad.to_string() + marker + words
-      }
-      DocKind::DocQuote => {
-        let lines : Array[String] = []
-        for l in doc_lines(words) {
-          lines.push(if l == "" { ">" } else { "> " + l })
-        }
-        lines.join("\n")
-      }
-      DocKind::DocCode(lang) => {
-        // (a fence longer than any run of backticks in the code)
-        let mut longest = 0
-        let mut run = 0
-        for i in 0..<b.text.length() {
-          if b.text.code_unit_at(i) == 0x60 {
-            run += 1
-            if run > longest {
-              longest = run
-            }
-          } else {
-            run = 0
-          }
-        }
-        let fence = StringBuilder::new()
-        for _k in 0..<(if longest >= 3 { longest + 1 } else { 3 }) {
-          fence.write_string("`")
-        }
-        fence.to_string() + lang + "\n" + b.text + (if b.text == "" { "" } else { "\n" }) + fence.to_string()
-      }
-      DocKind::DocDivider => {
-        // A second rule can turn even ordinary "Note: ..." prose into a
-        // metadata mapping after saving. Keep the opening rule unambiguous.
-        let mut leading_pair = false
-        if front == "" && parts.is_empty() {
-          for j in (bi + 1)..<blocks.length() {
-            if blocks[j].kind is DocKind::DocDivider {
-              leading_pair = true
-              break
-            }
-          }
-        }
-        if leading_pair { "***" } else { "---" }
-      }
-      DocKind::DocTable => {
-        if b.cells.length() == 0 {
-          ""
-        } else {
-          let cols = b.cells[0].length()
-          let lines : Array[String] = []
-          for r, row in b.cells {
-            let cs : Array[String] = []
-            for c in 0..<cols {
-              cs.push(cell_text(if c < row.length() { row[c] } else { "" }))
-            }
-            lines.push("| " + cs.join(" | ") + " |")
-            if r == 0 {
-              let ds : Array[String] = []
-              for c in 0..<cols {
-                let a = if c < b.aligns.length() { b.aligns[c] } else { "" }
-                ds.push(if a == "center" { ":---:" } else if a == "right" { "---:" } else if a == "left" { ":---" } else { "---" })
-              }
-              lines.push("| " + ds.join(" | ") + " |")
-            }
-          }
-          lines.join("\n")
-        }
-      }
-      DocKind::DocRaw => b.text.trim("\n").to_string()
-    }
-    if piece == "" {
-      prev_list = 0
+// (a block's words as the nodes they are: its Markdown read by itself)
+fn Reading::source(self : Reading, words : String) -> Array[MdNode] {
+  let t = part(words, skip_blanks(words, 0), words.length())
+  if t == "" { [] } else { self.blocks(Lex::new(defs=false).read(t)) }
+}
+
+fn Reading::line(self : Reading, words : String) -> Array[MdNode] {
+  line_words(self.words(Lex::new(defs=false).inline(words.trim(" \t\n").to_string())))
+}
+
+// (the list that starts at block `at`, its items at `depth` and the lists in them, and the block after it)
+fn Reading::list(self : Reading, blocks : Array[DocBlock], depths : Array[Int], numbers : Array[Int], at : Int) -> (MdNode, Int) {
+  let depth = depths[at]
+  let kind = list_kind(blocks[at].kind)
+  let items : Array[Array[MdNode]] = []
+  let worn : Array[EdMarks] = []
+  let inner : Array[Array[MdNode]] = []
+  let mut i = at
+  while i < blocks.length() && depths[i] >= depth {
+    if depths[i] > depth {
+      let (nested, next) = self.list(blocks, depths, numbers, i)
+      inner[inner.length() - 1].push(nested)
+      i = next
       continue
     }
-    if parts.length() > 0 {
-      parts.push(if lk != 0 && lk == prev_list { "\n" } else { "\n\n" })
+    let b = blocks[i]
+    if list_kind(b.kind) != kind || (b.opens && i > at) {
+      break
     }
-    parts.push(piece)
-    prev_list = lk
-  }
-  let page = parts.join("")
-  front + (if page == "" { "" } else { page + "\n" })
-}
-
-// --- Editing -----------------------------------------------------------------------------------------------------
-
-///|
-/// `blocks` with block `at` replaced by `b`.
-pub fn doc_put(blocks : Array[DocBlock], at : Int, b : DocBlock) -> Array[DocBlock] {
-  let out = blocks.copy()
-  if at >= 0 && at < out.length() {
-    out[at] = b
-  }
-  out
-}
-
-///|
-/// `blocks` with `b` put in after block `at` (-1: first).
-pub fn doc_insert_after(blocks : Array[DocBlock], at : Int, b : DocBlock) -> Array[DocBlock] {
-  let out : Array[DocBlock] = []
-  if at < 0 {
-    out.push(b)
-  }
-  for i, x in blocks {
-    out.push(x)
-    if i == at {
-      out.push(b)
+    let box = match b.kind {
+      DocKind::DocTodo(done) => Some((done, 0))
+      _ => task_at(b.text)
     }
-  }
-  out
-}
-
-///|
-/// `blocks` without block `at`; an empty paragraph where none is left.
-pub fn doc_remove(blocks : Array[DocBlock], at : Int) -> Array[DocBlock] {
-  let out : Array[DocBlock] = []
-  for i, x in blocks {
-    if i != at {
-      out.push(x)
+    let kids = match box {
+      Some((done, from)) => self.item(ItemTok::{ raw: "", text: "", task: if done { 1 } else { 0 }, kids: Lex::new(defs=false).read(part(b.text, skip_blanks(b.text, from), b.text.length())) })
+      None => self.source(b.text)
     }
+    items.push(kids)
+    worn.push(EdMarks::{ ..no_marks(), color: b.color, ground: b.ground })
+    inner.push([])
+    i += 1
   }
-  if out.length() == 0 {
-    out.push(doc_block(DocKind::DocParagraph, ""))
-  }
-  out
-}
-
-///|
-/// `blocks` with block `at` moved by `by` places (-1 up, 1 down), where it can go.
-pub fn doc_move(blocks : Array[DocBlock], at : Int, by : Int) -> Array[DocBlock] {
-  let to = at + by
-  if at < 0 || at >= blocks.length() || to < 0 || to >= blocks.length() {
-    return blocks
-  }
-  let out = blocks.copy()
-  let x = out[at]
-  out[at] = out[to]
-  out[to] = x
-  out
-}
-
-///|
-/// Block `b` turned into `kind` (the `/` menu's "Turn into"): its words kept (a divider's and a table's none; a table
-/// made 3 by 3 where it was none), its colour kept where the new kind takes words.
-pub fn doc_turn_into(b : DocBlock, kind : DocKind) -> DocBlock {
-  match kind {
-    DocKind::DocDivider => doc_block(DocKind::DocDivider, "")
-    DocKind::DocTable => if b.kind == DocKind::DocTable { b } else { doc_table(3, 3) }
-    DocKind::DocCode(_) => DocBlock::{ ..doc_block(kind, b.text), depth: 0 }
-    _ => {
-      let words = match b.kind {
-        DocKind::DocTable | DocKind::DocDivider => ""
-        _ => b.text
+  let list = editor_list(if kind == 2 { numbers[at] } else { -1 }, items, worn)
+  if list is MdNode::MdList(_, held) {
+    for k, lists in inner {
+      for l in lists {
+        held[k].push(l)
       }
-      let keeps_depth = list_kind(kind) != 0
-      DocBlock::{ ..b, kind, text: words, cells: [], aligns: [], depth: if keeps_depth { b.depth } else { 0 } }
     }
   }
+  (list, i)
 }
+
+// (blocks as the document's tree, its footnotes at its end)
+fn blocks_tree(blocks : Array[DocBlock]) -> Array[MdNode] {
+  let reading = no_reading()
+  let out : Array[MdNode] = []
+  let mut i = 0
+  while i < blocks.length() {
+    let end = piece_end(blocks, i)
+    reading.piece(blocks, i, end, out)
+    i = end
+  }
+  for n in editor_blocks(reading.notes) {
+    out.push(n)
+  }
+  out
+}
+
+// (the end of what is written as one with block `at`: a list's items, else the block alone)
+fn piece_end(blocks : Array[DocBlock], at : Int) -> Int {
+  let mut end = at + 1
+  if list_kind(blocks[at].kind) != 0 {
+    while end < blocks.length() && list_kind(blocks[end].kind) != 0 {
+      end += 1
+    }
+  }
+  end
+}
+
+fn Reading::piece(self : Reading, all : Array[DocBlock], from : Int, to : Int, out : Array[MdNode]) -> Unit {
+  let b = all[from]
+  let put = fn(nodes : Array[MdNode]) {
+    for n in editor_blocks(nodes, color=b.color, ground=b.ground) {
+      out.push(n)
+    }
+  }
+  match b.kind {
+    DocKind::DocParagraph => {
+      // (a mark alone is no item: the editor keeps it a paragraph)
+      let nodes = self.source(b.text)
+      let bare = nodes.length() == 1 && (match nodes[0] { MdNode::MdList(_, items) => items.length() == 1 && items[0].length() == 0; _ => false })
+      put(if bare { [MdNode::MdWords(self.line(b.text))] } else { nodes })
+    }
+    DocKind::DocHeading(level) => put([MdNode::MdHeading(level, self.line(b.text))])
+    DocKind::DocBullet | DocKind::DocNumbered | DocKind::DocTodo(_) => {
+      // (each item's depth: at most one more than the item's before it)
+      let blocks : Array[DocBlock] = []
+      let depths : Array[Int] = []
+      for i in from..<to {
+        let d = all[i].depth
+        let most = if i > from { depths[i - from - 1] + 1 } else { 0 }
+        blocks.push(all[i])
+        depths.push(if d < 0 { 0 } else if d > most { most } else { d })
+      }
+      let numbers = doc_list_numbers(blocks)
+      let mut i = 0
+      while i < blocks.length() {
+        let (list, next) = self.list(blocks, depths, numbers, i)
+        out.push(list)
+        i = next
+      }
+    }
+    DocKind::DocQuote => put([MdNode::MdQuote(self.source(b.text))])
+    DocKind::DocCode(info) => put([MdNode::MdFence(info, b.text + "\n")])
+    DocKind::DocDivider => out.push(MdNode::MdRule)
+    DocKind::DocTable => {
+      let rows : Array[Array[MdCell]] = []
+      for row in b.cells {
+        let cells : Array[MdCell] = []
+        for c, words in row {
+          cells.push(MdCell::{ words: self.line(words), align: if c < b.aligns.length() { b.aligns[c] } else { "" } })
+        }
+        rows.push(cells)
+      }
+      if rows.length() > 0 {
+        put([MdNode::MdTable(rows)])
+      }
+    }
+    DocKind::DocRaw => if trim_all(b.text, written=true) != "" { out.push(MdNode::MdKeptBlock(trim_newlines(b.text))) }
+  }
+}
+
+// (blocks written as one, their Markdown and that of the footnotes in them)
+struct WrittenPiece {
+  blocks : Array[DocBlock]
+  body : Array[String]
+  notes : Array[String]
+}
+
+///|
+/// What was written of a document last, so that an edit writes only the blocks it changed.
+pub struct DocWriting {
+  mut pieces : Array[WrittenPiece]
+}
+
+///|
+/// Nothing written yet.
+pub fn doc_writing() -> DocWriting {
+  DocWriting::{ pieces: [] }
+}
+
+fn WrittenPiece::is_of(self : WrittenPiece, blocks : Array[DocBlock], from : Int, to : Int) -> Bool {
+  if self.blocks.length() != to - from {
+    return false
+  }
+  for k, b in self.blocks {
+    if b != blocks[from + k] {
+      return false
+    }
+  }
+  true
+}
+
+fn written_piece(blocks : Array[DocBlock], from : Int, to : Int) -> WrittenPiece {
+  let reading = no_reading()
+  let tree : Array[MdNode] = []
+  reading.piece(blocks, from, to, tree)
+  let own : Array[DocBlock] = []
+  for i in from..<to {
+    own.push(blocks[i])
+  }
+  WrittenPiece::{ blocks: own, body: blocks_markdown(tree), notes: blocks_markdown(editor_blocks(reading.notes)) }
+}
+
+///|
+/// The Markdown of `blocks` (documentExport.ts `documentMarkdown` over documentEditorModel.ts `editorToDocument`):
+/// `front` as it was, then the page written anew as every client writes it, a blank line between blocks; an empty
+/// paragraph is no paragraph of the document. `last` holds what was written before: blocks the same as then, before
+/// and after what changed, are not written again.
+pub fn document_markdown(front : String, blocks : Array[DocBlock], last~ : DocWriting = doc_writing()) -> String {
+  let spans : Array[(Int, Int)] = []
+  let mut i = 0
+  while i < blocks.length() {
+    let end = piece_end(blocks, i)
+    spans.push((i, end))
+    i = end
+  }
+  let old = last.pieces
+  let mut head = 0
+  while head < old.length() && head < spans.length() && old[head].is_of(blocks, spans[head].0, spans[head].1) {
+    head += 1
+  }
+  let mut tail = 0
+  while tail < old.length() - head && tail < spans.length() - head {
+    let (from, to) = spans[spans.length() - 1 - tail]
+    if !old[old.length() - 1 - tail].is_of(blocks, from, to) {
+      break
+    }
+    tail += 1
+  }
+  let pieces : Array[WrittenPiece] = []
+  for k, span in spans {
+    pieces.push(if k < head { old[k] } else if k >= spans.length() - tail { old[old.length() - (spans.length() - k)] } else { written_piece(blocks, span.0, span.1) })
+  }
+  last.pieces = pieces
+  let out : Array[String] = []
+  // A second rule can turn even ordinary "Note: ..." prose into a
+  // metadata mapping after saving. Keep the opening rule unambiguous.
+  let mut rules = 0
+  for p in pieces {
+    for md in p.body {
+      if md != "" {
+        if md == "---" {
+          rules += 1
+        }
+        out.push(md)
+      }
+    }
+  }
+  if front == "" && rules > 1 && out[0] == "---" {
+    out[0] = "***"
+  }
+  for p in pieces {
+    for md in p.notes {
+      out.push(md)
+    }
+  }
+  front + (if out.length() > 0 { out.join("\n\n") + "\n" } else { "" })
+}
+
+// --- A table's rows and columns ------------------------------------------------------------------------------------
 
 ///|
 /// What a table's row or column does (DocumentTableControls.tsx): insert one before or after, duplicate, clear its
-/// cells, move or remove it; a column's alignment.
+/// cells, colour its words, move or remove it; a column's alignment.
 #derive(Eq)
 pub enum TableAct {
   MoveRow(Int, Int)
@@ -884,139 +738,11 @@ pub enum TableAct {
   ColumnClear(Int)
   ColumnDelete(Int)
   ColumnAlign(Int, String)
+  // (all the words of a row or a column in a colour, or on one (`ground`); "" as they were made)
+  RowPaint(Int, Bool, String)
+  ColumnPaint(Int, Bool, String)
   AddRow
   AddColumn
-}
-
-// Both positions are final indices. Shift only the interval crossed by the item.
-fn table_moved[T](items : Array[T], from : Int, to : Int) -> Array[T] {
-  let out = items.copy()
-  let step = if from < to { 1 } else { -1 }
-  let mut i = from
-  while i != to {
-    out[i] = items[i + step]
-    i += step
-  }
-  out[to] = items[from]
-  out
-}
-
-///|
-/// Table `b` after `act`; None where it leaves no table (its last row or column removed: the table goes). The header
-/// row stays first: a row put above it goes below it.
-pub fn doc_table_act(b : DocBlock, act : TableAct) -> Option[DocBlock] {
-  let cols = if b.cells.length() > 0 { b.cells[0].length() } else { 0 }
-  let empty_row = fn() -> Array[String] {
-    let r : Array[String] = []
-    for _c in 0..<cols {
-      r.push("")
-    }
-    r
-  }
-  let rows_with = fn(f : (Int, Array[String], Array[Array[String]]) -> Unit) -> Array[Array[String]] {
-    let out : Array[Array[String]] = []
-    for i, r in b.cells {
-      f(i, r, out)
-    }
-    out
-  }
-  let map_cols = fn(f : (Array[String]) -> Array[String]) -> Array[Array[String]] {
-    let out : Array[Array[String]] = []
-    for r in b.cells {
-      out.push(f(r))
-    }
-    out
-  }
-  let at_col = fn(r : Array[String], c : Int, put : (Array[String], Int, String) -> Unit) -> Array[String] {
-    let out : Array[String] = []
-    for i, v in r {
-      put(out, i, v)
-    }
-    let _ = c
-    out
-  }
-  match act {
-    TableAct::MoveRow(from, to) => {
-      if from <= 0 || to <= 0 || from >= b.cells.length() || to >= b.cells.length() || from == to {
-        return Some(b)
-      }
-      Some(DocBlock::{ ..b, cells: table_moved(b.cells, from, to) })
-    }
-    TableAct::MoveColumn(from, to) => {
-      if from < 0 || to < 0 || from >= cols || to >= cols || from == to {
-        return Some(b)
-      }
-      let move_cells = fn(row : Array[String]) {
-        if row.length() >= cols { return table_moved(row, from, to) }
-        let cells = row.copy()
-        while cells.length() < cols {
-          cells.push("")
-        }
-        table_moved(cells, from, to)
-      }
-      Some(DocBlock::{ ..b, aligns: move_cells(b.aligns), cells: map_cols(move_cells) })
-    }
-    TableAct::RowAbove(at) => Some(DocBlock::{ ..b, cells: rows_with(fn(i, r, out) { if i == at && at > 0 { out.push(empty_row()) }; out.push(r); if i == 0 && at == 0 { out.push(empty_row()) } }) })
-    TableAct::RowBelow(at) => Some(DocBlock::{ ..b, cells: rows_with(fn(i, r, out) { out.push(r); if i == at { out.push(empty_row()) } }) })
-    TableAct::RowDuplicate(at) => Some(DocBlock::{ ..b, cells: rows_with(fn(i, r, out) { out.push(r); if i == at { out.push(r.copy()) } }) })
-    TableAct::RowClear(at) => Some(DocBlock::{ ..b, cells: rows_with(fn(i, r, out) { out.push(if i == at { empty_row() } else { r }) }) })
-    TableAct::RowDelete(at) => {
-      if b.cells.length() <= 1 {
-        return None
-      }
-      Some(DocBlock::{ ..b, cells: rows_with(fn(i, r, out) { if i != at { out.push(r) } }) })
-    }
-    TableAct::ColumnLeft(at) | TableAct::ColumnRight(at) => {
-      let right = match act { TableAct::ColumnRight(_) => true; _ => false }
-      let cells = map_cols(fn(r) { at_col(r, at, fn(out, i, v) { if i == at && !right { out.push("") }; out.push(v); if i == at && right { out.push("") } }) })
-      let aligns = at_col(b.aligns, at, fn(out, i, v) { if i == at && !right { out.push("") }; out.push(v); if i == at && right { out.push("") } })
-      Some(DocBlock::{ ..b, cells, aligns })
-    }
-    TableAct::ColumnDuplicate(at) => {
-      let cells = map_cols(fn(r) { at_col(r, at, fn(out, i, v) { out.push(v); if i == at { out.push(v) } }) })
-      let aligns = at_col(b.aligns, at, fn(out, i, v) { out.push(v); if i == at { out.push(v) } })
-      Some(DocBlock::{ ..b, cells, aligns })
-    }
-    TableAct::ColumnClear(at) => Some(DocBlock::{ ..b, cells: map_cols(fn(r) { at_col(r, at, fn(out, i, v) { out.push(if i == at { "" } else { v }) }) }) })
-    TableAct::ColumnDelete(at) => {
-      if cols <= 1 {
-        return None
-      }
-      let cells = map_cols(fn(r) { at_col(r, at, fn(out, i, v) { if i != at { out.push(v) } }) })
-      let aligns = at_col(b.aligns, at, fn(out, i, v) { if i != at { out.push(v) } })
-      Some(DocBlock::{ ..b, cells, aligns })
-    }
-    TableAct::ColumnAlign(at, a) => Some(DocBlock::{ ..b, aligns: at_col(b.aligns, at, fn(out, i, v) { out.push(if i == at { a } else { v }) }) })
-    TableAct::AddRow => {
-      let cells = rows_with(fn(_i, r, out) { out.push(r) })
-      cells.push(empty_row())
-      Some(DocBlock::{ ..b, cells })
-    }
-    TableAct::AddColumn => {
-      let cells = map_cols(fn(r) { let x = r.copy(); x.push(""); x })
-      let aligns = b.aligns.copy()
-      aligns.push("")
-      Some(DocBlock::{ ..b, cells, aligns })
-    }
-  }
-}
-
-///|
-/// Table `b` with cell (`row`, `column`) set to `words`.
-pub fn doc_table_cell(b : DocBlock, row : Int, column : Int, words : String) -> DocBlock {
-  let cells : Array[Array[String]] = []
-  for i, r in b.cells {
-    if i == row {
-      let next = r.copy()
-      if column >= 0 && column < next.length() {
-        next[column] = words
-      }
-      cells.push(next)
-    } else {
-      cells.push(r)
-    }
-  }
-  DocBlock::{ ..b, cells }
 }
 
 // --- Revisions ---------------------------------------------------------------------------------------------------

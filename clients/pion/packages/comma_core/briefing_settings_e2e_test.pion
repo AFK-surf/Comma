@@ -81,7 +81,7 @@ test "briefing settings: every control's PATCH carries the whole schedule, its t
   debug_assert(h.core.extra().failed == None, "no change refused")
 }
 
-test "briefing settings: nothing is saved before the settings were read; a refused save is said and read again" {
+test "briefing settings: nothing is saved before the settings were read; a refused save is said, the held settings kept" {
   let h = wx_host()
   h.cmd(wx(ExtraCmd::SetBriefing("schedule", "false")))
   debug_assert(!h.has_request("PATCH", BRIEFING_PATH), "no partial settings sent")
@@ -90,7 +90,232 @@ test "briefing settings: nothing is saved before the settings were read; a refus
   h.cmd(wx(ExtraCmd::SetBriefing("schedule", "false")))
   debug_assert(h.respond("PATCH", BRIEFING_PATH, 400, "{\"error\":{\"code\":\"invalid_recommendation_settings\",\"message\":\"invalid\"}}"), "refused")
   debug_assert(match h.core.extra().failed { Some((k, _)) => k == "briefing:schedule"; None => false }, "the failed change kept for the page to say")
-  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/recommendations"), "the held settings read again")
+  debug_assert(h.core.extra().briefing.unwrap_or(WX_NO_BRIEFING).schedule_on, "the settings held stay as they were")
+}
+
+// (AppSettingsRoute.tsx `saveRecommendationSettings`: the controls read the last envelope until the answer, and no
+// other save starts meanwhile)
+test "briefing settings: a save shows only once the server answered, and no other starts while it is out" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, briefing_found(true, true)), "read")
+  h.cmd(wx(ExtraCmd::SetBriefing("time", "23:00")))
+  h.cmd(wx(ExtraCmd::SetBriefing("auto_sources", "false")))
+  let mut out = 0
+  for r in h.inbox {
+    if r.req.method == "PATCH" { out += 1 }
+  }
+  let held = h.core.extra().briefing.unwrap_or(WX_NO_BRIEFING)
+  debug_assert(out == 1 && held.hour == 9 && held.auto_sources, "one save out, the held settings shown: \{out} \{held.hour}")
+  debug_assert(h.respond("PATCH", BRIEFING_PATH, 200, briefing_envelope(true, true, 23, 0, "Asia/Shanghai", true)), "saved")
+  debug_assert(h.core.extra().briefing.unwrap_or(WX_NO_BRIEFING).hour == 23, "the answer shown")
+}
+
+let BRIEFING_READ : String = "/v1/comma/workspaces/ws_1/recommendations"
+
+// (a briefing made, its sources found or not)
+fn briefing_found(auto : Bool, found : Bool) -> String {
+  let e = briefing_envelope(auto, true, 9, 0, "Etc/UTC", false)
+  if found { e.replace("\"sourcesCheckedAt\":null", "\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\"") } else { e }
+}
+
+// (recommendations.ts `#read` and `#nextWait`)
+test "briefing settings: read on this device's timezone, and again every 1.5 s while its sources are being found, ten times at most" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.has_request("GET", BRIEFING_READ + "?timezone=Asia%2FShanghai"), "this device's timezone asked")
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, briefing_found(true, false)), "read")
+  debug_assert(h.core.extra().briefing_discovering, "its sources still being found")
+  h.advance(1400L)
+  debug_assert(!h.has_request("GET", BRIEFING_READ), "not before 1.5 s")
+  h.advance(200L)
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, briefing_found(true, true)), "read again")
+  debug_assert(!h.core.extra().briefing_discovering, "found")
+  h.advance(5000L)
+  debug_assert(!h.has_request("GET", BRIEFING_READ), "then no more")
+  // (opened again and never found: ten checks, then the settings stand as read)
+  h.cmd(wx(ExtraCmd::Close("briefing")))
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  let mut reads = 0
+  while h.respond("GET", BRIEFING_READ, 200, briefing_found(true, false)) {
+    reads += 1
+    h.advance(1600L)
+  }
+  debug_assert(reads == 11 && !h.core.extra().briefing_discovering, "ten checks after the first: \{reads}")
+}
+
+test "briefing settings: a page left reads no more; one opened again shows what is kept before it is read" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, briefing_found(true, false)), "read")
+  h.cmd(wx(ExtraCmd::Close("briefing")))
+  h.advance(10000L)
+  debug_assert(!h.has_request("GET", BRIEFING_READ), "left: no read")
+  // (kept by the save's answer, shown at the next start before the read answers)
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, briefing_found(true, true)), "read")
+  h.cmd(wx(ExtraCmd::SetBriefing("time", "07:30")))
+  debug_assert(h.respond("PATCH", BRIEFING_PATH, 200, briefing_envelope(true, true, 7, 30, "Asia/Shanghai", true)), "saved")
+  let kept : Array[(String, String)] = []
+  for k in h.store.keys() {
+    if k.ends_with(":recommendations:ws_1") { kept.push((k, h.store.get(k).unwrap_or(""))) }
+  }
+  let h2 = wx_host(kept~)
+  h2.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h2.has_request("GET", BRIEFING_READ) && h2.core.extra().briefing.unwrap_or(WX_NO_BRIEFING).hour == 7, "the kept settings first")
+}
+
+// (what this device keeps of the workspace's briefing, for another start)
+fn briefing_kept(h : FakeHost) -> Array[(String, String)] {
+  let kept : Array[(String, String)] = []
+  for k in h.store.keys() {
+    if k.ends_with(":recommendations:ws_1") { kept.push((k, h.store.get(k).unwrap_or(""))) }
+  }
+  kept
+}
+
+// (`#read`: `putDoc` with every answer, not a save's alone)
+test "briefing settings: what a read brought is kept, and shown at the next start before it is read" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, briefing_found(true, true).replace("\"hour\":9", "\"hour\":6")), "read")
+  let h2 = wx_host(kept=briefing_kept(h))
+  h2.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h2.has_request("GET", BRIEFING_READ), "asked again")
+  debug_assert(match h2.core.extra().briefing { Some(b) => b.hour == 6; None => false }, "the kept settings first")
+}
+
+// (the topic's stop: `#live.stop`, `#shown.delete`; an answer to it finds `#shown.get(key) !== shown`)
+test "briefing settings: a page left while its sources are being found is no longer waited on; a read out then comes back to nothing" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, briefing_found(true, false)), "read")
+  debug_assert(h.core.extra().briefing_discovering, "its sources still being found")
+  h.cmd(wx(ExtraCmd::Close("briefing")))
+  debug_assert(!h.core.extra().briefing_discovering, "left: the settings held are shown to who asks")
+  // (left with the read out: nothing of it shown or kept; opened again, a read of its own at once)
+  let h2 = wx_host()
+  h2.cmd(wx(ExtraCmd::Open("briefing")))
+  h2.cmd(wx(ExtraCmd::Close("briefing")))
+  debug_assert(h2.respond("GET", BRIEFING_READ, 200, briefing_found(true, false)), "the stopped read answers")
+  let v = h2.core.extra()
+  debug_assert(v.briefing is None && !v.briefing_discovering && briefing_kept(h2).length() == 0, "nothing shown, nothing kept")
+  h2.cmd(wx(ExtraCmd::Open("briefing")))
+  h2.cmd(wx(ExtraCmd::Close("briefing")))
+  h2.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h2.respond("GET", BRIEFING_READ, 500, "{}") && h2.core.extra().briefing_error is None, "the read before it says nothing here")
+  debug_assert(h2.respond("GET", BRIEFING_READ, 200, briefing_found(true, true)) && h2.core.extra().briefing is Some(_), "its own read shown")
+}
+
+// (`#nextWait`: RUN_POLL_MS)
+test "briefing settings: read again every 2 s while a briefing is being made, and no more once it is" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  let made = dr_envelope("fresh", 1, false, 9, 0, "Etc/UTC")
+  let making = dr_envelope("refreshing", 1, false, 9, 0, "Etc/UTC")
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, making), "read")
+  for i in 0..<2 {
+    h.advance(1900L)
+    debug_assert(!h.has_request("GET", BRIEFING_READ), "not before 2 s")
+    h.advance(100L)
+    debug_assert(h.respond("GET", BRIEFING_READ, 200, if i == 0 { making } else { made }), "read again")
+  }
+  h.advance(30000L)
+  debug_assert(!h.has_request("GET", BRIEFING_READ), "made: no more")
+}
+
+// (`checking`: no snapshot yet with a source on, its sources already found)
+test "briefing settings: read again while the first briefing is being prepared, its settings shown meanwhile" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  let preparing = briefing_envelope(true, false, 9, 0, "Etc/UTC", true).replace("\"sourcesCheckedAt\":null", "\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\"")
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, preparing), "read")
+  debug_assert(!h.core.extra().briefing_discovering && h.core.extra().briefing is Some(_), "the settings shown")
+  h.advance(1500L)
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, dr_envelope("fresh", 1, false, 9, 0, "Etc/UTC")), "read again")
+  h.advance(5000L)
+  debug_assert(!h.has_request("GET", BRIEFING_READ), "prepared: no more")
+}
+
+// (AppSettingsRoute.tsx `saveRecommendationSettings`: a refusal is said, nothing read)
+test "briefing settings: a refused save is not read after" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, briefing_found(true, true)), "read")
+  h.cmd(wx(ExtraCmd::SetBriefing("time", "23:00")))
+  debug_assert(h.respond("PATCH", BRIEFING_PATH, 500, "{}"), "refused")
+  h.advance(10000L)
+  debug_assert(!h.has_request("GET", BRIEFING_READ), "no read")
+}
+
+// (`#nextWait`: `msUntilDailyDelivery` and DELIVERY_GRACE_MS)
+test "briefing settings: an open page is read two minutes after the day's delivery, then waits for the next day's" {
+  let h = wx_host()
+  // (07:59 in Shanghai, delivered at 08:00)
+  h.now = 1781481540000L
+  h.core.now = h.now
+  h.core.set_tz_offset_sec(dr_tz_mock)
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "read")
+  h.advance(179999L)
+  debug_assert(!h.has_request("GET", BRIEFING_READ), "not before")
+  h.advance(1L)
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, dr_envelope("fresh", 2, true, 8, 0, "Asia/Shanghai")), "read once delivered")
+  h.advance(86399999L)
+  debug_assert(!h.has_request("GET", BRIEFING_READ), "a day's wait")
+  h.advance(1L)
+  debug_assert(h.has_request("GET", BRIEFING_READ), "the next day's")
+}
+
+// (`recommendations.revisit`: REVISIT_MS since `lastLoadedAt`)
+test "briefing settings: the window come back to reads an open page a minute old, once, and no page left" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, briefing_found(true, true)), "read")
+  h.advance(59999L)
+  h.cmd(CoreCmd::RevisitRecommendations)
+  debug_assert(!h.has_request("GET", BRIEFING_READ), "too soon")
+  h.advance(1L)
+  h.cmd(CoreCmd::RevisitRecommendations)
+  h.cmd(CoreCmd::RevisitRecommendations)
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, briefing_found(true, true)), "read again")
+  debug_assert(!h.has_request("GET", BRIEFING_READ), "once")
+  h.cmd(wx(ExtraCmd::Close("briefing")))
+  h.advance(120000L)
+  h.cmd(CoreCmd::RevisitRecommendations)
+  debug_assert(!h.has_request("GET", BRIEFING_READ), "left: nothing")
+}
+
+// (one topic for the two)
+test "briefing settings: over Home the delivery's read is Home's alone, and what it brings is shown" {
+  let h = wx_host()
+  h.now = 1781481540000L
+  h.core.now = h.now
+  h.core.set_tz_offset_sec(dr_tz_mock)
+  h.cmd(CoreCmd::OpenRecommendations("ws_1", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "Home read")
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "read")
+  let before = dr_count_gets(h, BRIEFING_READ)
+  h.advance(180000L)
+  debug_assert(dr_count_gets(h, BRIEFING_READ) == before + 1, "one read")
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, dr_envelope("fresh", 2, true, 9, 30, "Asia/Shanghai")), "delivered")
+  debug_assert(match h.core.extra().briefing { Some(b) => b.hour == 9 && b.minute == 30; None => false }, "Settings shows it")
+}
+
+test "briefing settings: a read asked before a save and answered after it changes nothing; a failed read is said until one succeeds" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, briefing_found(true, true)), "read")
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  h.cmd(wx(ExtraCmd::SetBriefing("time", "23:00")))
+  debug_assert(h.respond("PATCH", BRIEFING_PATH, 200, briefing_envelope(true, true, 23, 0, "Asia/Shanghai", true)), "saved")
+  debug_assert(h.respond("GET", BRIEFING_READ, 200, briefing_found(true, true)), "the older read answers")
+  debug_assert(h.core.extra().briefing.unwrap_or(WX_NO_BRIEFING).hour == 23, "the save stands")
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", BRIEFING_READ, 500, "{}") && h.core.extra().briefing_error is Some(_), "failed")
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.core.extra().briefing_error is None, "asked again: no longer said")
 }
 
 test "briefing settings: the owner's proactive messages are read with the page and saved with a request id; another person's workspace hides them" {

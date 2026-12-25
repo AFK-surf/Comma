@@ -281,12 +281,18 @@ test "settings parity: Keyboard shortcuts Commands shows Point to Ask shortcut, 
   debug_assert(pa_has_word(t, msg("settings_debug_point_to_ask_title")), "Point to Ask row visible on macOS when enabled")
   debug_assert(pa_has_word(t, msg("settings_open_comma_shortcut_registration_failed")), "unavailable status shown under Point to Ask row")
 
+  let record = fn() { m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("point_to_ask")))) }
+
   // Conflict with Open Comma (Alt+,) is rejected.
+  record()
   let _ = m.record_key("point_to_ask", comma_app_state::KeyPress::{ code: "Comma", meta: false, control: false, alt: true, shift: false })
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ShortcutKeyUp("Comma")))
   debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::ShortcutError("point_to_ask", "conflict"), "conflict with Open Comma detected")
 
   // Valid custom shortcut Alt+Cmd+P is accepted.
+  record()
   let _ = m.record_key("point_to_ask", comma_app_state::KeyPress::{ code: "KeyP", meta: true, control: false, alt: true, shift: false })
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ShortcutKeyUp("KeyP")))
   debug_assert(m.pref(comma_app_state::point_to_ask_pref, "") == "Alt+Cmd+P", "custom Point to Ask shortcut saved")
 
   // Clearing sets empty string.
@@ -294,7 +300,9 @@ test "settings parity: Keyboard shortcuts Commands shows Point to Ask shortcut, 
   debug_assert(m.pref(comma_app_state::point_to_ask_pref, comma_app_state::point_to_ask_default) == "", "Point to Ask shortcut cleared")
 
   // Re-recording Alt+Cmd+Space works (Space allowed for global shortcuts).
+  record()
   let _ = m.record_key("point_to_ask", comma_app_state::KeyPress::{ code: "Space", meta: true, control: false, alt: true, shift: false })
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ShortcutKeyUp("Space")))
   debug_assert(m.pref(comma_app_state::point_to_ask_pref, "") == "Alt+Cmd+Space", "Space chord allowed for Point to Ask")
 
   let gate_policy = ui::AuditPolicy::{

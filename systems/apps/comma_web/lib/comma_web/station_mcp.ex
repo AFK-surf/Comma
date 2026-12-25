@@ -520,12 +520,15 @@ defmodule CommaWeb.StationMcp do
     id = req["id"]
     params = if is_map(req["params"]), do: req["params"], else: %{}
     requested_name = params["name"]
-    arguments = if is_map(params["arguments"]), do: params["arguments"], else: %{}
     {source_message_ids, truncated?} = call_source_ids_with_truncation(ctx, params)
     ctx = if truncated?, do: Map.put(ctx, :source_message_ids_truncated, true), else: ctx
     mark_sources_seen(ctx, source_message_ids)
 
-    case call_tool(requested_name, arguments, source_message_ids, ctx) do
+    result =
+      with {:ok, arguments} <- tool_arguments(params),
+           do: call_tool(requested_name, arguments, source_message_ids, ctx)
+
+    case result do
       {:unknown, _name} ->
         {:reply, rpc_error(id, -32_602, "Unknown or unavailable tool")}
 
@@ -559,6 +562,17 @@ defmodule CommaWeb.StationMcp do
     {:reply, rpc_error(id, -32_600, "Invalid Request")}
   end
 
+  # A misnamed arguments key must not run the tool with no arguments.
+  defp tool_arguments(%{"arguments" => arguments}) when is_map(arguments), do: {:ok, arguments}
+  defp tool_arguments(%{"arguments" => _other}), do: {:ok, %{}}
+
+  defp tool_arguments(holder) do
+    case Enum.find(~w(Arguments args params parameters), &Map.has_key?(holder, &1)) do
+      nil -> {:ok, %{}}
+      key -> {:error, {:bad_request, ~s(Pass the tool arguments as "arguments", not "#{key}")}}
+    end
+  end
+
   defp provenance_unavailable(id),
     do: rpc_error(id, -32_603, "provenance_unavailable: try again")
 
@@ -569,11 +583,11 @@ defmodule CommaWeb.StationMcp do
   defp call_tool("cft_tool_help", args, _ids, ctx), do: {:ok, tool_help(args, ctx)}
 
   defp call_tool("cft_tool_call", args, ids, ctx) do
-    name = args["name"]
-    arguments = if is_map(args["arguments"]), do: args["arguments"], else: %{}
+    case {args["name"], tool_arguments(args)} do
+      {_name, {:error, _reason} = misnamed} ->
+        misnamed
 
-    case name do
-      n when is_binary(n) and n not in @meta_tools ->
+      {n, {:ok, arguments}} when is_binary(n) and n not in @meta_tools ->
         case call_tool(n, arguments, ids, ctx) do
           {:unknown, n} -> {:error, {:bad_request, "Unknown or unavailable tool: #{n}"}}
           result -> result

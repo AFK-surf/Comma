@@ -42,6 +42,7 @@ function writeCommonResources(resDir) {
   writeFile(join(resDir, "fonts/InterVariable.ttf"), "ttf");
   writeFile(join(resDir, "fonts/GeistMono-Variable.ttf"), "ttf");
   writeFile(join(resDir, "fonts/LICENSE.txt"), "OFL");
+  writeFile(join(resDir, "fonts/KaTeX-LICENSE.txt"), "OFL");
   writeFile(join(resDir, "build.json"), '{"version":"0.1.1","versionCode":1,"channel":"staging","feedBase":""}\n');
   const wav = makeWav();
   writeFile(join(resDir, "sounds/notification.wav"), wav);
@@ -385,6 +386,7 @@ node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2
       const skydiveHost = join(root, "SkydiveHost");
       copyFileSync(hostBin, skydiveHost);
       chmodSync(skydiveHost, 0o755);
+      writeFile(join(root, "THIRD_PARTY_NOTICES"), "Skydive third-party notices\n");
       baseEnv.COMMA_SKYDIVE_HOST = skydiveHost;
       macArgs.push("--mac-apps-host", macApps, "--notch-host", fileCard, "--file-card-host", fileCard, "--computer-use-app", fakeComputerUseApp(root, hostBin), "--notarize", "none");
     }
@@ -486,6 +488,9 @@ node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2
         const bundleId = channel === "staging" ? "surf.comma.desktop.pion.staging" : "surf.comma.desktop.pion";
         assert.equal(plistJson(join(cuApp, "Contents/Info.plist")).CFBundleIdentifier, `${bundleId}.computer-use`);
         const skydiveHost = join(native, "SkydiveHost");
+        const skydiveNotices = join(native, "THIRD_PARTY_NOTICES");
+        assert.equal(existsSync(skydiveNotices), true, `expected ${skydiveNotices}`);
+        assert.equal(readFileSync(skydiveNotices, "utf8"), "Skydive third-party notices\n");
         for (const signed of [join(native, "NotchHost"), join(native, "ProactiveFileCardHost"), skydiveHost, cuApp, appDir]) {
           const v = spawnSync("codesign", ["--verify", "--deep", "--strict", signed], { encoding: "utf8" });
           assert.equal(v.status, 0, `${signed}: ${v.stderr}`);

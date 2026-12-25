@@ -75,4 +75,5 @@ test "render_app leaves root ground clear (0L) while translucent so bg_window ti
   comma_ui::set_dark(None)
   comma_ui::set_window_translucency(comma_ui::window_translucency_default)
   comma_ui::set_window_transparency(comma_ui::window_transparency_default)
+  b.assert_current()
 }

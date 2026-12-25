@@ -1,27 +1,19 @@
-// A Markdown document's page as a block editor (DocumentEditor.tsx, DocumentTableControls.tsx,
-// DocumentColorChoices.tsx over documentEditorModel.ts): each block its own field in the page's type (a heading's size,
-// a list's marker, a task's box, a quote's bar, code in the code face), its handle's menu turning it into another
-// kind, colouring its text or its ground from the document's palette, moving or removing it; `/` in an empty block
-// opens that menu, its blocks also a block equation, a link and today's date (`document_slash_blocks`); Enter in a line
-// of text starts the next block. Pictures dropped on the page or pasted into a block are kept by the host
-// (`set_document_pictures`) and put in as blocks of their own; a picture's side dragged sets its width. A table's cells
-// are fields, its rows and columns inserted, duplicated, cleared, aligned and removed from each one's options. What is
-// selected takes its form from the bar over it (document_format.pion). What the page holds is written as the
-// document's Markdown (`comma_app_state::document_markdown`), its front matter as it was; it is saved over the file
-// through the host's `DocumentSaver` with the version it was opened at, so an edit of a file changed meanwhile is
-// refused and said, never written over the newer one.
-//
-// (Invar's field holds plain text with styled spans for its look, not a rich text tree: bold or a link inside a line is
-// edited as its Markdown, drawn in the field as written; TipTap's in-place marks need a rich text field.)
+// A Markdown document's page as an editor (DocumentEditor.tsx, DocumentTableControls.tsx, DocumentSections.tsx,
+// DocumentColorChoices.tsx): what is open for editing and what it holds, its sections folded, its blocks' menu, its
+// pictures, and its saving. The page itself is one canvas over the whole document (document_canvas.pion); what a key, a
+// word and a paste do to it is comma_app_state's (prose_*.pion), as is the Markdown it is written as, its front matter
+// as it was. Pictures dropped on the page or pasted in are kept by the host (`set_document_pictures`) and put in as
+// blocks of their own; a picture's side dragged sets its width. What is selected takes its form from the bar over it
+// (document_format.pion); `/` puts in a block (document_slash.pion). It is saved over the file through the host's
+// `DocumentSaver` with the version it was opened at, so an edit of a file changed meanwhile is refused and said, never
+// written over the newer one.
 
 import "comma_app_state"
 import "comma_tokens"
 import "comma_ui"
-import "headless"
 import "hostapi"
 import "signals"
 import "ui"
-import "utf16"
 import "view"
 
 // --- The page's palette ------------------------------------------------------------------------------------------
@@ -99,43 +91,84 @@ pub fn document_wash(name : String) -> Int64 {
 
 // --- Editing state -----------------------------------------------------------------------------------------------
 
-// (a field of the page: its block, its cell (-1 none), the field and its node)
-struct DocFocus {
-  at : Int
-  cell : Int
-  field : ui::Field
-  view : view::View
-}
+///|
+/// How long after the last edit the page's Markdown is written (DocumentEditor.tsx `draftMs`).
+pub let doc_write_ms : Double = 250.0
 
 ///|
-/// A document open for editing: its front matter, its blocks (`shape` told on as blocks come, go or change kind;
-/// `changed` on every edit), the Markdown it read as when opened (`baseline`: the file through the editor, so a page
-/// that reads as the file is no edit), the file's version it was opened at, and whether a save is under way.
+/// A document open for editing: its front matter, its page (`ed`: the document and what is selected in it; `view`: the
+/// page's rows), the canvas it is written on, the Markdown it read as when opened (`baseline`: the file through the
+/// editor, so a page that reads as the file is no edit), the file's version it was opened at, and whether a save is
+/// under way.
 pub struct DocEditing {
+  // (it is read, never edited: drawn by the same rows, so that its words are where they are edited)
+  reading : Bool
   mut passage : Option[PassageTarget]
   file : String
   front : String
-  blocks : signals::Ref[Array[comma_app_state::DocBlock]]
-  shape : signals::Signal[Int]
+  ed : comma_app_state::PmEditor
+  view : comma_app_state::PageView
+  surface : signals::Ref[Option[ui::DocSurface]]
+  // (the rows that show, by name; told as rows come, go, move, fold or show)
+  order : signals::Signal[Array[String]]
+  // (told as what is selected, or what the next words wear, changes)
+  picked : signals::Signal[Int]
+  // (told on every edit)
   changed : signals::Signal[Int]
+  // (told as the page's Markdown is written)
+  written : signals::Signal[Int]
+  // (what an input method composes at the caret, "" nothing)
+  composed : signals::Signal[String]
+  // (told as what stands around a line changes: a heading may have come to have something under it)
+  shaped : signals::Signal[Int]
   baseline : String
   mut current : String
+  // (what was written of the page last: an edit writes only the block it is in)
+  writing : comma_app_state::PageWriting
+  mut unwritten : Bool
+  mut stop_wait : () -> Unit
   mut modified : Bool
   mut etag : String
   saving : signals::Signal[Bool]
-  // Disclosure belongs to this view. A jump scrolls only after its field has been laid out.
-  mut reveal : Option[(view::View) -> Unit]
-  mut folded : Map[Int, Bool]
-  // (the block whose field takes the caret once the page is made again; -1 none)
-  focus_at : signals::Ref[Int]
-  // (the field written in last, which the format bar acts on (document_format.pion))
-  focused : signals::Signal[Option[DocFocus]]
-  // (what is to be selected in the field at `focus_at` once the page is made again, till it is)
-  picking : signals::Signal[Option[(Int, Int)]]
-  // (told the document after each edit: a chat's document saves the person's edits as they are made)
+  // Which headings' sections are folded, by where each starts. How the page is shown, never part of the document.
+  folds : signals::Signal[Array[Int]]
+  // (the selection a link's address is being written for, in the toolbar)
+  linking : signals::Signal[Bool]
+  // (the `/` whose menu was closed by Escape, -1 none, and the row of the menu the keys are on)
+  slash_shut : signals::Signal[Int]
+  slash_at : signals::Signal[Int]
+  // (the place the canvas is asked about instead of the caret's: caret_at)
+  mut probe : Option[ui::DocSelection]
+  // (a block put in by the `/` menu opens on its source)
+  // (the names of the lines that show, till they change; and what the `/` menu was for last)
+  mut keys_shown : Option[Array[String]]
+  mut slash_was : (String, Int)
+  // (the last key was one the canvas moves the caret by)
+  mut keyed : Bool
+  // (told as the caret is to be brought into sight)
+  sight : signals::Signal[Int]
+  opened_ms : Double
+  // (told the document after its edits are written: a chat's document saves the person's edits as they are made)
   edited : (String) -> Unit
-  // (the page drawn, while it is: how wide a picture may be)
+  // (the page drawn, while it is: how wide a picture may be; and each line's node)
   page : signals::Ref[Option[view::View]]
+  nodes : Map[String, view::View]
+  // (the panel the page is read in, whose edges what stands over the page keeps to; none: the page's own box)
+  frame : signals::Ref[Option[view::View]]
+  // (each cell of a table drawn, by its first line's name)
+  cells : Map[String, (view::View, view::View)]
+  mut press : PagePress
+  // (the row (true) or column a drag just moved to the caret's, by where its table starts, and the how many-th)
+  landed : signals::Signal[Option[(Int, Bool, Int)]]
+  // (what opens a link pressed)
+  mut open_link : (String) -> Unit
+  // (what a page that is read is called)
+  mut name : String
+  // (the page's headings drawn, and the line of the one the pointer is level with)
+  heads : Array[HeadMark]
+  mut level : String
+  // (the blocks kept as written that show, and whether each is the one selected)
+  kept : Array[KeptMark]
 }
 
 let doc_editings : signals::Ref[Map[String, DocEditing]] = signals::ref_new(Map::new())
@@ -147,28 +180,7 @@ pub let doc_editing_files : signals::Signal[Array[String]] = signals::signal([])
 ///|
 /// File `id` opened for editing from its Markdown, at its version `etag`.
 pub fn doc_editing_open(id : String, markdown : String, etag : String, edited~ : (String) -> Unit = fn(_m : String) { () }) -> DocEditing {
-  let (front, blocks) = comma_app_state::document_blocks(markdown)
-  let baseline = comma_app_state::document_markdown(front, blocks)
-  let e = DocEditing::{
-    passage: None,
-    file: id,
-    front,
-    blocks: signals::ref_new(blocks),
-    shape: signals::signal(0),
-    changed: signals::signal(0),
-    baseline,
-    current: baseline,
-    modified: false,
-    etag,
-    saving: signals::signal(false),
-    reveal: None,
-    folded: Map::new(),
-    focus_at: signals::ref_new(-1),
-    focused: signals::signal_ref(None),
-    picking: signals::signal(None),
-    edited,
-    page: signals::ref_new(None),
-  }
+  let e = doc_editing_made(id, markdown, etag, edited, false)
   doc_editings.v.set(id, e)
   let now = signals::untracked(fn() { doc_editing_files.get() }).copy()
   if !now.contains(id) {
@@ -176,6 +188,65 @@ pub fn doc_editing_open(id : String, markdown : String, etag : String, edited~ :
   }
   doc_editing_files.set(now)
   e
+}
+
+// (what a page that is read says for a picture it does not draw)
+fn picture_named(alt : String) -> String {
+  msg("file_preview_remote_image", args=[("name", if alt != "" { alt } else { "image" })])
+}
+
+// (a document's page, kept by none but who has it; `reading`: it takes no edit)
+fn doc_editing_made(id : String, markdown : String, etag : String, edited : (String) -> Unit, reading : Bool) -> DocEditing {
+  let (front, doc) = comma_app_state::document_page(markdown, read=reading, named=picture_named)
+  let writing = comma_app_state::page_writing()
+  let baseline = comma_app_state::page_markdown(front, doc, last=writing)
+  let keys = hostapi::keys_platform()
+  let page = comma_app_state::page_view(doc)
+  DocEditing::{
+    reading,
+    passage: None,
+    file: id,
+    front,
+    ed: comma_app_state::pm_editor(doc, mac=keys == 0 || keys == 1),
+    view: page,
+    surface: signals::ref_new(None),
+    order: signals::signal(page.shown([])),
+    picked: signals::signal(0),
+    changed: signals::signal(0),
+    written: signals::signal(0),
+    composed: signals::signal(""),
+    shaped: signals::signal(0),
+    baseline,
+    current: baseline,
+    writing,
+    unwritten: false,
+    stop_wait: fn() { () },
+    modified: false,
+    etag,
+    saving: signals::signal(false),
+    folds: signals::signal([]),
+    linking: signals::signal(false),
+    slash_shut: signals::signal(-1),
+    slash_at: signals::signal(0),
+    probe: None,
+    keys_shown: None,
+    slash_was: ("", -1),
+    keyed: false,
+    sight: signals::signal(0),
+    opened_ms: ui::wall_ms(),
+    edited,
+    page: signals::ref_new(None),
+    nodes: Map::new(),
+    frame: signals::ref_new(None),
+    cells: Map::new(),
+    press: no_press,
+    landed: signals::signal(None),
+    open_link: fn(href : String) { open_link_url(None, href) },
+    name: id,
+    heads: [],
+    kept: [],
+    level: "",
+  }
 }
 
 ///|
@@ -187,6 +258,10 @@ pub fn doc_editing(id : String) -> Option[DocEditing] {
 ///|
 /// File `id`'s editing let go (saved or its edits discarded).
 pub fn doc_editing_close(id : String) -> Unit {
+  match doc_editings.v.get(id) {
+    Some(e) => (e.stop_wait)()
+    None => ()
+  }
   doc_editings.v.remove(id)
   let next : Array[String] = []
   for f in signals::untracked(fn() { doc_editing_files.get() }) {
@@ -197,108 +272,236 @@ pub fn doc_editing_close(id : String) -> Unit {
   doc_editing_files.set(next)
 }
 
+fn moves_on(s : signals::Signal[Int]) -> Unit {
+  s.set(signals::untracked(fn() { s.get() }) + 1)
+}
+
+///|
+/// Writes what has not been of every document open for editing: before the app goes, which takes their pages with it.
+pub fn doc_editings_write() -> Unit {
+  for id in signals::untracked(fn() { doc_editing_files.get() }) {
+    match doc_editings.v.get(id) { Some(e) => e.write(); None => () }
+  }
+}
+
 ///|
 /// The document as it is now.
 pub fn DocEditing::markdown(self : DocEditing) -> String {
+  self.write()
   self.current
 }
 
-// Publish the same snapshot to synchronous signal readers and the edit callback.
-fn DocEditing::refresh_markdown(self : DocEditing) -> Unit {
-  self.current = comma_app_state::document_markdown(self.front, self.blocks.v)
+///|
+/// Writes the page's Markdown, where an edit has not been, and tells whoever keeps it.
+pub fn DocEditing::write(self : DocEditing) -> Unit {
+  if !self.unwritten {
+    return
+  }
+  (self.stop_wait)()
+  self.stop_wait = fn() { () }
+  self.unwritten = false
+  self.current = comma_app_state::page_markdown(self.front, self.ed.doc, last=self.writing)
   self.modified = self.current != self.baseline
+  moves_on(self.written)
+  (self.edited)(self.current)
 }
 
 ///|
-/// Whether the page differs from the file it was opened from (followed through `changed`).
+/// Whether the page differs from the file it was opened from (followed: told as the page's Markdown is written).
 pub fn DocEditing::dirty(self : DocEditing) -> Bool {
-  let _ = self.changed.get()
+  let _ = self.written.get()
   self.modified
 }
 
-// Exclusive boundary. A heading with no body has no disclosure control.
-fn DocEditing::section_end(self : DocEditing, at : Int) -> Int {
-  let blocks = self.blocks.v
-  if at < 0 || at >= blocks.length() { return at }
-  guard blocks[at].kind is comma_app_state::DocKind::DocHeading(level) else { return at }
-  let mut end = at + 1
-  while end < blocks.length() {
-    match blocks[end].kind {
-      comma_app_state::DocKind::DocHeading(n) if n <= level => break
-      _ => end += 1
-    }
-  }
-  end
+// (the time an edit is made, as undoing groups them: since the page was opened, an Int of milliseconds)
+fn DocEditing::now(self : DocEditing) -> Int {
+  (ui::wall_ms() - self.opened_ms).to_int()
 }
 
-// A fold belongs to the editor, never the saved document. Rebuilding unmounts
-// the old fields, so the format bar must drop its reference to the old caret.
-fn DocEditing::show_block(self : DocEditing, focus : Int, reveal? : (view::View) -> Unit) -> Unit {
-  self.reveal = reveal
-  if focus >= 0 {
-    for at in self.folded.keys() {
-      if at < focus && focus < self.section_end(at) {
-        self.folded.remove(at)
+// (no change of a page that is read, nor while it is being saved: what is saved is what the page holds)
+fn DocEditing::held(self : DocEditing) -> Bool {
+  self.reading || signals::untracked(fn() { self.saving.get() })
+}
+
+// (the page after the editor did something: its rows, its folds and what is selected told on, and its Markdown written a
+// little later. `canvas`: the canvas did it, and knows; `sight`: the caret is brought into sight)
+fn DocEditing::did(self : DocEditing, canvas~ : Bool = false, sight~ : Bool = true) -> Unit {
+  let maps = self.ed.take_maps()
+  let doc = self.ed.doc
+  let edited = !physical_equal(doc, self.view.doc)
+  let was = signals::untracked(fn() { self.folds.get() })
+  let mut folds = was
+  let slash = match self.ed.slash() { Some((q, from, _)) => (q, from); None => ("", -1) }
+  // (the page's rows change at once, as one: no way of theirs is asked for. What stands over the page, the bar and the
+  // `/` menu, comes and goes for a person's act)
+  signals::batch(fn() {
+    let mut moved = false
+    if edited {
+      let shapes = self.view.shapes
+      moved = self.view.update(doc, maps)
+      if self.view.shapes != shapes || moved {
+        moves_on(self.shaped)
+      }
+      if folds.length() > 0 {
+        // (a fold follows its heading, and goes with it)
+        let next : Array[Int] = []
+        for f in folds {
+          let at = comma_app_state::pm_moved(maps, f)
+          if doc.section(at) is Some(_) && !next.contains(at) {
+            next.push(at)
+          }
+        }
+        folds = next
       }
     }
-  }
-  self.focused.set(None)
-  self.focus_at.v = focus
-  comma_ui::cause(fn() { self.shape.set(signals::untracked(fn() { self.shape.get() }) + 1) })
-}
-
-fn DocEditing::toggle_section(self : DocEditing, at : Int) -> Unit {
-  let end = self.section_end(at)
-  if end <= at + 1 { return }
-  let closed = self.folded.get(at) is Some(_)
-  if closed { self.folded.remove(at) } else { self.folded.set(at, true) }
-  let focus = match signals::untracked(fn() { self.focused.get() }) {
-    Some(p) if p.cell == -1 && (closed || p.at <= at || p.at >= end) => p.at
-    Some(p) if p.at > at && p.at < end => at
-    _ => -1
-  }
-  self.show_block(focus)
-}
-
-// (the blocks after a change of their structure: the page made again)
-fn DocEditing::reshape(self : DocEditing, blocks : Array[comma_app_state::DocBlock], focus~ : Int = -1, splice~ : Int = -1) -> Unit {
-  // (no change while it is being saved: what is saved is what the page holds)
-  if signals::untracked(fn() { self.saving.get() }) {
-    return
-  }
-  let delta = blocks.length() - self.blocks.v.length()
-  let old = self.blocks.v
-  self.blocks.v = blocks
-  let kept : Map[Int, Bool] = Map::new()
-  for i in self.folded.keys() {
-    if delta != 0 && (splice < 0 || (delta < 0 && i >= splice && i < splice - delta)) { continue }
-    let at = if i >= splice { i + delta } else { i }
-    if at >= 0 && at < blocks.length() && self.section_end(at) > at + 1 && blocks[at].kind == old[i].kind {
-      kept.set(at, true)
+    // (a person never writes in what they cannot see: a section the caret comes into is shown)
+    if folds.length() > 0 {
+      folds = doc.folds_without(doc.folds_without(folds, self.ed.sel.from()), self.ed.sel.to())
+    }
+    if folds != was {
+      self.folds.set(folds)
+    }
+    if moved || folds != was {
+      self.keys_shown = None
+      self.order.set(self.view.shown(folds))
+    }
+  })
+  comma_ui::cause(fn() {
+    signals::batch(fn() {
+      if slash != self.slash_was {
+        self.slash_was = slash
+        self.slash_at.set(0)
+      }
+      moves_on(self.picked)
+      if edited {
+        moves_on(self.changed)
+      }
+    })
+  })
+  self.heads_told()
+  self.kept_told()
+  if !canvas {
+    match self.surface.v {
+      Some(s) => s.model_changed()
+      None => ()
     }
   }
-  self.folded = kept
-  self.refresh_markdown()
-  comma_ui::cause(fn() {
-    self.show_block(focus)
-    self.changed.set(signals::untracked(fn() { self.changed.get() }) + 1)
-  })
-  (self.edited)(self.markdown())
+  if edited {
+    self.unwritten = true
+    match self.page.v {
+      Some(p) if p.alive() => {
+        (self.stop_wait)()
+        self.stop_wait = ui::after(p, doc_write_ms, fn() { self.write() })
+      }
+      // (no page drawn: nothing to wait with)
+      _ => self.write()
+    }
+  }
+  if sight {
+    moves_on(self.sight)
+  }
 }
 
-// (a block's words typed: the page stays as made)
-fn DocEditing::retext(self : DocEditing, at : Int, b : comma_app_state::DocBlock) -> Unit {
-  if signals::untracked(fn() { self.saving.get() }) {
+///|
+/// Makes what `act` does to the document happen, as one step to undo; whether it said it did something. Nothing while the
+/// document is being saved.
+pub fn DocEditing::run(self : DocEditing, act : (comma_app_state::PmAct) -> Bool) -> Bool {
+  if self.held() {
+    return false
+  }
+  let done = self.ed.run(self.now(), act)
+  self.did()
+  done
+}
+
+///|
+/// Selects `sel` in the page.
+pub fn DocEditing::pick(self : DocEditing, sel : comma_app_state::PmSel) -> Unit {
+  self.ed.select(sel, self.now())
+  self.did()
+}
+
+///|
+/// What a command would find and could do now, nothing done.
+fn DocEditing::look(self : DocEditing) -> comma_app_state::PmAct {
+  comma_app_state::pm_act(self.ed.change(), on=false)
+}
+
+// (the caret put in the page's canvas)
+fn DocEditing::focus(self : DocEditing) -> Unit {
+  match self.surface.v {
+    Some(s) => s.focus()
+    None => ()
+  }
+}
+
+// --- Sections ----------------------------------------------------------------------------------------------------
+
+///|
+/// The page's headings, of its own blocks: where each starts, its level and its words (the outline).
+pub fn DocEditing::headings(self : DocEditing) -> Array[(Int, Int, String)] {
+  let out : Array[(Int, Int, String)] = []
+  let mut at = 0
+  for k in self.ed.doc.kids {
+    if k.kind == comma_app_state::PmKind::PmHeading {
+      out.push((at, k.num, comma_app_state::line_text(k)))
+    }
+    at += k.node_size()
+  }
+  out
+}
+
+///|
+/// Folds the section of the heading that starts at `pos` away, or shows it again; a caret in what is folded away goes to
+/// the end of the heading (DocumentSections.tsx).
+pub fn DocEditing::toggle_section(self : DocEditing, pos : Int) -> Unit {
+  let (from, to) = match self.ed.doc.section(pos) { Some(s) => s; None => return }
+  if from >= to {
     return
   }
-  let blocks = self.blocks.v
-  if at >= 0 && at < blocks.length() {
-    blocks[at] = b
+  let now = signals::untracked(fn() { self.folds.get() })
+  let next : Array[Int] = []
+  for f in now {
+    if f != pos {
+      next.push(f)
+    }
   }
-  self.refresh_markdown()
-  self.changed.set(signals::untracked(fn() { self.changed.get() }) + 1)
-  (self.edited)(self.markdown())
+  if next.length() == now.length() {
+    next.push(pos)
+    let sel = self.ed.sel
+    if (sel.from() > from && sel.from() < to) || (sel.to() > from && sel.to() < to) {
+      self.ed.select(self.ed.doc.near(from - 1, side=-1), self.now())
+    }
+  }
+  comma_ui::cause(fn() {
+    signals::batch(fn() {
+      self.folds.set(next)
+      self.keys_shown = None
+      self.order.set(self.view.shown(next))
+    })
+  })
+  self.did(sight=false)
 }
+
+///|
+/// The caret put in the heading that starts at `pos`, whatever folds it away shown first; `reveal` given its line once it
+/// is laid out.
+pub fn DocEditing::go_to(self : DocEditing, pos : Int, reveal~ : (view::View) -> Unit) -> Unit {
+  self.pick(self.ed.doc.near(pos + 1))
+  self.focus()
+  match (self.page.v, self.view.spot(pos + 1)) {
+    (Some(page), Some((line, _))) if page.alive() => {
+      let _ = ui::after(page, 1.0, fn() {
+        match self.nodes.get(line.key) {
+          Some(v) if v.alive() => reveal(v)
+          _ => ()
+        }
+      })
+    }
+    _ => ()
+  }
+}
+
 
 // --- Saving ------------------------------------------------------------------------------------------------------
 
@@ -400,59 +603,146 @@ pub fn document_edit_tools(parent : view::View, m : comma_app_state::AppModel, f
   })
 }
 
-// --- The page ----------------------------------------------------------------------------------------------------
+// --- A block's menu ----------------------------------------------------------------------------------------------
 
-// (a block kind's words: its size and line, and its weight)
-fn block_type(k : comma_app_state::DocKind) -> (comma_tokens::TypeRole, Int) {
-  match k {
-    comma_app_state::DocKind::DocHeading(1) => (comma_tokens::type_title2, comma_tokens::weight_semibold)
-    comma_app_state::DocKind::DocHeading(2) => (comma_tokens::type_title3, comma_tokens::weight_semibold)
-    comma_app_state::DocKind::DocHeading(3) => (comma_tokens::type_large, comma_tokens::weight_semibold)
-    comma_app_state::DocKind::DocHeading(_) => (comma_tokens::type_regular, comma_tokens::weight_semibold)
-    comma_app_state::DocKind::DocCode(_) | comma_app_state::DocKind::DocRaw => (comma_tokens::type_small, comma_tokens::weight_regular)
-    _ => (comma_tokens::type_regular, comma_tokens::weight_regular)
-  }
-}
-
-// (the space above a block (the page's rhythm, `--comma-document-gap*`): a heading's by its level, an item after an
-// item of its list `gap-item`, a divider `gap-rule`, the first none)
-fn block_gap(prev : Option[comma_app_state::DocKind], k : comma_app_state::DocKind) -> Double {
-  let item = fn(x : comma_app_state::DocKind) -> Bool {
-    match x {
-      comma_app_state::DocKind::DocBullet | comma_app_state::DocKind::DocNumbered | comma_app_state::DocKind::DocTodo(_) => true
-      _ => false
-    }
-  }
-  match prev {
-    None => 0.0
-    Some(p) =>
-      match k {
-        comma_app_state::DocKind::DocHeading(1) => comma_tokens::space_4xl
-        comma_app_state::DocKind::DocHeading(2) => comma_tokens::space_3xl + comma_tokens::space_xs
-        comma_app_state::DocKind::DocHeading(3) => comma_tokens::space_2xl
-        comma_app_state::DocKind::DocHeading(_) => comma_tokens::space_xl
-        comma_app_state::DocKind::DocDivider => comma_tokens::space_2xl
-        _ => if item(k) && item(p) { comma_tokens::space_xs } else { match p { comma_app_state::DocKind::DocHeading(_) => comma_tokens::space_md; _ => comma_tokens::space_lg } }
-      }
-  }
+///|
+/// What a block can be turned into from its handle's menu.
+#derive(Eq)
+pub enum BlockTurn {
+  TurnText
+  TurnHeading(Int)
+  TurnBullets
+  TurnNumbers
+  TurnTasks
+  TurnQuote
+  TurnCode
+  TurnRule
+  TurnTable
 }
 
 ///|
-/// The kinds a block can be turned into (the `/` menu), each with its glyph and name.
-pub fn document_block_kinds() -> Array[(comma_app_state::DocKind, String, String)] {
+/// The kinds a block can be turned into (its handle's menu), each with its glyph and name.
+pub fn document_block_kinds() -> Array[(BlockTurn, String, String)] {
   [
-    (comma_app_state::DocKind::DocParagraph, "TextIcon", msg("file_preview_document_block_text")),
-    (comma_app_state::DocKind::DocHeading(1), "HeadingOneIcon", msg("file_preview_document_block_heading", args=[("level", "1")])),
-    (comma_app_state::DocKind::DocHeading(2), "HeadingTwoIcon", msg("file_preview_document_block_heading", args=[("level", "2")])),
-    (comma_app_state::DocKind::DocHeading(3), "HeadingThreeIcon", msg("file_preview_document_block_heading", args=[("level", "3")])),
-    (comma_app_state::DocKind::DocBullet, "ListBulletsIcon", msg("file_preview_document_block_bulleted")),
-    (comma_app_state::DocKind::DocNumbered, "NumberedListIcon", msg("file_preview_document_block_numbered")),
-    (comma_app_state::DocKind::DocTodo(false), "ChecklistIcon", msg("file_preview_document_block_todo")),
-    (comma_app_state::DocKind::DocQuote, "OpenQuoteIcon", msg("file_preview_document_block_quote")),
-    (comma_app_state::DocKind::DocCode(""), "CodeIcon", msg("file_preview_document_block_code")),
-    (comma_app_state::DocKind::DocDivider, "DividerIcon", msg("file_preview_document_block_divider")),
-    (comma_app_state::DocKind::DocTable, "TableIcon", msg("file_preview_document_block_table")),
+    (BlockTurn::TurnText, "TextIcon", msg("file_preview_document_block_text")),
+    (BlockTurn::TurnHeading(1), "HeadingOneIcon", msg("file_preview_document_block_heading", args=[("level", "1")])),
+    (BlockTurn::TurnHeading(2), "HeadingTwoIcon", msg("file_preview_document_block_heading", args=[("level", "2")])),
+    (BlockTurn::TurnHeading(3), "HeadingThreeIcon", msg("file_preview_document_block_heading", args=[("level", "3")])),
+    (BlockTurn::TurnBullets, "ListBulletsIcon", msg("file_preview_document_block_bulleted")),
+    (BlockTurn::TurnNumbers, "NumberedListIcon", msg("file_preview_document_block_numbered")),
+    (BlockTurn::TurnTasks, "ChecklistIcon", msg("file_preview_document_block_todo")),
+    (BlockTurn::TurnQuote, "OpenQuoteIcon", msg("file_preview_document_block_quote")),
+    (BlockTurn::TurnCode, "CodeIcon", msg("file_preview_document_block_code")),
+    (BlockTurn::TurnRule, "DividerIcon", msg("file_preview_document_block_divider")),
+    (BlockTurn::TurnTable, "TableIcon", msg("file_preview_document_block_table")),
   ]
+}
+
+fn turn_of(r : comma_app_state::PageRow) -> Option[BlockTurn] {
+  match r.node.kind {
+    comma_app_state::PmKind::PmTable => return Some(BlockTurn::TurnTable)
+    comma_app_state::PmKind::PmRule => return Some(BlockTurn::TurnRule)
+    comma_app_state::PmKind::PmRaw => return None
+    comma_app_state::PmKind::PmCode => return Some(BlockTurn::TurnCode)
+    comma_app_state::PmKind::PmHeading => return Some(BlockTurn::TurnHeading(r.node.num))
+    _ => ()
+  }
+  if r.rings.length() == 0 {
+    return Some(BlockTurn::TurnText)
+  }
+  Some(match r.rings[r.rings.length() - 1].kind {
+    comma_app_state::PmKind::PmBullets => BlockTurn::TurnBullets
+    comma_app_state::PmKind::PmNumbers => BlockTurn::TurnNumbers
+    comma_app_state::PmKind::PmTasks => BlockTurn::TurnTasks
+    _ => BlockTurn::TurnQuote
+  })
+}
+
+///|
+/// Turns the block at row `r` into `to`, as one step to undo: taken out of the lists and quotes it is in, then made what
+/// was chosen; a dividing line and a table are put in after its words.
+pub fn DocEditing::turn(self : DocEditing, r : comma_app_state::PageRow, to : BlockTurn) -> Unit {
+  let at = r.at()
+  let size = r.node.node_size()
+  let textblock = r.node.kind.is_textblock()
+  let _ = self.run(fn(first) {
+    let mut a = first
+    if textblock {
+      a.tr.select(comma_app_state::pm_caret(at + size - 1))
+    } else {
+      // (a block that is one thing: what is chosen goes in after it)
+      a.tr.insert(at + size, [comma_app_state::pm_node(comma_app_state::PmKind::PmParagraph, [])])
+      a.tr.select(comma_app_state::pm_caret(at + size + 1))
+    }
+    a = a.next()
+    // (each round takes it out of one; no page is as deep as the count)
+    for _i in 0..<64 {
+      let item = if a.is_in(comma_app_state::PmKind::PmTask) { a.lift_item(comma_app_state::PmKind::PmTask) } else { false }
+      let out = item || (if a.is_in(comma_app_state::PmKind::PmItem) { a.lift_item(comma_app_state::PmKind::PmItem) } else { false }) ||
+        (if a.is_in(comma_app_state::PmKind::PmQuote) { a.lift_out(comma_app_state::PmKind::PmQuote) } else { false })
+      if !out {
+        break
+      }
+      a = a.next()
+    }
+    let plain = fn() { comma_app_state::pm_node(comma_app_state::PmKind::PmParagraph, []) }
+    match to {
+      BlockTurn::TurnText => a.set_block(plain())
+      BlockTurn::TurnHeading(n) => a.set_block(comma_app_state::pm_node(comma_app_state::PmKind::PmHeading, [], num=n))
+      BlockTurn::TurnCode => a.set_block(comma_app_state::pm_node(comma_app_state::PmKind::PmCode, []))
+      BlockTurn::TurnRule => a.put_rule()
+      BlockTurn::TurnTable => a.put_table(3, 3)
+      _ => {
+        let _ = a.set_block(plain())
+        a = a.next()
+        match to {
+          BlockTurn::TurnBullets => a.toggle_list(comma_app_state::pm_node(comma_app_state::PmKind::PmBullets, []))
+          BlockTurn::TurnNumbers => a.toggle_list(comma_app_state::pm_node(comma_app_state::PmKind::PmNumbers, []))
+          BlockTurn::TurnTasks => a.toggle_list(comma_app_state::pm_node(comma_app_state::PmKind::PmTasks, []))
+          _ => a.toggle_quote()
+        }
+      }
+    }
+  })
+  self.focus()
+}
+
+// (the colour all of a block's words wear, "" none or not all of them the same)
+fn block_color(n : comma_app_state::PmNode, kind : comma_app_state::PmMarkKind) -> String {
+  let mut one = ""
+  for i, k in n.kids {
+    let c = match comma_app_state::pm_mark_in(k.marks, kind) { Some(m) => m.value; None => "" }
+    if i > 0 && c != one {
+      return ""
+    }
+    one = c
+  }
+  one
+}
+
+///|
+/// The words of the block at row `r` in one of the document's colours (`ground`: on one), "" as they were made.
+pub fn DocEditing::color_block(self : DocEditing, r : comma_app_state::PageRow, ground : Bool, color : String) -> Unit {
+  let kind = if ground { comma_app_state::PmMarkKind::PmGround } else { comma_app_state::PmMarkKind::PmColor }
+  let at = r.at()
+  let end = at + r.node.node_size() - 1
+  let _ = self.run(fn(a) {
+    if color == "" { a.tr.remove_mark(at + 1, end, kind) } else { a.tr.add_mark(at + 1, end, comma_app_state::pm_mark(kind, value=color)) }
+    a.tr.select(comma_app_state::pm_caret(end))
+    true
+  })
+  self.focus()
+}
+
+///|
+/// Takes away the block at row `r`, and what it leaves empty with it.
+pub fn DocEditing::remove_block(self : DocEditing, r : comma_app_state::PageRow) -> Unit {
+  let at = r.at()
+  let size = r.node.node_size()
+  let _ = self.run(fn(a) {
+    a.tr.delete_range(at, at + size)
+    true
+  })
 }
 
 // (a colour's name in the language spoken)
@@ -460,36 +750,15 @@ fn color_name(c : String) -> String {
   msg_or("file_preview_document_color_" + c, msg("file_preview_document_color_default"))
 }
 
-// (a block's menu (DocumentEditor's block menu over its handle): turn it into another kind, its text's colour and its
-// ground's (DocumentColorChoices), move it, remove it; a table's Delete table)
-fn block_menu_rows(e : DocEditing, at : Int, by_slash~ : Bool = false) -> Array[comma_ui::MenuRow] {
-  let blocks = e.blocks.v
-  if at < 0 || at >= blocks.length() {
-    return []
-  }
-  let b = blocks[at]
+// (a block's menu over its handle: turn it into another kind, its words' colour and their ground's
+// (DocumentColorChoices), remove it; a table's Delete table)
+fn block_menu_rows(e : DocEditing, r : comma_app_state::PageRow) -> Array[comma_ui::MenuRow] {
   let rows : Array[comma_ui::MenuRow] = []
-  // (the handle's menu turns the block into a kind; the `/` menu puts in an equation, a link and a date too)
-  for k in document_slash_blocks() {
-    let (which, icon, name) = k
-    if !by_slash && !(which is SlashBlock::SlashTurn(_)) {
-      continue
-    }
-    match which {
-      SlashBlock::SlashTurn(kind) => {
-        let same = match (b.kind, kind) {
-          (comma_app_state::DocKind::DocCode(_), comma_app_state::DocKind::DocCode(_)) => true
-          (comma_app_state::DocKind::DocTodo(_), comma_app_state::DocKind::DocTodo(_)) => true
-          _ => b.kind == kind
-        }
-        rows.push(comma_ui::menu_item(name, fn() { e.reshape(comma_app_state::doc_put(signals::untracked(fn() { e.blocks.v }), at, comma_app_state::doc_turn_into(b, kind)), focus=at) }, icon=ic(icon), checked=same, section=if rows.length() == 0 { msg("file_preview_document_blocks") } else { "" }))
-      }
-      // (an equation, a link or today's date: put in where the block is (DocumentEditor's `/` blocks))
-      _ => rows.push(comma_ui::menu_item(name, fn() {
-        let (next, focus) = doc_slash_put(signals::untracked(fn() { e.blocks.v }), at, which, msg("file_preview_document_block_link"), doc_today(ui::wall_ms()))
-        e.reshape(next, focus~, splice=at + 1)
-      }, icon=ic(icon)))
-    }
+  let is_now = turn_of(r)
+  for k in document_block_kinds() {
+    let (to, icon, name) = k
+    let same = is_now == Some(to)
+    rows.push(comma_ui::menu_item(name, fn() { if !same { e.turn(r, to) } }, icon=ic(icon), mark=comma_ui::menu_mark_brand(), checked=same, section=if rows.length() == 0 { msg("file_preview_document_blocks") } else { "" }))
   }
   let colours = fn(ground : Bool) -> Array[comma_ui::MenuRow] {
     let out : Array[comma_ui::MenuRow] = []
@@ -497,29 +766,20 @@ fn block_menu_rows(e : DocEditing, at : Int, by_slash~ : Bool = false) -> Array[
     for c in comma_app_state::document_colors {
       names.push(c)
     }
+    let worn = block_color(r.node, if ground { comma_app_state::PmMarkKind::PmGround } else { comma_app_state::PmMarkKind::PmColor })
     for c in names {
-      let chosen = if ground { b.ground == c } else { b.color == c }
       let label = if c == "" { color_name(c) } else { msg(if ground { "file_preview_document_color_ground_item" } else { "file_preview_document_color_text_item" }, args=[("color", color_name(c))]) }
-      out.push(comma_ui::menu_item(label, fn() {
-        let next = if ground { comma_app_state::DocBlock::{ ..b, ground: c } } else { comma_app_state::DocBlock::{ ..b, color: c } }
-        e.reshape(comma_app_state::doc_put(signals::untracked(fn() { e.blocks.v }), at, next), focus=at)
-      }, checked=chosen, leading=fn(v : view::View) { color_swatch(v, if ground { "" } else { c }, if ground { c } else { "" }) }))
+      out.push(comma_ui::menu_item(label, fn() { e.color_block(r, ground, c) }, mark=comma_ui::menu_mark_brand(), checked=worn == c, leading=fn(v : view::View) { color_swatch(v, if ground { "" } else { c }, if ground { c } else { "" }) }))
     }
     out
   }
-  let takes_words = match b.kind {
-    comma_app_state::DocKind::DocDivider | comma_app_state::DocKind::DocTable | comma_app_state::DocKind::DocCode(_) | comma_app_state::DocKind::DocRaw => false
-    _ => true
-  }
+  let takes_words = r.node.kind == comma_app_state::PmKind::PmParagraph || r.node.kind == comma_app_state::PmKind::PmHeading
   if takes_words {
     rows.push(comma_ui::menu_item(msg("file_preview_document_color_text"), fn() { () }, icon=ic("ColorRollIcon"), divided=true, children=colours(false)))
     rows.push(comma_ui::menu_item(msg("file_preview_document_color_ground"), fn() { () }, icon=ic("ColorRollIcon"), children=colours(true)))
   }
-  if b.kind == comma_app_state::DocKind::DocTable {
-    rows.push(comma_ui::menu_item(msg("file_preview_document_table_delete_table"), fn() { e.reshape(comma_app_state::doc_remove(signals::untracked(fn() { e.blocks.v }), at), splice=at) }, icon=ic("TrashCanIcon"), danger=true, divided=true))
-  } else {
-    rows.push(comma_ui::menu_item(msg("common_remove"), fn() { e.reshape(comma_app_state::doc_remove(signals::untracked(fn() { e.blocks.v }), at), splice=at, focus=if at > 0 { at - 1 } else { 0 }) }, icon=ic("TrashCanIcon"), danger=true, divided=true))
-  }
+  let table = r.node.kind == comma_app_state::PmKind::PmTable
+  rows.push(comma_ui::menu_item(msg(if table { "file_preview_document_table_delete_table" } else { "common_remove" }), fn() { e.remove_block(r) }, icon=ic("TrashCanIcon"), danger=true, divided=true))
   rows
 }
 
@@ -532,718 +792,16 @@ fn color_swatch(v : view::View, ink : String, wash : String) -> Unit {
   })
 }
 
-///|
-/// The document `e` as its editor in `parent` (DocumentEditor), over `layer` for its menus and the format bar
-/// over what is selected: its blocks in the page's rhythm.
-pub fn document_editor_node(parent : view::View, layer : comma_ui::Layer, e : DocEditing) -> Unit {
-  let _ = parent.box(fn(page : view::View) -> Unit {
-    let _ = page.gap(view::Live::Is(comma_tokens::space_lg)).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("file_preview_document_editor")))))
-    e.page.v = Some(page)
-    // (pictures dropped on the page from outside it: each a block of its own after the block being written, or at the
-    // end, kept as a file of the document where the host keeps them (DocumentEditor's `handleDrop`))
-    let held = signals::signal(false)
-    let _ = comma_ui::file_drop(page, held, fn(pick : ui::Pick) {
-      let taken = signals::ref_new(false)
-      let _ = page.reacts(fn() { pick.files() is Some(_) }, fn(here : Bool) -> Unit {
-        if !here {
-          return
-        }
-        if taken.v {
-          return
-        }
-        match signals::untracked(fn() { pick.files() }) {
-          Some(got) => {
-            taken.v = true
-            let (files, _too_large) = dropped_files(got)
-            let at = match signals::untracked(fn() { e.focused.get() }) { Some(p) => p.at; None => e.blocks.v.length() - 1 }
-            take_pictures(e, at, files)
-          }
-          None => ()
-        }
-      })
-    }, takes=fn() { document_pictures.v is Some(_) })
-    format_bar(page, layer, e)
-    page.switch_by(fn() { e.shape.get() }, fn(col : view::View, _s : Int) -> Unit {
-      let blocks = signals::untracked(fn() { e.blocks.v })
-      let mut prev : Option[comma_app_state::DocKind] = None
-      // (each numbered item's number as its save and its copy count them: a parent's 3 goes on to 4 over its children's)
-      let numbers = comma_app_state::doc_list_numbers(blocks)
-      let mut hidden_until = 0
-      for i, b in blocks {
-        if i < hidden_until { continue }
-        if e.folded.get(i) is Some(_) { hidden_until = e.section_end(i) }
-        block_node(col, layer, e, i, b, block_gap(prev, b.kind), numbers[i])
-        prev = Some(b.kind)
-      }
-    })
-  })
-}
-
-// (a field's words as the page holds them: block `at`'s, or its table's cell `cell`'s)
-fn field_words(e : DocEditing, at : Int, cell : Int) -> String {
-  let blocks = e.blocks.v
-  if at < 0 || at >= blocks.length() {
-    return ""
-  }
-  let b = blocks[at]
-  if cell >= 0 {
-    let r = cell / 1000
-    let c = cell % 1000
-    if r < b.cells.length() && c < b.cells[r].length() { b.cells[r][c] } else { "" }
-  } else {
-    b.text
-  }
-}
-
-// (a field's words typed: block `at`'s words, or its table's cell `cell` (row × 1000 + column))
-fn field_typed(e : DocEditing, at : Int, cell : Int, now : String) -> Unit {
-  let blocks = e.blocks.v
-  if at < 0 || at >= blocks.length() {
-    return
-  }
-  let b = blocks[at]
-  if cell >= 0 {
-    e.retext(at, comma_app_state::doc_table_cell(b, cell / 1000, cell % 1000, now))
-  } else {
-    e.retext(at, comma_app_state::DocBlock::{ ..b, text: now })
-  }
-}
-
-// (a field in the page's type for a block: its words in the block's ink, on its wash where it has one)
-fn page_field(parent : view::View, e : DocEditing, at : Int, cell : Int, words : String, role : comma_tokens::TypeRole, weight : Int, ink : () -> Int64, label : String, multiline~ : Bool = false, mono~ : Bool = false, placeholder~ : String = "", submit? : (String) -> Unit, slash? : () -> Unit) -> view::View {
-  let f = ui::Field::new(text=words)
-  let field = ui::field(
-    parent,
-    f,
-    label~,
-    placeholder_by=fn() { placeholder },
-    min_lines=1,
-    max_lines=if multiline { 400 } else { 40 },
-    enter_sends=submit is Some(_),
-    mono~,
-    size_by=fn() { role.size },
-    line=role.line,
-    colors_by=fn() {
-      let c = comma_ui::colors()
-      (ink(), c.text_placeholder, c.fg_brand_primary)
-    },
-    edited=fn(now : String) {
-      // (while the document is being saved its words are its own: what is typed is taken back, nothing lost after)
-      if signals::untracked(fn() { e.saving.get() }) {
-        f.set(field_words(e, at, cell))
-        return
-      }
-      // (`/` alone in an empty block opens its menu, as the editor's slash menu does)
-      match slash {
-        Some(open) if now == "/" => {
-          f.set("")
-          field_typed(e, at, cell, "")
-          open()
-        }
-        _ => field_typed(e, at, cell, now)
-      }
-    },
-    submitted=fn(now : String) {
-      match submit {
-        Some(go) => go(now)
-        None => ()
-      }
-    },
-    // (pictures pasted in: each a block of its own after this one, kept as a file of the document, where the host
-    // keeps them (`set_document_pictures`))
-    files?=match document_pictures.v { Some(_) if cell < 0 => Some(fn(fs : Array[(String, Bytes)]) { take_pictures(e, at, fs) }); _ => None },
-  )
-  let _ = weight
-  if !mono || e.passage is Some(_) {
-    f.sets(fn(w : String) { page_field_sets(e, at, cell, w, mono) })
-  }
-  let _ = field.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).cursor(view::Live::Is(Some(view::Cursor::IBeam)))
-  field.reacts(fn() { field.focus_within() }, fn(on : Bool) -> Unit {
-    if on {
-      e.focused.set(Some(DocFocus::{ at, cell, field: f, view: field }))
-    }
-  })
-  if cell < 0 && e.folded.get(at) is Some(_) {
-    let _ = field.on_focused_key_first(fn(k : view::Key) -> Bool {
-      let (a, z) = f.selection()
-      if k.mods == 0 && (k.code == ui::key_code_down || k.code == ui::key_code_right) && a == z && z == f.text().length() {
-        e.show_block(at + 1)
-        return true
-      }
-      false
-    })
-  }
-  if e.focus_at.v == at && cell <= 0 {
-    e.focus_at.v = -1
-    let reveal = e.reveal
-    e.reveal = None
-    let _ = ui::after(field, 1.0, fn() {
-      f.focus()
-      match signals::untracked(fn() { e.picking.get() }) {
-        Some((a, z)) => {
-          e.focused.set(Some(DocFocus::{ at, cell, field: f, view: field }))
-          f.pick(a, z)
-          e.picking.set(None)
-        }
-        None => ()
-      }
-      match reveal { Some(go) => go(field); None => () }
-    })
-  }
-  field
-}
-
-///|
-/// How a block's words show their inline Markdown, written as it is (the field holds Markdown, not marks): `**bold**`,
-/// `*italic*` and `_italic_`, `` `code` `` in the code face, `~~struck~~`, and a link's `[label](target)` label
-/// underlined in the link's ink (`ui::words_set_underline`), each where it lies and all of them where they meet (a
-/// struck link stays underlined); the marks themselves plain, a mark after `\` none. As CommonMark reads them: a link's
-/// brackets the innermost pair (`[outer [inner](u)`: inner alone), its target to the `)` closing its own `(` (pairs
-/// inside it kept), no link inside a link; an empty target or label underlines nothing, and nothing inside code or a
-/// target is read as marks. Each line in one pass a construct: linear in its length however many marks stay open.
-pub fn doc_inline_sets(words : String, link_ink : Int64) -> Array[ui::WordsSet] {
-  doc_inline_scan(words, link_ink).0
-}
-
-// (doc_inline_sets with the steps it took: each place looked at or marked once a pass, so a line's steps stay a
-// bounded multiple of its length (the tests hold it so))
-fn doc_inline_scan(words : String, link_ink : Int64, hidden~ : Array[Bool] = []) -> (Array[ui::WordsSet], Int) {
-  let mut steps = 0
-  let cu = utf16::utf16_units(words)
-  let n = cu.length()
-  steps += n
-  let weight : Array[Int] = Array::make(n, 0)
-  let style : Array[Int] = Array::make(n, 0)
-  let strike : Array[Bool] = Array::make(n, false)
-  let link : Array[Bool] = Array::make(n, false)
-  // (a mark's place used: escaped, a code span's or a link's own)
-  let taken : Array[Bool] = Array::make(n, false)
-  let mut k = 0
-  while k + 1 < n {
-    steps += 1
-    if cu[k] == 0x5C && cu[k + 1] != 0x0A {
-      if hidden.length() > 0 { hidden[k] = true }
-      taken[k + 1] = true
-      k += 2
-    } else {
-      k += 1
-    }
-  }
-  // (code spans: a backtick to the next on its line)
-  let mut open = -1
-  for i in 0..<n {
-    steps += 1
-    if cu[i] == 0x0A {
-      open = -1
-    } else if cu[i] == 0x60 && !taken[i] {
-      if open < 0 {
-        open = i
-      } else {
-        if i > open + 1 {
-          if hidden.length() > 0 { hidden[open] = true; hidden[i] = true }
-          for x in open..=i { steps += 1; taken[x] = true }
-          for x in (open + 1)..<i { steps += 1; style[x] = style[x] | hostapi::style_mono }
-        }
-        open = if i > open + 1 { -1 } else { i }
-      }
-    }
-  }
-  // (each `(`'s own `)` on its line, by a stack)
-  let close : Array[Int] = Array::make(n, -1)
-  let parens : Array[Int] = []
-  // (the `[`s open, the innermost last)
-  let brackets : Array[Int] = []
-  for i in 0..<n {
-    steps += 1
-    if cu[i] == 0x0A {
-      parens.clear()
-    } else if !taken[i] && cu[i] == 0x28 {
-      parens.push(i)
-    } else if !taken[i] && cu[i] == 0x29 && parens.length() > 0 {
-      close[parens.pop().unwrap_or(0)] = i
-    }
-  }
-  let mut i = 0
-  while i < n {
-    steps += 1
-    let c = cu[i]
-    if c == 0x0A {
-      brackets.clear()
-    } else if !taken[i] && c == 0x5B {
-      brackets.push(i)
-    } else if !taken[i] && c == 0x5D && brackets.length() > 0 {
-      let from = brackets.pop().unwrap_or(0)
-      let end = if i + 1 < n && cu[i + 1] == 0x28 && !taken[i + 1] { close[i + 1] } else { -1 }
-      if end > i + 2 {
-        // (a link: its label underlined where it has one, its marks and target nobody's, the `[`s round it no link's)
-        for x in (from + 1)..<i { steps += 1; link[x] = true }
-        if hidden.length() > 0 { hidden[from] = true; for j in i..=end { hidden[j] = true } }
-        taken[from] = true
-        for x in i..=end { steps += 1; taken[x] = true }
-        brackets.clear()
-        i = end
-      }
-    }
-    i += 1
-  }
-  // (paired marks on one line, the doubled before the single: each opened, then closed by the next that can)
-  for m in [(0x2A, 2), (0x7E, 2), (0x2A, 1), (0x5F, 1)] {
-    steps += 1
-    let (c, w) = m
-    let mut at = -1
-    let mut i = 0
-    while i + w <= n {
-      steps += 1
-      if cu[i] == 0x0A {
-        at = -1
-        i += 1
-        continue
-      }
-      let here = !taken[i] && cu[i] == c && (w == 1 || (cu[i + 1] == c && !taken[i + 1]))
-      if !here {
-        i += 1
-        continue
-      }
-      if at >= 0 && i > at + w {
-        if hidden.length() > 0 { for j in 0..<w { hidden[at + j] = true; hidden[i + j] = true } }
-        for x in at..<(at + w) { steps += 1; taken[x] = true }
-        for x in i..<(i + w) { steps += 1; taken[x] = true }
-        for x in (at + w)..<i {
-          steps += 1
-          if c == 0x7E { strike[x] = true } else if w == 2 { weight[x] = comma_tokens::weight_semibold } else { style[x] = style[x] | hostapi::style_italic }
-        }
-        at = -1
-        i += w
-      } else if at < 0 && (c != 0x5F || i == 0 || !doc_word_unit(cu[i - 1])) {
-        at = i
-        i += w
-      } else {
-        i += 1
-      }
-    }
-  }
-  let out : Array[ui::WordsSet] = []
-  let mut i = 0
-  while i < n {
-    steps += 1
-    let mut j = i + 1
-    while j < n && weight[j] == weight[i] && style[j] == style[i] && strike[j] == strike[i] && link[j] == link[i] { steps += 1; j += 1 }
-    if weight[i] != 0 || style[i] != 0 || strike[i] || link[i] {
-      out.push(ui::WordsSet::{ from: i, to: j, weight: weight[i], style: style[i] | (if link[i] { ui::words_set_underline } else { 0 }), color: if link[i] { link_ink } else { 0L }, ground: 0L, strike: strike[i], leads: false })
-    }
-    i = j
-  }
-  (out, steps)
-}
-
-fn doc_word_unit(c : Int) -> Bool {
-  (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
-}
-
-// (a block: its handle (on hover: the block's menu), then what it is)
-fn block_node(parent : view::View, layer : comma_ui::Layer, e : DocEditing, at : Int, b : comma_app_state::DocBlock, gap : Double, number : Int) -> Unit {
-  let _ = parent.box(fn(row : view::View) -> Unit {
-    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((0.0, gap, 0.0, 0.0)))
-    let hov = row_hovered(row)
-    let open = signals::signal(false)
-    // (whether the menu was opened by `/`, not by the handle)
-    let by_slash = signals::ref_new(false)
-    let (role, weight) = block_type(b.kind)
-    let foldable = e.section_end(at) > at + 1
-    let _ = row.box(fn(g : view::View) -> Unit {
-      let _ = g.width(view::Live::Is(Some(comma_tokens::space_xl + comma_tokens::space_xs))).height(view::Live::Is(Some(role.line))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-      // (seen with the pointer over its block or while its menu is open, pressable always, as `opacity-0` is)
-      let seen = fn() { hov() || open.get() || ui::pointing() != ui::Pointing::Mouse }
-      let handle = headless::button(g, fn() { msg("file_preview_document_blocks") }, fn(_v : view::View) { by_slash.v = false; comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(h : view::View, _b : headless::Button) -> Unit {
-        let _ = h.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).cursor(view::Live::Is(Some(view::Cursor::Grab)))
-        // The disclosure takes the original gutter. Keep the heading aligned
-        // with body text and put its block handle immediately to the left.
-        if foldable {
-          let _ = h.over(view::Live::Is(true), edges=(Some(-comma_tokens::space_xl + comma_tokens::space_xxs), Some((role.line - comma_tokens::space_xl) / 2.0), None, None))
-        }
-        let hh = row_hovered(h)
-        let _ = h.ground(view::Live::By(fn() { if hh() || open.get() { comma_ui::colors().bg_secondary_hover } else { 0L } }))
-        let _ = comma_ui::icon_node(h, ic("DragHandleIcon"), comma_tokens::space_lg, fn() { comma_ui::alpha(comma_ui::colors().fg_quaternary, if seen() || hh() || h.focus_within() { 1.0 } else { 0.0 }) })
-        comma_ui::ring_node(h, ink=comma_ui::focus_ink_gray())
-      })
-      comma_ui::menu_node(layer, handle, open, fn() { block_menu_rows(e, at, by_slash=by_slash.v) }, label=msg("file_preview_document_blocks"), width=comma_ui::tw(56.0))
-      if foldable {
-        let folded = e.folded.get(at) is Some(_)
-        let label = fn() { if folded { msg("file_preview_document_section_expand") } else { msg("file_preview_document_section_collapse") } }
-        let button = headless::button(g, label, fn(_v : view::View) { e.toggle_section(at) }, fn(h : view::View, _b : headless::Button) -> Unit {
-          let _ = h.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(role.line))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_xs)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-          let over = row_hovered(h)
-          let arrow = comma_ui::icon_node(h, ic("ChevronDownSmallIcon"), comma_tokens::space_xl, fn() {
-            let c = comma_ui::colors()
-            if over() { c.fg_secondary } else if folded { c.fg_tertiary } else { c.fg_quaternary }
-          })
-          if folded { let _ = arrow.turn(view::Live::Is(-1.5707963267948966)) }
-          comma_ui::ring_node(h, ink=comma_ui::focus_ink_gray())
-        })
-        comma_ui::tooltip_node(layer, button, label)
-      }
-    })
-    let slash = fn() { by_slash.v = true; comma_ui::cause(fn() { open.set(true) }) }
-    let ink = fn() { if b.color != "" { document_ink(b.color) } else { comma_ui::colors().markdown_text_primary } }
-    // (Enter in a line of text: the next block, a list's next item, a task unchecked)
-    let next_block = fn(_now : String) {
-      let kind = match b.kind {
-        comma_app_state::DocKind::DocBullet | comma_app_state::DocKind::DocNumbered => b.kind
-        comma_app_state::DocKind::DocTodo(_) => comma_app_state::DocKind::DocTodo(false)
-        _ => comma_app_state::DocKind::DocParagraph
-      }
-      let blocks = signals::untracked(fn() { e.blocks.v })
-      e.reshape(comma_app_state::doc_insert_after(blocks, at, comma_app_state::DocBlock::{ ..comma_app_state::doc_block(kind, ""), depth: b.depth }), focus=at + 1, splice=at + 1)
-    }
-    let _ = row.box(fn(content : view::View) -> Unit {
-      let _ = content.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_md))
-      let _ = content.padding(view::Live::Is((comma_tokens::space_3xl * b.depth.to_double(), 0.0, 0.0, 0.0)))
-      let words_box = fn(parent : view::View, draw : (view::View) -> Unit) {
-        let _ = parent.box(fn(w : view::View) -> Unit {
-          let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true))
-          if b.ground != "" {
-            let _ = w.radius(view::Live::Is(comma_tokens::radius_xxs)).padding(view::Live::Is((comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs, 0.0))).ground(view::Live::By(fn() { document_wash(b.ground) }))
-          }
-          draw(w)
-        })
-      }
-      match b.kind {
-        comma_app_state::DocKind::DocBullet | comma_app_state::DocKind::DocNumbered | comma_app_state::DocKind::DocTodo(_) => {
-          let _ = content.box(fn(mk : view::View) -> Unit {
-            let _ = mk.height(view::Live::Is(Some(role.line))).min_width(view::Live::Is(Some(comma_tokens::space_xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).shrink(view::Live::Is(0.0))
-            match b.kind {
-              comma_app_state::DocKind::DocTodo(done) => {
-                let _ = comma_ui::check_node(mk, fn() { done }, fn(on : Bool) {
-                  e.reshape(comma_app_state::doc_put(signals::untracked(fn() { e.blocks.v }), at, comma_app_state::DocBlock::{ ..b, kind: comma_app_state::DocKind::DocTodo(on) }))
-                }, fn() { b.text })
-              }
-              comma_app_state::DocKind::DocNumbered => {
-                let _ = words_node(mk, fn() { "\{number}." }, role, fn() { comma_ui::colors().markdown_text_secondary })
-              }
-              _ => {
-                let _ = words_node(mk, fn() { "•" }, role, fn() { comma_ui::colors().markdown_text_secondary })
-              }
-            }
-          })
-          words_box(content, fn(w) { let _ = page_field(w, e, at, -1, b.text, role, weight, ink, b.text, placeholder=msg("file_preview_document_editor_placeholder"), submit=next_block, slash~) })
-        }
-        comma_app_state::DocKind::DocQuote => {
-          let _ = content.box(fn(bar : view::View) -> Unit {
-            let _ = bar.width(view::Live::Is(Some(comma_tokens::space_xxs * 1.5))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().border_primary })).shrink(view::Live::Is(0.0)).min_height(view::Live::Is(Some(role.line)))
-          })
-          words_box(content, fn(w) { let _ = page_field(w, e, at, -1, b.text, role, weight, fn() { if b.color != "" { document_ink(b.color) } else { comma_ui::colors().markdown_text_secondary } }, msg("file_preview_document_block_quote"), multiline=true, slash~) })
-        }
-        // (a picture of the document's own: drawn, its side dragged to size it)
-        comma_app_state::DocKind::DocRaw if doc_picture_of(b.text) is Some(_) =>
-          match doc_picture_of(b.text) {
-            Some(pic) => picture_block(content, e, at, pic)
-            None => ()
-          }
-        comma_app_state::DocKind::DocCode(_) | comma_app_state::DocKind::DocRaw => {
-          let raw = b.kind == comma_app_state::DocKind::DocRaw
-          let _ = content.box(fn(code : view::View) -> Unit {
-            let _ = code.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
-            comma_ui::face(code, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
-            let _ = page_field(code, e, at, -1, b.text, role, weight, fn() { comma_ui::colors().text_primary }, if raw { msg("file_preview_document_editor_source") } else { msg("file_preview_document_block_code") }, multiline=true, mono=true)
-          })
-        }
-        comma_app_state::DocKind::DocDivider => {
-          let _ = content.box(fn(hr : view::View) -> Unit {
-            let _ = hr.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(role.line))).lines_up(view::Live::Is(Some(view::Along::Middle))).row(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Separator, label=msg("file_preview_document_block_divider")))))
-            let _ = hr.box(fn(l : view::View) -> Unit {
-              let _ = l.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(comma_tokens::border_width_default))).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
-            })
-          })
-        }
-        comma_app_state::DocKind::DocTable => table_editor(content, layer, e, at, b)
-        _ => words_box(content, fn(w) { let _ = page_field(w, e, at, -1, b.text, role, weight, ink, b.text, placeholder=msg("file_preview_document_editor_placeholder"), submit=next_block, slash~) })
-      }
-    })
-  })
-}
-
-// (a table being edited (DocumentTableControls): its cells as fields in the table's look (the header row on
-// bg-secondary, `font-medium`), each column's options over it and each row's beside it, Add row under it and Add
-// column at its end)
-fn table_editor(parent : view::View, layer : comma_ui::Layer, e : DocEditing, at : Int, b : comma_app_state::DocBlock) -> Unit {
-  let act = fn(a : comma_app_state::TableAct) {
-    let blocks = signals::untracked(fn() { e.blocks.v })
-    match comma_app_state::doc_table_act(blocks[at], a) {
-      Some(t) => e.reshape(comma_app_state::doc_put(blocks, at, t))
-      None => e.reshape(comma_app_state::doc_remove(blocks, at), splice=at)
-    }
-  }
-  let cols = if b.cells.length() > 0 { b.cells[0].length() } else { 0 }
-  let _ = parent.box(fn(wrap : view::View) -> Unit {
-    let _ = wrap.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xs)).says(view::Live::Is(Some(view::said(view::Role::Table, label=msg("file_preview_document_block_table")))))
-    let _ = wrap.box(fn(grid_row : view::View) -> Unit {
-      let _ = grid_row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
-      let _ = grid_row.box(fn(grid : view::View) -> Unit {
-        let _ = grid.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        let columns : Array[view::View] = []
-        let lines : Array[view::View] = []
-        let drop : signals::Signal[Option[(Bool, Double)]] = signals::signal(None)
-        // (each column's options over it)
-        let _ = grid.box(fn(heads : view::View) -> Unit {
-          let _ = heads.row(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_xl + comma_tokens::space_xs, 0.0, 0.0, 0.0)))
-          for c in 0..<cols {
-            let col = c
-            let _ = heads.box(fn(h : view::View) -> Unit {
-              let _ = h.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
-              columns.push(h)
-              table_options(h, layer, msg("file_preview_document_table_column"), fn() {
-                let a = if col < b.aligns.length() { b.aligns[col] } else { "" }
-                [
-                  comma_ui::menu_item(msg("file_preview_document_table_insert_left"), fn() { act(comma_app_state::TableAct::ColumnLeft(col)) }),
-                  comma_ui::menu_item(msg("file_preview_document_table_insert_right"), fn() { act(comma_app_state::TableAct::ColumnRight(col)) }),
-                  comma_ui::menu_item(msg("file_preview_document_table_align_left"), fn() { act(comma_app_state::TableAct::ColumnAlign(col, "left")) }, icon=ic("AlignLeftIcon"), checked=a == "left" || a == "", divided=true),
-                  comma_ui::menu_item(msg("file_preview_document_table_align_center"), fn() { act(comma_app_state::TableAct::ColumnAlign(col, "center")) }, icon=ic("AlignCenterIcon"), checked=a == "center"),
-                  comma_ui::menu_item(msg("file_preview_document_table_align_right"), fn() { act(comma_app_state::TableAct::ColumnAlign(col, "right")) }, icon=ic("AlignRightIcon"), checked=a == "right"),
-                  comma_ui::menu_item(msg("file_preview_document_table_duplicate"), fn() { act(comma_app_state::TableAct::ColumnDuplicate(col)) }, divided=true),
-                  comma_ui::menu_item(msg("file_preview_document_table_clear"), fn() { act(comma_app_state::TableAct::ColumnClear(col)) }),
-                  comma_ui::menu_item(msg("file_preview_document_table_delete_column"), fn() { act(comma_app_state::TableAct::ColumnDelete(col)) }, icon=ic("TrashCanIcon"), danger=true, divided=true),
-                ]
-              }, grid, columns, drop, false, col, act)
-            })
-          }
-        })
-        for r, rowv in b.cells {
-          let rw = r
-          let _ = grid.box(fn(line : view::View) -> Unit {
-            let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
-            lines.push(line)
-            // (each row's options beside it)
-            let _ = line.box(fn(o : view::View) -> Unit {
-              let _ = o.width(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0))
-              table_options(o, layer, msg("file_preview_document_table_row"), fn() {
-                [
-                  comma_ui::menu_item(msg("file_preview_document_table_insert_above"), fn() { act(comma_app_state::TableAct::RowAbove(rw)) }, disabled=rw == 0),
-                  comma_ui::menu_item(msg("file_preview_document_table_insert_below"), fn() { act(comma_app_state::TableAct::RowBelow(rw)) }),
-                  comma_ui::menu_item(msg("file_preview_document_table_duplicate"), fn() { act(comma_app_state::TableAct::RowDuplicate(rw)) }, divided=true),
-                  comma_ui::menu_item(msg("file_preview_document_table_clear"), fn() { act(comma_app_state::TableAct::RowClear(rw)) }),
-                  comma_ui::menu_item(msg("file_preview_document_table_delete_row"), fn() { act(comma_app_state::TableAct::RowDelete(rw)) }, disabled=rw == 0, icon=ic("TrashCanIcon"), danger=true, divided=true),
-                ]
-              }, grid, lines, drop, true, rw, act)
-            })
-            let _ = line.box(fn(cells : view::View) -> Unit {
-              let _ = cells.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true))
-              for c in 0..<cols {
-                let v = if c < rowv.length() { rowv[c] } else { "" }
-                let col = c
-                let _ = cells.box(fn(cell : view::View) -> Unit {
-                  let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
-                  let _ = cell.ground(view::Live::By(fn() { if rw == 0 { comma_ui::colors().markdown_bg_table } else { 0L } }))
-                  let _ = cell.box(fn(edge : view::View) -> Unit {
-                    let _ = edge.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
-                    comma_ui::face(edge, fn() { 0.0 }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().markdown_border_table) })
-                  })
-                  let label = msg("file_preview_document_table_row") + " \{rw + 1} · " + msg("file_preview_document_table_column") + " \{col + 1}"
-                  let _ = page_field(cell, e, at, rw * 1000 + col, v, comma_tokens::type_small, if rw == 0 { comma_tokens::weight_semibold } else { comma_tokens::weight_regular }, fn() { comma_ui::colors().markdown_text_primary }, label)
-                })
-              }
-            })
-          })
-        }
-        for row in [true, false] {
-          let _ = grid.box(fn(rule : view::View) -> Unit {
-            let gutter = comma_tokens::space_xl + comma_tokens::space_xs
-            let _ = rule.points(view::Live::Is(false))
-            if row {
-              let _ = rule.over(view::Live::Is(true), edges=(Some(gutter), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::space_xxs)))
-            } else {
-              let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(comma_tokens::space_lg), None, Some(0.0))).width(view::Live::Is(Some(comma_tokens::space_xxs)))
-            }
-            let _ = rule.offset(view::Live::By(fn() {
-              match drop.get() {
-                Some((_, pos)) => if row { (0.0, pos) } else { (pos, 0.0) }
-                None => (0.0, 0.0)
-              }
-            })).ground(view::Live::By(fn() {
-              match drop.get() {
-                Some((axis, _)) if axis == row => comma_ui::colors().fg_brand_primary
-                _ => 0L
-              }
-            }))
-          })
-        }
-      })
-      let _ = comma_ui::shell_icon_button_node(grid_row, ic("PlusSmallIcon"), fn() { msg("file_preview_document_table_add_column") }, fn() { act(comma_app_state::TableAct::AddColumn) })
-    })
-    let _ = wrap.box(fn(foot : view::View) -> Unit {
-      let _ = foot.row(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_xl + comma_tokens::space_xs, 0.0, 0.0, 0.0)))
-      let _ = comma_ui::button_node(foot, fn() { msg("file_preview_document_table_add_row") }, fn() { act(comma_app_state::TableAct::AddRow) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small)
-    })
-  })
-}
-
-// The header has a menu but cannot be dragged. Measure laid-out lines so a
-// wrapped cell counts at its actual height.
-fn table_options(parent : view::View, layer : comma_ui::Layer, label : String, rows : () -> Array[comma_ui::MenuRow], grid : view::View, spans : Array[view::View], drop : signals::Signal[Option[(Bool, Double)]], row : Bool, from : Int, act : (comma_app_state::TableAct) -> Unit) -> Unit {
-  let first = if row { 1 } else { 0 }
-  let movable = from >= first
-  let open = signals::signal(false)
-  let toggle = fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }
-  let move_to = fn(to : Int) {
-    if to != from && to >= first && to < spans.length() {
-      act(if row { comma_app_state::TableAct::MoveRow(from, to) } else { comma_app_state::TableAct::MoveColumn(from, to) })
-    }
-  }
-  let b = headless::button(parent, fn() { label }, fn(_v : view::View) { toggle() }, fn(h : view::View, _b : headless::Button) -> Unit {
-    let _ = h.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_lg))).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-    let hh = row_hovered(h)
-    let _ = h.ground(view::Live::By(fn() { if hh() || open.get() { comma_ui::colors().bg_secondary_hover } else { 0L } }))
-    let _ = comma_ui::icon_node(h, ic("MoreHorizontalIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().fg_quaternary })
-    comma_ui::ring_node(h, ink=comma_ui::focus_ink_gray())
-  })
-  if movable {
-    let start = signals::ref_new((0.0, 0.0))
-    let _ = b.cursor(view::Live::Is(Some(view::Cursor::Grab))).on_drag(fn(d : view::Drag) {
-      match d.kind {
-        view::DragIs::Down => start.v = (d.wx, d.wy)
-        view::DragIs::Off => drop.set(None)
-        view::DragIs::Moved | view::DragIs::Up => {
-          let dx = d.wx - start.v.0
-          let dy = d.wy - start.v.1
-          // DocumentTableControls.dragStart = 4. Once crossed, stay a drag.
-          if drop.get() is None && dx * dx + dy * dy < 16.0 {
-            if d.kind == view::DragIs::Up { toggle() }
-            return
-          }
-          let pointer = if row { d.wy } else { d.wx }
-          let mut edge = first
-          let mut pos = 0.0
-          for i in first..<spans.length() {
-            let (x, y, w, h) = spans[i].rect()
-            let lo = if row { y } else { x }
-            let size = if row { h } else { w }
-            if pointer < lo + size / 2.0 {
-              pos = lo
-              break
-            }
-            edge = i + 1
-            pos = lo + size
-          }
-          if d.kind == view::DragIs::Up {
-            drop.set(None)
-            move_to(if edge > from { edge - 1 } else { edge })
-          } else {
-            let origin = grid.rect()
-            drop.set(Some((row, pos - (if row { origin.1 } else { origin.0 }))))
-          }
-        }
-      }
-    }, captures=true)
-  }
-  comma_ui::tooltip_node(layer, b, fn() { label }, side=if row { view::Side::Left } else { view::Side::Top },
-    supporting=fn() { if movable { msg("file_preview_document_table_drag") } else { "" } },
-    disabled=fn() { open.get() || drop.get() is Some(_) })
-  comma_ui::menu_node(layer, b, open, fn() {
-    let items : Array[comma_ui::MenuRow] = []
-    if movable {
-      for by in [-1, 1] {
-        let to = from + by
-        if to >= first && to < spans.length() {
-          let arrow = if row { if by < 0 { "↑" } else { "↓" } } else { if by < 0 { "←" } else { "→" } }
-          items.push(comma_ui::menu_item(msg("drive_move") + " " + arrow + " \{to + 1}", fn() { move_to(to) }))
-        }
-      }
-    }
-    for item in rows() { items.push(item) }
-    items
-  }, label~, width=comma_ui::tw(52.0))
-}
-
-// --- The `/` menu's blocks ---------------------------------------------------------------------------------------
-
-///|
-/// What a block of the `/` menu does: turn the block into a kind, or put in a block equation, a link or today's date
-/// (DocumentEditor.tsx `blocks`: the last two go in a line of text).
-#derive(Eq)
-pub enum SlashBlock {
-  SlashTurn(comma_app_state::DocKind)
-  SlashEquation
-  SlashLink
-  SlashDate
-}
-
-///|
-/// The `/` menu's blocks, each with its glyph and name: the kinds a block turns into (`document_block_kinds`), then a
-/// block equation, a link and today's date.
-pub fn document_slash_blocks() -> Array[(SlashBlock, String, String)] {
-  let out : Array[(SlashBlock, String, String)] = []
-  for k in document_block_kinds() {
-    out.push((SlashBlock::SlashTurn(k.0), k.1, k.2))
-  }
-  out.push((SlashBlock::SlashEquation, "FormulaIcon", msg("file_preview_document_block_equation")))
-  out.push((SlashBlock::SlashLink, "ChainLinkIcon", msg("file_preview_document_block_link")))
-  out.push((SlashBlock::SlashDate, "CalendarIcon", msg("file_preview_document_block_date")))
-  out
-}
-
-// (whether a block holds a line of words a link or a date goes into)
-fn takes_inline(k : comma_app_state::DocKind) -> Bool {
-  match k {
-    comma_app_state::DocKind::DocDivider | comma_app_state::DocKind::DocTable | comma_app_state::DocKind::DocCode(_) | comma_app_state::DocKind::DocRaw => false
-    _ => true
-  }
-}
-
-///|
-/// `blocks` with `which` put in at block `at` (a `/` in an empty block, or its handle's menu), and the block to take the
-/// caret: a block equation (`$$` … `$$`) in place of an empty block, else after it; a link (`[words](https://)`, its
-/// address to be written) or today's date (`today`, YYYY-MM-DD) at the end of a block's words, or as a paragraph of its
-/// own after a block that holds none. A kind is `doc_turn_into`'s.
-pub fn doc_slash_put(blocks : Array[comma_app_state::DocBlock], at : Int, which : SlashBlock, link_words : String, today : String) -> (Array[comma_app_state::DocBlock], Int) {
-  if at < 0 || at >= blocks.length() {
-    return (blocks, -1)
-  }
-  let b = blocks[at]
-  let empty = b.text.trim(" \t\n").to_string() == "" && takes_inline(b.kind)
-  match which {
-    SlashBlock::SlashTurn(kind) => (comma_app_state::doc_put(blocks, at, comma_app_state::doc_turn_into(b, kind)), at)
-    SlashBlock::SlashEquation => {
-      let eq = comma_app_state::doc_block(comma_app_state::DocKind::DocRaw, "$$\n\n$$")
-      if empty { (comma_app_state::doc_put(blocks, at, eq), at) } else { (comma_app_state::doc_insert_after(blocks, at, eq), at + 1) }
-    }
-    SlashBlock::SlashLink | SlashBlock::SlashDate => {
-      let words = if which == SlashBlock::SlashLink { "[" + link_words + "](https://)" } else { today }
-      if takes_inline(b.kind) {
-        let sep = if b.text == "" || b.text.ends_with(" ") { "" } else { " " }
-        (comma_app_state::doc_put(blocks, at, comma_app_state::DocBlock::{ ..b, text: b.text + sep + words }), at)
-      } else {
-        (comma_app_state::doc_insert_after(blocks, at, comma_app_state::doc_block(comma_app_state::DocKind::DocParagraph, words)), at + 1)
-      }
-    }
-  }
-}
-
-///|
-/// The date at `ms` (UTC) on this machine's calendar, as YYYY-MM-DD.
-pub fn doc_today(ms : Double) -> String {
-  let local = ms.to_int64() + ui::utc_offset_min(ms).to_int64() * 60000L
-  let days = (if local >= 0L { local } else { local - 86399999L }) / 86400000L
-  let z = days + 719468L
-  let era = (if z >= 0L { z } else { z - 146096L }) / 146097L
-  let doe = z - era * 146097L
-  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
-  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
-  let mp = (5L * doy + 2L) / 153L
-  let d = doy - (153L * mp + 2L) / 5L + 1L
-  let m = if mp < 10L { mp + 3L } else { mp - 9L }
-  let y = yoe + era * 400L + (if m <= 2L { 1L } else { 0L })
-  let two = fn(n : Int64) { if n < 10L { "0\{n}" } else { "\{n}" } }
-  "\{y}-" + two(m) + "-" + two(d)
-}
-
 // --- Pictures ----------------------------------------------------------------------------------------------------
 
 ///|
-/// A picture of the document's own (documentEditorModel.ts `DocumentPicture`): its file's name, its words, its side
-/// ("" left) and its width (0 its own).
+/// A picture of the document's own (documentEditorModel.ts `DocumentPicture`): its file's name, its words, its title,
+/// its side ("" left) and its width (0 its own).
 #derive(Eq)
 pub struct DocPicture {
   src : String
   alt : String
+  title : String
   align : String
   width : Int
 }
@@ -1256,27 +814,7 @@ pub let doc_picture_min_width : Int = 80
 /// Whether `src` names a picture or a video by a file name alone (`documentImageName`): a file that goes with the
 /// document, not an address the page would load.
 pub fn document_image_name(src : String) -> Bool {
-  if src == "" {
-    return false
-  }
-  for i in 0..<src.length() {
-    let c = src.code_unit_at(i)
-    if c == 0x20 || c == 0x09 || c == 0x0A || c == 0x2F || c == 0x5C || c == 0x3F || c == 0x23 || c == 0x3A {
-      return false
-    }
-  }
-  let dot = {
-    let mut k = src.length() - 1
-    while k > 0 && src.code_unit_at(k) != 0x2E {
-      k -= 1
-    }
-    k
-  }
-  if dot <= 0 {
-    return false
-  }
-  let ext = ascii_lower(src.slice(dot + 1, src.length()).to_string())
-  ["png", "jpg", "jpeg", "gif", "webp", "svg", "webm", "mp4", "mov"].contains(ext)
+  comma_app_state::is_document_file(src)
 }
 
 // (an attribute's value in a tag, "" none; its entities read)
@@ -1329,12 +867,28 @@ pub fn doc_picture_of(raw : String) -> Option[DocPicture] {
     if k + 1 >= t.length() || t.code_unit_at(k + 1) != 0x28 {
       return None
     }
-    let src = t.slice(k + 2, t.length() - 1).to_string()
+    // (a title after the name, no quote in it but one escaped)
+    let target = t.slice(k + 2, t.length() - 1).to_string()
+    let mut name = target.length()
+    let mut title = ""
+    let quote = target.index_of(" \"")
+    if quote >= 0 {
+      let mut i = quote + 2
+      while i < target.length() && target.code_unit_at(i) != 0x22 {
+        i += if target.code_unit_at(i) == 0x5C { 2 } else { 1 }
+      }
+      if i != target.length() - 1 {
+        return None
+      }
+      name = quote
+      title = comma_app_state::title_written(target.slice(quote + 2, i).to_string())
+    }
+    let src = target.slice(0, name).to_string()
     if !markdown_safe_name(src) || !document_image_name(src) {
       return None
     }
     let alt = t.slice(2, k).to_string().replace("\\[", "[").replace("\\]", "]").replace("\\\\", "\\")
-    return Some(DocPicture::{ src, alt, align: "", width: 0 })
+    return Some(DocPicture::{ src, alt, title, align: "", width: 0 })
   }
   if !(t.starts_with("<p") && t.ends_with("</p>")) {
     return None
@@ -1357,7 +911,7 @@ pub fn doc_picture_of(raw : String) -> Option[DocPicture] {
     Some(w) => match int_of(w) { Some(n) if n > 0 && n < 100000 => n; _ => return None }
     None => 0
   }
-  let p = DocPicture::{ src, alt: tag_attr(rest, "alt").unwrap_or(""), align: if align == "left" { "" } else { align }, width }
+  let p = DocPicture::{ src, alt: tag_attr(rest, "alt").unwrap_or(""), title: tag_attr(rest, "title").unwrap_or(""), align: if align == "left" { "" } else { align }, width }
   // (one picture or video alone, nothing else in the line: the line as this writes it, `align="left"` and a closing
   // `/>` as written)
   let canon = doc_picture_html(DocPicture::{ ..p, align })
@@ -1374,9 +928,9 @@ fn doc_picture_html(p : DocPicture) -> String {
   let align = if p.align == "left" || p.align == "center" || p.align == "right" { p.align } else { "" }
   let size = if p.width > 0 { " width=\"\{p.width}\"" } else { "" }
   let video = { let l = ascii_lower(p.src); l.ends_with(".webm") || l.ends_with(".mp4") || l.ends_with(".mov") }
-  let words = if p.alt != "" { " alt=\"" + attr_text(p.alt) + "\"" } else { "" }
+  let words = (if p.alt != "" { " alt=\"" + attr_text(p.alt) + "\"" } else { "" }) + (if p.title != "" { " title=\"" + attr_text(p.title) + "\"" } else { "" })
   let src = attr_text(p.src)
-  "<p" + (if align != "" { " align=\"" + align + "\"" } else { "" }) + ">" + (if video { "<video src=\"" + src + "\"" + size + " controls></video>" } else { "<img src=\"" + src + "\"" + words + size + ">" }) + "</p>"
+  "<p" + (if align != "" { " align=\"" + align + "\"" } else { "" }) + ">" + (if video { "<video src=\"" + src + "\"" + words + size + " controls></video>" } else { "<img src=\"" + src + "\"" + words + size + ">" }) + "</p>"
 }
 
 ///|
@@ -1387,7 +941,7 @@ pub fn doc_picture_markdown(p : DocPicture) -> String {
   let side = p.align == "center" || p.align == "right"
   if !side && p.width <= 0 && markdown_safe_name(p.src) {
     let alt = p.alt.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]").replace("\n", " ")
-    return "![" + alt + "](" + p.src + ")"
+    return "![" + alt + "](" + p.src + comma_app_state::title_markdown(p.title.replace("\n", " ")) + ")"
   }
   doc_picture_html(DocPicture::{ ..p, align: if side { p.align } else { "" } })
 }
@@ -1448,6 +1002,8 @@ pub struct DocumentPictures {
   read : (String, String) -> Option[Bytes]
   // (asks for a kept picture's bytes it does not hold yet; told on through `seen`)
   ask : (String, String) -> Unit
+  // (whether a kept picture was asked for and is not there: its words stand for it)
+  gone : (String, String) -> Bool
   // (followed: moves as the host's reads come in, so a picture asked for is drawn once it is here)
   seen : () -> Int
 }
@@ -1466,159 +1022,44 @@ pub fn set_document_pictures(p : Option[DocumentPictures]) -> Unit {
   document_pictures.v = p
 }
 
-///|
-/// Files put in the document `e` at block `at` (dropped or pasted): its pictures (by their names) kept by the host, each
-/// then a block of its own after block `at`, its words its file's name without its extension; anything else left out;
-/// none while the document is being saved.
-pub fn take_pictures(e : DocEditing, at : Int, files : Array[(String, Bytes)]) -> Unit {
-  let host = match document_pictures.v { Some(h) => h; None => return }
-  // (none taken while the document is being saved)
-  if signals::untracked(fn() { e.saving.get() }) {
-    return
-  }
-  let pictures : Array[(String, Bytes)] = []
+// (the pictures among files, by the names they are kept by)
+fn pictures_among(files : Array[(String, Bytes)]) -> Array[(String, Bytes)] {
+  let out : Array[(String, Bytes)] = []
   for f in files {
     let name = doc_picture_file_name(f.0)
     if name != "" {
-      pictures.push((name, f.1))
+      out.push((name, f.1))
     }
   }
+  out
+}
+
+///|
+/// Files put in the document `e` (dropped or pasted): its pictures (by their names) kept by the host, each then a block
+/// of its own after the page's block that holds the place `at` (none: the caret's), its words its file's name without its
+/// extension; anything else left out; none while the document is being saved.
+pub fn take_pictures(e : DocEditing, files : Array[(String, Bytes)], at~ : Int = -1) -> Unit {
+  let host = match document_pictures.v { Some(h) => h; None => return }
+  // (none taken while the document is being saved)
+  if e.held() {
+    return
+  }
+  let pictures = pictures_among(files)
   if pictures.length() == 0 {
     return
   }
-  let names = (host.add)(e.file, pictures)
-  if names.length() == 0 {
-    return
-  }
-  let mut blocks = signals::untracked(fn() { e.blocks.v })
-  let mut after = if at < 0 || at >= blocks.length() { blocks.length() - 1 } else { at }
-  let splice = after + 1
-  for n in names {
+  let put : Array[String] = []
+  for n in (host.add)(e.file, pictures) {
     // (a name the host keeps it by that is no picture's of the document's: not put in)
     if !document_image_name(n) {
       continue
     }
     let dot = { let mut k = n.length() - 1; while k > 0 && n.code_unit_at(k) != 0x2E { k -= 1 }; k }
     let alt = if dot > 0 { n.slice(0, dot).to_string() } else { n }
-    blocks = comma_app_state::doc_insert_after(blocks, after, comma_app_state::doc_block(comma_app_state::DocKind::DocRaw, doc_picture_markdown(DocPicture::{ src: n, alt, align: "", width: 0 })))
-    after += 1
+    put.push(doc_picture_markdown(DocPicture::{ src: n, alt, title: "", align: "", width: 0 }))
   }
-  e.reshape(blocks, splice~)
-}
-
-// (a picture of the document drawn as wide as it was set (the page's width at most) or as the page, at its own
-// ratio, set to its side; either grip dragged sizes it, written back as it is let go)
-fn picture_block(parent : view::View, e : DocEditing, at : Int, p : DocPicture) -> Unit {
-  let host = document_pictures.v
-  let read = fn() { match host { Some(h) => (h.read)(e.file, p.src); None => None } }
-  // (its bytes asked for once where the host does not hold them; drawn as they come)
-  if signals::untracked(read) is None {
-    match host {
-      // (asked once the page is made, never while it is being made)
-      Some(h) => { let _ = ui::after(parent, 1.0, fn() { (h.ask)(e.file, p.src) }) }
-      None => ()
-    }
+  if e.ed.put_kept(if at < 0 { e.ed.sel.from() } else { at }, put, e.now()) {
+    e.did()
+    e.focus()
   }
-  parent.switch_by(fn() { match host { Some(h) => { let _ = (h.seen)(); () }; None => () }; read() is Some(_) }, fn(slot : view::View, _here : Bool) -> Unit {
-    let _ = slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true))
-    picture_frame(slot, e, at, p, signals::untracked(read))
-  })
-}
-
-fn picture_frame(parent : view::View, e : DocEditing, at : Int, p : DocPicture, bytes : Option[Bytes]) -> Unit {
-  let ratio = match bytes {
-    Some(b) => match picture_sides(b) { Some((w, h)) if w > 0 && h > 0 => w.to_double() / h.to_double(); _ => 4.0 / 3.0 }
-    None => 4.0 / 3.0
-  }
-  // The written width survives release. Only the live preview keeps the grips visible.
-  let saved_width = signals::ref_new(p.width)
-  let dragged : signals::Signal[Option[Double]] = signals::signal(None)
-  let from : signals::Ref[(Double, Double)] = signals::ref_new((0.0, 0.0))
-  let _ = parent.box(fn(lane : view::View) -> Unit {
-    let _ = lane.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true))
-    .lies_along(view::Live::Is(if p.align == "center" { view::Lies::Middle } else if p.align == "right" { view::Lies::End } else { view::Lies::Start }))
-    // (the page's width less the block's handle: as wide as the page's column is drawn)
-    let most = fn() {
-      let (_x, _y, w, _h) = match e.page.v { Some(pg) => pg.rect(); None => (0.0, 0.0, 0.0, 0.0) }
-      // (not laid out yet: a default; laid out, the page less the block's handle, 80 at least)
-      if w <= 0.0 {
-        return comma_ui::tw(160.0)
-      }
-      let room = w - comma_tokens::space_xl - comma_tokens::space_xs * 2.0
-      if room > doc_picture_min_width.to_double() { room } else { doc_picture_min_width.to_double() }
-    }
-    let _ = lane.box(fn(frame : view::View) -> Unit {
-      let _ = frame.width(view::Live::By(fn() {
-        let w = match dragged.get() { Some(d) => d; None => saved_width.v.to_double() }
-        if w > 0.0 { Some(w) } else { None }
-      })).grow(view::Live::By(fn() { if dragged.get() is None && saved_width.v <= 0 { 1.0 } else { 0.0 } })).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(doc_picture_min_width.to_double())))
-      .aspect(view::Live::Is(ratio)).radius(view::Live::Is(comma_tokens::radius_lg)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
-      .says(view::Live::Is(Some(view::said(view::Role::Image, label=if p.alt != "" { p.alt } else { p.src }))))
-      match bytes {
-        Some(b) => {
-          let key = "mem:comma-document/" + e.file + "/" + p.src
-          ui::add_image(key, b)
-          let _ = frame.owns(fn() { ui::forget_image(key) })
-          let _ = frame.image(view::Live::Is(Some((key, "", 0)))).image_contains(view::Live::Is(true)).image_fades(view::Live::Is(false))
-        }
-        None => {
-          // (not here (yet): the picture's glyph in its place)
-          let _ = frame.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-          let _ = frame.box(fn(g : view::View) -> Unit {
-            let _ = g.says(view::Live::Is(Some(view::said(view::Role::Status, label="picture-missing:" + p.src))))
-            let _ = comma_ui::icon_node(g, ic("ImageIcon"), comma_tokens::space_4xl, fn() { comma_ui::colors().fg_quaternary })
-          })
-        }
-      }
-      let _ = frame.points(view::Live::Is(true))
-      let frame_hover = row_hovered(frame)
-      let grip_at = fn(end_side : Bool) {
-        let _ = frame.box(fn(grip : view::View) -> Unit {
-          let side = if end_side { (None, Some(0.0), Some(0.0), Some(0.0)) } else { (Some(0.0), Some(0.0), None, Some(0.0)) }
-          let name = if end_side { "picture-width:" } else { "picture-width-start:" }
-          let _ = grip.over(view::Live::Is(true), edges=side).width(view::Live::Is(Some(comma_tokens::space_md)))
-          .lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-          .cursor(view::Live::Is(Some(view::Cursor::ResizeX))).says(view::Live::Is(Some(view::said(view::Role::Separator, label=name + p.src))))
-          .on_drag(fn(d : view::Drag) {
-            match d.kind {
-              view::DragIs::Down => {
-                let (w, _) = frame.laid_size()
-                from.v = (d.wx, w)
-                dragged.set(Some(w))
-              }
-              view::DragIs::Moved => {
-                let (x0, w0) = from.v
-                dragged.set(Some(doc_picture_dragged(w0, d.wx - x0, most(), p.align, end_side~).to_double()))
-              }
-              _ => {
-                match dragged.get() {
-                  Some(w) => {
-                    let width = w.round().to_int()
-                    let (_, w0) = from.v
-                    if width != w0.round().to_int() && !e.saving.get() {
-                      saved_width.v = width
-                      let blocks = signals::untracked(fn() { e.blocks.v })
-                      e.retext(at, comma_app_state::DocBlock::{ ..blocks[at], text: doc_picture_markdown(DocPicture::{ ..p, width }) })
-                    }
-                  }
-                  None => ()
-                }
-                dragged.set(None)
-              }
-            }
-          }, captures=true)
-          let hover = row_hovered(grip)
-          let _ = grip.box(fn(mark : view::View) -> Unit {
-            let _ = mark.points(view::Live::Is(false)).width(view::Live::Is(Some(comma_tokens::space_sm))).height_share(view::Live::Is(0.5)).max_height(view::Live::Is(Some(comma_tokens::space_6xl)))
-            let _ = mark.alpha(view::Live::By(fn() { if frame_hover() || hover() || dragged.get() is Some(_) { 1.0 } else { 0.0 } }))
-            comma_ui::face(mark, fn() { comma_tokens::radius_full }, fn() {
-              if hover() { comma_ui::colors().fg_primary } else { comma_ui::colors().fg_tertiary }
-            }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().bg_primary) })
-          })
-        })
-      }
-      grip_at(false)
-      grip_at(true)
-    })
-  })
 }

@@ -206,20 +206,20 @@ test "P1-138: the theme picker lists six themes with their swatches and separato
     t.run_for(400.0)
   }
   open_menu()
-  let menu = ssa_node(t, view::Role::Menu, msg("settings_theme_select"))
-  let rows = t.all(view::Role::MenuItem, within=menu).length() + t.all(view::Role::MenuItemCheckbox, within=menu).length() + t.all(view::Role::MenuItemRadio, within=menu).length()
+  let menu = ssa_node(t, view::Role::Listbox, msg("settings_theme_select"))
+  let rows = t.all(view::Role::Option, within=menu).length()
   debug_assert(rows == 6, "six themes: \{rows}")
   debug_assert(t.all(view::Role::Separator, within=menu).length() == 3, "three separators")
   let mut swatches = 0
   let (mx, my, mw, mh) = menu.rect
   for d in t.drawn() {
-    if d.words == "Aa" && d.x >= mx && d.x <= mx + mw && d.y >= my && d.y <= my + mh {
+    if d.words == "Aa" && d.alpha > 0.5 && d.x >= mx && d.x <= mx + mw && d.y >= my && d.y <= my + mh {
       swatches += 1
     }
   }
   debug_assert(swatches == 6, "a swatch each: \{swatches}")
   let pick = fn(label : String) {
-    t.click(view::Role::MenuItem, label~)
+    t.click(view::Role::Option, label~)
     t.run_for(400.0)
   }
   pick(msg("settings_appearance_dark"))
@@ -248,7 +248,7 @@ test "P1-252: the font family picker lists this machine's families each in its o
   t.click(view::Role::Button, label=msg("settings_font_family") + ": " + msg("settings_default"))
   t.run_for(400.0)
   for fam in ["Menlo", "PingFang SC"] {
-    debug_assert(t.query(view::Role::MenuItem, label=fam) is Some(_), "\{fam} listed")
+    debug_assert(t.query(view::Role::Option, label=fam) is Some(_), "\{fam} listed")
     let mut in_face = false
     for d in t.drawn() {
       if d.runs.length() == 1 && d.runs[0].text == fam {
@@ -260,10 +260,27 @@ test "P1-252: the font family picker lists this machine's families each in its o
     }
     debug_assert(in_face, "\{fam} drawn in its own face")
   }
-  t.click(view::Role::MenuItem, label="Menlo")
+  t.click(view::Role::Option, label="Menlo")
   t.run_for(400.0)
   debug_assert(m.pref("fontFamily", "") == "Menlo", "kept: \{m.pref("fontFamily", "")}")
   debug_assert(t.family_given(hostapi::face_ui) == "Menlo", "the app's words in Menlo: \{t.family_given(hostapi::face_ui)}")
+  t.dispose()
+  ssa_end()
+}
+
+// React: AppSettingsRoute.tsx `appearance.font-family` (`virtualized`)
+test "P1-252: the font family list is as wide as its dropdown, a family's name longer than it cut" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = page(m)
+  t.set_local_fonts("[\"Menlo\",\"A Family Whose Name Is Far Longer Than The Dropdown It Is Chosen In Condensed\"]")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
+  t.run_for(800.0)
+  let label = msg("settings_font_family") + ": " + msg("settings_default")
+  let trigger = t.get(view::Role::Button, label~).rect.2
+  t.click(view::Role::Button, label~)
+  t.run_for(400.0)
+  let list = t.get(view::Role::Listbox, label=msg("settings_font_family")).rect.2
+  debug_assert((list - trigger).abs() <= 1.5, "as wide as its dropdown: \{list} over \{trigger}")
   t.dispose()
   ssa_end()
 }

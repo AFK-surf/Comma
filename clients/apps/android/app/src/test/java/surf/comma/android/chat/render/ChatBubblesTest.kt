@@ -399,6 +399,102 @@ class ChatBubblesTest {
         assertEquals(0xFF3B7CFF.toInt(), userBitmap.getPixel(bubbleLeft(user) + dp(4f), user.bubbleTopPx + user.bubbleHeightPx / 2))
     }
 
+    private fun texts(row: PreparedChatMessage) = row.blocks.filterIsInstance<PreparedContentBlock.Text>()
+
+    @Test fun `no heading is smaller than the text it opens, and only the large ones differ in size`() {
+        val row = prepare(message(1, ChatRole.AGENT,
+            "# One\n\n## Two\n\n### Three\n\n#### Four\n\n##### Five\n\n###### Six\n\nBody")).single()
+        val sizes = texts(row).map { it.layout.paint.textSize }
+        val headings = sizes.dropLast(1)
+        assertEquals("six headings", 6, headings.size)
+        assertEquals("never larger than the level above", headings.sortedDescending(), headings)
+        assertEquals("the smallest is the body size", sizes.last(), headings.min(), 0f)
+        assertEquals("three sizes over the body", 3, headings.filter { it > sizes.last() }.distinct().size)
+    }
+
+    @Test fun `a heading keeps closer to what it opens than to what it follows`() {
+        val blocks = texts(prepare(message(1, ChatRole.AGENT, "Words\n\n# Title\n\n## Part\n\nMore words")).single())
+        val gaps = blocks.zipWithNext { a, b -> b.yOffsetPx - a.yOffsetPx - a.heightPx }
+        assertTrue("$gaps", gaps[1] < gaps[0] / 2 && gaps[2] < gaps[0] / 2)
+    }
+
+    @Test fun `on a wide screen a bubble of text stops at a readable width`() {
+        val viewport = dp(1024f)
+        val text = List(4) {
+            "Search now returns results while you type, and the list keeps its place when new messages arrive."
+        }.joinToString(" ")
+        for (role in listOf(ChatRole.AGENT, ChatRole.USER)) {
+            val row = prepare(message(1, role, text), viewport = viewport).single()
+            assertTrue("$role ${row.bubbleWidthPx}", row.bubbleWidthPx in dp(500f)..dp(600f))
+        }
+    }
+
+    @Test fun `a list item stands further from the next item than its own lines do`() {
+        val row = prepare(message(1, ChatRole.AGENT, "- one\n- two\n\nWords that wrap onto a second line of the bubble")).single()
+        val (one, two, words) = texts(row)
+        val pitch = words.layout.getLineBaseline(1) - words.layout.getLineBaseline(0)
+        val between = two.yOffsetPx + two.layout.getLineBaseline(0) - one.yOffsetPx - one.layout.getLineBaseline(0)
+        assertTrue("$between between items, $pitch between lines", between >= pitch + dp(4f))
+    }
+
+    @Test fun `Chinese set against a Latin word or a number gets a small space, and the text stays as written`() {
+        val paint = texts(prepare(message(1, ChatRole.AGENT, "Hi")).single()).single().layout.paint
+        fun width(text: CharSequence) = android.text.Layout.getDesiredWidth(text, paint)
+        fun gaps(text: String): Float {
+            val shown = MarkdownSpans.spannable(Md.plain(text))
+            assertEquals(text, shown.toString())
+            return (width(shown) - width(text)) / (paint.textSize * HanLatinGap.EM)
+        }
+        assertEquals("both sides of a word", 2f, gaps("旧版API的"), 0.3f)
+        assertEquals("numbers", 3f, gaps("1月12日"), 0.3f)
+        assertEquals("one already spaced", 0f, gaps("旧版 API 的"), 0f)
+        assertEquals("punctuation", 0f, gaps("好，API。"), 0f)
+        // A link keeps its colour and underline on every character.
+        val link = MarkdownSpans.spannable(MarkdownText("看API文档", listOf(
+            MarkdownSpan(0, 6, MarkdownStyle.LINK, href = "https://example.org"))))
+        assertEquals(width("看API文档"), width(link), 0.01f)
+    }
+
+    @Test fun `a line with a spaced character is as tall as one without`() {
+        val paint = texts(prepare(message(1, ChatRole.AGENT, "Hi")).single()).single().layout.paint
+        fun pitch(text: String): Int {
+            val shown = MarkdownSpans.spannable(Md.plain(text))
+            val layout = android.text.StaticLayout.Builder.obtain(shown, 0, shown.length, paint, dp(200f)).build()
+            assertTrue(layout.lineCount > 2)
+            return layout.getLineBaseline(1) - layout.getLineBaseline(0)
+        }
+        assertEquals(pitch("旧版 API 的下线时间 ".repeat(8)), pitch("旧版API的下线时间".repeat(8)))
+    }
+
+    @Test fun `a line break takes the place of the small space, on both sides of it`() {
+        // Every width breaks the text somewhere else; "12日API" has a space on each side of its character.
+        val text = "旧版API的12日API文档".repeat(3)
+        var broken = 0
+        for (viewport in 240..300) {
+            val layout = texts(prepare(message(1, ChatRole.USER, text), viewport = dp(viewport.toFloat())).single()).single().layout
+            for (line in 0 until layout.lineCount) {
+                val shown = layout.text.subSequence(layout.getLineStart(line), layout.getLineEnd(line)).toString()
+                val inside = shown.zipWithNext().count { (a, b) -> (a.code < 0x80) != (b.code < 0x80) }
+                val gaps = (layout.getLineWidth(line) - layout.paint.measureText(shown)) / (layout.paint.textSize * HanLatinGap.EM)
+                // A line that only has room for its last word without the space goes without it.
+                assertTrue("$shown at $viewport: $gaps spaces for $inside", gaps < inside + 0.6f && gaps > inside - 1.6f)
+                if (line > 0 && (shown[0].code < 0x80) != (layout.text[layout.getLineStart(line) - 1].code < 0x80)) broken++
+            }
+        }
+        assertTrue("some line breaks where a space would be", broken > 0)
+    }
+
+    @Test fun `code in a person's message keeps its characters together`() {
+        val code = MarkdownText("旧版API", listOf(MarkdownSpan(0, 5, MarkdownStyle.CODE)))
+        val shown = MarkdownSpans.spannable(code)
+        assertEquals(0, shown.getSpans(0, shown.length, android.text.style.ReplacementSpan::class.java).size)
+    }
+
+    @Test fun `a divider keeps a wide bubble as narrow as its text`() {
+        val row = prepare(message(1, ChatRole.AGENT, "Above\n\n---\n\nBelow"), viewport = dp(1024f)).single()
+        assertTrue("${row.bubbleWidthPx}", row.bubbleWidthPx <= dp(600f))
+    }
+
     @Test fun `the task page keeps agent text on the page`() {
         val row = prepare(message(1, ChatRole.AGENT, "Plain"), precomputer = MessageLayoutPrecomputer()).single()
         assertFalse(row.drawBubble)

@@ -333,7 +333,7 @@ fn lane_record(app : comma_bridge::DemoApp, b : comma_bridge::Bridge, audio : Au
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0)), "entered")
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "recording", 1)), "told it records")
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(61000L))))
-  audio.heard(AudioEv::Saved(path, 60000L, [].to_imm()))
+  audio.heard(AudioEv::Saved(path, 60000L, ImmArray::new()))
   mh.tick()
   frames(t)
   occ
@@ -627,7 +627,7 @@ test "MoreHost: a transient ReadFailed during recovery or finalize keeps the ent
   debug_assert(app3.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ3, 200, lane_receipt(occ3, "recording", 1)), "recording")
   files3.set(wav3, -2L)
   b3.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(61000L))))
-  audio3.heard(AudioEv::Saved(wav3, 60000L, [].to_imm()))
+  audio3.heard(AudioEv::Saved(wav3, 60000L, ImmArray::new()))
   mh3.tick()
   frames(t3)
   debug_assert(lane_count(app3, "POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ3) == 1, "no discard sent on stop ReadFailed")
@@ -702,7 +702,7 @@ test "MoreHost: finalized recording.path matches on-disk recording/<date>/<file>
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "recording", 1)), "recording")
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(11000L))))
   mh.effect(comma_app_state::MoreCmd::StopMeeting)
-  audio.heard(AudioEv::Saved(wav_path, 10000L, [].to_imm()))
+  audio.heard(AudioEv::Saved(wav_path, 10000L, ImmArray::new()))
   mh.tick()
   frames(t)
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_p\",\"part_size\":8388608}"), "upload begun")
@@ -959,7 +959,7 @@ test "MeetingPresence: matches cross-platform meeting apps + Google Meet URLs; 2
   debug_assert(mh.meeting && !mh.stopping, "still recording at 4s (< 5s grace)")
   mh.observe_processes(65000L, none_on)
   debug_assert(mh.stopping, "auto-stopped at 5s ending grace")
-  audio.heard(AudioEv::Saved(wav_zoom, 23000L, [].to_imm()))
+  audio.heard(AudioEv::Saved(wav_zoom, 23000L, ImmArray::new()))
   mh.tick()
   frames(t)
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_z\",\"part_size\":8388608}"), "auto-stopped Zoom upload started")
@@ -1009,7 +1009,7 @@ test "MeetingPresence: matches cross-platform meeting apps + Google Meet URLs; 2
   files.set(wav_man, 320044L)
   app.host.files.set(wav_man, 320044L)
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(120000L))))
-  audio.heard(AudioEv::Saved(wav_man, 20000L, [].to_imm()))
+  audio.heard(AudioEv::Saved(wav_man, 20000L, ImmArray::new()))
   mh.tick()
   frames(t)
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_m\",\"part_size\":8388608}"), "manual upload started")
@@ -1408,7 +1408,7 @@ test "R2 P1 #10 + P2-5: NoInput stops silent spin, MicRestored emits MicBack, an
 
   // 3. Mid-recording failure preserves partial WAV via SavedInterrupted and surfaces honest interrupted reason after sync.
   b.act(comma_app_state::AppAction::Clock(22000L))
-  audio.heard(AudioEv::SavedInterrupted(wav, 12000L, [].to_imm(), "the microphone stopped"))
+  audio.heard(AudioEv::SavedInterrupted(wav, 12000L, ImmArray::new(), "the microphone stopped"))
   frames(t)
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_int\",\"part_size\":8388608}"), "partial WAV upload started")
   debug_assert(app.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_int/parts/1", 200, "{\"etag\":\"ei\"}"), "partial WAV part")
@@ -1595,7 +1595,7 @@ test "R3 P2-4: Stale Repaired from prior epoch arriving after re-login is droppe
   audio2.heard(AudioEv::Repaired(1, false, ep2 - 1))
   debug_assert(mh2.recovering && mh2.recover_epoch == ep2, "stale Repaired from prior epoch did NOT advance epoch 2 recovery")
   // Legacy untagged "recover" Inspected is rejected.
-  audio2.heard(AudioEv::Inspected("recover", [].to_imm()))
+  audio2.heard(AudioEv::Inspected("recover", ImmArray::new()))
   debug_assert(mh2.recovering, "legacy untagged recover tag rejected")
   // Matching epoch 2 Repaired completes recovery cleanly.
   audio2.heard(AudioEv::Repaired(0, false, ep2))

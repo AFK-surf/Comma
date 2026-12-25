@@ -1,0 +1,152 @@
+// Several toasts at once, as Comma's Toaster has sonner stack them (Toaster.tsx, styles.css `.comma-sonner-toast`): the
+// newest in front, those behind it blank, a gap higher and a twentieth smaller each, three at most; the pointer over them
+// opens the stack and stops their time.
+
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+// (the cards drawn, back to front: a ground of a card's colour a card wide or a little less: x, y, w, h)
+fn tst_cards(t : ui::Tester) -> Array[(Double, Double, Double, Double)] {
+  let out : Array[(Double, Double, Double, Double)] = []
+  for d in t.drawn() {
+    if d.ground == colors().bg_popup_primary && d.alpha > 0.5 && d.w > 300.0 && d.w <= comma_tokens::toast_width_single + 0.5 {
+      let r = (d.x, d.y, d.w, d.h)
+      if out.length() == 0 || out[out.length() - 1] != r {
+        out.push(r)
+      }
+    }
+  }
+  out
+}
+
+fn tst_said(t : ui::Tester, words : String) -> Bool {
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.5 {
+      return true
+    }
+  }
+  false
+}
+
+fn tst_stack(n : Int, stays~ : Double = 10000.0) -> (ui::Tester, Toaster) {
+  set_dark(Some(false))
+  let toaster = Toaster::new()
+  let t = layered(fn(_p : view::View, layer : Layer) { toaster_node(layer, toaster) })
+  t.move_to(10.0, 10.0)
+  for i in 1..<n + 1 {
+    // (the third two lines, the others one: each its own height)
+    cause(fn() { toaster.show("Toast \{i}", description=if i == 3 { "Its details" } else { "" }, stays~) })
+    t.run_shown(100.0)
+  }
+  t.run_shown(600.0)
+  (t, toaster)
+}
+
+fn tst_near(a : Double, b : Double) -> Bool {
+  (a - b).abs() < 0.6
+}
+
+test "toast stack: the newest in front says its words; behind it two blank cards as tall, a gap up and a twentieth smaller each; a fourth unseen" {
+  let (t, _) = tst_stack(4)
+  let cs = tst_cards(t)
+  debug_assert(cs.length() == 3, "three cards seen of four: \{cs.length()}")
+  let front = cs[2]
+  for i in 1..<3 {
+    let c = cs[2 - i]
+    let k = 1.0 - 0.05 * i.to_double()
+    debug_assert(tst_near(c.2, front.2 * k) && tst_near(c.3, front.3 * k), "card \{i} behind is smaller: \{c.2} x \{c.3}")
+    debug_assert(tst_near(c.0 + c.2 / 2.0, front.0 + front.2 / 2.0), "about its middle")
+    debug_assert(tst_near(c.1 + c.3 / 2.0, front.1 + front.3 / 2.0 - comma_tokens::toast_stack_gap * i.to_double()), "and \{i} gaps up: \{c.1}")
+  }
+  debug_assert(tst_said(t, "Toast 4") && !tst_said(t, "Toast 3") && !tst_said(t, "Toast 2") && !tst_said(t, "Toast 1"), "only the front one's words")
+  t.dispose()
+}
+
+test "toast stack: the pointer over it opens it, each card its own height a gap from the next, the words of three; off it, shut again" {
+  let (t, _) = tst_stack(4)
+  let front = tst_cards(t)[2]
+  t.move_to(front.0 + 20.0, front.1 + front.3 / 2.0)
+  t.run_shown(600.0)
+  let cs = tst_cards(t)
+  debug_assert(cs.length() == 3, "still three: \{cs.length()}")
+  debug_assert(tst_said(t, "Toast 4") && tst_said(t, "Toast 3") && tst_said(t, "Its details") && tst_said(t, "Toast 2") && !tst_said(t, "Toast 1"), "three say their words")
+  for i in 0..<2 {
+    debug_assert(tst_near(cs[i].1 + cs[i].3 + comma_tokens::toast_stack_gap, cs[i + 1].1), "a gap between: \{cs[i].1} + \{cs[i].3}, \{cs[i + 1].1}")
+    debug_assert(tst_near(cs[i].2, front.2), "all as wide")
+  }
+  debug_assert(cs[1].3 > cs[0].3 + 5.0 && tst_near(cs[2].1, front.1), "each its own height, the front one where it was")
+  t.move_to(10.0, 10.0)
+  t.run_shown(600.0)
+  debug_assert(!tst_said(t, "Toast 3") && tst_near(tst_cards(t)[1].3, front.3 * 0.95), "shut again")
+  t.dispose()
+}
+
+test "toast stack: open, the gap between two cards keeps it open; no toast goes by its time till the pointer leaves" {
+  let (t, toaster) = tst_stack(3, stays=2000.0)
+  let front = tst_cards(t)[2]
+  t.move_to(front.0 + 20.0, front.1 + front.3 / 2.0)
+  t.run_shown(600.0)
+  t.move_to(front.0 + 20.0, front.1 - comma_tokens::toast_stack_gap / 2.0)
+  t.run_shown(5000.0)
+  let left = fn() { signals::untracked(fn() { toaster.shown.get() }).length() }
+  debug_assert(left() == 3 && tst_said(t, "Toast 1"), "over a gap: open, all three held: \{left()}")
+  t.move_to(10.0, 10.0)
+  t.run_shown(3000.0)
+  debug_assert(left() == 0, "their time goes on once it leaves: \{left()}")
+  t.dispose()
+}
+
+test "toast stack: a card closed in the open stack leaves the rest open and closes its gap; the front one going, the next comes forward" {
+  let (t, toaster) = tst_stack(3)
+  let front = tst_cards(t)[2]
+  t.move_to(front.0 + 20.0, front.1 + front.3 / 2.0)
+  t.run_shown(600.0)
+  let before = tst_cards(t)
+  let ids = signals::untracked(fn() { toaster.shown.get() })
+  cause(fn() { toaster.dismiss(ids[1].id) })
+  t.run_shown(600.0)
+  let cs = tst_cards(t)
+  debug_assert(cs.length() == 2 && tst_said(t, "Toast 1") && !tst_said(t, "Toast 2"), "the second gone, the first still open")
+  debug_assert(tst_near(cs[0].1 + cs[0].3 + comma_tokens::toast_stack_gap, cs[1].1) && cs[0].1 > before[0].1 + 10.0, "into its place")
+  cause(fn() { toaster.dismiss(ids[2].id) })
+  t.move_to(10.0, 10.0)
+  t.run_shown(600.0)
+  let last = tst_cards(t)
+  debug_assert(last.length() == 1 && tst_said(t, "Toast 1") && tst_near(last[0].1 + last[0].3, front.1 + front.3) && tst_near(last[0].2, front.2), "the next at the foot, whole, saying its words")
+  t.dispose()
+}
+
+test "toast stack: a toast comes up from under the foot as it fades in, and the one before it goes back over the same time, with no jump" {
+  let (t, toaster) = tst_stack(1)
+  t.set_fps(120.0)
+  let rest = tst_cards(t)[0]
+  cause(fn() { toaster.show("Newer", stays=10000.0) })
+  t.run_for(17.0)
+  let y = fn(words : String) { t.drawn_of(words).unwrap_or((0.0, -1.0)).1 }
+  let early = y("Newer")
+  t.run_shown(800.0)
+  let there = y("Newer")
+  debug_assert(early > there + 2.0 && early < there + rest.3, "on its way up: \{early} -> \{there}")
+  let cs = tst_cards(t)
+  debug_assert(cs.length() == 2 && tst_near(cs[1].1, rest.1) && cs[0].1 < rest.1, "the older behind, its top over the newer's: \{cs[0].1}")
+  t.dispose()
+}
+
+test "toast stack: the card under the pointer closed, the rest stay open while it goes, and after" {
+  let (t, toaster) = tst_stack(3)
+  let front = tst_cards(t)[2]
+  t.move_to(front.0 + 20.0, front.1 + front.3 / 2.0)
+  t.run_shown(600.0)
+  let second = tst_cards(t)[1]
+  t.move_to(second.0 + 20.0, second.1 + second.3 / 2.0)
+  t.run_shown(300.0)
+  let ids = signals::untracked(fn() { toaster.shown.get() })
+  cause(fn() { toaster.dismiss(ids[1].id) })
+  for i in 0..<7 {
+    t.run_shown(100.0)
+    debug_assert(tst_said(t, "Toast 1") && tst_said(t, "Toast 3"), "open \{(i + 1) * 100} ms after")
+  }
+  t.dispose()
+}

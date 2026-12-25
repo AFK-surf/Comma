@@ -198,6 +198,9 @@ pub struct Notice {
   stays : Bool
   // Its description as a message key, said in the app's language ("" none: `detail`).
   said_detail : String
+  // Who it is about, their face leading it in place of its tone's mark: their name and their picture's media key ("" none:
+  // their initials). ("", "") no one.
+  person : (String, String)
   // The file it is about (its chip, "" none) and how far it got (`0.0..1.0`, its bar; None none): said again under
   // its `key`, in place.
   file_name : String
@@ -231,7 +234,8 @@ pub fn is_active_team_workspace(w : WorkspaceRef) -> Bool {
 
 ///|
 /// What the deck's settled note says was just done (HomeFirstPrinciples.tsx `SettledRecord`): a Task's review
-/// accepted, a reply sent, changes applied, an automation made, a task started (none of these undone), a row dismissed
+/// accepted, a reply sent, changes applied, an automation made, a task handed to Comma, a link opened (none of these
+/// undone), a row dismissed
 /// (Undo keeps it while its dismiss waits) or a card snoozed (Undo brings it back).
 #derive(Eq)
 pub enum SettleKind {
@@ -239,6 +243,7 @@ pub enum SettleKind {
   SettledSent
   SettledApplied
   SettledCreated
+  SettledHanded
   SettledStarted
   SettledDismissed
   SettledSnoozed
@@ -322,6 +327,15 @@ pub enum SurfaceAct {
   DismissTransfers
   // A failed transfer run again (`retryDriveTransfer`): under way again.
   RetryTransfer(Int)
+  // An upload that never began (too large for the hosted Drive, unread): its row goes.
+  DropTransfer(Int)
+  // "Show in Drive" (useRecordingFileActions.ts `reveal`): Drive opened on the folder of the file at this space and path,
+  // the file found by the host.
+  ShowInDrive(String, String)
+  // The file found: its folder open in the list, the file brought to the middle and given the focus.
+  DriveRevealed(String, Array[String], String)
+  // Ask Comma Agent's files are on Home's composer: the selection has done its job, the Floating Router opens.
+  DriveAsked
   // Drive's listing as the core has it (loading, why it failed, cut short).
   DriveStatus(DriveLoad)
   // Drive read again (the window back in front, Try again after a failure).
@@ -340,6 +354,10 @@ pub enum SurfaceAct {
   BrowseTo(Int, String)
   // An address handed to the system's browser.
   OpenExternal(String)
+  // A reference on Home opened inside Comma (RouteScreens.tsx `onOpenInCommaBrowser`): its address and the connection
+  // it was read through ("" not known). A System File, an email or a still.fail chat in its own tab of the sidebar, a
+  // Mini App's address in the app, any other web page as a new one in the sidebar; nothing for another scheme.
+  OpenInComma(String, String)
   // Home's decision deck: a task's card marked done here (and its undo), snoozed until a time (ms).
   MarkReviewDone(String)
   UndoReviewDone(String)
@@ -391,22 +409,19 @@ pub enum SurfaceAct {
   // (`toggle`: the launcher, ⌘J / Ctrl+J, the palette's Open Comma).
   RouterOpen(Bool)
   RouterToggle
-  // User clicked, focused, typed or scrolled inside the open Router (useMarkHomeRouterRead).
+  // A press, a key or the wheel in Router Chat (useMarkHomeRouterRead.ts `acknowledgeOnInteraction`).
   RouterInteract
   // Desktop local Drive node (Synchronicity thin control-plane client).
   DriveLocalUpdated(DriveLocalState)
-  DriveLocalSetSpacesSynced(Array[(String, Bool)])
+  DriveLocalSetSpacesSynced(Array[(String, Bool)], DriveSyncSay)
+  // How turning on the sync of the folders picked went: the picker closed, or left open for another try.
+  DriveLocalSpacesPicked(Bool)
   DriveLocalOpenRoot
   DriveLocalRetrySync
   DriveLocalKeepVersion(String, String)
   // On-demand single-file multi-device version query (when DriveVersionsPanel opens for a file).
   DriveLocalLoadVersions(String)
   DriveLocalKeepOffline(Array[String], Bool)
-  DriveLocalNewFile(String, Array[String], String, String)
-  DriveLocalNewFolder(String, Array[String], String)
-  DriveLocalRename(String, String)
-  DriveLocalMove(Array[String], Array[String])
-  DriveLocalDelete(Array[String])
   DriveLocalAddSpace
   DriveLocalRenameSpace(String, String)
   DriveLocalRemoveSpace(String)
@@ -448,18 +463,15 @@ pub enum SurfaceFx {
   // Saved files put on the clipboard as files (paths; the name the notice says), said as the system answers.
   CopyFiles(Array[String], String)
   SelectWorkspace(String)
+  // The file at a Drive space and path, found once Drive is listed (`SurfaceAct::DriveRevealed`), else said.
+  FindInDrive(String, String)
   // Desktop local Drive node commands carried out by the Synchronicity host.
-  LocalDriveSync(Array[(String, Bool)])
+  LocalDriveSync(Array[(String, Bool)], DriveSyncSay)
   LocalDriveOpenRoot
   LocalDriveRetrySync
   LocalDriveKeepVersion(String, String)
   LocalDriveLoadVersions(String)
   LocalDriveKeepOffline(Array[String], Bool)
-  LocalDriveNewFile(String, Array[String], String, String)
-  LocalDriveNewFolder(String, Array[String], String)
-  LocalDriveRename(String, String)
-  LocalDriveMove(Array[String], Array[String])
-  LocalDriveDelete(Array[String])
   LocalDriveAddSpace
   LocalDriveRenameSpace(String, String)
   LocalDriveRemoveSpace(String)
@@ -470,11 +482,37 @@ pub enum SurfaceFx {
 }
 
 ///|
+/// What is said once spaces' sync is turned on or off (DriveRoute.tsx; a refusal is always said): one space's switch, the
+/// space named (`onSpaceSyncedChange`); the master switch turned off, nothing (`onLocalSyncEnabledChange`); the folders
+/// picked, how many are synced and where (their ids; `onConfirm`).
+#derive(Eq)
+pub enum DriveSyncSay {
+  SaySpace
+  SayNothing
+  SayPicked(Array[String])
+}
+
+///|
+/// The sync picker's confirm: nothing under way, the node turning the picked folders on, or done (the picker closes).
+#derive(Eq)
+pub enum DriveSyncPick {
+  PickIdle
+  PickWorking
+  PickDone
+}
+
+///|
 /// The surfaces' state, as signals the pages read.
 pub struct SurfaceState {
   drive_filter : signals::Signal[DriveFilter]
   transfers : signals::Signal[Array[Transfer]]
   transfers_open : signals::Signal[Bool]
+  // The files checked into Drive's selection, by id (the page empties it as it is made), and the sync picker's confirm.
+  drive_checked : signals::Signal[Array[String]]
+  drive_sync_pick : signals::Signal[DriveSyncPick]
+  // The file a link locates in the list (useDriveFileReveal), which request it is: brought to the middle and given the
+  // focus by the list once its row is there.
+  drive_reveal : signals::Signal[Option[(String, Int)]]
   // Whether the panel was closed by its X: its finished rows go as it next opens.
   mut transfers_dismissed : Bool
   // The downloads made to be copied (`SurfaceAct::CopyDriveFile`): saved, their file goes on the clipboard.
@@ -507,9 +545,17 @@ pub struct SurfaceState {
   // `toast.dismiss(id)`).
   notices_gone : signals::Signal[Array[String]]
   mut sent_backfill_suppressed : Array[String]
+  // The waiting request Create task was pressed on in the Inbox's pane, until its answer ("" none); once it became a
+  // Task, the two while its card leaves (request, task); and the Task then opened in its place, which comes into focus
+  // once ("" none) (TaskRequestInbox.tsx `launching`, `launched`).
+  request_accepting : signals::Signal[String]
+  request_launch : signals::Signal[Option[(String, String)]]
+  request_launched : signals::Signal[String]
   // The waiting requests the arrivals are judged against (`request_arrivals`): the workspace's, None before its first
   // read.
   mut request_arrivals_seen : Option[(String, Array[String])]
+  // The requests whose arrival toast was raised and that still wait: one that no longer does takes its toast away.
+  mut request_toasts_up : Array[String]
   // The last Requests change's result said (`SettingsFeed.request_results`' id).
   mut request_seen : Int
   // What the Router chat's composer is to hold (one more `serial` each time), taken once.
@@ -537,8 +583,14 @@ pub struct SurfaceState {
   router_open : signals::Signal[Bool]
   // Incremented each time an entry asks to focus the floating Router's composer (even when already open).
   router_focus_req : signals::Signal[Int]
-  // Incremented on Router open, focus, click or composer input so MarkHomeRead only fires on real interaction.
+  // Incremented by a press, a key or the wheel in Router Chat, which reads its newest reply (useMarkHomeRouterRead.ts).
   router_interact_rev : signals::Signal[Int]
+  // What each Router Chat on the page does as a key goes down (`AppModel::key_went_down`), by its number.
+  key_hands : signals::Ref[Array[(Int, () -> Unit)]]
+  // Whether Router Chat shows a reply not read yet: the hand in it is told on only then.
+  router_read_due : signals::Ref[Bool]
+  // The other conversation that holds the keyboard ("": none): the window's focus then says nothing of Router Chat.
+  other_chat_focused : signals::Ref[String]
   // Incremented on WorkspaceSwitched / SignedOut so mounted composers clear old workspace text immediately.
   workspace_gen : signals::Signal[Int]
   // Incremented only on explicit user deck actions (dismiss, handle, snooze, approve) so background
@@ -546,6 +598,10 @@ pub struct SurfaceState {
   deck_user_act : signals::Signal[Int]
   // Briefing card focused from Home's daily schedule (turn, review_item_id).
   deck_focus_id : signals::Signal[(Int, String)]
+  // The decisions asked for from outside Home (View › Routines, the palette), kept until Home shows and opens them.
+  deck_open_asked : signals::Signal[Bool]
+  // The decisions open over the window (Home's own to open and close): the window blurs behind them.
+  deck_open : signals::Signal[Bool]
   // Pre-mount / rapid sequential drafts queued for the floating Router composer so none are overwritten.
   draft_queue : Array[String]
   // The models of a computer's chosen lately (screen_models.pion), by Workspace, device and platform.
@@ -560,6 +616,9 @@ pub fn SurfaceState::new() -> SurfaceState {
     drive_filter: signals::signal(DriveFilter::FilterAll),
     transfers: signals::signal([]),
     transfers_open: signals::signal(false),
+    drive_checked: signals::signal([]),
+    drive_sync_pick: signals::signal(DriveSyncPick::PickIdle),
+    drive_reveal: signals::signal(None),
     transfers_dismissed: false,
     copy_after_save: [],
     drive_load: signals::signal(DriveLoad::{ loading: false, error: "", truncated: false }),
@@ -582,7 +641,11 @@ pub fn SurfaceState::new() -> SurfaceState {
     notice_queue: signals::signal([]),
     notices_gone: signals::signal([]),
     sent_backfill_suppressed: [],
+    request_accepting: signals::signal(""),
+    request_launch: signals::signal(None),
+    request_launched: signals::signal(""),
     request_arrivals_seen: None,
+    request_toasts_up: [],
     request_seen: 0,
     draft: signals::signal((0, "")),
     glint: signals::signal(0),
@@ -599,9 +662,14 @@ pub fn SurfaceState::new() -> SurfaceState {
     router_open: signals::signal(false),
     router_focus_req: signals::signal(0),
     router_interact_rev: signals::signal(0),
+    key_hands: signals::ref_new([]),
+    router_read_due: signals::ref_new(false),
+    other_chat_focused: signals::ref_new(""),
     workspace_gen: signals::signal(0),
     deck_user_act: signals::signal(0),
     deck_focus_id: signals::signal((0, "")),
+    deck_open_asked: signals::signal(false),
+    deck_open: signals::signal(false),
     draft_queue: [],
     screen_recent: Map::new(),
     serial: 0,
@@ -658,8 +726,8 @@ pub fn task_link(scheme : String, id : String) -> String {
 
 ///|
 /// A notice said now.
-pub fn AppModel::say(self : AppModel, title : String, detail~ : String = "", detail_zh~ : String = "", tone~ : NoticeTone = NoticeTone::NoticeInfo, title_zh~ : String = "", said~ : String = "", said_args~ : Array[(String, String)] = [], actions~ : Array[(String, AppAction)] = [], tertiary~ : Array[Int] = [], key~ : String = "", stays~ : Bool = false, said_detail~ : String = "", file_name~ : String = "", progress? : Double) -> Unit {
-  let n = Notice::{ serial: self.ui.next(), title, title_zh, detail, detail_zh, tone, said, said_args, actions, tertiary, key, stays, said_detail, file_name, progress }
+pub fn AppModel::say(self : AppModel, title : String, detail~ : String = "", detail_zh~ : String = "", tone~ : NoticeTone = NoticeTone::NoticeInfo, title_zh~ : String = "", said~ : String = "", said_args~ : Array[(String, String)] = [], actions~ : Array[(String, AppAction)] = [], tertiary~ : Array[Int] = [], key~ : String = "", stays~ : Bool = false, said_detail~ : String = "", file_name~ : String = "", progress? : Double, person~ : (String, String) = ("", "")) -> Unit {
+  let n = Notice::{ serial: self.ui.next(), title, title_zh, detail, detail_zh, tone, said, said_args, actions, tertiary, key, stays, said_detail, person, file_name, progress }
   self.ui.notice.set(Some(n))
   let q = signals::untracked(fn() { self.ui.notice_queue.get() }).copy()
   q.push(n)
@@ -1090,9 +1158,8 @@ fn AppModel::without_accepting(self : AppModel, id : String) -> Unit {
 /// Drive has no node (drive/index.ts:278-281), whatever a sheet opened before the switch still asks.
 pub fn SurfaceAct::local_drive_write(self : SurfaceAct) -> Bool {
   match self {
-    SurfaceAct::DriveLocalSetSpacesSynced(_) | SurfaceAct::DriveLocalRetrySync | SurfaceAct::DriveLocalKeepVersion(_, _)
-    | SurfaceAct::DriveLocalKeepOffline(_, _) | SurfaceAct::DriveLocalNewFile(_, _, _, _) | SurfaceAct::DriveLocalNewFolder(_, _, _)
-    | SurfaceAct::DriveLocalRename(_, _) | SurfaceAct::DriveLocalMove(_, _) | SurfaceAct::DriveLocalDelete(_)
+    SurfaceAct::DriveLocalSetSpacesSynced(_, _) | SurfaceAct::DriveLocalRetrySync | SurfaceAct::DriveLocalKeepVersion(_, _)
+    | SurfaceAct::DriveLocalKeepOffline(_, _)
     | SurfaceAct::DriveLocalAddSpace | SurfaceAct::DriveLocalRenameSpace(_, _) | SurfaceAct::DriveLocalRemoveSpace(_)
     | SurfaceAct::DriveLocalSetView(_, _) => true
     _ => false
@@ -1140,6 +1207,33 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
           }
         None => none
       }
+    SurfaceAct::DropTransfer(id) => {
+      let keep : Array[Transfer] = []
+      for t in signals::untracked(fn() { ui.transfers.get() }) {
+        if t.id != id {
+          keep.push(t)
+        }
+      }
+      ui.transfers.set(keep)
+      none
+    }
+    SurfaceAct::ShowInDrive(space, path) => {
+      let fx = self.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+      fx.push(Effect::Surface(SurfaceFx::FindInDrive(space, path)))
+      fx
+    }
+    SurfaceAct::DriveRevealed(space, folder, id) => {
+      let fx = self.dispatch(AppAction::OpenDriveSpace(space))
+      for x in self.dispatch(AppAction::OpenDrivePath(folder)) {
+        fx.push(x)
+      }
+      ui.drive_reveal.set(Some((id, ui.next())))
+      fx
+    }
+    SurfaceAct::DriveAsked => {
+      ui.drive_checked.set([])
+      self.surface(SurfaceAct::RouterOpen(true))
+    }
     SurfaceAct::DriveStatus(load) => {
       if signals::untracked(fn() { ui.drive_load.get() }) != load {
         ui.drive_load.set(load)
@@ -1153,7 +1247,7 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
     SurfaceAct::Picked(p, files) => self.admit_picked(self.thread_now(), p, files)
     SurfaceAct::PickedFor(thread, p, files) => self.admit_picked(thread, p, files)
     SurfaceAct::DownloadFile(fid) =>
-      match find_file(signals::untracked(fn() { self.files.get() }), fid) {
+      match self.file_to_save(fid) {
         Some(f) => {
           if f.folder {
             return none
@@ -1168,9 +1262,8 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       }
     SurfaceAct::DownloadFiles(fids) => {
       let picked : Array[DriveFile] = []
-      let all = signals::untracked(fn() { self.files.get() })
       for fid in fids {
-        match find_file(all, fid) {
+        match self.file_to_save(fid) {
           Some(f) => if !f.folder { picked.push(f) }
           None => ()
         }
@@ -1297,6 +1390,24 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       self.sidebar_tab.set(SidebarTab::Browser)
       self.sidebar_pages_held()
       none
+    }
+    SurfaceAct::OpenInComma(url, source) => {
+      match parse_system_file_link(url) {
+        Some(path) => return self.sidebar_open_tab(SideTab::Drive(system_file_tab(path)))
+        None => ()
+      }
+      if link_tab_kind(url) != "" {
+        return self.sidebar_acted(SidebarAct::OpenLinkFrom(url, source))
+      }
+      if parse_mini_app_run_link(url) is Some(_) {
+        return self.surface(SurfaceAct::OpenExternal(url))
+      }
+      if !starts_with_scheme(ecma_string::trim(url)) || browser_address(url) == "" {
+        return none
+      }
+      let fx = self.surface(SurfaceAct::OpenBrowserTab(url))
+      self.sidebar_opened(true)
+      fx
     }
     SurfaceAct::SelectBrowserTab(id) => self.sidebar_select("page:\{id}")
     SurfaceAct::CloseBrowserTab(id) => self.sidebar_close(["page:\{id}"])
@@ -1697,12 +1808,22 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       }
       none
     }
-    SurfaceAct::DriveLocalSetSpacesSynced(changes) => {
-      if changes.length() == 0 {
+    SurfaceAct::DriveLocalSetSpacesSynced(changes, say) => {
+      let picked = say is DriveSyncSay::SayPicked(_)
+      if picked {
+        ui.drive_sync_pick.set(DriveSyncPick::PickWorking)
+      }
+      if changes.length() == 0 && !picked {
         none
       } else {
-        [Effect::Surface(SurfaceFx::LocalDriveSync(changes))]
+        [Effect::Surface(SurfaceFx::LocalDriveSync(changes, say))]
       }
+    }
+    SurfaceAct::DriveLocalSpacesPicked(ok) => {
+      if signals::untracked(fn() { ui.drive_sync_pick.get() }) == DriveSyncPick::PickWorking {
+        ui.drive_sync_pick.set(if ok { DriveSyncPick::PickDone } else { DriveSyncPick::PickIdle })
+      }
+      none
     }
     SurfaceAct::DriveLocalOpenRoot => [Effect::Surface(SurfaceFx::LocalDriveOpenRoot)]
     SurfaceAct::DriveLocalRetrySync => [Effect::Surface(SurfaceFx::LocalDriveRetrySync)]
@@ -1711,16 +1832,6 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       if fid == "" { none } else { [Effect::Surface(SurfaceFx::LocalDriveLoadVersions(fid))] }
     SurfaceAct::DriveLocalKeepOffline(fids, keep) =>
       if fids.length() == 0 { none } else { [Effect::Surface(SurfaceFx::LocalDriveKeepOffline(fids, keep))] }
-    SurfaceAct::DriveLocalNewFile(space, folder, name, content) =>
-      if name == "" { none } else { [Effect::Surface(SurfaceFx::LocalDriveNewFile(space, folder, name, content))] }
-    SurfaceAct::DriveLocalNewFolder(space, folder, name) =>
-      if name == "" { none } else { [Effect::Surface(SurfaceFx::LocalDriveNewFolder(space, folder, name))] }
-    SurfaceAct::DriveLocalRename(fid, name) =>
-      if fid == "" || name == "" { none } else { [Effect::Surface(SurfaceFx::LocalDriveRename(fid, name))] }
-    SurfaceAct::DriveLocalMove(fids, target_folder) =>
-      if fids.length() == 0 { none } else { [Effect::Surface(SurfaceFx::LocalDriveMove(fids, target_folder))] }
-    SurfaceAct::DriveLocalDelete(fids) =>
-      if fids.length() == 0 { none } else { [Effect::Surface(SurfaceFx::LocalDriveDelete(fids))] }
     SurfaceAct::DriveLocalAddSpace => [Effect::Surface(SurfaceFx::LocalDriveAddSpace)]
     SurfaceAct::DriveLocalRenameSpace(space, name) =>
       if space == "" || name == "" { none } else { [Effect::Surface(SurfaceFx::LocalDriveRenameSpace(space, name))] }
@@ -1929,4 +2040,19 @@ pub fn plan_batch_download(files : Array[DriveFile], base : Array[String], root 
   let named = root.trim(" ").to_string()
   let folder = if named != "" { named } else if base.length() > 0 { base[base.length() - 1] } else { "Drive" }
   (download_safe_name(folder), subs)
+}
+
+// (the file a download is of: Drive's by its id, or a System File by its own (`system_file_tab`), listed or not)
+fn AppModel::file_to_save(self : AppModel, fid : String) -> Option[DriveFile] {
+  match system_file_path(fid) {
+    Some(p) => {
+      for r in signals::untracked(fn() { self.more.system_files.get() }).files {
+        if r.path == p {
+          return system_drive_file(r)
+        }
+      }
+      system_drive_file(SystemFileRow::{ path: p, size: 0L, hash: "", modified_ms: 0L })
+    }
+    None => find_file(signals::untracked(fn() { self.files.get() }), fid)
+  }
 }

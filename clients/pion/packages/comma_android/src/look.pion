@@ -1,0 +1,26 @@
+///| Comma's look over invar-ui's mobile components: the library's own (white paper, solid surfaces, its springs) with
+///| Comma's brand as the accent, light or dark as the app is, the words of the components in the app's language, and the
+///| icons in them moving as they change. Every page reads its colors, sizes and springs from `mobile_tokens` through this.
+
+import "comma_app"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "mobile_tokens"
+import "mobile_ui"
+import "view"
+
+///| The preset of the app now (followed).
+pub fn comma_preset() -> mobile_tokens::MobilePreset {
+  mobile_tokens::MobilePreset::default().with_brand(comma_tokens::palette_brand_400).with_dark(comma_ui::is_dark())
+}
+
+///| Gives `root` the look, its language and its icons' motion.
+#render_thread
+pub fn provide_comma_look(root : view::View) -> Unit {
+  mobile_tokens::provide_preset(root, comma_preset)
+  mobile_tokens::provide_icon_motion(root)
+  mobile_ui::provide_words(root, fn() {
+    if comma_app::locale() == comma_i18n::Locale::ZhCn { mobile_ui::Words::zh() } else { mobile_ui::Words::en() }
+  })
+}

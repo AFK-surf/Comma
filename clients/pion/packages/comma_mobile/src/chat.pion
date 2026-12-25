@@ -12,6 +12,7 @@
 // (collapsed): the + in its own 44 glass circle, 8 before the field's glass (22 rounded, 44 high, its words 16 in, the
 // microphone and Send (a 32 brand circle with the up arrow 18) in the 88 at its end), 12 in and 8 over and under.
 
+import "comma_phone"
 import "comma_app"
 import "comma_app_state"
 import "comma_icons"
@@ -23,9 +24,10 @@ import "signals"
 import "ui"
 import "view"
 
-// (CommaTheme.messageFont `.body`, its Markdown on the same line)
+// (CommaTheme.messageFont `.body`, its Markdown on the same line; MarkdownStyle.heading: the first level at `.title3`, the
+// others at the body size)
 fn md_role() -> comma_tokens::TypeRole {
-  type_body
+  type_reply
 }
 
 // (ChatTranscriptView+Rows: a bubble keeps 42 clear of the far side)
@@ -48,7 +50,7 @@ pub fn mine_bubble(parent : view::View, words : String) -> view::View {
       let _ = b.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).radius(view::Live::Is(bubble_radius)).ground(view::Live::By(brand)).padding(view::Live::Is((13.0, 10.0, 13.0, 10.0)))
       let _ = comma_ui::bubble_tail_node(b, comma_ui::BubbleSide::Mine, brand)
       let _ = b.box(fn(w : view::View) -> Unit {
-        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(words), look=look(type_body, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_white }))
+        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(words), look=look(type_person, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_white }))
       })
     })
   })
@@ -120,8 +122,8 @@ pub fn agent_message(parent : view::View, msg : comma_app_state::Message, model 
                 })
               }
               // (MarkdownTableView: no bubble, compact tables keep their intrinsic width)
-              markdown::Block::Table(_, head, rows) => { let _ = comma_app::table_node(col, head, rows, model~) }
-              _ => { let _ = agent_bubble(col, fn(b : view::View) { comma_app::md_blocks(b, slot, role=md_role(), heading_role=type_title3, model~) }) }
+              markdown::Block::Table(aligns, head, rows) => { let _ = comma_app::table_node(col, head, rows, aligns~, model~) }
+              _ => { let _ = agent_bubble(col, fn(b : view::View) { comma_app::md_blocks(b, slot, role=md_role(), heading_role=type_title3, subheading_role=md_role(), quote_pad=(comma_tokens::space_xl, 0.0), phone=true, model~) }) }
             }
           }
         }
@@ -318,7 +320,7 @@ fn transcript_row(slot : view::View, m : comma_app_state::Message, top : Double,
     let _ = slot.box(fn(body : view::View) -> Unit {
       let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_sm))
       if says_who {
-        let _ = comma_app::words_node(body, fn() { actor_name(m.from) }, type_footnote, ink_tertiary).padding(view::Live::Is((13.0, 0.0, 0.0, 0.0)))
+        let _ = comma_app::words_node(body, fn() { comma_phone::actor_name(m.from) }, type_footnote, ink_tertiary).padding(view::Live::Is((13.0, 0.0, 0.0, 0.0)))
       }
       let _ = agent_message(body, m, model, open)
     })
@@ -346,13 +348,6 @@ pub fn agent_avatar(parent : view::View, role_label : String) -> view::View {
 // (CommaTheme.agentAvatar: #706FFC light, #9594FC dark)
 fn agent_avatar_ground() -> Int64 {
   if comma_ui::is_dark() { 0x9594FCFFL } else { 0x706FFCFFL }
-}
-
-///|
-/// Who wrote an agent's message in a Task, as the sheet says it (`conversationChannel.ts` actorRole: the Router for its
-/// `delegator` role label, else the Worker).
-pub fn actor_name(role_label : String) -> String {
-  if role_label == "delegator" { "Comma" } else { comma_app::msg("chat_actor_worker") }
 }
 
 ///|
@@ -509,7 +504,7 @@ fn attachment_strip(parent : view::View, m : comma_app_state::AppModel, fs : Arr
         let _ = c.box(fn(w : view::View) -> Unit {
           let _ = w.max_width(view::Live::Is(Some(160.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
           let _ = comma_app::words_node(w, fn() { a.name }, type_footnote, ink_primary, weight=weight_medium, max_lines=1)
-          let _ = comma_app::words_node(w, fn() { attach_stage_words(a.stage) }, type_caption, fn() { match a.stage { comma_app_state::AttachStage::AttachRefused(_) => error(); _ => ink_tertiary() } }, max_lines=1)
+          let _ = comma_app::words_node(w, fn() { comma_phone::attach_stage_words(a.stage) }, type_caption, fn() { match a.stage { comma_app_state::AttachStage::AttachRefused(_) => error(); _ => ink_tertiary() } }, max_lines=1)
         })
         let _ = comma_app::plain_button(c, fn() { comma_app::en_zh("Remove " + a.name, "移除 " + a.name) }, fn() {
           m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RemoveAttachment(id)))
@@ -520,16 +515,6 @@ fn attachment_strip(parent : view::View, m : comma_app_state::AppModel, fs : Arr
       })
     }
   }, fill=false, bar=false)
-}
-
-///|
-/// What an attachment's chip says under its name: uploading, ready, or why it was refused.
-pub fn attach_stage_words(s : comma_app_state::AttachStage) -> String {
-  match s {
-    comma_app_state::AttachStage::Attaching => comma_app::msg("chat_uploading")
-    comma_app_state::AttachStage::Attached(_) => comma_app::en_zh("Ready", "已就绪")
-    comma_app_state::AttachStage::AttachRefused(why) => why
-  }
 }
 
 // (ConversationComposer: the visible Send circle 32 in its 44 corner)
@@ -628,7 +613,7 @@ pub fn task_sheet(parent : view::View, m : comma_app_state::AppModel, nav : Mobi
               st.switch_by(fn() { match task() { Some(x) => x.state; None => comma_app_state::TaskState::InProgress } }, fn(row : view::View, s : comma_app_state::TaskState) -> Unit {
                 let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
                 let _ = comma_app::status_glyph_node(row, s, 11.0)
-                let _ = comma_app::words_node(row, fn() { bucket_label(s) }, type_footnote, ink_quaternary, weight=weight_medium)
+                let _ = comma_app::words_node(row, fn() { comma_phone::bucket_label(s) }, type_footnote, ink_quaternary, weight=weight_medium)
                 let _ = comma_ui::icon_node(row, comma_icons::outlined_chevron_down_small, 14.0, ink_placeholder)
               })
             })

@@ -940,5 +940,32 @@ defmodule SalixStore.GroupTriageTest do
                since_all,
                reason_codes: ["cmft_router_low_signal"]
              )
+
+    # 6. Bot-only reply an earlier release sent for the Router -> counted
+    {:ok, :appended, b6} =
+      GroupTriage.append_ambient_message(
+        context(),
+        Map.merge(message("b6", 7, "alert 6"), %{sender_id: "B0MAIL", sender_type: "app"}),
+        at(50_000)
+      )
+
+    {:ok, [_]} = GroupTriage.claim_due_batches("w1", 8, at(59_000))
+
+    :ok =
+      GroupTriage.complete_batch(
+        b6,
+        "w1",
+        %{state: "applied", decision_kind: "reply", reason_code: "operator_fork_reply"},
+        at(59_100)
+      )
+
+    assert {:ok, 3} =
+             GroupTriage.count_recent_operator_bot_wakes(
+               @tenant,
+               "lark",
+               "con_rd",
+               "oc_rd",
+               since_all
+             )
   end
 end

@@ -108,6 +108,7 @@ test "station Task entry: Home's decisions ask of the Salix Task alone; the Task
   t.run_shown(700.0)
   debug_assert(ste_shows(t, "Merge the branch") && ste_shows(t, "Ship the notes"), "both on the Tasks page")
   t.dispose()
+  r.b.assert_current()
 }
 
 test "station Task entry: its conversation offers Accept once its chat asks nothing, accepts on its station, says a refusal and is gone once done" {
@@ -149,4 +150,5 @@ test "station Task entry: its conversation offers Accept once its chat asks noth
   debug_assert(t.query(view::Role::Button, label=accept) is None && h.core.task_review(STE_TASK) is None, "done: no action left")
   debug_assert(ste_salix(r) == 0, "Salix asked nothing of it")
   t.dispose()
+  r.b.assert_current()
 }

@@ -31,7 +31,7 @@ pub struct FakeHost {
   pub closed_streams : Array[Int]
   mut gate : Option[comma_protocol::SessionLease]
   // Main's credential store: the same book the native vault keeps (vault_book.pion).
-  book : VaultBook
+  pub book : VaultBook
   pub store : Map[String, String]
   pub google_windows : Array[(Int, String, String)]
   // The return page's language each Google sign-in was opened with, by window.

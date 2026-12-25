@@ -1,0 +1,280 @@
+// Wave 4.5A: an archive's tree, a table, a JSON file, a document edited as blocks, a file kept offline, an upload's retry.
+// Its pictures, in the order shot_pages (main.pion) lists them, with what each is drawn from and does first.
+
+import "comma_app"
+import "comma_app_state"
+import "view"
+
+fn wave45a_pages() -> Array[(String, Double, Double, Int)] {
+  [
+    // Wave 4.5A, every value made up: an archive's tree (950), a large table (951), a JSON document's tree and its
+    // source (952), a document edited as blocks and its table's column options (953), Keep Offline's toast over a
+    // kept row (954), an upload's retry after its bytes were let go (955), a document's own pictures (956)
+    ("95-wave45a-archive", 1440.0, 900.0, 950),
+    ("95-wave45a-csv", 1440.0, 900.0, 951),
+    // (P-35B: General's `/new-task` choices' editor)
+    ("98-p35b-new-task-choices", 1440.0, 900.0, 9835),
+    ("95-wave45a-json-tree", 1440.0, 900.0, 952),
+    ("95-wave45a-json-source", 1440.0, 900.0, 952),
+    ("95-wave45a-document-editor", 1440.0, 900.0, 953),
+    ("95-wave45a-document-table-menu", 1440.0, 900.0, 953),
+    ("95-wave45a-document-format", 1440.0, 900.0, 953),
+    ("95-wave45a-document-cells", 1440.0, 900.0, 953),
+    ("95-wave45a-document-read", 1440.0, 900.0, 953),
+    ("95-wave45a-document-picture", 1440.0, 900.0, 956),
+    ("95-wave45a-document-kept", 1440.0, 900.0, 957),
+    ("95-wave45a-document-kept-source", 1440.0, 900.0, 957),
+    ("95-wave45a-document-wide-table", 1440.0, 900.0, 958),
+    ("95-wave45a-document-outline", 500.0, 560.0, 959),
+    ("95-wave45a-keep-offline", 1440.0, 900.0, 954),
+    ("95-wave45a-upload-retry-expired", 1440.0, 900.0, 955),
+  ]
+}
+
+// (a picture of these drawn on a page of its own: whether `which` was one)
+fn wave45a_own_page(root : view::View, which : Int, w : Double, h : Double) -> Bool {
+  if which == 959 {
+    outline_shot_page(root)
+    return true
+  }
+  if which >= 950 && which <= 958 {
+    wave45a_shot_page(root, which, w, h)
+    return true
+  }
+  false
+}
+
+// (what the app holds in picture `which`, over the fixture: app_page.pion)
+fn wave45a_state(m : comma_app_state::AppModel, which : Int) -> Unit {
+  match which {
+    // (P-35B: General's `/new-task` with its choices remembered: the toggle and, under it, the editor of them)
+    9835 => {
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::slash_new_task_remember_pref, "true"))))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+    }
+    _ => ()
+  }
+}
+
+// (what is done to picture `name` before it is taken, as a person would; "" nothing)
+fn wave45a_script(name : String) -> String {
+  if name == "95-wave45a-json-source" {
+    "tap " + comma_app::msg("file_preview_view_source") + "\nwait 600"
+  } else if name == "95-wave45a-document-table-menu" {
+    "wait 800\ntapxy 1051 571\nwait 400\ntap " + comma_app::msg("file_preview_document_table_column") + "\nwait 600"
+  } else if name == "95-wave45a-document-cells" {
+    "wait 800\ndrag 1051 571 122 45 300\nwait 600"
+  } else if name == "95-wave45a-document-read" {
+    "tap " + comma_app::msg("drive_editor_cancel") + "\nwait 600"
+  } else if name == "95-wave45a-document-format" {
+    "wait 800\ndrag 1070 210 168 0 300\nwait 600"
+  } else if name == "95-wave45a-document-picture" {
+    "wait 800\ntapxy 1190 330\nwait 600"
+  } else if name == "95-wave45a-document-kept-source" {
+    "wait 800\ntapxy 1190 260\nwait 100\ntapxy 1190 260\nwait 600"
+  } else if name == "95-wave45a-document-wide-table" {
+    "wait 800\ntapxy 1100 260\nwait 600"
+  } else if name == "95-wave45a-document-outline" {
+    "wait 800\ntap " + comma_app::msg("file_preview_document_outline") + "\nwait 600"
+  } else if name == "98-p35b-new-task-choices" {
+    "wheel 1900\nwait 600"
+  } else {
+    ""
+  }
+}
+
+// (a stored ZIP of `parts` (path, body), each entry's DOS time 2026-12-13 09:30: what an archive's preview reads)
+fn w45_zip(parts : Array[(String, String)]) -> Bytes {
+  let out : Array[Int] = []
+  let central : Array[Int] = []
+  let le16 = fn(a : Array[Int], v : Int) { a.push(v & 0xFF); a.push((v >> 8) & 0xFF) }
+  let le32 = fn(a : Array[Int], v : Int) { a.push(v & 0xFF); a.push((v >> 8) & 0xFF); a.push((v >> 16) & 0xFF); a.push((v >> 24) & 0xFF) }
+  let time = (9 << 11) | (30 << 5)
+  let date = ((2026 - 1980) << 9) | (12 << 5) | 13
+  for p in parts {
+    let (name, body) = p
+    let at = out.length()
+    le32(out, 0x04034B50)
+    le16(out, 20)
+    le16(out, 0x0800)
+    le16(out, 0)
+    le16(out, time)
+    le16(out, date)
+    le32(out, 0)
+    le32(out, body.length())
+    le32(out, body.length())
+    le16(out, name.length())
+    le16(out, 0)
+    for i in 0..<name.length() {
+      out.push(name.code_unit_at(i))
+    }
+    for i in 0..<body.length() {
+      out.push(body.code_unit_at(i))
+    }
+    le32(central, 0x02014B50)
+    le16(central, 20)
+    le16(central, 20)
+    le16(central, 0x0800)
+    le16(central, 0)
+    le16(central, time)
+    le16(central, date)
+    le32(central, 0)
+    le32(central, body.length())
+    le32(central, body.length())
+    le16(central, name.length())
+    le16(central, 0)
+    le16(central, 0)
+    le16(central, 0)
+    le16(central, 0)
+    le32(central, 0)
+    le32(central, at)
+    for i in 0..<name.length() {
+      central.push(name.code_unit_at(i))
+    }
+  }
+  let cd_at = out.length()
+  for c in central {
+    out.push(c)
+  }
+  le32(out, 0x06054B50)
+  le16(out, 0)
+  le16(out, 0)
+  le16(out, parts.length())
+  le16(out, parts.length())
+  le32(out, central.length())
+  le32(out, cd_at)
+  le16(out, 0)
+  let b = Bytes::new(out.length())
+  for i, x in out {
+    b[i] = x.to_byte()
+  }
+  b
+}
+
+fn w45_repeat(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _i in 0..<n {
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+// (Wave 4.5A's pictures, every value made up)
+fn wave45a_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), w~, h~, platform=comma_app_state::Platform::MacOS, tasks=[])
+  let _ = m.dispatch(comma_app_state::AppAction::AccountSwitched("u-lin"))
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms))
+  let files = comma_app_state::fixture_files()
+  let now = comma_app_state::fixture_now_ms
+  let add = fn(id : String, name : String, size : Int64, kind : comma_app_state::FileKind, body : String) {
+    files.push(comma_app_state::DriveFile::{ id, space: "s-smoke", path: [], name, folder: false, size, modified_ms: now - 45000L, versions: 1, kind, body, mime: "" })
+  }
+  let zip = w45_zip([
+    ("comma-desktop/", ""),
+    ("comma-desktop/README.md", "# Comma desktop\n" + w45_repeat("Release notes and setup.\n", 40)),
+    ("comma-desktop/package.json", "{\"name\":\"comma-desktop\"}" + w45_repeat(" ", 900)),
+    ("comma-desktop/src/main.ts", w45_repeat("export const main = () => 1\n", 120)),
+    ("comma-desktop/src/window.ts", w45_repeat("export const window = 2\n", 380)),
+    ("comma-desktop/src/updater/feed.ts", w45_repeat("export const feed = 3\n", 90)),
+    ("comma-desktop/src/updater/patch.ts", w45_repeat("export const patch = 4\n", 60)),
+    ("comma-desktop/assets/icon-2.png", w45_repeat("x", 2048)),
+    ("comma-desktop/assets/icon-10.png", w45_repeat("x", 8192)),
+    ("comma-desktop/assets/splash.svg", w45_repeat("x", 4300)),
+    ("comma-desktop/LICENSE", w45_repeat("MIT ", 300)),
+  ])
+  let csv = StringBuilder::new()
+  csv.write_string("region,quarter,revenue,growth,owner,report\n")
+  let regions = ["North", "South", "East", "West", "Central"]
+  for i in 0..<640 {
+    csv.write_string(regions[i % 5] + ",Q\{i % 4 + 1} 2026,\{12000 + i * 37},\{i % 17 - 4}.5%,owner\{i % 9}@example.com,https://example.com/r/\{i}\n")
+  }
+  let json = "{\n  \"name\": \"comma-desktop\",\n  \"version\": \"2.0.0-pion.118\",\n  \"build\": 12345678901234567890,\n  \"channels\": [\"staging\", \"stable\"],\n  \"updater\": {\n    \"feed\": \"https://example.com/feed\",\n    \"interval_minutes\": 30,\n    \"delta\": true,\n    \"mirror\": null\n  },\n  \"platforms\": [\n    { \"os\": \"macos\", \"arch\": \"arm64\", \"signed\": true },\n    { \"os\": \"windows\", \"arch\": \"x64\", \"signed\": false }\n  ],\n  \"owners\": { \"release\": \"lin@example.com\", \"qa\": \"kai@example.com\" }\n}\n"
+  add("f-zip", "comma-desktop-2.0.zip", zip.length().to_int64(), comma_app_state::FileKind::KindOther, "")
+  add("f-csv", "regional-revenue.csv", csv.to_string().length().to_int64(), comma_app_state::FileKind::KindOther, "")
+  add("f-json", "release.json", json.length().to_int64(), comma_app_state::FileKind::KindCode, json)
+  let bytes : Map[String, Bytes] = Map::new()
+  bytes.set("f-zip", zip)
+  bytes.set("f-csv", csv.to_string().to_bytes())
+  bytes.set("f-json", json.to_bytes())
+  comma_app::set_file_reader(Some(fn(id : String) -> Option[Result[Bytes, String]] { match bytes.get(id) { Some(b) => Some(Ok(b)); None => None } }))
+  match which {
+    950 | 951 | 952 => {
+      let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(comma_app_state::fixture_spaces(), files))
+      let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some(if which == 950 { "f-zip" } else if which == 951 { "f-csv" } else { "f-json" })))
+    }
+    // W45-NEW-BEGIN
+    953 => {
+      let doc = "# Desktop launch plan\n\nShip the **Pion** desktop build to staging on Friday, then stable after the soak.\n\n## Checklist\n\n- [x] Windows delta patches on R2\n- [ ] macOS notarization\n- [ ] Release notes\n\n<mark data-color=\"yellow\">Hold the stable push if crash-free sessions drop under 99.5%.</mark>\n\n> Staging deploys only from main.\n\n| Platform | Owner | Status |\n| --- | --- | :---: |\n| macOS | Lin | Ready |\n| Windows | Kai | Soaking |\n"
+      let spaces = [comma_app_state::DriveSpace::{ id: "comma-drive", name: "Organization Drive", remote: true, synced: true, writable: true }]
+      let plan = comma_app_state::DriveFile::{ id: "synch:comma-drive:launch-plan.md", space: "comma-drive", path: [], name: "launch-plan.md", folder: false, size: doc.length().to_int64(), modified_ms: now - 600000L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: doc, mime: "" }
+      let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(spaces, [plan]))
+      comma_app::set_document_saver(Some(comma_app::DocumentSaver::{ accepts: fn(sp : String) { sp == "comma-drive" }, save: fn(_s : comma_app::DocSave) { () } }))
+      let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some(plan.id)))
+      let _ = comma_app::doc_editing_open(plan.id, doc, "etag-1")
+    }
+    // W45-NEW-END
+    // (a document's own pictures: one selected, one the document has no file for, one being read)
+    956 => {
+      let doc = "# Launch route\n\nThe stand is by the east door.\n\n<p align=\"center\"><img src=\"route.png\" alt=\"Route\" width=\"300\"></p>\n\nPark at the north gate.\n\n![Floor plan](floor.png)\n\n![Stand](stand.png)\n"
+      let route = comma_app::png_of(600, 300, fn(x : Int, y : Int) { if (x / 60 + y / 60) % 2 == 0 { 0x5B8DEF } else { 0x9CC3FF } })
+      comma_app::set_document_pictures(Some(comma_app::DocumentPictures::{
+        add: fn(_f : String, _files : Array[(String, Bytes)]) -> Array[String] { [] },
+        read: fn(_f : String, name : String) -> Option[Bytes] { if name == "route.png" { Some(route) } else { None } },
+        gone: fn(_f : String, name : String) -> Bool { name == "floor.png" },
+        ask: fn(_f : String, _name : String) { () },
+        seen: fn() { 0 },
+      }))
+      let spaces = [comma_app_state::DriveSpace::{ id: "comma-drive", name: "Organization Drive", remote: true, synced: true, writable: true }]
+      let plan = comma_app_state::DriveFile::{ id: "synch:comma-drive:launch-route.md", space: "comma-drive", path: [], name: "launch-route.md", folder: false, size: doc.length().to_int64(), modified_ms: now - 600000L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: doc, mime: "" }
+      let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(spaces, [plan]))
+      comma_app::set_document_saver(Some(comma_app::DocumentSaver::{ accepts: fn(sp : String) { sp == "comma-drive" }, save: fn(_s : comma_app::DocSave) { () } }))
+      let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some(plan.id)))
+      let _ = comma_app::doc_editing_open(plan.id, doc, "etag-1")
+    }
+    // (what a document keeps as it is written: equations, HTML, a picture of an address, a container, a footnote)
+    957 | 958 => {
+      let doc = if which == 958 { "# Release calendar\n\nEach platform by week.\n\n| Platform | Owner | Week 1 | Week 2 | Week 3 | Week 4 |\n| --- | --- | --- | --- | --- | --- |\n| macOS | Lin | Signing | Notarization | Staging | Stable |\n| Windows | Kai | Installer | Delta patches | Staging | Stable |\n\nWeeks count from the freeze.\n" } else { "# Forecast notes\n\nThe spread of a forecast.\n\n$$\n\\sigma = \\sqrt{\\frac{1}{N}\\sum_{i=1}^{N}(x_i-\\mu)^2}\n$$\n\n$$\n\\frac{1}{\n$$\n\n<div class=\"note\">Kept as written</div>\n\n![Chart](https://example.com/chart.png)\n\n::: warning\nCheck the **totals** first.\n:::\n\nSee the source[^1].\n\n[^1]: The finance sheet, third tab.\n" }
+      let spaces = [comma_app_state::DriveSpace::{ id: "comma-drive", name: "Organization Drive", remote: true, synced: true, writable: true }]
+      let plan = comma_app_state::DriveFile::{ id: "synch:comma-drive:forecast.md", space: "comma-drive", path: [], name: "forecast.md", folder: false, size: doc.length().to_int64(), modified_ms: now - 45000L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: doc, mime: "" }
+      let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(spaces, [plan]))
+      comma_app::set_document_saver(Some(comma_app::DocumentSaver::{ accepts: fn(sp : String) { sp == "comma-drive" }, save: fn(_s : comma_app::DocSave) { () } }))
+      let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some(plan.id)))
+      let _ = comma_app::doc_editing_open(plan.id, doc, "etag-1")
+    }
+    954 => {
+      let local_spaces = [
+        comma_app_state::DriveSpace::{ id: "s-smoke", name: "Comma Drive", remote: false, synced: true, writable: true },
+        comma_app_state::DriveSpace::{ id: "s-docs", name: "Documents", remote: false, synced: false, writable: true },
+      ]
+      let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(local_spaces, comma_app_state::fixture_files()))
+      let loc = comma_app_state::DriveLocalState::{ ..comma_app_state::fixture_drive_local(), pins: ["s-smoke/smoke-brief.md", "s-smoke/greet.ts"] }
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(loc)))
+      // W45-NEW-BEGIN
+      let (said, detail) = comma_desktop_kept_words("greet.ts")
+      m.say("", said~, detail~, tone=comma_app_state::NoticeTone::NoticeInfo, key="comma-drive-keep-offline-greet.ts")
+      // W45-NEW-END
+    }
+    _ => {
+      let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(comma_app_state::fixture_spaces(), comma_app_state::fixture_files()))
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Picked(comma_app_state::PickFor::PickUpload, [comma_app_state::PickedFile::{ name: "q4-forecast.xlsx", size: 2400000L }])))
+      let ids : Array[Int] = []
+      for t in m.ui.transfers.get() {
+        ids.push(t.id)
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(ids[0], comma_app_state::TransferStage::Refused("network_error"))))
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RetryTransfer(ids[0])))
+      // W45-NEW-BEGIN
+      // (the bridge's answer to a retry whose bytes were let go (comma_bridge `upload_retry_expired`))
+      let words = comma_app::msg("drive_upload_retry_expired", args=[("fileName", "q4-forecast.xlsx")])
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(ids[0], comma_app_state::TransferStage::Refused(words))))
+      m.say("", said="drive_upload_failed_publish", detail=words, tone=comma_app_state::NoticeTone::NoticeFailed, key="comma-drive-upload-retry")
+      // W45-NEW-END
+    }
+  }
+  comma_app::app_root(root, m)
+}
+
+// (Keep Offline's toast for one file, as comma_desktop's `kept_offline_words` says it)
+fn comma_desktop_kept_words(name : String) -> (String, String) {
+  ("drive_keep_offline_on_title", comma_app::msg("drive_keep_offline_on_description", args=[("name", name)]))
+}

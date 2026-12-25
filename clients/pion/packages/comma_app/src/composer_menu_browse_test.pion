@@ -1,0 +1,459 @@
+// The `@` menu's levels behind a row (AiInputMenuBrowsePanel.tsx, useMenuBrowse.ts): the source's own search in the list's
+// place with a way back in it, the keyboard in it, the panel as tall as a whole source needs whatever is found; the
+// choices of a row beside the panel; the ways back; the keys, the presses and the pointer through all of it.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+// (Home with a whole source of each kind: Tasks and Drive files past the list's own few, a vendor with a model that has
+// efforts and one that has none, a person who can be worked with both ways, Slack)
+// (`many`: so many more models with no efforts, and Drive files)
+fn mb_home(w~ : Double = 1440.0, many~ : Int = 0) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = slack_home()
+  let model = fn(id : String, name : String, efforts : Array[String]) { comma_app_state::PickModel::{ listed: true, id, name, family: "Claude", vendor: "anthropic", efforts, serving: ["p1"] } }
+  let served = ["claude-opus-4", "claude-haiku-4"]
+  let listed = [model("claude-opus-4", "Claude Opus 4", ["low", "high"]), model("claude-haiku-4", "Claude Haiku 4", [])]
+  for i in 0..<many {
+    served.push("claude-old-\{i}")
+    listed.push(model("claude-old-\{i}", "Claude Old \{i}", []))
+  }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, place: "", reply_style: "", listed: true, profiles: [comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", name: "Work", source: "anthropic", models: served }], models: listed }),
+    people: Some([comma_app_state::PersonRow::{ id: "u-a", name: "Ada", email: "ada@example.com", sends: None, receives: "g-a", blocked: false, avatar: "" }]),
+  })))
+  let rows : Array[comma_app_state::MentionRow] = []
+  for i in 1..<8 {
+    rows.push(comma_app_state::MentionRow::{ kind: comma_app_state::MentionKind::MentionTask, id: "t-\{i}", label: "Task \{i}", detail: "in_progress" })
+  }
+  for i in 0..<(12 + many) {
+    rows.push(comma_app_state::MentionRow::{ kind: comma_app_state::MentionKind::MentionFile, id: "f-\{i}", label: "brief-\{i}.md", detail: "docs" })
+  }
+  more_fed(m, comma_app_state::MoreFeed::Mentions(rows))
+  let fx = effects_of(m)
+  let t = page(m, w~)
+  t.run_for(400.0)
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  (m, fx, t)
+}
+
+fn mb_words(t : ui::Tester) -> String {
+  t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).value
+}
+
+fn mb_step(t : ui::Tester, code : Int) -> Unit {
+  t.key(code)
+  t.run_for(300.0)
+}
+
+fn mb_press(t : ui::Tester, label : String) -> Unit {
+  t.click(view::Role::Button, label~)
+  t.run_for(300.0)
+}
+
+// `@` and `typed` in the composer, its rows in, then ↓ to the row `row` and → into the level behind it.
+fn mb_into(t : ui::Tester, typed : String, row : String, drive~ : Bool = false) -> Unit {
+  t.type_text("@" + typed)
+  t.run_for(400.0)
+  let (lx, _, lw, _) = t.get(view::Role::List, label=msg("chat_mention_menu")).rect
+  // (Tasks and Drive both say View more: the first is Tasks', the last Drive's)
+  let mut rows = 0
+  let mut at = -1
+  for b in t.all(view::Role::Button) {
+    let (x, _, w, _) = b.rect
+    if x >= lx && x + w <= lx + lw && w > 300.0 {
+      if b.label == row && (drive || at < 0) {
+        at = rows
+      }
+      rows += 1
+    }
+  }
+  debug_assert(at >= 0, "\{row} is there: \{joined(drawn_words(t))}")
+  for _ in 0..<at {
+    t.key(ui::key_code_down)
+  }
+  t.key(ui::key_code_right)
+  t.run_for(300.0)
+}
+
+// (the way back in the level's search, the window's own Back beside it another)
+fn mb_back(t : ui::Tester) -> Option[(Double, Double, Double, Double)] {
+  for b in t.all(view::Role::Button) {
+    if b.label == msg("ui_ai_menu_back") && !b.disabled {
+      return Some(b.rect)
+    }
+  }
+  None
+}
+
+// (the search named `title`, focused; its words)
+fn mb_search(t : ui::Tester, title : String) -> Option[String] {
+  match t.query(view::Role::TextField, label=title) {
+    Some(f) if f.focused => Some(f.value)
+    _ => None
+  }
+}
+
+fn mb_list(t : ui::Tester) -> Bool {
+  t.query(view::Role::List, label=msg("chat_mention_menu")).is_some()
+}
+
+test "`@` menu: a level behind a row is its source's search with the keyboard in it, the words typed going on in it, as tall as a whole source" {
+  // (the words typed, the row, the level's name, its search's placeholder, whether the words go on in it)
+  let tasks = msg("chat_menu_tasks_group")
+  let cases = [
+    ("", msg("chat_menu_tasks_view_more"), tasks, msg("chat_menu_tasks_search"), true),
+    ("task", msg("chat_menu_tasks_view_more"), tasks, msg("chat_menu_tasks_search"), true),
+    ("brief", msg("chat_menu_drive_view_more"), msg("nav_drive"), msg("chat_menu_drive_search"), true),
+    ("", "Anthropic", "Anthropic", "Anthropic", false),
+    ("ada", "Ada", "Ada", "Ada", false),
+  ]
+  for c in cases {
+    let (typed, row, title, placeholder, carries) = c
+    let (_, _, t) = mb_home()
+    mb_into(t, typed, row, drive=title == msg("nav_drive"))
+    let want = if carries { typed } else { "" }
+    debug_assert(mb_search(t, title) == Some(want), "\{typed} \{row}: the search holds the keyboard and \{want}: \{joined(drawn_words(t))}")
+    debug_assert(!mb_list(t), title + ": in the list's place")
+    if want == "" && placeholder != title {
+      let said = t.get(view::Role::TextField, label=title).description
+      debug_assert(said == placeholder, title + ": its placeholder: " + said)
+    }
+    debug_assert(mb_back(t) is Some(_), title + ": a way back")
+    let (_, _, w, h) = t.get(view::Role::Dialog, label=title).rect
+    debug_assert(cg_near(w, 353.0), title + ": the menu's width: \{w}")
+    debug_assert(if carries { h >= 320.0 && h <= 322.0 } else { h < 200.0 }, title + ": as tall as a whole source, or as its few choices: \{h}")
+    // (typed on, the words are the search's, the composer's as they were)
+    t.type_text("zq")
+    t.run_for(300.0)
+    debug_assert(mb_search(t, title) == Some(want + "zq") && mb_words(t) == "@" + typed, title + ": typed in it: " + mb_words(t))
+    let none = if title == msg("nav_drive") { msg("chat_menu_drive_no_results") } else { msg("ui_ai_menu_no_results") }
+    debug_assert(shows(t, none), title + ": nothing found says so: \{joined(drawn_words(t))}")
+    let h2 = t.get(view::Role::Dialog, label=title).rect.3
+    debug_assert(!carries || cg_near(h2, h), title + ": as tall with nothing found: \{h2} of \{h}")
+    t.dispose()
+  }
+}
+
+test "`@` menu: the arrow, Escape, Backspace with no words and ← at their start step back to the list, the row chosen and the keyboard the composer's" {
+  let title = msg("chat_menu_tasks_group")
+  for way in ["press", "escape", "backspace", "left", "composer"] {
+    let (_, _, t) = mb_home()
+    mb_into(t, "ta", msg("chat_menu_tasks_view_more"))
+    debug_assert(mb_search(t, title) == Some("ta"), way + ": in the level")
+    match way {
+      "press" => {
+        let (x, y, w, h) = mb_back(t).unwrap_or((0.0, 0.0, 0.0, 0.0))
+        t.tap(x + w * 0.5, y + h * 0.5)
+        t.run_for(300.0)
+      }
+      "escape" => mb_step(t, ui::key_escape)
+      "composer" => {
+        t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+        t.run_for(300.0)
+      }
+      "backspace" => {
+        // (with words in it, it takes those)
+        mb_step(t, ui::key_code_backspace)
+        debug_assert(mb_search(t, title) == Some("t"), "one letter gone: \{joined(drawn_words(t))}")
+        mb_step(t, ui::key_code_backspace)
+        debug_assert(mb_search(t, title) == Some(""), "no words, the level still open")
+        mb_step(t, ui::key_code_backspace)
+      }
+      _ => {
+        mb_step(t, ui::key_code_left)
+        debug_assert(mb_search(t, title) == Some("ta"), "← through the words first")
+        mb_step(t, ui::key_code_left)
+        mb_step(t, ui::key_code_left)
+      }
+    }
+    debug_assert(mb_list(t) && mb_search(t, title) == None, way + ": the list again: \{joined(drawn_words(t))}")
+    debug_assert(cg_lit(t, msg("chat_mention_menu")) == msg("chat_menu_tasks_view_more"), way + ": onto the row stepped into: \{cg_lit(t, msg("chat_mention_menu"))}")
+    debug_assert(mb_words(t) == "@ta", way + ": the words as they were: " + mb_words(t))
+    t.type_text("s")
+    t.run_for(200.0)
+    debug_assert(mb_words(t) == "@tas", way + ": typed in the composer again: " + mb_words(t))
+    t.dispose()
+  }
+}
+
+test "`@` menu: in a level ↑ and ↓ go round its rows, Enter, Tab and Shift+Tab pick; with nothing found they are the search's still" {
+  let title = msg("chat_menu_tasks_group")
+  for pick in [(ui::key_enter, 0), (ui::key_enter, ui::mod_shift_key), (ui::key_tab, 0), (ui::key_tab, ui::mod_shift_key)] {
+    let (_, fx, t) = mb_home()
+    mb_into(t, "", msg("chat_menu_tasks_view_more"))
+    debug_assert(cg_lit(t, title) == "Task 1", "the first row chosen: \{cg_lit(t, title)}")
+    mb_step(t, ui::key_code_up)
+    debug_assert(cg_lit(t, title) == "Task 7", "↑ round to the last: \{cg_lit(t, title)}")
+    mb_step(t, ui::key_code_down)
+    mb_step(t, ui::key_code_down)
+    debug_assert(cg_lit(t, title) == "Task 2", "↓ round, and on: \{cg_lit(t, title)}")
+    t.type_text("zq")
+    t.run_for(200.0)
+    t.key(pick.0, mods=pick.1)
+    t.run_for(300.0)
+    debug_assert(mb_search(t, title) == Some("zq") && mb_words(t) == "@", "none found: taken, nothing picked, the keyboard where it was")
+    mb_step(t, ui::key_code_backspace)
+    mb_step(t, ui::key_code_backspace)
+    debug_assert(cg_lit(t, title) == "Task 1", "new words, from the first row: \{cg_lit(t, title)}")
+    mb_step(t, ui::key_code_down)
+    t.key(pick.0, mods=pick.1)
+    t.run_for(300.0)
+    debug_assert(mb_words(t) == "Task 2 " && t.query(view::Role::Dialog, label=title) is None && !mb_list(t), "picked in the words' place, the menu gone: " + mb_words(t))
+    debug_assert(cg_sends(fx).length() == 0, "nothing sent")
+    t.type_text("go")
+    t.run_for(100.0)
+    debug_assert(mb_words(t) == "Task 2 go", "the keyboard the composer's: " + mb_words(t))
+    t.dispose()
+  }
+}
+
+test "`@` menu: a model's efforts open beside its row, in a search of their own: by →, Enter, a press; ← and the arrow close them, the level's search with the keyboard" {
+  let effort = "Claude Opus 4 · " + msg("settings_providers_picker_effort")
+  for way in ["right", "enter", "press"] {
+    let (_, _, t) = mb_home()
+    mb_into(t, "", "Anthropic")
+    match way {
+      "right" => mb_step(t, ui::key_code_right)
+      "enter" => mb_step(t, ui::key_enter)
+      _ => mb_press(t, "Claude Opus 4")
+    }
+    debug_assert(mb_search(t, effort) == Some(""), way + ": the choices' search has the keyboard: \{joined(drawn_words(t))}")
+    debug_assert(shows(t, "Claude Haiku 4"), way + ": the level still there")
+    let (px, py, pw, ph) = t.get(view::Role::Dialog, label="Anthropic").rect
+    let (_, ry, _, _) = t.get(view::Role::Button, label="Claude Opus 4").rect
+    let (cx, cy, cw, ch) = t.get(view::Role::Group, label=effort).rect
+    debug_assert(cg_near(cw, 220.0) && (cx - (px + pw)).abs() <= 1.0, way + ": beside the panel, 220 wide: \{cx} after \{px + pw}, \{cw}")
+    debug_assert(cy <= ry + 0.5 && cy + ch <= 900.0 - 8.0 + 0.5 && cy >= py - ch, way + ": by its row, inside the window: \{cy}+\{ch}, the row at \{ry}, the panel \{py}+\{ph}")
+    mb_step(t, ui::key_code_left)
+    debug_assert(mb_search(t, "Anthropic") == Some("") && t.query(view::Role::TextField, label=effort) is None, way + ": ← closes them alone: \{joined(drawn_words(t))}")
+    mb_step(t, ui::key_code_right)
+    t.type_text("hi")
+    t.run_for(200.0)
+    debug_assert(mb_search(t, effort) == Some("hi") && !shows(t, "low"), way + ": searched: \{joined(drawn_words(t))}")
+    mb_step(t, ui::key_enter)
+    debug_assert(mb_words(t) == "Claude Opus 4 · high ", way + ": the effort picked: " + mb_words(t))
+    t.dispose()
+  }
+}
+
+test "`@` menu: → inside the words of a level's search moves the caret alone; at their end it opens the row's choices" {
+  let effort = "Claude Opus 4 · " + msg("settings_providers_picker_effort")
+  let (_, _, t) = mb_home()
+  mb_into(t, "", "Anthropic")
+  t.type_text("opus")
+  t.run_for(300.0)
+  for _ in 0..<3 {
+    mb_step(t, ui::key_code_left)
+  }
+  mb_step(t, ui::key_code_right)
+  debug_assert(mb_search(t, "Anthropic") == Some("opus") && t.query(view::Role::TextField, label=effort) is None, "the choices closed, the keyboard the level's: \{joined(drawn_words(t))}")
+  // (the caret went on by one: what is typed stands there)
+  t.type_text("z")
+  t.run_for(300.0)
+  debug_assert(mb_search(t, "Anthropic") == Some("opzus"), "typed after the second letter: \{mb_search(t, "Anthropic").unwrap_or("no keyboard")}")
+  mb_step(t, ui::key_code_backspace)
+  mb_step(t, ui::key_code_right)
+  mb_step(t, ui::key_code_right)
+  debug_assert(mb_search(t, "Anthropic") == Some("opus"), "up to their end, still closed: \{joined(drawn_words(t))}")
+  mb_step(t, ui::key_code_right)
+  debug_assert(mb_search(t, effort) == Some(""), "at their end: the choices, with the keyboard: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "`@` menu: the pointer on a row opens its choices without the keyboard, keeps them on its way over, and on another row closes them" {
+  let effort = "Claude Opus 4 · " + msg("settings_providers_picker_effort")
+  let (_, _, t) = mb_home()
+  mb_into(t, "", "Anthropic")
+  let row = t.get(view::Role::Button, label="Claude Opus 4").rect
+  let other = t.get(view::Role::Button, label="Claude Haiku 4").rect
+  let there = fn() { t.query(view::Role::Group, label=effort).is_some() }
+  t.move_to(other.0 + 40.0, other.1 + 10.0)
+  t.run_for(200.0)
+  debug_assert(!there(), "a model with no efforts opens nothing")
+  t.move_to(row.0 + 40.0, row.1 + 10.0)
+  t.run_for(200.0)
+  debug_assert(there() && mb_search(t, "Anthropic") == Some(""), "pointed at: open, the keyboard the level's: \{joined(drawn_words(t))}")
+  // (towards the choices over the row under it: kept)
+  let c = t.get(view::Role::Group, label=effort).rect
+  t.move_to(row.0 + row.2 - 40.0, row.1 + row.3 - 2.0)
+  t.run_for(20.0)
+  t.move_to(row.0 + row.2 - 15.0, other.1 + 1.0)
+  t.run_for(100.0)
+  debug_assert(there() && cg_lit(t, "Anthropic") == "Claude Opus 4", "on its way: kept, the row under it not chosen: \{cg_lit(t, "Anthropic")}")
+  t.move_to(c.0 + 30.0, c.1 + c.3 - 14.0)
+  t.run_for(600.0)
+  debug_assert(there(), "in the choices: kept")
+  t.click(view::Role::Button, label="high")
+  t.run_for(300.0)
+  debug_assert(mb_words(t) == "Claude Opus 4 · high ", "picked by the pointer, the choices never focused: " + mb_words(t))
+  t.dispose()
+  // (stopped on the other row on the way: that row's, after the wait)
+  let (_, _, t) = mb_home()
+  mb_into(t, "", "Anthropic")
+  let there = fn() { t.query(view::Role::Group, label=effort).is_some() }
+  t.move_to(row.0 + row.2 - 40.0, row.1 + row.3 - 2.0)
+  t.run_for(200.0)
+  t.move_to(row.0 + row.2 - 15.0, other.1 + 1.0)
+  t.run_for(100.0)
+  debug_assert(there(), "on its way")
+  t.run_for(500.0)
+  debug_assert(!there() && cg_lit(t, "Anthropic") == "Claude Haiku 4", "stopped there: that row's: \{cg_lit(t, "Anthropic")}")
+  // (straight down the rows: at once)
+  t.move_to(row.0 + 40.0, row.1 + 10.0)
+  t.run_for(200.0)
+  debug_assert(there(), "open again")
+  t.move_to(row.0 + 38.0, other.1 + 12.0)
+  t.run_for(50.0)
+  debug_assert(!there(), "down the rows: closed at once")
+  // (typed in the level's search: closed)
+  t.move_to(row.0 + 40.0, row.1 + 10.0)
+  t.run_for(200.0)
+  debug_assert(there(), "open again")
+  t.type_text("c")
+  t.run_for(100.0)
+  debug_assert(!there() && mb_search(t, "Anthropic") == Some("c"), "typed: closed")
+  t.dispose()
+  // (↓ in the level's search, and the rows scrolled: closed)
+  for way in ["down", "scrolled"] {
+    let (_, _, t) = mb_home(many=20)
+    mb_into(t, "", "Anthropic")
+    let there = fn() { t.query(view::Role::Group, label=effort).is_some() }
+    let row = t.get(view::Role::Button, label="Claude Opus 4").rect
+    t.move_to(row.0 + 40.0, row.1 + 10.0)
+    t.run_for(200.0)
+    debug_assert(there(), way + ": open")
+    if way == "down" {
+      mb_step(t, ui::key_code_down)
+      debug_assert(cg_lit(t, "Anthropic") != "Claude Opus 4", way + ": the next row: \{cg_lit(t, "Anthropic")}")
+    } else {
+      t.wheel(row.0 + 40.0, row.1 + 10.0, 8.0)
+      t.run_for(50.0)
+      debug_assert(t.get(view::Role::Button, label="Claude Opus 4").rect.1 < row.1 - 1.0, way + ": scrolled")
+    }
+    debug_assert(!there(), way + ": closed: \{joined(drawn_words(t))}")
+    t.dispose()
+  }
+}
+
+test "`@` menu: a press elsewhere closes the level and all; with no room beside it the choices stand over the panel" {
+  let effort = "Claude Opus 4 · " + msg("settings_providers_picker_effort")
+  let (_, _, t) = mb_home()
+  mb_into(t, "", "Anthropic")
+  mb_step(t, ui::key_code_right)
+  let (x, y, _, _) = t.get(view::Role::Dialog, label="Anthropic").rect
+  t.press_at(x + 100.0, y - 200.0)
+  t.release(x + 100.0, y - 200.0)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::TextField, label=effort) is None && t.query(view::Role::Dialog, label="Anthropic") is None && !mb_list(t), "closed: \{joined(drawn_words(t))}")
+  debug_assert(mb_words(t) == "@", "the words left")
+  t.dispose()
+  let (_, _, t) = mb_home(w=420.0)
+  mb_into(t, "", "Anthropic")
+  mb_step(t, ui::key_code_right)
+  let p = t.get(view::Role::Dialog, label="Anthropic").rect
+  let c = t.get(view::Role::Group, label=effort).rect
+  debug_assert(cg_near(c.0, p.0) && cg_near(c.2, p.2) && cg_near(c.1 + c.3, p.1 + p.3) && c.3 >= p.3 - 0.5, "over the panel, its foot theirs: \{c.0},\{c.1} \{c.2}×\{c.3} over \{p.0},\{p.1} \{p.2}×\{p.3}")
+  mb_step(t, ui::key_escape)
+  debug_assert(mb_search(t, "Anthropic") == Some(""), "back to the level")
+  t.dispose()
+}
+
+test "`@` menu: Drive's level says it is searching, that it could not be read with Retry, that there are none" {
+  let (m, fx, t) = mb_home()
+  mb_into(t, "brief", msg("chat_menu_drive_view_more"), drive=true)
+  let fed = fn(rows : Array[comma_app_state::MentionRow], loading : Bool, error : String) {
+    more_fed(m, comma_app_state::MoreFeed::Mentions(rows))
+    more_fed(m, comma_app_state::MoreFeed::MentionDrive(loading, error))
+    t.run_for(300.0)
+  }
+  let had = m.more.mentions.get()
+  fed([], true, "")
+  debug_assert(shows(t, msg("ui_ai_menu_searching")), "Searching…: \{joined(drawn_words(t))}")
+  fed([], false, "Drive is unavailable.")
+  debug_assert(shows(t, "Drive is unavailable.") && !shows(t, msg("chat_menu_drive_no_results")), "why, alone: \{joined(drawn_words(t))}")
+  mb_press(t, msg("common_retry"))
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::RetryMentionDrive)), "Retry reads it again")
+  debug_assert(mb_search(t, msg("nav_drive")) == Some("brief"), "the keyboard still the search's")
+  // (some read before it failed: theirs under the reason)
+  fed(had, false, "Drive is unavailable.")
+  debug_assert(shows(t, "Drive is unavailable.") && shows(t, "brief-0.md"), "the files under why: \{joined(drawn_words(t))}")
+  fed([], false, "")
+  debug_assert(shows(t, msg("chat_menu_drive_no_results")), "none for the words: \{joined(drawn_words(t))}")
+  for _ in 0..<5 {
+    t.key(ui::key_code_backspace)
+  }
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("chat_menu_drive_empty")), "none at all: \{joined(drawn_words(t))}")
+  // (Drive reads for the words of its own search)
+  t.type_text("plan")
+  t.run_for(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::Mentions("home", "plan"))), "read for the search's words")
+  t.dispose()
+}
+
+test "`@` menu: Slack and a channel found are picked themselves, their chevron and → step in" {
+  // (the row, what Enter puts in, the level behind it, a row there)
+  for c in [("slack", "Slack", "Slack", "#general"), ("gen", "#general", "#general", msg("chat_menu_slack_whole_channel"))] {
+    let (typed, row, title, inside) = c
+    for way in ["press", "chevron", "right"] {
+      let (_, _, t) = mb_home()
+      t.type_text("@" + typed)
+      t.run_for(400.0)
+      debug_assert(cg_lit(t, msg("chat_mention_menu")) == row, "the row chosen: \{cg_lit(t, msg("chat_mention_menu"))}")
+      match way {
+        "press" => mb_press(t, row)
+        "right" => mb_step(t, ui::key_code_right)
+        _ => {
+          let (x, y, w, h) = t.get(view::Role::Button, label=row).rect
+          t.press_at(x + w - 12.0, y + h * 0.5)
+          t.release(x + w - 12.0, y + h * 0.5)
+          t.run_for(300.0)
+        }
+      }
+      if way == "press" {
+        debug_assert(mb_words(t) == row + " " && !mb_list(t), way + ": picked: " + mb_words(t))
+      } else {
+        debug_assert(mb_search(t, title) == Some("") && shows(t, inside), "\{way}: \{title} with all there is in it: \{joined(drawn_words(t))}")
+        debug_assert(mb_words(t) == "@" + typed, way + ": nothing picked: " + mb_words(t))
+      }
+      t.dispose()
+    }
+  }
+}
+
+test "`@` menu: Drive's level scrolled near its end asks for the next page once, not before" {
+  let (m, fx, t) = mb_home(many=40)
+  more_fed(m, comma_app_state::MoreFeed::MentionDriveMore(true))
+  mb_into(t, "brief", msg("chat_menu_drive_view_more"), drive=true)
+  let asked = fn() {
+    let mut n = 0
+    for e in fx { if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::MoreMentionDrive) { n += 1 } }
+    n
+  }
+  let row = t.get(view::Role::Button, label="brief-0.md").rect
+  t.wheel(row.0 + 40.0, row.1 + 10.0, 200.0)
+  t.run_for(300.0)
+  debug_assert(asked() == 0, "far from the end: \{asked()}")
+  t.wheel(row.0 + 40.0, row.1 + 10.0, 100000.0)
+  t.run_for(300.0)
+  debug_assert(asked() == 1, "at the end: once: \{asked()}")
+  t.dispose()
+}
+
+test "`@` menu: the Tasks level with nothing for the words says none found, with none at all that there are no tasks" {
+  let (m, _, t) = mb_home()
+  mb_into(t, "", msg("chat_menu_tasks_view_more"))
+  t.type_text("zzz")
+  t.run_for(300.0)
+  more_fed(m, comma_app_state::MoreFeed::Mentions([]))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("ui_ai_menu_no_results")) && !shows(t, msg("chat_menu_tasks_empty")), "none for the words: \{joined(drawn_words(t))}")
+  for _ in 0..<3 {
+    t.key(ui::key_code_backspace)
+  }
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("chat_menu_tasks_empty")) && !shows(t, msg("ui_ai_menu_no_results")), "none at all: \{joined(drawn_words(t))}")
+  t.dispose()
+}

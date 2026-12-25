@@ -1,0 +1,29 @@
+# The Android app's entry: comma_android's pages on Invar's native host (EGL/GLES3 + NDK), over the headless core: the
+# demo (comma_bridge's scripted API), or live through comma_host's net worker (comma_net, comma_tls, comma_store with
+# their `[link.android]` native code). Built for the phone only (scripts/build-android-apk.sh); never part of the pure
+# packages' test run.
+[package]
+name = "comma_android_app"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+comma_android = { workspace = true }
+comma_protocol = { workspace = true }
+comma_net = { workspace = true }
+comma_host = { workspace = true }
+comma_i18n = { workspace = true }
+comma_app_state = { workspace = true }
+comma_app = { workspace = true }
+comma_phone = { workspace = true }
+comma_bridge = { workspace = true }
+comma_ui = { workspace = true }
+signals = { workspace = true }
+view = { workspace = true }
+ui = { workspace = true }
+hostapi = { workspace = true }
+host = { workspace = true }
+
+[link.android]
+# Native.start calls invar_main. Pion exports its entry as main.
+flags = ["-Wl,--defsym,invar_main=main"]

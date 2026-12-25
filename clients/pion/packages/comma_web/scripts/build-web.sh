@@ -143,6 +143,8 @@ cp "$pkg/web/mesh-bridge.mjs" "$out/mesh-bridge.mjs"
 mkdir -p "$out/fonts"
 cp "$clients/packages/ui/src/fonts/InterVariable.woff2" "$clients/packages/ui/src/fonts/GeistMono-Variable.woff2" "$out/fonts/"
 cp "$clients/packages/ui/src/fonts/LICENSE.txt" "$out/fonts/LICENSE.txt"
+# (KaTeX's faces are in the wasm itself, comma_ui/src/equation.pion)
+cp "$clients/pion/packages/comma_ui/assets/KaTeX-LICENSE.txt" "$out/fonts/KaTeX-LICENSE.txt"
 
 # Brand favicon (staging/prod/dev).
 icon_copied=0

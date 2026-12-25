@@ -23,7 +23,7 @@ fn dm_token() -> comma_protocol::ConnectorToken {
     access_scope: None,
     expires_at: None,
     station_device_cutover: false,
-    env: [].to_imm(),
+    env: ImmArray::new(),
   }
 }
 

@@ -558,6 +558,20 @@ pub fn Core::together_role(self : Core, task : String) -> String {
   }
 }
 
+///|
+/// The Group and id of Task `task` when it is a Task together, the account's own or a joined one (collaborations.ts
+/// `isTaskTogether`): its files go into its own folder.
+pub fn Core::task_together(self : Core, task : String) -> Option[(String, String)] {
+  match self.membership_of(task) {
+    Some(m) => return Some((m.group, m.task))
+    None => ()
+  }
+  match self.listed_task(task) {
+    Some(t) if t.together.length() > 0 => Some((t.group_id, t.id))
+    _ => None
+  }
+}
+
 // (the group a Task is in: the list's, a membership's, or the open conversation's; "" not known)
 fn Core::work_group(self : Core, task : String) -> String {
   match self.listed_task(task) {

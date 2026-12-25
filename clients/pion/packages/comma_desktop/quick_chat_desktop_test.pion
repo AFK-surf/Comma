@@ -2212,7 +2212,7 @@ fn qc_fake_io(m : QcFakeMic) -> QcMicIo {
     },
     rate: fn(_h : Int) { 16000 },
     channels: fn(_h : Int) { 1 },
-    read: fn(_h : Int, _b : Ptr, _f : Int, _ms : Int) {
+    read: fn(_h : Int, _b : MicSamples, _f : Int, _ms : Int) {
       m.reads = m.reads + 1
       if m.reads == 1 {
         (m.on_read)()
@@ -3286,7 +3286,7 @@ test "Quick CUA carries two cuts through admission, drops only unsettled audio t
     let run = qc_worker_of(d)
     let m = QcFakeMic::{ opens: 0, closes: 0, reads: 0, on_read: fn() { () } }
     let io = qc_fake_io(m)
-    let events = run(QcMicIo::{ ..io, read: fn(_h : Int, buf : Ptr, _f : Int, _ms : Int) {
+    let events = run(QcMicIo::{ ..io, read: fn(_h : Int, buf : MicSamples, _f : Int, _ms : Int) {
       let i = m.reads
       m.reads += 1
       if i >= 130 { return -1 }
@@ -3302,8 +3302,8 @@ test "Quick CUA carries two cuts through admission, drops only unsettled audio t
       }
       let v = if (i >= 10 && i < 30) || (i >= 70 && i < 90) { 32 } else { 1 }
       for j in 0..<320 {
-        ptr_write_u8(buf, (j * 2).to_int64(), 0)
-        ptr_write_u8(buf, (j * 2 + 1).to_int64(), v)
+        ptr_write_u8(buf.at, (j * 2).to_int64(), 0)
+        ptr_write_u8(buf.at, (j * 2 + 1).to_int64(), v)
       }
       320
     } })
@@ -3404,7 +3404,7 @@ test "quick chat mic: a microphone lost while listening says why, closes it and 
     let intr = g.dict.active_intr
     let run = qc_worker_of(g.dict)
     let m = QcFakeMic::{ opens: 0, closes: 0, reads: 0, on_read: fn() { () } }
-    let evs = run(QcMicIo::{ ..qc_fake_io(m), read: fn(_h : Int, _b : Ptr, _f : Int, _ms : Int) {
+    let evs = run(QcMicIo::{ ..qc_fake_io(m), read: fn(_h : Int, _b : MicSamples, _f : Int, _ms : Int) {
       m.reads += 1
       if m.reads > 3 { code } else { 0 }
     } })
@@ -3451,7 +3451,7 @@ test "quick chat mic: a cancel or send asked as the microphone fails ends as ask
     let io = qc_fake_io(m)
     let evs = run(QcMicIo::{
       ..io,
-      read: fn(_h : Int, _b : Ptr, _f : Int, _ms : Int) {
+      read: fn(_h : Int, _b : MicSamples, _f : Int, _ms : Int) {
         m.reads += 1
         if m.reads > 3 {
           if way.1 == "read" { ctl.store(way.0) }
@@ -3495,7 +3495,7 @@ fn qc_cua_route_run(gap : Bool) -> (Array[String], Array[String], Int, Int, Int)
   let m = QcFakeMic::{ opens: 0, closes: 0, reads: 0, on_read: fn() { () } }
   let mut sample_reads = 0
   let mut i = 0
-  let events = run(QcMicIo::{ ..qc_fake_io(m), read: fn(_h : Int, buf : Ptr, _f : Int, _ms : Int) {
+  let events = run(QcMicIo::{ ..qc_fake_io(m), read: fn(_h : Int, buf : MicSamples, _f : Int, _ms : Int) {
     m.reads += 1
     // (speech for 50 buffers, the route changing after its 20th: 15 reads with nothing)
     if gap && m.reads > 30 && m.reads <= 45 { return 0 }
@@ -3506,8 +3506,8 @@ fn qc_cua_route_run(gap : Bool) -> (Array[String], Array[String], Int, Int, Int)
     let v = if i >= 10 && i < 60 { 32 } else { 1 }
     i += 1
     for j in 0..<320 {
-      ptr_write_u8(buf, (j * 2).to_int64(), 0)
-      ptr_write_u8(buf, (j * 2 + 1).to_int64(), v)
+      ptr_write_u8(buf.at, (j * 2).to_int64(), 0)
+      ptr_write_u8(buf.at, (j * 2 + 1).to_int64(), v)
     }
     sample_reads += 1
     320
@@ -3558,13 +3558,13 @@ test "Quick CUA 150ms prewarm emits QcDictEv::Prewarm without seal/cut and route
   let m = QcFakeMic::{ opens: 0, closes: 0, reads: 0, on_read: fn() { () } }
   let mut i = 0
   // 20ms buffers: 10 hum -> 20 speech -> 14 mid-sentence quiet (280ms) -> 15 speech -> 36 quiet (720ms)
-  let events = run(QcMicIo::{ ..qc_fake_io(m), read: fn(_h : Int, buf : Ptr, _f : Int, _ms : Int) {
+  let events = run(QcMicIo::{ ..qc_fake_io(m), read: fn(_h : Int, buf : MicSamples, _f : Int, _ms : Int) {
     if i >= 95 { ctl.store(3); return 0 }
     let v = if (i >= 10 && i < 30) || (i >= 44 && i < 59) { 32 } else { 1 }
     i += 1
     for j in 0..<320 {
-      ptr_write_u8(buf, (j * 2).to_int64(), 0)
-      ptr_write_u8(buf, (j * 2 + 1).to_int64(), v)
+      ptr_write_u8(buf.at, (j * 2).to_int64(), 0)
+      ptr_write_u8(buf.at, (j * 2 + 1).to_int64(), v)
     }
     320
   } })
@@ -3615,15 +3615,15 @@ test "live_control Quick CUA direct audio skips dictation tickets/socket/clips a
   let mut idx = 0
   let evs : Array[QcDictEv] = []
   qc_run_dictation(
-    QcMicIo::{ ..qc_fake_io(m), read: fn(_h : Int, buf : Ptr, _f : Int, _ms : Int) {
+    QcMicIo::{ ..qc_fake_io(m), read: fn(_h : Int, buf : MicSamples, _f : Int, _ms : Int) {
       if idx >= 68 { ctl.store(3); return 0 }
       // Inject a 2-read route change (0 frames) mid-speech at idx 35..36.
       if idx == 35 || idx == 36 { idx += 1; return 0 }
       let v = if idx >= 25 && idx < 47 { 32 } else { 1 }
       idx += 1
       for j in 0..<320 {
-        ptr_write_u8(buf, (j * 2).to_int64(), 0)
-        ptr_write_u8(buf, (j * 2 + 1).to_int64(), v)
+        ptr_write_u8(buf.at, (j * 2).to_int64(), 0)
+        ptr_write_u8(buf.at, (j * 2 + 1).to_int64(), v)
       }
       320
     } },

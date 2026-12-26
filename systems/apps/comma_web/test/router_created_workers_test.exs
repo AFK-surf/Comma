@@ -786,6 +786,61 @@ defmodule CommaWeb.RouterCreatedWorkersTest do
     assert Base.decode64!(data) == "png"
   end
 
+  test "the uploads a person names in a running Task reach its Worker inside Salix, where the words say",
+       c do
+    group = c.workspace["default_group_id"]
+    router = c.workspace["router_agent_id"]
+    worker = SalixAgent.TaskAgent.id(group)
+    SalixAgent.LLM.Mock.script([])
+
+    assert {:ok, %{"conversation_id" => task}} =
+             SalixIM.Provider.call_api(router, "internal", "internal.task.create", %{
+               "connect_id" => "internal",
+               "params" => %{
+                 "runs_on" => %{"kind" => "salix"},
+                 "content" => "Work on the files I send."
+               }
+             })
+
+    [form, notes, unnamed] =
+      upload!(c, [{"form.docx", "Q1: revenue?"}, {"notes.txt", "42"}, {"other.txt", "other"}])
+
+    say = fn id, uploads ->
+      words =
+        "Fill this in.\n\nAttached files in your workspace:\n" <>
+          Enum.map_join(uploads, "\n", &"- #{&1["name"]} (workspace file: #{&1["path"]})")
+
+      sent =
+        send_words(c.token, group, task, %{
+          "client_request_id" => id,
+          "message" => %{"type" => "text", "text" => words}
+        })
+
+      settle()
+      Enum.find(home_messages(group, task), &(&1["message_id"] == sent["accepted_message_id"]))
+    end
+
+    message = say.("task-upload-salix-0001", [form, notes])
+    assert {:ok, "Q1: revenue?"} = SalixAgent.Workspace.read(worker, form["path"])
+    assert {:ok, "42"} = SalixAgent.Workspace.read(worker, notes["path"])
+
+    # The Worker's own version stays when a later Message names the file again.
+    assert {:ok, _} = SalixAgent.Workspace.write(worker, form["path"], "Q1: 42")
+    say.("task-upload-salix-0002", [form])
+    assert {:ok, "Q1: 42"} = SalixAgent.Workspace.read(worker, form["path"])
+
+    # Words alone share nothing: only what the Message was accepted with.
+    [%{"text" => text} = block] = message["content"]
+    forged = %{block | "text" => text <> "\n(workspace file: #{unnamed["path"]})"}
+
+    assert {:ok, [_read]} =
+             SalixIM.ConversationAttachments.materialize_messages(worker, [
+               %{message | "content" => [forged]}
+             ])
+
+    assert {:error, :not_found} = SalixAgent.Workspace.read(worker, unnamed["path"])
+  end
+
   test "Task uploads stay within the sending Group and a bounded Message", c do
     group = c.workspace["default_group_id"]
 

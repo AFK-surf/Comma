@@ -144,7 +144,6 @@ WORKDIR /src
 RUN corepack enable
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
 COPY patches ./patches
-COPY website/package.json website/package.json
 COPY observability/grafana/package.json observability/grafana/package.json
 COPY --from=bft-dashboard-sources /manifests/clients ./clients
 RUN --mount=type=cache,id=comma-bft-pnpm-store,target=/root/.local/share/pnpm/store,sharing=locked \

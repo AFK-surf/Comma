@@ -1,0 +1,324 @@
+// A read of an HTTPS connection given up while its server says nothing (comma_tls `Interrupt`, comma_sock.c): past the
+// handshake Windows' TLS waits on events of its own, not in the socket's read.
+
+import "comma_tls"
+import "proc"
+
+// `run` with the port of a TLS server on loopback that takes one connection and never says a word in it, nor hangs up when
+// its client does (as where the network was lost: nothing from it ends a read). Windows' own TLS serves none: there
+// `openssl` does (on PATH in CI), as the web server (`-www`): it says nothing until asked for a page, and never reads its
+// own input, which the plain one on Windows waits for before it answers the handshake.
+// Once `held` is 1 nothing more the client says is taken, so what it writes fills the way there. With `pace` all of it is
+// taken, no faster than so many bytes a second.
+fn with_silent_tls(w : World, run : (Int) -> Unit, held~ : AtomicInt = AtomicInt::new(0), pace~ : Int = 0) -> Unit {
+  let at = PkLoop::new(w)
+  if comma_tls::secure_backend().starts_with("Windows Schannel") {
+    let free = tcp_listen(w, "127.0.0.1", 0)
+    let port = tcp_local_port(w, free)
+    tcp_close(w, free)
+    let argv = ["openssl", "s_server", "-quiet", "-www", "-accept", port.to_string(), "-cert", "cert.pem", "-key", "key.pem"]
+    // (its tree ends with this process too, should a check here fail)
+    let child = match proc::child_spawn(w, argv, proc::SpawnOptions::{ ..proc::spawn_options(), cwd: at.dir }) { Ok(c) => c; Err(_) => abort("no openssl to serve TLS with") }
+    // (it hangs up as its client does: between them, what carries the bytes both ways and tells neither end of the other's)
+    let up = reached(w, port)
+    let l = tcp_listen(w, "127.0.0.1", 0)
+    let near = AtomicInt::new(-1)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let fd = tcp_accept(w, l)
+        near.store(fd)
+        spawn(s, fn() -> Unit { carried(w, up, fd, AtomicInt::new(0)) })
+        carried(w, fd, up, held, pace~)
+      })
+      run(tcp_local_port(w, l))
+      // (what carries its words ends with it)
+      if proc::child_kill_tree(w, child) is Err(_) { abort("openssl was not ended") }
+    })
+    tcp_close(w, near.load())
+    tcp_close(w, up)
+    tcp_close(w, l)
+    let ended = proc::child_wait_timeout(w, child, 5000)
+    proc::child_close(w, child)
+    debug_assert(ended is Ok(Some(_)), "openssl ended")
+  } else {
+    let l = at.listen(w)
+    let over : Channel[Int] = Channel::new(1)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        match comma_tls::test_tls_accept(w, l) {
+          Ok(c) => {
+            if pace > 0 { paced(w, pace, fn() { comma_tls::test_tls_read(w, c).length() }) }
+            let _ = over.recv()
+            comma_tls::test_tls_close(w, c)
+          }
+          Err(_) => ()
+        }
+      })
+      run(l.port)
+      let _ = over.send(1)
+    })
+    comma_tls::test_tls_listener_close(w, l)
+  }
+  at.done(w)
+}
+
+// (what `from` says given to `to`, until its end, which `to` is not told, or until `held`)
+fn carried(w : World, from : Int, to : Int, held : AtomicInt, pace~ : Int = 0) -> Unit {
+  let take = fn() -> Int {
+    let got = tcp_read(w, from, 65536)
+    if got.length() == 0 || tcp_write(w, to, got) < 0 { 0 } else { got.length() }
+  }
+  if pace > 0 { paced(w, pace, take) } else { while held.load() == 0 && take() > 0 {  } }
+}
+
+// (`take` again and again until it takes nothing: a twentieth of `pace` bytes, then a twentieth of a second's rest)
+fn paced(w : World, pace : Int, take : () -> Int) -> Unit {
+  let mut taken = 0
+  while true {
+    let n = take()
+    if n <= 0 { break }
+    taken = taken + n
+    if taken >= pace / 20 {
+      taken = 0
+      sleep_ms(w, 50)
+    }
+  }
+}
+
+// (a connection to `port`, its server perhaps still starting)
+fn reached(w : World, port : Int) -> Int {
+  let mut why = ""
+  for _ in 0..<40 {
+    match comma_tls::plain_connect_timeout(w, "127.0.0.1", port, 1000, comma_tls::Interrupt::new()) {
+      Ok(fd) => return fd
+      Err(e) => why = e
+    }
+    sleep_ms(w, 100)
+  }
+  abort("no server: " + why)
+}
+
+fn silent_connect(w : World, port : Int, intr : comma_tls::Interrupt) -> comma_tls::SecureConn {
+  let fd = match comma_tls::plain_connect_timeout(w, "127.0.0.1", port, 1000, intr) { Ok(fd) => fd; Err(e) => abort("connect: " + e) }
+  let limit = comma_tls::SockDeadline::arm(fd, 5000)
+  match comma_tls::secure_over_with_deadline(w, fd, "localhost", intr, limit, verify_cert=false) {
+    Ok(c) => {
+      let late = limit.disarm()
+      debug_assert(!late, "the handshake was in time")
+      c
+    }
+    Err(e) => abort("handshake: " + e)
+  }
+}
+
+test "TLS read: given up while the server says nothing, it ends at once, under way or about to begin" (w : World) {
+  for early in [false, true] {
+    with_silent_tls(w, fn(port) {
+      let intr = comma_tls::Interrupt::new()
+      let c = silent_connect(w, port, intr)
+      let ended : Channel[Int] = Channel::new(1)
+      // (a server that hangs up ends a read as well, with nothing too: told apart by the read still waiting as it is given up)
+      let over = AtomicInt::new(0)
+      let waited = AtomicInt::new(0)
+      if early { intr.fire() }
+      scope(w, fn(s : Scope) -> Unit {
+        if !early {
+          spawn(s, fn() -> Unit {
+            sleep_ms(w, 300)
+            if over.load() == 0 { waited.store(1) }
+            intr.fire()
+          })
+        }
+        // (one it does not end would wait for ever; its close is held to the same)
+        spawn(s, fn() -> Unit {
+          if ended.recv_timeout(5000L) is Err(_) { abort((if over.load() == 0 { "a read given up still waits" } else { "its close still waits" }) + ", early: \{early}") }
+        })
+        let got = comma_tls::secure_read(w, c)
+        over.store(1)
+        comma_tls::secure_close(w, c)
+        let _ = ended.send(1)
+        debug_assert(got.length() == 0, "nothing was said")
+      })
+      debug_assert(early || waited.load() == 1, "it waited until given up")
+    })
+  }
+}
+
+test "TLS write: given up while the server takes nothing more, it ends at once" (w : World) {
+  let held = AtomicInt::new(0)
+  with_silent_tls(w, fn(port) {
+    let intr = comma_tls::Interrupt::new()
+    let c = silent_connect(w, port, intr)
+    held.store(1)
+    let ended : Channel[Int] = Channel::new(1)
+    let sent = AtomicInt::new(0)
+    let over = AtomicInt::new(0)
+    let waited = AtomicInt::new(0)
+    let piece = Bytes::new(65536)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        // (given up once no piece has gone for half a second: the way there is full, and the write waits)
+        let mut last = -1
+        let mut still = 0
+        while still < 5 && over.load() == 0 {
+          let n = sent.load()
+          still = if n == last { still + 1 } else { 0 }
+          last = n
+          sleep_ms(w, 100)
+        }
+        if over.load() == 0 { waited.store(1) }
+        intr.fire()
+        if ended.recv_timeout(5000L) is Err(_) { abort((if over.load() == 0 { "a write given up still waits" } else { "its close still waits" }) + ", after \{last} pieces") }
+      })
+      let mut failed = false
+      // (64 MiB at most: more than any system keeps for one connection)
+      for _ in 0..<1024 {
+        if comma_tls::secure_write_bytes(w, c, piece) is Err(_) {
+          failed = true
+          break
+        }
+        sent.store(sent.load() + 1)
+      }
+      over.store(1)
+      comma_tls::secure_close(w, c)
+      let _ = ended.send(1)
+      debug_assert(failed && waited.load() == 1, "it waited until given up, after \{sent.load()} pieces")
+    })
+  }, held~)
+}
+
+// (`run` held to 5 s: past that `what` waits for ever)
+fn within_5s(w : World, what : String, run : () -> Unit) -> Unit {
+  let ended : Channel[Int] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { if ended.recv_timeout(5000L) is Err(_) { abort(what + " still waits") } })
+    run()
+    let _ = ended.send(1)
+  })
+}
+
+test "TLS timeouts: a read the server never answers, and a write it never takes, each end in the time set for it" (w : World) {
+  with_silent_tls(w, fn(port) {
+    let c = silent_connect(w, port, comma_tls::Interrupt::new())
+    let set = comma_tls::secure_set_read_timeout(c, 500) && comma_tls::secure_set_write_timeout(c, 0)
+    debug_assert(set, "set, a write's left alone")
+    let mut got = -1
+    within_5s(w, "the read", fn() { got = comma_tls::secure_read(w, c).length() })
+    debug_assert(got == 0, "nothing was said")
+    within_5s(w, "its close", fn() { comma_tls::secure_close(w, c) })
+  })
+  let held = AtomicInt::new(0)
+  with_silent_tls(w, fn(port) {
+    let c = silent_connect(w, port, comma_tls::Interrupt::new())
+    held.store(1)
+    let set = comma_tls::secure_set_write_timeout(c, 500) && comma_tls::secure_set_read_timeout(c, 0)
+    debug_assert(set, "set, a read's left alone")
+    write_cut_short(w, c)
+    // (part of it went: what came after would be read as the rest of it)
+    let mut after = Ok(())
+    within_5s(w, "the write after", fn() { after = comma_tls::secure_write(w, c, "x") })
+    match after { Err(e) => debug_assert(e.contains("part way"), "and refused at once: " + e); Ok(_) => abort("written after one cut short") }
+    within_5s(w, "its close", fn() { comma_tls::secure_close(w, c) })
+  }, held~)
+}
+
+// (writes to `c`, whose server takes nothing more and whose writes have a time set, until one fails)
+fn write_cut_short(w : World, c : comma_tls::SecureConn) -> Unit {
+  let piece = Bytes::new(65536)
+  let mut failed = false
+  // (64 MiB at most: more than any system keeps for one connection)
+  for _ in 0..<1024 {
+    within_5s(w, "the write", fn() { failed = comma_tls::secure_write_bytes(w, c, piece) is Err(_) })
+    if failed { break }
+  }
+  debug_assert(failed, "the write ended as failed")
+}
+
+test "TLS timeouts: a long message over a slow line is not late while it still goes" (w : World) {
+  // (64 MiB at 16 MiB a second at most: 4 s, over twice what each piece of it has)
+  with_silent_tls(w, fn(port) {
+    let c = silent_connect(w, port, comma_tls::Interrupt::new())
+    let set = comma_tls::secure_set_write_timeout(c, 1500)
+    debug_assert(set, "set")
+    let full = AtomicInt::new(0)
+    let over = AtomicInt::new(0)
+    let long = AtomicInt::new(0)
+    scope(w, fn(s : Scope) -> Unit {
+      // (the way there filled first: the system keeps many MiB of a connection, taken at once)
+      spawn(s, fn() -> Unit {
+        sleep_ms(w, 1500)
+        full.store(1)
+      })
+      let some = Bytes::new(1048576)
+      while full.load() == 0 {
+        match comma_tls::secure_write_bytes(w, c, some) { Err(e) => abort("late while filling: " + e); Ok(_) => () }
+      }
+      spawn(s, fn() -> Unit {
+        sleep_ms(w, 2000)
+        if over.load() == 0 { long.store(1) }
+      })
+      let sent = comma_tls::secure_write_bytes(w, c, Bytes::new(67108864))
+      over.store(1)
+      match sent { Err(e) => abort("late: " + e); Ok(_) => () }
+    })
+    comma_tls::secure_close(w, c)
+    debug_assert(long.load() == 1, "it took longer than one piece has")
+  }, pace=16777216)
+}
+
+test "TLS timeouts: a connection in a closed one's place has none of its times, and is written to" (w : World) {
+  // (its server's end, of the same table here, may take the place first: then once more)
+  let mut met = false
+  for _ in 0..<10 {
+    met = in_its_place(w)
+    if met { break }
+  }
+  debug_assert(met, "none came in a closed one's place")
+}
+
+// (one connection cut short and closed, and another after it: false if that one came in another place)
+fn in_its_place(w : World) -> Bool {
+  let mut place = 0
+  let mut met = false
+  let held = AtomicInt::new(0)
+  with_silent_tls(w, fn(port) {
+    let c = silent_connect(w, port, comma_tls::Interrupt::new())
+    place = c.handle
+    held.store(1)
+    let set = comma_tls::secure_set_read_timeout(c, 300) && comma_tls::secure_set_write_timeout(c, 300)
+    debug_assert(set, "set")
+    write_cut_short(w, c)
+    within_5s(w, "its close", fn() { comma_tls::secure_close(w, c) })
+  }, held~)
+  with_silent_tls(w, fn(port) {
+    let intr = comma_tls::Interrupt::new()
+    let c = silent_connect(w, port, intr)
+    met = c.handle == place
+    if !met {
+      comma_tls::secure_close(w, c)
+      return
+    }
+    let mut sent = Ok(())
+    within_5s(w, "the write", fn() { sent = comma_tls::secure_write(w, c, "x") })
+    debug_assert(sent is Ok(_), "the first one's cut is not its own")
+    // (a write's time set alone: a read still waits as long as it takes, past the first one's 300 ms)
+    let set = comma_tls::secure_set_write_timeout(c, 5000)
+    debug_assert(set, "set")
+    let over = AtomicInt::new(0)
+    let waited = AtomicInt::new(0)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        sleep_ms(w, 1200)
+        if over.load() == 0 { waited.store(1) }
+        intr.fire()
+      })
+      within_5s(w, "the read", fn() {
+        let _ = comma_tls::secure_read(w, c)
+        over.store(1)
+      })
+    })
+    debug_assert(waited.load() == 1, "the read waited until given up")
+    within_5s(w, "its close", fn() { comma_tls::secure_close(w, c) })
+  })
+  met
+}

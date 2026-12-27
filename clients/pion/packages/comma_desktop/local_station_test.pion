@@ -140,16 +140,22 @@ test "local_station_admin real loopback ipc e2e" {
   listener.close()
 }
 
-test "local_station process lifecycle held backoff and clean stop" {
-  if desktop_os() == DesktopOs::Windows {
-    return
+// (the launcher's exit code once it has ended; None if it says it runs on, by the file `up`, or is not over in 20 s)
+fn ls_ended(st : LocalStation, now : Int64, up~ : String = "") -> Option[Int] {
+  for _i in 0..<1000 {
+    let code = st.poll_and_supervise(now)
+    if code.is_some() || (up != "" && ls_fs_exists(up)) {
+      return code
+    }
+    ls_sleep_ms(20)
   }
-  let tmp = "/tmp/comma-ls-proc-" + comma_net::os_random_i64().abs().to_string()
-  let _ = fs_mkdir_private(tmp)
+  None
+}
 
-  let held_sh = tmp + "/held.sh"
-  debug_assert(fs_write_atomic(held_sh, "#!/bin/sh\nexit 3\n", mode_0600=true), "write held.sh")
-  debug_assert(ls_fs_chmod_exec(held_sh), "chmod +x held.sh")
+test "local_station process lifecycle held backoff and clean stop" (w : World) {
+  let tmp = px_dir(w, "ls-proc")
+
+  let held_sh = px_program(w, tmp + "/held.sh", "#!/bin/sh\nexit 3\n")
   let st_held = LocalStation::new(tmp, tmp, desktop_os(), bin_override=held_sh)
   let held_said : Array[String] = []
   st_held.log = fn(line : String) { held_said.push(line) }
@@ -160,55 +166,40 @@ test "local_station process lifecycle held backoff and clean stop" {
   debug_assert(st_held.start(1000L), "spawn held script")
   mono[0] = 1000L + LOCAL_STATION_HELD_RETRY_WINDOW_MS + 1L
   let late = 1000L
-  let mut code : Option[Int] = None
-  for _i in 0..<40 {
-    code = st_held.poll_and_supervise(late)
-    if code.is_some() {
-      break
-    }
-    ls_sleep_ms(20)
-  }
+  let code = ls_ended(st_held, late)
   debug_assert(code == Some(3) && st_held.held && !st_held.running(), "HELD=3 past the window stops restarting")
   debug_assert(!st_held.start(late + 50000L), "held refuses restart")
   debug_assert(held_said.length() == 1 && held_said[0].contains("this app does not start one") && st_held.unavailable == LOCAL_STATION_TAKEN, "HELD said in the log, and why for Settings › Devices")
 
-  let sleep_sh = tmp + "/sleep.sh"
-  debug_assert(fs_write_atomic(sleep_sh, "#!/bin/sh\nsleep 30\n", mode_0600=true), "write sleep.sh")
-  debug_assert(ls_fs_chmod_exec(sleep_sh), "chmod +x sleep.sh")
+  let sleep_sh = px_program(w, tmp + "/sleep.sh", "#!/bin/sh\nsleep 30\n")
   let st_run = LocalStation::new(tmp, tmp, desktop_os(), bin_override=sleep_sh)
   debug_assert(st_run.start(1000L) && st_run.running(), "spawn running script")
   st_run.stop(grace_ms=1000L)
   debug_assert(!st_run.running() && st_run.stopped, "clean stop terminates child")
+  px_done(w, tmp)
 }
 
-test "the previous app's station still holding the directory: tried again until it lets go, each try said" {
-  if desktop_os() == DesktopOs::Windows {
-    // (a launcher made of sh here; on Windows the real launcher's HELD and its retry run through the app's own wiring:
-    // scripts/station-life-check.ps1, in the Windows checks)
-    return
-  }
-  let tmp = "/tmp/comma-ls-held-" + comma_net::os_random_i64().abs().to_string()
-  let _ = fs_mkdir_private(tmp)
+test "the previous app's station still holding the directory: tried again until it lets go, each try said" (w : World) {
+  let tmp = px_dir(w, "ls-held")
   // (a launcher that answers HELD, saying so as the real one does, while the previous one's lock stands; then runs)
   let lock = tmp + "/previous-holds"
   debug_assert(fs_write_atomic(lock, "1", mode_0600=true), "write the previous app's hold")
-  let sh = tmp + "/launcher.sh"
-  debug_assert(fs_write_atomic(sh, "#!/bin/sh\nif [ -f '" + lock + "' ]; then echo 'Another Comma station is running on this data directory' >&2; exit 3; fi\nexec sleep 30\n", mode_0600=true), "write launcher")
-  debug_assert(ls_fs_chmod_exec(sh), "chmod +x launcher")
+  // (on Windows a batch file: the log's handle only appends, as the real launcher, a Windows program, writes to it)
+  let sh = if desktop_os() == DesktopOs::Windows {
+    let cmd = tmp + "/launcher.cmd"
+    let text = "@echo off\r\nif not exist \"" + lock.replace("/", "\\") + "\" goto up\r\n>&2 echo Another Comma station is running on this data directory\r\nexit 3\r\n:up\r\n\"" + px_sh(w) + "\" -c \"exec sleep 30\"\r\n"
+    debug_assert(fs_write(w, cmd, text) is Ok(_), "write launcher")
+    cmd.replace("/", "\\")
+  } else {
+    px_program(w, tmp + "/launcher.sh", "#!/bin/sh\nif [ -f '" + lock + "' ]; then echo 'Another Comma station is running on this data directory' >&2; exit 3; fi\nexec sleep 30\n")
+  }
   let st = LocalStation::new(tmp, tmp, desktop_os(), bin_override=sh)
   let said : Array[String] = []
   st.log = fn(line : String) { said.push(line) }
   debug_assert(st.start(1000L), "the new app starts its station")
-  let mut code : Option[Int] = None
-  for _i in 0..<100 {
-    code = st.poll_and_supervise(1100L)
-    if code.is_some() {
-      break
-    }
-    ls_sleep_ms(20)
-  }
+  let code = ls_ended(st, 1100L)
   debug_assert(code == Some(3) && !st.held, "HELD right after this app's start: not given up")
-  debug_assert(said.length() == 1 && said[0].contains("trying again") && said[0].contains("Another Comma station"), "the try said, with what the launcher said")
+  debug_assert(said.length() == 1 && said[0].contains("trying again") && said[0].contains("Another Comma station"), "the try said, with what the launcher said: " + said.join(" | "))
   // (the previous app's station ends; the next try, after the back-off, runs)
   let _ = ls_fs_remove(lock)
   let _ = st.poll_and_supervise(1100L + LOCAL_STATION_BACKOFF_MIN_MS)
@@ -221,37 +212,19 @@ test "the previous app's station still holding the directory: tried again until 
   gone.log = fn(line : String) { gone_said.push(line) }
   debug_assert(!gone.start(5000L), "no launcher: not started")
   debug_assert(gone_said.length() == 1 && gone_said[0].contains("no launcher at") && gone.next_start_ms == 5000L + LOCAL_STATION_BACKOFF_MIN_MS, "said, and a try scheduled")
+  px_done(w, tmp)
 }
 
-test "HELD tries: counted and checked against the window as each is made, at most LOCAL_STATION_HELD_RETRIES, then given up and said" {
-  if desktop_os() == DesktopOs::Windows {
-    // (a launcher made of sh here; on Windows the real launcher's HELD and its retry run through the app's own wiring:
-    // scripts/station-life-check.ps1, in the Windows checks)
-    return
-  }
-  let tmp = "/tmp/comma-ls-tries-" + comma_net::os_random_i64().abs().to_string()
-  let _ = fs_mkdir_private(tmp)
-  let sh = tmp + "/held.sh"
-  debug_assert(fs_write_atomic(sh, "#!/bin/sh\nexit 3\n", mode_0600=true), "write held.sh")
-  debug_assert(ls_fs_chmod_exec(sh), "chmod +x held.sh")
-  let ended = fn(st : LocalStation, now : Int64) -> Option[Int] {
-    let mut code : Option[Int] = None
-    for _i in 0..<100 {
-      code = st.poll_and_supervise(now)
-      if code.is_some() {
-        break
-      }
-      ls_sleep_ms(20)
-    }
-    code
-  }
+test "HELD tries: counted and checked against the window as each is made, at most LOCAL_STATION_HELD_RETRIES, then given up and said" (w : World) {
+  let tmp = px_dir(w, "ls-tries")
+  let sh = px_program(w, tmp + "/held.sh", "#!/bin/sh\nexit 3\n")
   // (a retry scheduled just inside the window, due past it: past the window as it would be made, so it is not made)
   let late = LocalStation::new(tmp, tmp, desktop_os(), bin_override=sh)
   let mono = [0L]
   late.mono = fn() { mono[0] }
   debug_assert(late.start(0L), "first start")
   mono[0] = LOCAL_STATION_HELD_RETRY_WINDOW_MS - 1L
-  debug_assert(ended(late, 0L) == Some(3) && !late.held && late.held_retries == 0, "HELD just inside the window: a retry scheduled, none made yet")
+  debug_assert(ls_ended(late, 0L) == Some(3) && !late.held && late.held_retries == 0, "HELD just inside the window: a retry scheduled, none made yet")
   mono[0] = LOCAL_STATION_HELD_RETRY_WINDOW_MS + 9000L
   let _ = late.poll_and_supervise(late.next_start_ms)
   debug_assert(!late.running() && late.held && late.held_retries == 0 && late.unavailable == LOCAL_STATION_TAKEN, "due past the window: not made, given up")
@@ -265,7 +238,7 @@ test "HELD tries: counted and checked against the window as each is made, at mos
   debug_assert(six.start(0L), "first start")
   let mut starts = 1
   for _k in 0..<LOCAL_STATION_HELD_RETRIES {
-    debug_assert(ended(six, 0L) == Some(3) && !six.held, "HELD within the window: a retry scheduled")
+    debug_assert(ls_ended(six, 0L) == Some(3) && !six.held, "HELD within the window: a retry scheduled")
     t[0] = t[0] + 1000L
     let _ = six.poll_and_supervise(six.next_start_ms)
     if six.running() {
@@ -273,8 +246,9 @@ test "HELD tries: counted and checked against the window as each is made, at mos
     }
   }
   debug_assert(starts == 1 + LOCAL_STATION_HELD_RETRIES && six.held_retries == LOCAL_STATION_HELD_RETRIES, "six retries made")
-  debug_assert(ended(six, 0L) == Some(3) && six.held && six.unavailable == LOCAL_STATION_TAKEN, "the seventh HELD gives up")
+  debug_assert(ls_ended(six, 0L) == Some(3) && six.held && six.unavailable == LOCAL_STATION_TAKEN, "the seventh HELD gives up")
   debug_assert(said.length() == LOCAL_STATION_HELD_RETRIES + 1 && said[said.length() - 1].contains("does not start one"), "each try said, and the end")
+  px_done(w, tmp)
 }
 
 test "the quit's waiter: both stopped ends the wait; neither by the deadline ends it at the deadline" {
@@ -303,7 +277,7 @@ test "connector_runtime connection file named as the Electron app names it" {
   debug_assert(connector_instance_status_path("/s", "ws_plain") == "/s/connector/instances/ws_plain-078b1108397b.json.status.json", "its status beside it")
 }
 
-test "connector_runtime instances dir retiring tokens strict scope fail-closed and connected ack" {
+test "connector_runtime instances dir retiring tokens strict scope fail-closed and connected ack" (w : World) {
   // System proxy rules (system-proxy.ts)
   debug_assert(proxy_query_url("wss://api.comma.surf/ws") == "https://api.comma.surf/ws", "wss -> https")
   debug_assert(proxy_query_url("ws://127.0.0.1:8080/ws") == "http://127.0.0.1:8080/ws", "ws -> http")
@@ -342,23 +316,22 @@ test "connector_runtime instances dir retiring tokens strict scope fail-closed a
   debug_assert(ls_fs_exists(broken_path) && ls_fs_exists(unreadable_path), "a file that does not parse or cannot be read left")
   // (a removal that fails stops there, as Electron's does: the token is returned only once the file and its status are
   // gone, so a connection file still in place never names a revoked token)
-  if desktop_os() != DesktopOs::Windows {
-    let held_dir = tmp + "/held/station"
-    let held_inst = connector_instances_dir(held_dir)
-    let _ = fs_mkdir_private(held_inst)
-    let held_file = connector_instance_config_path(held_dir, "ws_held")
-    let _ = fs_write_atomic(held_file, "{\"comma\":{\"workspace_id\":\"ws_held\"},\"connector\":{\"connector_token\":\"ctok_held\"}}", mode_0600=true)
-    let _ = fs_write_atomic(held_file + ".status.json", "{\"state\":\"connected\"}", mode_0600=true)
-    let held_rt = WorkspaceConnectorRuntime::new(tmp, held_dir, tmp, tmp)
-    // (the directory readable, nothing in it removable; as root a mode stops nothing: then there is nothing to show)
-    let _ = unsafe { comma_browser_chmod_path(held_inst.as_cstr(), 320) }
-    let revs = held_rt.retire_leftovers()
-    let held = ls_fs_exists(held_file)
-    let _ = unsafe { comma_browser_chmod_path(held_inst.as_cstr(), 448) }
-    if held {
-      debug_assert(revs == [], "the file not removed: no token returned")
-      debug_assert(ls_fs_exists(held_file + ".status.json"), "the file not removed: its status left")
-    }
+  let held_dir = tmp + "/held/station"
+  let held_inst = connector_instances_dir(held_dir)
+  let _ = fs_mkdir_private(held_inst)
+  let held_file = connector_instance_config_path(held_dir, "ws_held")
+  let _ = fs_write_atomic(held_file, "{\"comma\":{\"workspace_id\":\"ws_held\"},\"connector\":{\"connector_token\":\"ctok_held\"}}", mode_0600=true)
+  let _ = fs_write_atomic(held_file + ".status.json", "{\"state\":\"connected\"}", mode_0600=true)
+  let held_rt = WorkspaceConnectorRuntime::new(tmp, held_dir, tmp, tmp)
+  // (the directory readable, nothing in it removable; as root a mode stops nothing: then there is nothing to show)
+  debug_assert(px_shut(w, held_inst, write=true), "shut to writes")
+  let revs = held_rt.retire_leftovers()
+  let held = ls_fs_exists(held_file)
+  px_open(w, held_inst)
+  debug_assert(held || desktop_os() != DesktopOs::Windows, "not removable")
+  if held {
+    debug_assert(revs == [], "the file not removed: no token returned")
+    debug_assert(ls_fs_exists(held_file + ".status.json"), "the file not removed: its status left")
   }
   let held_status = connector_instance_config_path(station_data, "ws_held_status")
   let _ = fs_write_atomic(held_status, "{\"comma\":{\"workspace_id\":\"ws_held_status\"},\"connector\":{\"connector_token\":\"ctok_held_status\"}}", mode_0600=true)
@@ -1073,16 +1046,9 @@ test "an inheriting Windows build tells Station its Cua Driver's place even when
   }
 }
 
-test "HELD retries touch nothing of the holder's: no revoke, mint or register asked, its connection files unchanged" {
-  if desktop_os() == DesktopOs::Windows {
-    // (a launcher made of sh here; on Windows: scripts/station-life-check.ps1, in the Windows checks)
-    return
-  }
-  let tmp = "/tmp/comma-ls-holder-" + comma_net::os_random_i64().abs().to_string()
-  let _ = fs_mkdir_private(tmp)
-  let sh = tmp + "/held.sh"
-  debug_assert(fs_write_atomic(sh, "#!/bin/sh\nexit 3\n", mode_0600=true), "write held.sh")
-  debug_assert(ls_fs_chmod_exec(sh), "chmod +x held.sh")
+test "HELD retries touch nothing of the holder's: no revoke, mint or register asked, its connection files unchanged" (w : World) {
+  let tmp = px_dir(w, "ls-holder")
+  let sh = px_program(w, tmp + "/held.sh", "#!/bin/sh\nexit 3\n")
   let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os(), bin_override=sh)
   let t = [0L]
   st.station.mono = fn() { t[0] }
@@ -1106,7 +1072,7 @@ test "HELD retries touch nothing of the holder's: no revoke, mint or register as
   debug_assert(fs_write_atomic(a_file, a_text, mode_0600=true), "write the holder's connection file")
   let listing = ls_fs_list_dir(inst)
   let tick_until_ended = fn(now : Int64) {
-    for _i in 0..<100 {
+    for _i in 0..<1000 {
       station_step_at(now, "/usr/bin:/bin", st, StationCmd::Tick, emit)
       if !st.station.running() {
         break
@@ -1123,45 +1089,31 @@ test "HELD retries touch nothing of the holder's: no revoke, mint or register as
     debug_assert(ls_fs_read_text(a_file) == Some(a_text) && ls_fs_list_dir(inst) == listing, "retry " + (k + 1).to_string() + ": the holder's files as they were")
   }
   debug_assert(st.station.held_retries == LOCAL_STATION_HELD_RETRIES, "six retries made")
+  px_done(w, tmp)
 }
 
-test "quitting: a tick before the queued Shutdown starts no launcher" {
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
-  let tmp = "/tmp/comma-ls-quit-" + comma_net::os_random_i64().abs().to_string()
-  let _ = fs_mkdir_private(tmp)
-  let sh = tmp + "/held.sh"
-  debug_assert(fs_write_atomic(sh, "#!/bin/sh\nexit 3\n", mode_0600=true), "write held.sh")
-  debug_assert(ls_fs_chmod_exec(sh), "chmod +x held.sh")
+test "quitting: a tick before the queued Shutdown starts no launcher" (w : World) {
+  let tmp = px_dir(w, "ls-quit")
+  let sh = px_program(w, tmp + "/held.sh", "#!/bin/sh\nexit 3\n")
   let st = LocalStation::new(tmp, tmp, desktop_os(), bin_override=sh)
   let q = [false]
   st.quit_asked = fn() { q[0] }
   debug_assert(st.start(0L), "first start")
-  for _i in 0..<100 {
-    if st.poll_and_supervise(0L).is_some() {
-      break
-    }
-    ls_sleep_ms(20)
-  }
+  let _ = ls_ended(st, 0L)
   debug_assert(!st.running() && st.next_start_ms > 0L, "HELD: a retry scheduled")
   // (the quit entered; its Shutdown still behind a slow command when the retry falls due)
   q[0] = true
   let _ = st.poll_and_supervise(st.next_start_ms)
   debug_assert(!st.running(), "no launcher started while quitting")
+  px_done(w, tmp)
 }
 
-test "the previous app's launcher letting go at 35 s (it forces Node only at about 32 s) is still caught" {
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
-  let tmp = "/tmp/comma-ls-35s-" + comma_net::os_random_i64().abs().to_string()
-  let _ = fs_mkdir_private(tmp)
+test "the previous app's launcher letting go at 35 s (it forces Node only at about 32 s) is still caught" (w : World) {
+  let tmp = px_dir(w, "ls-35s")
   let lock = tmp + "/previous-holds"
   debug_assert(fs_write_atomic(lock, "1", mode_0600=true), "write the previous app's hold")
-  let sh = tmp + "/launcher.sh"
-  debug_assert(fs_write_atomic(sh, "#!/bin/sh\nif [ -f '" + lock + "' ]; then exit 3; fi\nexec sleep 30\n", mode_0600=true), "write launcher")
-  debug_assert(ls_fs_chmod_exec(sh), "chmod +x launcher")
+  let up = tmp + "/up"
+  let sh = px_program(w, tmp + "/launcher.sh", "#!/bin/sh\nif [ -f '" + lock + "' ]; then exit 3; fi\n: > '" + up + "'\nexec sleep 30\n")
   let st = LocalStation::new(tmp, tmp, desktop_os(), bin_override=sh)
   let t = [0L]
   st.mono = fn() { t[0] }
@@ -1170,16 +1122,8 @@ test "the previous app's launcher letting go at 35 s (it forces Node only at abo
   let tries : Array[Int64] = []
   for _k in 0..<(LOCAL_STATION_HELD_RETRIES + 1) {
     if st.running() {
-      // (still running: the launcher passed the lock, or this try is still in flight)
-      let mut ended = false
-      for _i in 0..<100 {
-        if st.poll_and_supervise(now).is_some() {
-          ended = true
-          break
-        }
-        ls_sleep_ms(20)
-      }
-      if !ended {
+      // (still running: this try is in flight until it ends, or says it passed the lock)
+      if ls_ended(st, now, up~).is_none() {
         break
       }
     }
@@ -1203,6 +1147,7 @@ test "the previous app's launcher letting go at 35 s (it forces Node only at abo
   debug_assert(st.running() && !st.held, "caught after the lock was let go at 35 s (tries at " + said.join(", ") + " ms)")
   debug_assert(tries.length() >= 2 && tries[4] == 31000L && tries[5] == 47000L, "back-off 1, 2, 4, 8, 16, 16 s: tries at 31 s and 47 s")
   st.stop(grace_ms=1000L)
+  px_done(w, tmp)
 }
 
 test "the connection's root, where an Agent's relative paths and commands start, is the person's home, never Comma's data" {
@@ -1302,16 +1247,10 @@ test "an Agent's commands: synch in the connection's bin_dir runs this computer'
 
 extern "C" fn system(command : Ptr) -> Int
 
-test "an Agent's synch: none while the Drive node is held, then this computer's once it is let go, and it runs" {
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
-  let tmp = "/tmp/comma-synch-held-" + comma_net::os_random_i64().abs().to_string()
-  let _ = fs_mkdir_private(tmp)
+test "an Agent's synch: none while the Drive node is held, then this computer's once it is let go, and it runs" (w : World) {
+  let tmp = px_dir(w, "synch-held")
   // (a stand-in synch: what it was asked, written down)
-  let synch = tmp + "/synch-real"
-  let _ = fs_write_atomic(synch, "#!/bin/sh\necho \"ran $*\" > '" + tmp + "/asked'\n", mode_0600=true)
-  let _ = ls_fs_chmod_exec(synch)
+  let synch = px_program(w, tmp + "/synch-real", "#!/bin/sh\necho \"ran $*\" > '" + tmp + "/asked'\n")
   // (the Electron app's `comma`, taken over with its connectors directory: never on an Agent's PATH here)
   let bin = connector_workspace_state_dir(tmp, "ws_h") + "/bin"
   let _ = fs_mkdir_private(bin)
@@ -1328,8 +1267,16 @@ test "an Agent's synch: none while the Drive node is held, then this computer's 
   debug_assert(!ls_fs_exists(bin + "/comma"), "the Electron app's comma removed")
   // (the Drive node let go within the launch: main.pion's release tells the station worker)
   station_step_at(2000L, "", st, StationCmd::SynchFound(synch), none)
-  let rc = unsafe { system(("PATH='" + bin + "':/usr/bin:/bin synch status --json").as_cstr()) }
+  // (by its name alone, through the system's own shell)
+  let line = if desktop_os() == DesktopOs::Windows {
+    "set \"PATH=" + bin.replace("/", "\\") + ";%PATH%\"&& synch status --json"
+  } else {
+    "PATH='" + bin + "':/usr/bin:/bin synch status --json"
+  }
+  let rc = unsafe { system(line.as_cstr()) }
+  let _ = line.length()
   debug_assert(rc == 0 && ls_fs_read_text(tmp + "/asked") == Some("ran status --json\n"), "an Agent's synch runs this computer's: " + rc.to_string())
+  px_done(w, tmp)
 }
 
 test "an Agent's commands that cannot be written publish no connection" {

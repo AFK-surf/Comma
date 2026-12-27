@@ -1894,7 +1894,7 @@ defmodule SalixIM.ConversationPGStore do
   def message_by_request_identity(%__MODULE__{} = scope, identity),
     do: visible_message(message(scope, "request_identity = $3", normalize_identity(identity)))
 
-  def messages_by_request_identities(%__MODULE__{} = scope, identities)
+  def messages_by_request_identities(%__MODULE__{} = scope, identities, opts \\ [])
       when is_list(identities) do
     normalized =
       identities
@@ -1906,13 +1906,26 @@ defmodule SalixIM.ConversationPGStore do
     if normalized == [] do
       {:ok, []}
     else
+      strict? = opts[:strict] == true
+      visible = if strict?, do: "", else: " AND NOT m.tombstone"
+
       with {:ok, snapshots} <-
-             message_snapshots(
-               scope,
-               "m.request_identity = ANY($3::text[]) AND m.seq IS NOT NULL AND NOT m.tombstone ORDER BY m.seq",
-               [normalized]
-             ) do
-        ConversationArchive.hydrate_many(snapshots)
+             read_snapshot(fn ->
+               load_message_snapshots(
+                 scope,
+                 "m.request_identity = ANY($3::text[])" <> visible <> " ORDER BY m.seq",
+                 [normalized],
+                 strict?
+               )
+             end) do
+        if strict? and
+             Enum.any?(
+               snapshots,
+               &(&1.tombstone or is_nil(&1.seq) or not is_binary(&1.request_fingerprint) or
+                   &1.request_fingerprint == "")
+             ),
+           do: {:error, :delivery_state_unknown},
+           else: ConversationArchive.hydrate_many(snapshots)
       end
     end
   end
@@ -2453,7 +2466,9 @@ defmodule SalixIM.ConversationPGStore do
     end)
   end
 
-  defp load_message_snapshots(scope, condition, values) do
+  defp load_message_snapshots(scope, condition, values, include_reserved? \\ false) do
+    committed = if include_reserved?, do: "", else: "m.seq IS NOT NULL AND "
+
     %{rows: rows} =
       Repo.query!(
         """
@@ -2466,8 +2481,8 @@ defmodule SalixIM.ConversationPGStore do
           ON a.group_id = m.group_id AND a.conversation_id = m.conversation_id
              AND a.first_seq = m.archive_first_seq
         WHERE m.group_id = $1 AND m.conversation_id = $2
-          AND c.revision > 0 AND c.deleted_at IS NULL AND m.seq IS NOT NULL AND
-        """ <> condition,
+          AND c.revision > 0 AND c.deleted_at IS NULL AND
+        """ <> committed <> condition,
         [scope.group_id, scope.conversation_id | values]
       )
 

@@ -6,6 +6,7 @@
 
 import "comma_i18n"
 import "comma_icons"
+import "comma_protocol"
 import "comma_tokens"
 import "headless"
 import "markdown"
@@ -965,6 +966,12 @@ fn line_role() -> comma_tokens::TypeRole {
 /// flanking, so `**做什么：**它是模型。` is bold as the React client draws it.
 pub fn markdown_options() -> markdown::Options {
   markdown::Options::{ ..markdown::Options::gfm(), cjk_friendly: true }
+}
+
+///|
+/// `source` read with `markdown_options` and the math among its words (syntax.ts `inlineMath`), as MarkdownStream reads it.
+pub fn markdown_math_blocks(source : String) -> Array[markdown::Block] {
+  comma_protocol::chat_math_words(markdown::parse_document_extended_with_rules(source, markdown::ExtendedOptions::from_options(markdown_options()), [], structural=[comma_protocol::chat_math_rule()]).blocks)
 }
 
 ///|

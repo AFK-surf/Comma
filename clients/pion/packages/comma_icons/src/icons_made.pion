@@ -867,6 +867,10 @@ pub let outlined_square_placeholder : Icon = Icon::{ view: 24.0, svg: "<svg xmln
 pub let outlined_star : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M12.12 3.036L14.412 7.668C14.77 8.392 15.461 8.895 16.26 9.012L21.408 9.768C21.45 9.784 21.482 9.82 21.492 9.864C21.504 9.911 21.491 9.962 21.456 9.996L17.736 13.608C17.16 14.173 16.9 14.986 17.04 15.78L17.916 20.904C17.914 20.947 17.892 20.988 17.856 21.012C17.822 21.038 17.778 21.047 17.736 21.036L13.152 18.624C12.431 18.245 11.569 18.245 10.848 18.624L6.264 21.036C6.222 21.047 6.178 21.038 6.144 21.012C6.108 20.987 6.086 20.947 6.084 20.904L6.96 15.78C7.101 14.985 6.841 14.173 6.264 13.608L2.544 9.996C2.509 9.962 2.496 9.911 2.508 9.864C2.518 9.82 2.55 9.784 2.592 9.768L7.74 9.012C8.539 8.893 9.229 8.391 9.588 7.668L11.88 3.036C11.904 2.992 11.95 2.964 12 2.964C12.05 2.964 12.096 2.992 12.12 3.036Z\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
 
 ///|
+/// Invar's statusWaitingOutlined (StatusWaitingIcon).
+pub let outlined_status_waiting : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M14.136 12C14.137 12.567 13.913 13.111 13.512 13.512C13.111 13.913 12.567 14.137 12 14.136C11.433 14.137 10.889 13.913 10.488 13.512C10.087 13.111 9.863 12.567 9.864 12C9.863 11.433 10.087 10.889 10.488 10.488C10.889 10.087 11.433 9.863 12 9.864C12.567 9.863 13.111 10.087 13.512 10.488C13.913 10.889 14.137 11.433 14.136 12Z\" fill=\"currentColor\" fill-rule=\"evenodd\"/><path d=\"M10.764 2.592L12 2.508L13.236 2.592M17.784 4.464L18.708 5.292L19.536 6.216M21.408 10.764L21.492 12L21.408 13.236M19.536 17.784L18.708 18.708L17.784 19.536M13.236 21.408L12 21.492L10.764 21.408M6.216 19.536L5.292 18.708L4.464 17.784M2.592 13.236L2.508 12L2.592 10.764M4.464 6.216L5.292 5.292L6.216 4.464\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
+
+///|
 /// Invar's docStrikeOutlined (StrikeThroughIcon).
 pub let outlined_strike_through : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M14.964 5.724C14.463 4.852 13.604 4.244 12.615 4.062C11.626 3.879 10.607 4.14 9.828 4.776C9.05 5.413 8.591 6.359 8.573 7.364C8.555 8.369 8.978 9.331 9.732 9.996L14.268 14.004C15.022 14.668 15.447 15.631 15.428 16.636C15.41 17.641 14.95 18.588 14.172 19.224C13.393 19.86 12.374 20.122 11.384 19.94C10.395 19.757 9.536 19.149 9.036 18.276M4.008 11.616H19.992\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
 
@@ -937,6 +941,10 @@ pub let outlined_window_app : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http
 ///|
 /// Invar's windowCursorOutlined (WindowCursorIcon).
 pub let outlined_window_cursor : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M6.756 7.128C7.37 7.133 7.867 7.63 7.872 8.244C7.873 8.863 7.375 9.367 6.756 9.372C6.137 9.373 5.633 8.875 5.628 8.256C5.627 7.957 5.746 7.669 5.958 7.458C6.169 7.246 6.457 7.127 6.756 7.128ZM10.5 7.128C11.119 7.127 11.623 7.625 11.628 8.244C11.629 8.543 11.51 8.831 11.298 9.042C11.087 9.254 10.799 9.373 10.5 9.372C9.881 9.373 9.377 8.875 9.372 8.256C9.371 7.957 9.49 7.669 9.702 7.458C9.913 7.246 10.201 7.127 10.5 7.128ZM14.256 7.128C14.87 7.133 15.367 7.63 15.372 8.244C15.373 8.863 14.875 9.367 14.256 9.372C13.637 9.373 13.133 8.875 13.128 8.256C13.127 7.957 13.246 7.669 13.458 7.458C13.669 7.246 13.957 7.127 14.256 7.128ZM15.048 13.368L19.836 15.18C20.233 15.326 20.497 15.705 20.496 16.128C20.492 16.547 20.229 16.92 19.836 17.064L18.3 17.652L18.132 17.748L18.024 17.916L17.448 19.464C17.302 19.861 16.923 20.124 16.5 20.124C16.077 20.124 15.698 19.861 15.552 19.464L13.74 14.676C13.595 14.303 13.684 13.879 13.968 13.596C14.251 13.312 14.675 13.223 15.048 13.368Z\" fill=\"currentColor\" fill-rule=\"evenodd\"/><path d=\"M9.372 19.992H6C4.072 19.991 2.509 18.428 2.508 16.5V7.5C2.509 5.572 4.072 4.009 6 4.008H18C19.928 4.009 21.491 5.572 21.492 7.5V9\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
+
+///|
+/// Invar's zapOutlined (ZapIcon).
+pub let outlined_zap : Icon = Icon::{ view: 24.0, svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M14.592 2.7L14.412 2.556L14.196 2.544L13.992 2.652L4.236 13.26L4.14 13.452L4.164 13.668L4.308 13.836L4.512 13.896H8.964L9.156 13.956L9.288 14.088L9.336 14.28V21.096L9.408 21.3L9.588 21.444L9.804 21.456L10.008 21.348L19.764 10.74L19.86 10.548L19.836 10.332L19.692 10.164L19.488 10.104H15.036L14.844 10.044L14.712 9.912L14.664 9.72V2.904Z\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>" }
 
 ///|
 /// Invar's bookTextOutlined (BookIcon).
@@ -1302,6 +1310,8 @@ pub fn registry() -> Array[(String, Icon)] {
     ("StarIcon", outlined_star),
     ("StarFilledIcon", filled_star),
     ("EyedropperIcon", outlined_pipette),
+    ("StatusWaitingIcon", outlined_status_waiting),
+    ("ZapIcon", outlined_zap),
     ("CloudIcon", outlined_cloud),
     ("CloudySunIcon", outlined_cloudy_sun),
     ("RainIcon", outlined_rainy),

@@ -1327,9 +1327,190 @@
       scale var(--motion-duration-state-change) var(--motion-easing-smooth-out);
   }
 
+  /* Slice 1 — Lightbox 40px "Whiteboard" / "白板编辑" pill (leftmost in preview header) */
+  .chat-panel-media-preview-whiteboard {
+    display: inline-flex;
+    height: var(--spacing-5xl);
+    flex: none;
+    align-items: center;
+    gap: 6px;
+    padding: 0 14px;
+    border: 0;
+    border-radius: var(--radius-full);
+    background: var(--color-markdown-sound-video-bg-player-bar);
+    backdrop-filter: blur(var(--blur-lg));
+    box-shadow: inset 0 0 0 var(--border-width-0-5)
+      var(--color-markdown-sound-video-bar-border);
+    color: var(--color-markdown-sound-video-icon-primary);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    outline: none;
+    transition:
+      color var(--motion-duration-state-change) var(--motion-easing-smooth-out),
+      background-color var(--motion-duration-state-change)
+        var(--motion-easing-smooth-out),
+      scale var(--motion-duration-state-change) var(--motion-easing-smooth-out);
+  }
+
+  .chat-panel-media-preview-whiteboard:hover {
+    background: color-mix(
+      in srgb,
+      var(--color-markdown-sound-video-bg-player-bar) 85%,
+      var(--color-base-white)
+    );
+  }
+
+  /* Slice 1 — Natural "Whiteboard" entry on generated image & video cards */
+  .chat-panel-whiteboard-entry {
+    position: absolute;
+    z-index: 4;
+    top: 8px;
+    right: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    height: 28px;
+    min-width: 28px;
+    padding: 0 6.5px;
+    border: 0;
+    border-radius: 14px;
+    pointer-events: auto;
+    cursor: pointer;
+    overflow: hidden;
+    backdrop-filter: blur(var(--blur-lg));
+    transition:
+      padding 200ms var(--motion-easing-drawer),
+      opacity 160ms var(--motion-easing-surface-smooth-out),
+      background-color 160ms var(--motion-easing-surface-smooth-out);
+  }
+
+  .chat-panel-whiteboard-entry[data-surface="image"] {
+    background: var(--color-markdown-image-bg-primary);
+    box-shadow:
+      inset 0 0 0 var(--border-width-0-5) var(--color-markdown-image-bar-border),
+      var(--shadow-xs);
+    color: var(--color-markdown-image-icon-primary);
+  }
+
+  .chat-panel-whiteboard-entry[data-surface="video"] {
+    background: var(--color-markdown-sound-video-bg-player-bar);
+    box-shadow: inset 0 0 0 var(--border-width-0-5)
+      var(--color-markdown-sound-video-bar-border);
+    color: var(--color-markdown-sound-video-icon-primary);
+  }
+
+  .chat-panel-whiteboard-entry-icon {
+    width: 15px;
+    height: 15px;
+    flex: none;
+  }
+
+  .chat-panel-whiteboard-entry-label {
+    display: inline-block;
+    max-width: 0;
+    opacity: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1;
+    margin-left: 0;
+    transition:
+      max-width 200ms var(--motion-easing-drawer),
+      opacity 160ms var(--motion-easing-drawer),
+      margin-left 200ms var(--motion-easing-drawer);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .chat-panel-whiteboard-entry:hover,
+    .chat-panel-whiteboard-entry:focus-visible {
+      padding: 0 11px 0 8px;
+    }
+
+    .chat-panel-whiteboard-entry:hover .chat-panel-whiteboard-entry-label,
+    .chat-panel-whiteboard-entry:focus-visible .chat-panel-whiteboard-entry-label {
+      max-width: 112px;
+      opacity: 1;
+      margin-left: 5px;
+    }
+  }
+
+  /* Narrow card (< 200px): stay 28x28 icon-only with tooltip */
+  [data-narrow-card="true"] .chat-panel-whiteboard-entry:hover,
+  [data-narrow-card="true"] .chat-panel-whiteboard-entry:focus-visible {
+    padding: 0 6.5px;
+  }
+
+  [data-narrow-card="true"]
+    .chat-panel-whiteboard-entry:hover
+    .chat-panel-whiteboard-entry-label,
+  [data-narrow-card="true"]
+    .chat-panel-whiteboard-entry:focus-visible
+    .chat-panel-whiteboard-entry-label {
+    max-width: 0;
+    opacity: 0;
+    margin-left: 0;
+  }
+
+  /* Video card: hide entry while actively playing and NOT hovered */
+  @container (max-width: 199px) {
+    .chat-panel-video-stage > .chat-panel-whiteboard-entry:hover,
+    .chat-panel-video-stage > .chat-panel-whiteboard-entry:focus-visible {
+      padding: 0 6.5px;
+    }
+
+    .chat-panel-video-stage
+      > .chat-panel-whiteboard-entry:hover
+      .chat-panel-whiteboard-entry-label,
+    .chat-panel-video-stage
+      > .chat-panel-whiteboard-entry:focus-visible
+      .chat-panel-whiteboard-entry-label {
+      max-width: 0;
+      opacity: 0;
+      margin-left: 0;
+    }
+  }
+
+  .chat-panel-video-stage {
+    container-type: inline-size;
+  }
+
+  .chat-panel-video-stage[data-playing="true"]:not(:hover):not(:focus-within)
+    > .chat-panel-whiteboard-entry {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* Mobile (pointer: coarse): 32px tall pill, always labeled, 44px hit target */
+  @media (pointer: coarse) {
+    .chat-panel-whiteboard-entry {
+      height: 32px;
+      border-radius: 16px;
+      padding: 0 11px 0 9px;
+      overflow: visible;
+    }
+
+    .chat-panel-whiteboard-entry::before {
+      content: "";
+      position: absolute;
+      inset: -6px;
+    }
+
+    .chat-panel-whiteboard-entry-label {
+      max-width: 112px;
+      opacity: 1;
+      margin-left: 5px;
+    }
+  }
+
   @media (hover: hover) and (pointer: fine) {
     .chat-panel-media-preview-modal[data-variant="filmstrip"]
       .chat-panel-media-preview-close:hover,
+    .chat-panel-media-preview-modal[data-variant="filmstrip"]
+      .chat-panel-media-preview-whiteboard:hover,
     .chat-panel-media-preview-modal[data-variant="filmstrip"]
       .chat-panel-media-preview-action:not(:disabled):not(
         [aria-disabled="true"]
@@ -1355,7 +1536,20 @@
     color: var(--color-base-black);
   }
 
+  .chat-panel-media-preview-modal[data-variant="filmstrip"]
+    .chat-panel-media-preview-whiteboard {
+    height: var(--spacing-5xl);
+    padding: 0 14px;
+    background: var(--color-base-white);
+    backdrop-filter: none;
+    box-shadow:
+      inset 0 0 0 var(--border-width-0-5) var(--color-alpha-black-10),
+      var(--shadow-sm);
+    color: var(--color-base-black);
+  }
+
   .chat-panel-media-preview-close:focus-visible,
+  .chat-panel-media-preview-whiteboard:focus-visible,
   .chat-panel-media-preview-action:focus-visible {
     box-shadow: var(--shadow-focus-gray-shadow-xs);
   }
@@ -1363,6 +1557,7 @@
   .chat-panel-media-preview-modal[data-variant="filmstrip"]
     :is(
       .chat-panel-media-preview-close,
+      .chat-panel-media-preview-whiteboard,
       .chat-panel-media-preview-action
     ):focus-visible {
     box-shadow: var(--shadow-focus-gray-shadow-xs);

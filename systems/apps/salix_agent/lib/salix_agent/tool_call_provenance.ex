@@ -234,7 +234,7 @@ defmodule SalixAgent.ToolCallProvenance do
   # recipient, sealed principal, grants and any unknown scope fields in the key.
   @source_scope ~w(provider agent_group_id conversation_kind conversation_id)
   @message_fields ~w(source_message_id message_id message_seq source_sent_at_ms created_at
-                     voice_turn_seq voice_active_app session_retention)
+                     voice_turn_seq voice_active_app session_retention min_tier)
 
   defp source_key(origin) do
     sender? =

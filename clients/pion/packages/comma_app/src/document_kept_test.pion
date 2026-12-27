@@ -259,3 +259,28 @@ test "P-631 in the source, Escape ends what is being composed first; while the d
   t.dispose()
   doc_editing_close("kept-ime")
 }
+
+test "D1 a page that is read shows HTML on lines of its own as written, as code on the page, and a comment too" {
+  let page : signals::Ref[Option[DocEditing]] = signals::ref_new(None)
+  let t = dpt_page(620.0, fn(p : view::View, _l : comma_ui::Layer) {
+    page.v = Some(document_reader_node(p, "a.md", "One\n\n<div class=\"a\">hi</div>\n\n<!-- note -->\n\n<p align=\"center\"><img src=\"https://img.example.com/a.png\"></p>\n\nTwo\n", open_link=fn(_h : String) { () }))
+  })
+  t.run_for(300.0)
+  let words = dkt_words(t)
+  debug_assert(words.contains("<div class=\"a\">hi</div>") && words.contains("<!-- note -->"), words)
+  let e = match page.v { Some(e) => e; None => abort("no page") }
+  debug_assert(de_words(e, 3) == msg("file_preview_remote_image", args=[("name", "https://img.example.com/a.png")]) && !words.contains("<img"), de_words(e, 3))
+  debug_assert(de_count(e) == 5, "five lines: \{de_count(e)}")
+  dkt_twice(e, t, 1)
+  debug_assert(dkt_source(t) is None, "two presses open nothing")
+  t.dispose()
+}
+
+test "D2 what a footnote and a container say has its math as written, as the Electron app reads them: with none of its own rules" {
+  for md in ["# T\n\nWords[^1]\n\n[^1]: Take $x$ on\n", "# T\n\n::: warning\nTake $x$ on\n:::\n"] {
+    let t = dpt_page(620.0, fn(p : view::View, _l : comma_ui::Layer) { let _ = document_reader_node(p, "a.md", md, open_link=fn(_h : String) { () }) })
+    t.run_for(300.0)
+    debug_assert(dkt_words(t).contains("Take $x$ on"), dkt_words(t))
+    t.dispose()
+  }
+}

@@ -27,6 +27,8 @@ class DynamicUiModel(
     val stateKey: String,
     private val current: () -> Boolean,
     private val scope: CoroutineScope,
+    /** The widget's saved state changed, under this [stateKey]. */
+    private val onSaved: (String) -> Unit = {},
 ) {
     data class State(
         /** The widget's JSON once the core read it. */
@@ -106,6 +108,7 @@ class DynamicUiModel(
             is DynamicUiEvent.Request -> mutableState.update { it.copy(proposal = event.text) }
             is DynamicUiEvent.OpenLink -> mutableState.update { it.copy(link = event.url) }
             is DynamicUiEvent.Error -> fail(event.reason)
+            is DynamicUiEvent.Height, DynamicUiEvent.Settled -> Unit
             is DynamicUiEvent.Save -> {
                 pending.remove(event.kind)
                 pending[event.kind] = event.text
@@ -134,6 +137,7 @@ class DynamicUiModel(
             pending.remove(kind)
             try {
                 core.call("dynamicUiState.save", JSONObject().put("key", stateKey).put("kind", kind).put("text", text))
+                onSaved(stateKey)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {

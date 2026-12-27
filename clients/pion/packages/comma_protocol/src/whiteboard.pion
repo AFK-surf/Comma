@@ -4,8 +4,166 @@ import "comma_board"
 import "json"
 
 ///|
+pub let WHITEBOARD_REALTIME_SUBPROTOCOL : String = "whiteboard.realtime"
+
+///|
 pub fn whiteboard_path(group : String, board_id : String) -> String {
   "/v1/comma/groups/" + enc(group) + "/whiteboards/" + enc(board_id)
+}
+
+///|
+pub fn whiteboard_realtime_ticket_path(group : String, board_id : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/whiteboards/" + enc(board_id) + "/realtime-ticket"
+}
+
+///|
+/// Collaborator whiteboard REST route (`GET`/`PUT` `/v1/comma/collaborations/:group_id/:task_id/whiteboard`).
+pub fn collab_whiteboard_path(group : String, task_id : String) -> String {
+  "/v1/comma/collaborations/" + enc(group) + "/" + enc(task_id) + "/whiteboard"
+}
+
+///|
+/// Collaborator realtime ticket route (`POST /v1/comma/collaborations/:group_id/:task_id/whiteboard/realtime-ticket`).
+pub fn collab_whiteboard_realtime_ticket_path(group : String, task_id : String) -> String {
+  "/v1/comma/collaborations/" + enc(group) + "/" + enc(task_id) + "/whiteboard/realtime-ticket"
+}
+
+///|
+/// Collaborator image-ops route (`POST /v1/comma/collaborations/:group_id/:task_id/whiteboard/image-ops`).
+pub fn collab_whiteboard_image_ops_path(group : String, task_id : String) -> String {
+  "/v1/comma/collaborations/" + enc(group) + "/" + enc(task_id) + "/whiteboard/image-ops"
+}
+
+///|
+/// Collaborator video-export route (`POST /v1/comma/collaborations/:group_id/:task_id/whiteboard/video-export`).
+pub fn collab_whiteboard_video_export_path(group : String, task_id : String) -> String {
+  "/v1/comma/collaborations/" + enc(group) + "/" + enc(task_id) + "/whiteboard/video-export"
+}
+
+///|
+/// Collaborator media proxy whitelist route (`GET /v1/comma/collaborations/:group_id/:task_id/whiteboard/uploads/:name`).
+pub fn collab_whiteboard_upload_path(group : String, task_id : String, name : String) -> String {
+  "/v1/comma/collaborations/" + enc(group) + "/" + enc(task_id) + "/whiteboard/uploads/" + enc(name)
+}
+
+///|
+/// Collaborator pin-attachment route (`POST /v1/comma/collaborations/:group_id/:task_id/whiteboard/pin-attachment`).
+pub fn collab_whiteboard_pin_attachment_path(group : String, task_id : String) -> String {
+  "/v1/comma/collaborations/" + enc(group) + "/" + enc(task_id) + "/whiteboard/pin-attachment"
+}
+
+///|
+pub fn collab_whiteboard_pin_attachment_body(message_id : String, attachment_index : Int) -> json::Json {
+  json::Json::obj([
+    ("message_id", json::Json::Str(message_id)),
+    ("attachment_index", json::Json::Int(attachment_index.to_int64())),
+  ])
+}
+
+///|
+/// Collaborator uploads route (`POST /v1/comma/collaborations/:group_id/:task_id/whiteboard/uploads`).
+pub fn collab_whiteboard_uploads_path(group : String, task_id : String) -> String {
+  "/v1/comma/collaborations/" + enc(group) + "/" + enc(task_id) + "/whiteboard/uploads"
+}
+
+///|
+/// Collaborator media-normalize route (`POST /v1/comma/collaborations/:group_id/:task_id/whiteboard/media-normalize?name=...`).
+pub fn collab_whiteboard_media_normalize_path(group : String, task_id : String, name : String) -> String {
+  "/v1/comma/collaborations/" + enc(group) + "/" + enc(task_id) + "/whiteboard/media-normalize?name=" + enc(name)
+}
+
+///|
+/// Parses a backend-issued whiteboard requester avatar path `/v1/comma/whiteboards/:group/:board/avatars/:uid/:aid`
+/// into `(group, board, uid, aid)`, rejecting traversal, query strings, or malformed segments.
+pub fn parse_whiteboard_avatar_path(path : String) -> Option[(String, String, String, String)] {
+  let prefix = "/v1/comma/whiteboards/"
+  if !path.starts_with(prefix) || path.contains("?") || path.contains("#") || path.contains("..") {
+    return None
+  }
+  let rest = path.slice(prefix.length(), path.length())
+  let parts : Array[String] = []
+  let mut start = 0
+  for i in 0..<rest.length() {
+    if rest.code_unit_at(i) == 47 {
+      parts.push(rest.slice(start, i))
+      start = i + 1
+    }
+  }
+  parts.push(rest.slice(start, rest.length()))
+  if parts.length() != 5 || parts[2] != "avatars" {
+    return None
+  }
+  let (g, b, u, a) = (parts[0], parts[1], parts[3], parts[4])
+  if g == "" || b == "" || u == "" || a == "" || g.length() > 160 || b.length() > 160 || u.length() > 160 || a.length() > 160 {
+    return None
+  }
+  Some((g, b, u, a))
+}
+
+///|
+/// Ephemeral realtime WebSocket endpoint (`GET /v1/comma/whiteboard-realtime?ticket=...`).
+pub fn whiteboard_realtime_ws_path(ticket : String) -> String {
+  "/v1/comma/whiteboard-realtime?ticket=" + enc(ticket)
+}
+
+///|
+#derive(Eq)
+pub struct WhiteboardRealtimeTicket {
+  pub ticket : String
+  pub expires_in : Int
+  pub ws_url : String
+  pub conn_id : String
+  pub server_now_ms : Int64
+  pub actor_user_id : String
+  pub actor_display_name : String
+  pub actor_avatar_url : String
+  pub actor_color_index : Int
+  pub actor_role : String
+  pub actor_is_guest : Bool
+  pub can_write : Bool
+}
+
+///|
+pub fn decode_whiteboard_realtime_ticket(v : json::Json) -> Result[WhiteboardRealtimeTicket, String] {
+  let ticket = match v.get_str("ticket") { Some(s) if s != "" => s; _ => return Err("missing ticket") }
+  let expires_in = match v.get("expires_in") { Some(json::Json::Int(n)) => n.to_int(); _ => 60 }
+  let ws_url = v.get_str("ws_url").unwrap_or("")
+  let conn_id = v.get_str("conn_id").unwrap_or("")
+  let server_now_ms = match v.get("server_now_ms") {
+    Some(json::Json::Int(n)) => n
+    Some(json::Json::Float(f)) => f.to_int64()
+    _ => 0L
+  }
+  let (actor_user_id, actor_display_name, actor_avatar_url, actor_color_index, actor_role, actor_is_guest, actor_can_write) = match v.get("actor") {
+    Some(a) => (
+      a.get_str("user_id").unwrap_or(""),
+      a.get_str("display_name").unwrap_or(""),
+      a.get_str("avatar_url").unwrap_or(""),
+      match a.get("color_index") { Some(json::Json::Int(n)) => n.to_int(); _ => 0 },
+      a.get_str("role").unwrap_or("member"),
+      match a.get("is_guest") { Some(json::Json::Bool(b)) => b; _ => false },
+      match a.get("can_write") { Some(json::Json::Bool(b)) => Some(b); _ => None },
+    )
+    None => ("", "", "", 0, "member", false, None)
+  }
+  let can_write = match actor_can_write {
+    Some(b) => b
+    None => match v.get("can_write") { Some(json::Json::Bool(b)) => b; _ => true }
+  }
+  Ok(WhiteboardRealtimeTicket::{
+    ticket,
+    expires_in,
+    ws_url,
+    conn_id,
+    server_now_ms,
+    actor_user_id,
+    actor_display_name,
+    actor_avatar_url,
+    actor_color_index,
+    actor_role,
+    actor_is_guest,
+    can_write,
+  })
 }
 
 ///|
@@ -141,6 +299,7 @@ pub fn whiteboard_put_body(doc : comma_board::BoardDoc) -> json::Json {
 
 ///|
 /// The body of `POST .../image-ops`: all of it belongs to the board's own Task (`task_conversation_id`).
+/// Supports `"remove_bg"`, `"upscale"`, and `"quick_edit"` (with optional `node_id` & `prompt`).
 #derive(Eq)
 pub struct WhiteboardImageOpBody {
   pub client_request_id : String
@@ -149,22 +308,41 @@ pub struct WhiteboardImageOpBody {
   pub source_node_id : String
   pub source_file_path : String
   pub source_title : String
+  pub node_id : String
+  pub prompt : String
 }
 
 ///|
 pub fn whiteboard_image_op_body(req : WhiteboardImageOpBody) -> json::Json {
-  json::Json::obj([
+  let fields : Array[(String, json::Json)] = [
     ("client_request_id", json::Json::Str(req.client_request_id)),
     ("task_conversation_id", json::Json::Str(req.task_conversation_id)),
     ("action", json::Json::Str(req.action)),
     ("source_node_id", json::Json::Str(req.source_node_id)),
     ("source_file_path", json::Json::Str(req.source_file_path)),
     ("source_title", json::Json::Str(req.source_title)),
-  ])
+  ]
+  if req.node_id != "" {
+    fields.push(("node_id", json::Json::Str(req.node_id)))
+  }
+  if req.prompt != "" {
+    fields.push(("prompt", json::Json::Str(req.prompt)))
+  }
+  json::Json::obj(fields)
 }
 
 ///|
-/// `200` of `POST .../image-ops`: the edited picture saved in the Task's files.
+/// A single layer entry returned by multi-layer `POST .../image-ops` (e.g. `split_layers`).
+#derive(Eq)
+pub struct WhiteboardImageOpLayer {
+  pub file_path : String
+  pub mime_type : String
+  pub name : String
+  pub size : Int64
+}
+
+///|
+/// `200` of `POST .../image-ops`: the edited picture saved in the Task's files (plus optional multi-layer `layers`).
 #derive(Eq)
 pub struct WhiteboardImageOpReply {
   pub file_path : String
@@ -174,6 +352,7 @@ pub struct WhiteboardImageOpReply {
   pub action : String
   pub source_node_id : String
   pub task_conversation_id : String
+  pub layers : Array[WhiteboardImageOpLayer]
 }
 
 ///|
@@ -183,6 +362,29 @@ pub fn decode_whiteboard_image_op_reply(v : json::Json) -> Result[WhiteboardImag
     Some(json::Json::Int(n)) => n.to_int64()
     _ => 0L
   }
+  let layers : Array[WhiteboardImageOpLayer] = []
+  match v.get("layers") {
+    Some(json::Json::Array(xs)) => {
+      for item in xs {
+        match item.get_str("file_path") {
+          Some(fp) if fp != "" => {
+            let lsize = match item.get("size") {
+              Some(json::Json::Int(n)) => n.to_int64()
+              _ => 0L
+            }
+            layers.push(WhiteboardImageOpLayer::{
+              file_path: fp,
+              mime_type: item.get_str("mime_type").unwrap_or("image/png"),
+              name: item.get_str("name").unwrap_or(""),
+              size: lsize,
+            })
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
   Ok(WhiteboardImageOpReply::{
     file_path,
     mime_type: v.get_str("mime_type").unwrap_or(""),
@@ -191,6 +393,7 @@ pub fn decode_whiteboard_image_op_reply(v : json::Json) -> Result[WhiteboardImag
     action: v.get_str("action").unwrap_or(""),
     source_node_id: v.get_str("source_node_id").unwrap_or(""),
     task_conversation_id: v.get_str("task_conversation_id").unwrap_or(""),
+    layers,
   })
 }
 

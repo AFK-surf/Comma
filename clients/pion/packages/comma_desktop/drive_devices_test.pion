@@ -49,7 +49,6 @@ fn ddv_shows(r : DdRig, words : String) -> Bool {
 }
 
 test "P-680 Drive devices: this computer by its name, one by its key's first ten, one in the zone without it; a file's device no peer names too" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = ddv_rig(w)
   debug_assert(ddv_labels(r) == ["key:own=Lin-Mac*", "key:qmpmjtrw6wzzyyxx=qmpmjtrw6w", "lin-studio@team.example=lin-studio", "key:7fme4gjwohaabbcc=7fme4gjwoh"], ddv_labels(r).join(","))
   r.st.device_name = ""
@@ -66,7 +65,6 @@ test "P-680 Drive devices: this computer by its name, one by its key's first ten
 }
 
 test "P-680 Drive devices: the first listing refused, this computer and its peers are known all the same, and a version is told by its device's whole origin" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = ddv_rig(w)
   // (as before anything was listed)
   r.st.devices.clear()
@@ -83,7 +81,6 @@ test "P-680 Drive devices: the first listing refused, this computer and its peer
 }
 
 test "P-680 Drive devices: the preview, each version, the kept version's notice and the filter name them so" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = ddv_rig(w)
   let id = "synch:comma-drive:notes.md"
   r.b.act(comma_app_state::AppAction::PreviewFile(Some(id)))
@@ -130,13 +127,12 @@ test "P-680 Drive devices: the preview, each version, the kept version's notice 
 }
 
 test "P-679 Drive upload retry: a file its node could not write goes, tried again from another folder, to the folder it was begun for" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = dd_rig(w)
   r.b.act(comma_app_state::AppAction::OpenDrivePath(["sub"]))
-  let _ = proc_exec_capture(w, ["/bin/chmod", "555", r.dir + "/root/sub"])
+  debug_assert(px_shut(w, r.dir + "/root/sub", write=true), "shut to writes")
   r.b.picked(comma_app_state::PickFor::PickUpload, [("plan.md", "# plan".to_bytes())])
   dd_settle(w, r)
-  let _ = proc_exec_capture(w, ["/bin/chmod", "755", r.dir + "/root/sub"])
+  px_open(w, r.dir + "/root/sub")
   let rows = signals::untracked(fn() { r.m.ui.transfers.get() })
   debug_assert(rows.length() == 1 && rows[0].stage is comma_app_state::TransferStage::Refused(_), "refused by the folder")
   r.b.act(comma_app_state::AppAction::OpenDrivePath([]))
@@ -185,7 +181,6 @@ fn ddv_rows(r : DdRig, names : Array[String]) -> String {
 }
 
 test "P-695 Drive versions: the copy listed first and marked Current, the others newest first; listed from another device with other contents, read again" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = ddv_rig(w)
   let id = "synch:comma-drive:notes.md"
   let names = ["lin-studio", "qmpmjtrw6w", "Lin-Mac"]

@@ -65,7 +65,7 @@ fn inline_html(nodes : Array[comma_app_state::MdNode]) -> String {
         comma_app_state::MdMark::MarkSubscript => "sub"
         _ => "sup"
       }, inline_html(c))
-      comma_app_state::MdNode::MdCode(code) | comma_app_state::MdNode::MdMath(code) => tagged("code", escape_html(code))
+      comma_app_state::MdNode::MdCode(code) | comma_app_state::MdNode::MdMath(code, _) => tagged("code", escape_html(code))
       comma_app_state::MdNode::MdLink(href, _, label) => {
         let safe = safe_href(href)
         if safe != "" { "<a href=\"" + attribute_html(safe) + "\">" + inline_html(label) + "</a>" } else { inline_html(label) }

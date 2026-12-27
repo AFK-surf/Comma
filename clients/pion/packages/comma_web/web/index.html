@@ -89,6 +89,7 @@ import { attachHostBridge } from "/pion_host_bridge.mjs";
 import { initCommaWebBridge } from "/store-bridge.mjs";
 import { attachCollabGuestBridge } from "/collab-guest-net.mjs";
 import { installWebViews } from "/web-views.mjs";
+import { createWbWsBridge } from "/wb-ws-bridge.mjs";
 
 installWebViews(window.__mbhost);
 
@@ -253,6 +254,9 @@ if (dark === "0" || dark === "1") document.documentElement.className = dark === 
   const buildSha = (document.querySelector('meta[name="comma-build-sha"]')?.getAttribute("content") || "").trim();
   const appVersion = (document.querySelector('meta[name="comma-app-version"]')?.getAttribute("content") || "").trim();
 
+  const wbWsBridge = createWbWsBridge(() => window.__mbhost);
+  window.__commaWbWsBridge = wbWsBridge;
+
   let meshBridgePromise = null;
   const loadMeshBridge = () => {
     if (!meshBridgePromise) {
@@ -370,6 +374,21 @@ if (dark === "0" || dark === "1") document.documentElement.className = dark === 
       if (name.startsWith("__mesh_uncarry:")) {
         const id = Number(name.slice("__mesh_uncarry:".length));
         if (meshBridgePromise) meshBridgePromise.then((b) => b.uncarry(id)).catch(() => {});
+        return "1";
+      }
+      if (name.startsWith("__wb_ws_open:")) {
+        let spec;
+        try { spec = JSON.parse(name.slice("__wb_ws_open:".length)); } catch { return ""; }
+        return wbWsBridge.open(spec) ? "1" : "";
+      }
+      if (name.startsWith("__wb_ws_send:")) {
+        let spec;
+        try { spec = JSON.parse(name.slice("__wb_ws_send:".length)); } catch { return ""; }
+        return wbWsBridge.send(spec) ? "1" : "";
+      }
+      if (name.startsWith("__wb_ws_close:")) {
+        const id = Number(name.slice("__wb_ws_close:".length));
+        wbWsBridge.close(id);
         return "1";
       }
       if (name === "__random_uuid") {

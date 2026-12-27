@@ -8852,5 +8852,10 @@
   "whiteboard_video_editor": "Video editor",
   "whiteboard_video_editor_close": "Close video editor",
   "whiteboard_prev_item": "Previous item",
-  "whiteboard_next_item": "Next item"
+  "whiteboard_next_item": "Next item",
+  "whiteboard_edit_entry": "Whiteboard",
+  "whiteboard_collab_reconnecting": "Reconnecting…",
+  "whiteboard_collab_task_ended_readonly": "Task ended · View only",
+  "whiteboard_ai_worker_image": "Image",
+  "whiteboard_ai_worker_video": "Video"
 }

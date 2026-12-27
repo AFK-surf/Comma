@@ -11,7 +11,7 @@ defmodule CommaWeb.PluginConnections do
   alias Salix.Control.PluginSetup
   alias Salix.Control.Plugins, as: SalixPlugins
   alias SalixAgent.PluginStore
-  alias SalixStore.OAuth.LarkSuite.ScopeCatalog
+  alias SalixStore.OAuth.LarkSuite.{OrgPolicy, ScopeCatalog}
 
   @legacy_connection_kinds ~w(managed_oauth native_mcp_oauth)
   @member_toolkits ~w(slack gmail googlecalendar googledrive outlook)
@@ -413,13 +413,7 @@ defmodule CommaWeb.PluginConnections do
   end
 
   defp member_sign_in_details(workspace, user_id, provider) when provider in ~w(lark feishu) do
-    binding =
-      workspace["default_group_id"]
-      |> OAuthBindings.list()
-      |> Enum.find(
-        &(&1["provider"] == provider and
-            &1["alias"] == CommaWeb.RecommendationPreviewCatalog.binding_alias(provider))
-      )
+    binding = member_binding(workspace, provider)
 
     source = %{
       "kind" => "managed_oauth",
@@ -443,7 +437,7 @@ defmodule CommaWeb.PluginConnections do
       }
 
       state =
-        if ScopeCatalog.member_baseline_scopes() -- List.wrap(connection["scopes"]) == [],
+        if missing_scopes(workspace, ScopeCatalog.member_baseline_scopes(), connection) == [],
           do: "ready",
           else: "needs_reauthorization"
 
@@ -452,6 +446,33 @@ defmodule CommaWeb.PluginConnections do
       nil -> {"needs_authorization", nil}
       _ -> {"needs_reauthorization", nil}
     end
+  end
+
+  # The scopes a grant lacks, less those a Team Workspace's organization turned
+  # off: the sign-in does not ask for them (`SalixWeb.OAuthFlow`).
+  defp missing_scopes(workspace, wanted, connection) do
+    case wanted -- List.wrap(connection["scopes"]) do
+      [] ->
+        []
+
+      missing ->
+        case OrgPolicy.for_group(workspace["default_group_id"]) do
+          {:ok, {:team, policy}} ->
+            missing -- ScopeCatalog.disabled_only_scopes(policy.disabled_personal_im_capabilities)
+
+          _none_or_unreadable ->
+            missing
+        end
+    end
+  end
+
+  defp member_binding(workspace, provider) do
+    workspace["default_group_id"]
+    |> OAuthBindings.list()
+    |> Enum.find(
+      &(&1["provider"] == provider and
+          &1["alias"] == CommaWeb.RecommendationPreviewCatalog.binding_alias(provider))
+    )
   end
 
   defp blank_to_nil(value) when is_binary(value) do
@@ -1181,6 +1202,9 @@ defmodule CommaWeb.PluginConnections do
               replaced
             )
 
+        if plugin_id in ["lark", "feishu"],
+          do: Plugins.settle_install_requests(workspace["id"], plugin_id)
+
         {:ok, finished}
 
       error ->
@@ -1416,10 +1440,55 @@ defmodule CommaWeb.PluginConnections do
           end)
 
         true ->
-          PluginInstallAttempts.with_lock(workspace_id, plugin_id, fn attempt ->
-            install_locked(user, session, workspace_id, plugin_id, opts, attempt)
-          end)
+          case unsigned_plugin(user, session, workspace, plugin_id) do
+            {:unsigned, plugin} ->
+              sign_in_installed(user, workspace, plugin_id, plugin)
+
+            _none ->
+              PluginInstallAttempts.with_lock(workspace_id, plugin_id, fn attempt ->
+                install_locked(user, session, workspace_id, plugin_id, opts, attempt)
+              end)
+          end
       end
+    end
+  end
+
+  # Feishu or Lark, installed, whose owner's own account is not signed in.
+  defp unsigned_plugin(user, session, workspace, plugin_id)
+       when plugin_id in ["lark", "feishu"] do
+    with {:ok, %{"installed" => true} = plugin} <-
+           installed_plugin(user, session, workspace["id"], plugin_id),
+         true <- sign_in_needed?(workspace, user["id"], plugin_id) do
+      {:unsigned, plugin}
+    end
+  end
+
+  defp unsigned_plugin(_user, _session, _workspace, _plugin_id), do: :none
+
+  @doc """
+  Whether adding the installed plugin again asks for a sign-in: Feishu or
+  Lark, for the Workspace owner whose own account is not signed in (never,
+  expired, or without a scope the sign-in asks for now).
+  """
+  def sign_in_needed?(workspace, user_id, plugin_id) when plugin_id in ["lark", "feishu"],
+    do:
+      workspace["owner_user_id"] == user_id and
+        member_sign_in_state(workspace, user_id, plugin_id) != "ready"
+
+  def sign_in_needed?(_workspace, _user_id, _plugin_id), do: false
+
+  # The install card of a plugin that is installed already goes on with what
+  # is missing: the scan that makes the member's bot, then their own sign-in.
+  defp sign_in_installed(user, workspace, plugin_id, plugin) do
+    with {:ok, connected?} <- owner_bot?(workspace, plugin_id),
+         {:ok, org_app?} <- org_app?(workspace, plugin_id) do
+      if connected? or org_app?,
+        do:
+          member_sign_in(user, workspace, plugin_id, plugin,
+            rescan_on_refusal: true,
+            say_failure: true
+          ),
+        else: scan_link(plugin, plugin_id, user, [])
     end
   end
 
@@ -1731,12 +1800,21 @@ defmodule CommaWeb.PluginConnections do
   # plugin. Only the install takes the lock.
   defp finish_by_scan(user, session, workspace, plugin_id, sealed) do
     with {:ok, plugin} <- installed_plugin(user, session, workspace["id"], plugin_id) do
-      if plugin["installed"] == true,
-        do: {:ok, install_result(plugin, nil)},
-        else:
+      cond do
+        plugin["installed"] != true ->
           ask_scan(workspace, plugin_id, plugin, sealed, fn ->
             install_scanned(user, session, workspace["id"], plugin_id)
           end)
+
+        # A scan begun for an installed plugin (`sign_in_installed/4`).
+        sign_in_needed?(workspace, user["id"], plugin_id) ->
+          ask_scan(workspace, plugin_id, plugin, sealed, fn ->
+            member_sign_in(user, workspace, plugin_id, plugin, say_failure: true)
+          end)
+
+        true ->
+          {:ok, install_result(plugin, nil)}
+      end
     end
   end
 
@@ -1813,6 +1891,9 @@ defmodule CommaWeb.PluginConnections do
             match?({:device_refused, _}, reason) and opts[:rescan_on_refusal] ->
               {:bot, connect} = app
               scan_link(plugin, plugin_id, user, app_id: connect["app_id"])
+
+            opts[:say_failure] ->
+              failed_member_sign_in(plugin, plugin_id, reason)
 
             true ->
               Logger.warning("#{plugin_id} member sign-in not begun: #{inspect(reason)}")
@@ -1999,8 +2080,10 @@ defmodule CommaWeb.PluginConnections do
     case answer do
       # The Routine finds the new source by its discovery, as after an install.
       {:ok, _completion} ->
-        with :ok <- enqueue_recommendation_discovery(user, workspace["id"]),
-             do: {:ok, install_result(plugin, nil)}
+        with :ok <- enqueue_recommendation_discovery(user, workspace["id"]) do
+          Plugins.settle_install_requests(workspace["id"], plugin_id)
+          {:ok, install_result(plugin, nil)}
+        end
 
       kind when kind in [:pending, :slow_down] ->
         {:ok,

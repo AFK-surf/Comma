@@ -463,11 +463,7 @@ test "helpers: NotchHost and Proactivity's helpers need macOS 14 as MacAppsHost 
 // Lane F's stat probe on the real file system: a plain file's identity, time and size; never a link, a directory or
 // nothing.
 test "proactivity: the stat probe reads the file system, links never followed" (w : World) {
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
-  let dir = "/tmp/comma-pstat-" + os_random_hex(8)
-  let _ = fs_mkdir_private(dir)
+  let dir = px_dir(w, "pstat")
   let file = dir + "/report.pdf"
   debug_assert(fs_write_atomic(file, "12345", mode_0600=false), "write the file")
   match proactivity_stat(w, file) {
@@ -482,11 +478,9 @@ test "proactivity: the stat probe reads the file system, links never followed" (
   debug_assert(proactivity_stat(w, dir + "/missing.pdf") is None, "nothing there")
   debug_assert(proactivity_stat(w, "") is None, "no path")
   let link = dir + "/link.pdf"
-  match proc_exec_capture(w, ["/bin/ln", "-s", file, link]) {
-    Ok(_) => debug_assert(proactivity_stat(w, link) is None, "a link is never followed")
-    Err(_) => ()
-  }
-  let _ = proc_exec_capture(w, ["/bin/rm", "-rf", dir])
+  debug_assert(px_link(w, file, link), "a link made")
+  debug_assert(proactivity_stat(w, link) is None, "a link is never followed")
+  px_done(w, dir)
 }
 
 // The desk worker's probe is on a thread of its own: it reads none of the render thread's signals (the locale among

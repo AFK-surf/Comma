@@ -8,13 +8,18 @@ defmodule CommaWeb.WhiteboardRealtimeSocket do
   `Comma.Auth.OneTimeCredentials` (purpose `"wb_rt"`). The socket process
   performs zero DB or disk I/O during connection setup or frame handling:
 
-    * Cluster-wide peer discovery uses `:pg` (`CommaWeb.WhiteboardRealtimeSocket.PG`)
-      paired with a local duplicate `Registry` for zero-latency `hello.peers`
-      snapshots and `SalixWeb.PubSub` for `join` / `leave` / `cursor` / `live` / `rev`.
-    * Per-socket token bucket enforces 40 msg/s (burst 60); excess `cursor` and
-      `live` frames are silently dropped without disconnecting.
-    * Read-only actors (`can_write: false`) may receive presence/cursors and send
-      `cursor` / `ping` frames, while `live` frames are silently ignored.
+    * `hello` delivers the current board `revision` and a snapshot of active
+      `activities` from `CommaWeb.WhiteboardAiActivity` (plus cross-node `:pg`
+      sync).
+    * `SalixWeb.PubSub` fans out `ai_activity` (to all viewers including
+      requester & guests), `live` drag previews, and `rev` notifications.
+    * A lightweight local duplicate `Registry` tracks active viewers per
+      `{group_id, board_id}` so `has_subscribers?/2` can gate event bridges in
+      O(1).
+    * Per-socket token bucket enforces 40 msg/s (burst 60); excess `live`
+      frames are silently dropped without disconnecting.
+    * Read-only actors (`can_write: false`) receive `ai_activity`, `live`, and
+      `rev` and may send `ping`, while `live` frames are silently ignored.
     * Membership / guest authorization is re-checked every 60 s and also listens
       for immediate revocation notices (`4004`). Silence for 3 min closes with
       `4008`; max lifetime of 1 h closes with `4010`.
@@ -39,12 +44,23 @@ defmodule CommaWeb.WhiteboardRealtimeSocket do
   @lifetime_ms 3_600_000
   @rate_per_sec 40.0
   @burst 60.0
-  @max_sel_items 64
   @max_live_ops 64
 
   def pg_scope, do: @pg
   def registry, do: @registry
   def max_frame_bytes, do: @max_frame_bytes
+
+  @doc "O(1) check for whether at least one cluster-wide WebSocket viewer is subscribed to `{group_id, board_id}`."
+  @spec has_subscribers?(String.t(), String.t()) :: boolean()
+  def has_subscribers?(group_id, board_id)
+      when is_binary(group_id) and is_binary(board_id) do
+    (SystemsRuntime.Proc.whereis(@registry) != nil and
+       Registry.lookup(@registry, {group_id, board_id}) != []) or
+      (SystemsRuntime.Proc.whereis(@pg) != nil and
+         :pg.get_members(@pg, {:whiteboard_viewers, group_id, board_id}) != [])
+  end
+
+  def has_subscribers?(_, _), do: false
 
   @doc "Path admitted without a Comma session (`CommaWeb.Auth` & `CommaWeb.CORS`); its ticket authorizes it."
   @spec public_path?(String.t()) :: boolean()
@@ -59,7 +75,9 @@ defmodule CommaWeb.WhiteboardRealtimeSocket do
          [
            [
              %{id: @pg, start: {:pg, :start_link, [@pg]}},
-             SystemsRuntime.Registry.child_spec(keys: :duplicate, name: @registry)
+             SystemsRuntime.Registry.child_spec(keys: :duplicate, name: @registry),
+             {Task.Supervisor, name: CommaWeb.WhiteboardAiActivity.TaskSupervisor},
+             CommaWeb.WhiteboardAiActivity
            ],
            [strategy: :one_for_one, name: __MODULE__.Supervisor]
          ]}
@@ -81,6 +99,7 @@ defmodule CommaWeb.WhiteboardRealtimeSocket do
     context = %{
       "group_id" => group_id,
       "board_id" => board_id,
+      "task_id" => Map.get(params, :task_id),
       "conn_id" => conn_id,
       "auth_kind" => auth_kind,
       "workspace_id" => Map.get(params, :workspace_id),
@@ -124,6 +143,7 @@ defmodule CommaWeb.WhiteboardRealtimeSocket do
       state = %{
         group_id: group_id,
         board_id: board_id,
+        task_id: context["task_id"] || board_id,
         conn_id: conn_id,
         auth_kind: auth_kind,
         workspace_id: context["workspace_id"],
@@ -149,52 +169,6 @@ defmodule CommaWeb.WhiteboardRealtimeSocket do
   end
 
   def redeem_ticket(_ticket), do: {:error, :invalid_ticket}
-
-  @doc "Deterministic 0..7 OKLCH palette index for a user/guest id."
-  @spec color_index(String.t()) :: 0..7
-  def color_index(user_id) when is_binary(user_id), do: rem(:erlang.phash2(user_id), 8)
-  def color_index(_), do: 0
-
-  @doc """
-  Assigns a 0..7 OKLCH palette color index for `user_id` on `{group_id, board_id}`:
-  reuses the user's existing color if already connected (multi-tab), otherwise
-  picks the first unused color starting from `color_index(user_id)` (falling back
-  to base when all 8 colors are occupied).
-  """
-  @spec assign_color_index(String.t(), String.t(), String.t()) :: 0..7
-  def assign_color_index(group_id, board_id, user_id)
-      when is_binary(group_id) and is_binary(board_id) and is_binary(user_id) do
-    base = color_index(user_id)
-
-    if SystemsRuntime.Proc.whereis(@registry) == nil do
-      base
-    else
-      peers =
-        Registry.lookup(@registry, {group_id, board_id})
-        |> Enum.map(fn {_pid, peer} -> peer end)
-
-      case Enum.find(peers, &(&1["user_id"] == user_id and is_integer(&1["color_index"]))) do
-        %{"color_index" => existing} when existing in 0..7 ->
-          existing
-
-        _ ->
-          used =
-            Enum.reduce(peers, MapSet.new(), fn peer, acc ->
-              case peer["color_index"] do
-                idx when is_integer(idx) and idx in 0..7 -> MapSet.put(acc, idx)
-                _ -> acc
-              end
-            end)
-
-          Enum.find_value(0..7, base, fn offset ->
-            candidate = rem(base + offset, 8)
-            if MapSet.member?(used, candidate), do: nil, else: candidate
-          end)
-      end
-    end
-  end
-
-  def assign_color_index(_group_id, _board_id, user_id), do: color_index(user_id)
 
   @doc "HTTP upgrade entry point for `GET /v1/comma/whiteboard-realtime?ticket=...`."
   def upgrade(conn) do
@@ -238,16 +212,6 @@ defmodule CommaWeb.WhiteboardRealtimeSocket do
     topic = Whiteboards.pubsub_topic(group_id, board_id)
     revocation_topic = Whiteboards.revocation_topic(group_id, board_id)
 
-    peer = %{
-      "conn_id" => conn_id,
-      "user_id" => init_state.user_id,
-      "display_name" => init_state.actor["display_name"],
-      "avatar_url" => init_state.actor["avatar_url"],
-      "color_index" => init_state.actor["color_index"],
-      "role" => init_state.actor["role"],
-      "is_guest" => init_state.is_guest
-    }
-
     if SystemsRuntime.Proc.whereis(SalixWeb.PubSub) != nil do
       :ok = Phoenix.PubSub.subscribe(SalixWeb.PubSub, topic)
       :ok = Phoenix.PubSub.subscribe(SalixWeb.PubSub, revocation_topic)
@@ -257,8 +221,15 @@ defmodule CommaWeb.WhiteboardRealtimeSocket do
       _ = CollaborationGuests.subscribe(init_state.collaborator_id)
     end
 
-    peers = register_presence(group_id, board_id, conn_id, peer)
-    broadcast_pubsub(topic, {:wb_peer_join, conn_id, peer})
+    register_subscriber(group_id, board_id)
+
+    activities =
+      group_id
+      |> CommaWeb.WhiteboardAiActivity.list_active(board_id)
+      |> Enum.map(&rewrite_activity_for_viewer(&1, init_state.is_guest))
+
+    CommaWeb.WhiteboardAiActivity.ensure_board_enriched(group_id, board_id)
+    CommaWeb.WhiteboardAiActivity.sync_remote_activities(group_id, board_id, self())
 
     SystemsClock.send_after(self(), :check, @check_ms)
     SystemsClock.send_after(self(), :lifetime, @lifetime_ms)
@@ -269,7 +240,6 @@ defmodule CommaWeb.WhiteboardRealtimeSocket do
       Map.merge(init_state, %{
         topic: topic,
         revocation_topic: revocation_topic,
-        peer: peer,
         last_heard: now_mono,
         tokens: @burst,
         bucket_at_ms: now_mono
@@ -280,7 +250,7 @@ defmodule CommaWeb.WhiteboardRealtimeSocket do
       "conn_id" => conn_id,
       "server_now_ms" => SystemsClock.system_time(:millisecond),
       "revision" => init_state.revision,
-      "peers" => peers
+      "activities" => activities
     }
 
     {:push, {:text, Jason.encode!(hello)}, state}
@@ -298,9 +268,6 @@ defmodule CommaWeb.WhiteboardRealtimeSocket do
           pong = %{"t" => "pong", "server_now_ms" => SystemsClock.system_time(:millisecond)}
           {:push, {:text, Jason.encode!(pong)}, state}
 
-        {:ok, %{"t" => "cursor"} = msg} ->
-          handle_cursor(msg, state)
-
         {:ok, %{"t" => "live", "ops" => ops}} ->
           handle_live(ops, state)
 
@@ -313,36 +280,9 @@ defmodule CommaWeb.WhiteboardRealtimeSocket do
   def handle_in(_frame, state), do: {:ok, heard(state)}
 
   @impl WebSock
-  def handle_info({:wb_peer_join, from_conn_id, peer}, state) do
-    if from_conn_id == state.conn_id do
-      {:ok, state}
-    else
-      frame = %{"t" => "join", "peer" => peer}
-      {:push, {:text, Jason.encode!(frame)}, state}
-    end
-  end
-
-  def handle_info({:wb_peer_leave, from_conn_id}, state) do
-    if from_conn_id == state.conn_id do
-      {:ok, state}
-    else
-      frame = %{"t" => "leave", "conn_id" => from_conn_id}
-      {:push, {:text, Jason.encode!(frame)}, state}
-    end
-  end
-
-  def handle_info({:wb_presence_sync, requester_pid}, state) when is_pid(requester_pid) do
-    send(requester_pid, {:wb_peer_join, state.conn_id, state.peer})
-    {:ok, state}
-  end
-
-  def handle_info({:wb_cursor, from_conn_id, payload}, state) do
-    if from_conn_id == state.conn_id do
-      {:ok, state}
-    else
-      frame = Map.merge(payload, %{"t" => "cursor", "conn_id" => from_conn_id})
-      {:push, {:text, Jason.encode!(frame)}, state}
-    end
+  def handle_info({:wb_ai_activity, payload}, state) when is_map(payload) do
+    frame = rewrite_activity_for_viewer(payload, state.is_guest)
+    {:push, {:text, Jason.encode!(frame)}, state}
   end
 
   def handle_info({:wb_live, from_conn_id, ops}, state) do
@@ -406,29 +346,11 @@ defmodule CommaWeb.WhiteboardRealtimeSocket do
 
   @impl WebSock
   def terminate(_reason, state) do
-    unregister_presence(state.group_id, state.board_id)
-    broadcast_pubsub(state.topic, {:wb_peer_leave, state.conn_id})
+    unregister_subscriber(state.group_id, state.board_id)
     :ok
   end
 
   ## Frame handlers & rate limiting
-
-  defp handle_cursor(msg, state) do
-    case consume_token(state) do
-      {:allow, state} ->
-        case sanitize_cursor(msg) do
-          {:ok, payload} ->
-            broadcast_pubsub(state.topic, {:wb_cursor, state.conn_id, payload})
-            {:ok, state}
-
-          :error ->
-            {:ok, state}
-        end
-
-      {:drop, state} ->
-        {:ok, state}
-    end
-  end
 
   defp handle_live(_ops, %{can_write: false} = state), do: {:ok, state}
 
@@ -460,20 +382,6 @@ defmodule CommaWeb.WhiteboardRealtimeSocket do
       {:drop, %{state | tokens: refilled, bucket_at_ms: now}}
     end
   end
-
-  defp sanitize_cursor(%{"x" => x, "y" => y} = msg) when is_number(x) and is_number(y) do
-    payload =
-      %{"x" => x, "y" => y}
-      |> maybe_put_int("seq", msg["seq"])
-      |> maybe_put_string_list("sel", msg["sel"], @max_sel_items)
-      |> maybe_put_optional_string("hover", msg["hover"])
-      |> maybe_put_viewport("vp", msg["vp"])
-      |> maybe_put_optional_string("follow", msg["follow"])
-
-    {:ok, payload}
-  end
-
-  defp sanitize_cursor(_), do: :error
 
   defp sanitize_live_ops(ops) when is_list(ops) and ops != [] and length(ops) <= @max_live_ops do
     sanitized =
@@ -507,72 +415,26 @@ defmodule CommaWeb.WhiteboardRealtimeSocket do
 
   defp sanitize_live_op(_), do: :error
 
-  defp maybe_put_int(map, key, val) when is_integer(val), do: Map.put(map, key, val)
-  defp maybe_put_int(map, _key, _val), do: map
-
   defp maybe_put_number(map, key, val) when is_number(val), do: Map.put(map, key, val)
   defp maybe_put_number(map, _key, _val), do: map
 
-  defp maybe_put_optional_string(map, key, nil), do: Map.put(map, key, nil)
+  ## Cluster-wide subscriber tracking (local Registry + :pg O(1) gate for event bridges)
 
-  defp maybe_put_optional_string(map, key, val)
-       when is_binary(val) and byte_size(val) in 1..128,
-       do: Map.put(map, key, val)
-
-  defp maybe_put_optional_string(map, _key, _val), do: map
-
-  defp maybe_put_string_list(map, key, list, max_items) when is_list(list) do
-    clean =
-      list
-      |> Enum.take(max_items)
-      |> Enum.filter(&(is_binary(&1) and byte_size(&1) in 1..128))
-
-    Map.put(map, key, clean)
-  end
-
-  defp maybe_put_string_list(map, _key, _val, _max_items), do: map
-
-  defp maybe_put_viewport(map, key, [x, y, w, h])
-       when is_number(x) and is_number(y) and is_number(w) and is_number(h),
-       do: Map.put(map, key, [x, y, w, h])
-
-  defp maybe_put_viewport(map, _key, _val), do: map
-
-  ## Presence (:pg + local Registry)
-
-  defp register_presence(group_id, board_id, conn_id, peer) do
-    key = {group_id, board_id}
-    pg_key = {:whiteboard_peers, group_id, board_id}
-    me = self()
-
-    local_peers =
-      if SystemsRuntime.Proc.whereis(@registry) != nil do
-        existing =
-          Registry.lookup(@registry, key)
-          |> Enum.reject(fn {pid, p} -> pid == me or p["conn_id"] == conn_id end)
-          |> Enum.map(fn {_pid, p} -> p end)
-
-        _ = Registry.register(@registry, key, peer)
-        existing
-      else
-        []
-      end
-
-    if SystemsRuntime.Proc.whereis(@pg) != nil do
-      remote_pids =
-        :pg.get_members(@pg, pg_key)
-        |> Enum.reject(&(node(&1) == node() or &1 == me))
-
-      Enum.each(remote_pids, &send(&1, {:wb_presence_sync, me}))
-      :ok = :pg.join(@pg, pg_key, me)
+  defp register_subscriber(group_id, board_id) do
+    if SystemsRuntime.Proc.whereis(@registry) != nil do
+      _ = Registry.register(@registry, {group_id, board_id}, :ok)
     end
 
-    local_peers
+    if SystemsRuntime.Proc.whereis(@pg) != nil do
+      :ok = :pg.join(@pg, {:whiteboard_viewers, group_id, board_id}, self())
+    end
+
+    :ok
   end
 
-  defp unregister_presence(group_id, board_id) do
+  defp unregister_subscriber(group_id, board_id) do
     if SystemsRuntime.Proc.whereis(@pg) != nil do
-      _ = :pg.leave(@pg, {:whiteboard_peers, group_id, board_id}, self())
+      _ = :pg.leave(@pg, {:whiteboard_viewers, group_id, board_id}, self())
     end
 
     if SystemsRuntime.Proc.whereis(@registry) != nil do
@@ -616,11 +478,11 @@ defmodule CommaWeb.WhiteboardRealtimeSocket do
         on: w.id == c.workspace_id and w.status == "active",
         where:
           c.group_id == ^state.group_id and
-            c.conversation_id == ^state.board_id and
+            c.conversation_id == ^state.task_id and
             c.user_id == ^state.user_id and
             c.status == "active"
       )
-    ) and task_still_open?(state.workspace_id, state.group_id, state.board_id)
+    ) and task_still_open?(state.workspace_id, state.group_id, state.task_id)
   end
 
   def member_still_authorized?(%{auth_kind: "guest", guest_session_id: session_id} = state)
@@ -640,7 +502,7 @@ defmodule CommaWeb.WhiteboardRealtimeSocket do
             c.status == "active" and
             is_nil(c.user_id)
       )
-    ) and task_still_open?(state.workspace_id, state.group_id, state.board_id)
+    ) and task_still_open?(state.workspace_id, state.group_id, state.task_id)
   end
 
   def member_still_authorized?(_state), do: false
@@ -689,6 +551,37 @@ defmodule CommaWeb.WhiteboardRealtimeSocket do
     conn
     |> put_resp_content_type("application/json")
     |> send_resp(status, Jason.encode!(%{error: error}))
+  end
+
+  defp rewrite_activity_for_viewer(activity, true) when is_map(activity) do
+    case activity["requester"] do
+      %{"avatar_url" => url} = requester when is_binary(url) ->
+        case rewrite_whiteboard_avatar_url_for_guest(url) do
+          ^url ->
+            activity
+
+          rewritten ->
+            Map.put(activity, "requester", Map.put(requester, "avatar_url", rewritten))
+        end
+
+      _ ->
+        activity
+    end
+  end
+
+  defp rewrite_activity_for_viewer(activity, _is_guest), do: activity
+
+  defp rewrite_whiteboard_avatar_url_for_guest(url) when is_binary(url) do
+    case Regex.run(
+           ~r|\A/v1/comma/whiteboards/[^/]+/[^/]+/avatars/([^/]+)/([^/?#]+)\z|,
+           url
+         ) do
+      [_full, user_id, avatar_id] ->
+        "/v1/comma/public/collaborations/task/whiteboard/avatars/#{user_id}/#{avatar_id}"
+
+      _ ->
+        url
+    end
   end
 
   defp heard(state), do: %{state | last_heard: now_ms()}

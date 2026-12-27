@@ -1,0 +1,94 @@
+// Whiteboard AI-Native real-time sync driver (Pion / Invar native client, SSOT Contract v3).
+// - Bridges `comma_board::CollabSession` with `comma_app_state::BoardSlot` and `comma_core` WebSocket transport.
+// - Throttles outbound `live` drag preview frames to 30 Hz (`collab_send_interval_ms = 33ms`).
+// - Drives 240 Hz multi-AI cursor motion, progress ring rotation/close, provenance fade, and `live` settle
+//   strictly in `.Paint` (`slot.bump_paint()`, `laid == 0`) and hibernates completely (`idle_2s == 0`) when idle.
+
+import "comma_app_state"
+import "comma_board"
+
+///|
+/// Low-frequency WebSocket application-level keepalive interval (45s >> 2s, preserving `idle_2s == 0`).
+pub let wb_collab_keepalive_ms : Double = 45000.0
+
+///|
+/// Ensures the board's realtime WebSocket is connected (or schedules exponential backoff reconnect if due).
+pub fn wb_collab_ensure_connected(
+  model : comma_app_state::AppModel,
+  board_id : String,
+  now_ms : Int64,
+) -> Unit {
+  let slot = model.board_slot(board_id)
+  if slot.collab.is_ended() || slot.rt_ws_connected || slot.rt_ticket_in_flight {
+    return
+  }
+  if slot.rt_reconnect_at_ms > 0L && now_ms < slot.rt_reconnect_at_ms {
+    return
+  }
+  slot.rt_reconnect_at_ms = 0L
+  model.request_board_realtime_ticket(board_id)
+}
+
+///|
+/// Sends a single application-level `{"t":"ping"}` keepalive frame while the realtime WS is connected.
+pub fn wb_collab_send_ping(
+  model : comma_app_state::AppModel,
+  board_id : String,
+) -> Bool {
+  let slot = model.board_slot(board_id)
+  if !slot.rt_ws_connected || slot.collab.is_ended() {
+    return false
+  }
+  model.send_board_ws_frame(board_id, comma_board::encode_ping_frame())
+  true
+}
+
+///|
+/// Broadcasts in-flight drag/resize `live` frame at most once every 33ms (30Hz).
+/// Passing an empty `ops` array with `force=true` releases the live stream immediately on pointer-up.
+pub fn wb_collab_emit_live(
+  model : comma_app_state::AppModel,
+  board_id : String,
+  ops : Array[comma_board::LiveOp],
+  now_ms : Int64,
+  force~ : Bool = false,
+) -> Unit {
+  let slot = model.board_slot(board_id)
+  if !slot.rt_ws_connected || slot.collab.is_read_only() {
+    return
+  }
+  if !force && !slot.collab.can_send_live(now_ms) {
+    return
+  }
+  slot.collab.mark_live_sent(now_ms)
+  let frame = comma_board::encode_live_frame(ops)
+  model.send_board_ws_frame(board_id, frame)
+}
+
+///|
+/// Advances multi-AI cursor timers/expiry and `live` drag settle springs by `dt`.
+/// Strictly `.Paint`-only (`slot.bump_paint()`, zero layout invalidation). Only bumps `collab_rev` when an
+/// activity is pruned after its fade-out finishes. Returns `false` when idle so the frame ticker stops (`idle_2s == 0`).
+pub fn wb_collab_tick(
+  model : comma_app_state::AppModel,
+  board_id : String,
+  now_ms : Int64,
+  dt : Double,
+  vw : Double,
+  vh : Double,
+) -> Bool {
+  let slot = model.board_slot(board_id)
+  if vw > 0.0 { slot.collab.local_vw = vw }
+  if vh > 0.0 { slot.collab.local_vh = vh }
+  if !slot.rt_ws_connected && slot.rt_reconnect_at_ms > 0L && now_ms >= slot.rt_reconnect_at_ms && !slot.collab.is_ended() {
+    slot.rt_reconnect_at_ms = 0L
+    model.request_board_realtime_ticket(board_id)
+  }
+  let (still_animating, pruned_any) = slot.collab.tick(now_ms, dt, slot.engine.doc)
+  if pruned_any {
+    slot.bump_collab()
+  } else if still_animating {
+    slot.bump_paint()
+  }
+  still_animating
+}

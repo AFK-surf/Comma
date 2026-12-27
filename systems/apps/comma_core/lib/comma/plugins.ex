@@ -148,7 +148,11 @@ defmodule Comma.Plugins do
     end
   end
 
-  defp settle_install_requests(workspace_id, plugin_id) do
+  @doc """
+  Ends every Router call waiting for the plugin as installed. An install ends
+  them itself; an installed Feishu or Lark ends them when its owner signs in.
+  """
+  def settle_install_requests(workspace_id, plugin_id) do
     case Process.get(@deferred_settlements) do
       deferred when is_list(deferred) ->
         Process.put(@deferred_settlements, [{workspace_id, plugin_id} | deferred])

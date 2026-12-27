@@ -1,0 +1,482 @@
+// Unit tests for AI-Native Multi-AI Cursors & collaboration engine (`comma_board/src/collab.pion`).
+
+import "dmath"
+
+fn mk_activity(
+  id : String,
+  seq : Int,
+  phase : AiPhase,
+  src : String,
+  node_id : String,
+  lane : Int,
+  color_index : Int,
+  kind : String,
+  label : String,
+  action_label : String,
+  requester : Option[AiRequesterInfo],
+  started_at_ms : Int64,
+  expires_at_ms : Int64,
+) -> AiActivityFrame {
+  AiActivityFrame::{
+    id,
+    seq,
+    phase,
+    source_node_id: src,
+    node_id,
+    lane,
+    color_index,
+    worker: AiWorkerInfo::{ kind, label },
+    action_label,
+    requester,
+    started_at_ms,
+    expires_at_ms,
+  }
+}
+
+test "collab v3: 8-color PAL + PALD palettes and (0,0) tip-anchored cursor geometry" {
+  debug_assert(collab_peer_palette.length() == 8, "8 PAL colors")
+  debug_assert(collab_dark_ring_palette.length() == 8, "8 PALD colors")
+  debug_assert(collab_peer_color(0) == 0x6948EAFFL, "PAL[0] image_model")
+  debug_assert(collab_peer_color(1) == 0xAE4703FFL, "PAL[1] upscale")
+  debug_assert(collab_peer_color(2) == 0x077280FFL, "PAL[2] video_model")
+  debug_assert(collab_peer_color(3) == 0xD3259CFFL, "PAL[3] remove_bg")
+  debug_assert(collab_dark_ring_color(0) == 0x9F87FFFFL, "PALD[0]")
+  debug_assert(collab_dark_ring_color(2) == 0x3FAFBFFFL, "PALD[2]")
+  debug_assert(ai_default_color_index("video_model") == 2, "default video_model color")
+  debug_assert(ai_default_color_index("remove_bg") == 3, "default remove_bg color")
+
+  let poly = figma_cursor_polygon(0.0, 0.0)
+  debug_assert(poly.length() == 40, "4 corners * 5 samples * 2 coords")
+  // Tip midpoint (index 2 of corner 0) sits right near (0, 0) hotspot.
+  let tip_x = poly[4]
+  let tip_y = poly[5]
+  debug_assert(abs_d(tip_x) < 0.35 && abs_d(tip_y) < 0.35, "cursor tip anchored at (0,0)")
+}
+
+test "collab v3: HLC monotonicity, +5s server drift clamp, and 3-way LWW + tombstones" {
+  let c = HlcClock::new("u_alice")
+  let h1 = c.next(1000L, server_now_ms=Some(1000L))
+  let h2 = c.next(1000L, server_now_ms=Some(1000L))
+  let h3 = c.next(999999L, server_now_ms=Some(1000L)) // clamped to 6000L
+  debug_assert(str_cmp(h2, h1) > 0, "monotonic counter within same ms")
+  debug_assert(str_cmp(h3, h2) > 0, "clamped wall advances")
+  debug_assert(h3.starts_with("0000000006000:"), "server_now_ms + 5000 clamp")
+
+  let n_base = BoardNode::new_image("n1", "Base", 10.0, 20.0, 100.0, 100.0, 100, 100, 1, BoardAsset::empty(), 1000L)
+  let base = BoardDoc::{ ..BoardDoc::new("b1", "B", "c1", 1000L), nodes: [n_base] }
+  let local = BoardDoc::{ ..base, nodes: [BoardNode::{ ..n_base, x: 50.0, field_hlcs: [("x", h1)] }] }
+  let remote = BoardDoc::{ ..base, nodes: [BoardNode::{ ..n_base, title: "RemoteTitle", field_hlcs: [("title", h2)] }] }
+  let merged = merge_boards(base, local, remote)
+  debug_assert(merged.nodes.length() == 1, "merged 1 node")
+  debug_assert(merged.nodes[0].x == 50.0 && merged.nodes[0].title == "RemoteTitle", "disjoint fields both preserved")
+}
+
+test "collab v3: decode hello.activities, ai_activity, live, rev, pong (and reject deleted human frames)" {
+  let hello_raw = "{\"t\":\"hello\",\"conn_id\":\"wbc_1\",\"server_now_ms\":5000,\"revision\":\"rev_a\",\"activities\":[{\"id\":\"act_1\",\"seq\":3,\"phase\":\"working\",\"source_node_id\":\"n_hero\",\"node_id\":\"n_b1\",\"lane\":0,\"color_index\":0,\"worker\":{\"kind\":\"image_model\",\"label\":\"Nano Banana\"},\"action_label\":\"换夜景\",\"requester\":{\"user_id\":\"u_lin\",\"name\":\"Lin\",\"avatar_url\":\"\"},\"started_at_ms\":4000,\"expires_at_ms\":94000}]}"
+  match decode_server_frame(hello_raw) {
+    Ok(CollabServerMsg::Hello(cid, now, rev, acts)) => {
+      debug_assert(cid == "wbc_1" && now == 5000L && rev == "rev_a" && acts.length() == 1, "hello decoded")
+      debug_assert(acts[0].id == "act_1" && acts[0].phase == AiPhase::Working && acts[0].action_label == "换夜景", "activity fields")
+    }
+    _ => debug_assert(false, "hello decode failed")
+  }
+  let act_raw = "{\"t\":\"ai_activity\",\"id\":\"act_2\",\"seq\":1,\"phase\":\"reading\",\"source_node_id\":\"n_hero\",\"node_id\":\"\",\"lane\":1,\"color_index\":2,\"worker\":{\"kind\":\"video_model\",\"label\":\"Veo\"},\"action_label\":\"\",\"requester\":null,\"started_at_ms\":5100,\"expires_at_ms\":95100}"
+  match decode_server_frame(act_raw) {
+    Ok(CollabServerMsg::AiActivity(a)) => {
+      debug_assert(a.id == "act_2" && a.phase == AiPhase::Reading && a.requester is None && a.color_index == 2, "ai_activity decoded")
+    }
+    _ => debug_assert(false, "ai_activity decode failed")
+  }
+  // Obsolete human cursor/join/leave frames are rejected cleanly.
+  debug_assert(decode_server_frame("{\"t\":\"cursor\",\"conn_id\":\"c1\",\"x\":1,\"y\":2}") is Err(_), "cursor frame removed")
+  debug_assert(decode_server_frame("{\"t\":\"join\",\"conn_id\":\"c1\"}") is Err(_), "join frame removed")
+  debug_assert(decode_server_frame("{\"t\":\"leave\",\"conn_id\":\"c1\"}") is Err(_), "leave frame removed")
+
+  let live_json = encode_live_frame([LiveOp::{ id: "n1", x: 10.0, y: 20.0, w: 200.0, h: 150.0, ts: None, te: None }])
+  debug_assert(live_json.contains("\"t\":\"live\"") && live_json.contains("\"n1\""), "live frame encoded")
+  debug_assert(encode_ping_frame() == "{\"t\":\"ping\"}", "ping frame encoded")
+}
+
+test "collab v3: monotonic seq/phase, 900ms reading dwell, closed-form spring, done tail, late-join snap, expiry & idle_2s == 0" {
+  let sess = CollabSession::new(CollabPeerInfo::{ ..CollabPeerInfo::empty(), conn_id: "c_me", user_id: "u_me" })
+  let req_me = Some(AiRequesterInfo::{ user_id: "u_me", name: "Me", avatar_url: "" })
+  let doc = BoardDoc::new("b1", "B", "c1", 1000L)
+
+  // Live activity: reading -> working -> done
+  let f1 = mk_activity("act_1", 1, AiPhase::Reading, "n_hero", "n_out", 0, 0, "image_model", "Nano Banana", "换夜景", req_me, 1000L, 91000L)
+  let _ = sess.on_server_msg(CollabServerMsg::AiActivity(f1), 1000L)
+  let st = match sess.ai_activities.get("act_1") {
+    Some(x) => x
+    None => { debug_assert(false, "act_1 missing"); return }
+  }
+  debug_assert(st.is_self("u_me"), "self requester detected")
+  debug_assert(st.flight_progress(1500L, false) == 0.0, "stays at reading anchor during reading")
+
+  // Out-of-order seq <= 1 ignored
+  let stale = mk_activity("act_1", 1, AiPhase::Working, "n_hero", "n_out", 0, 0, "image_model", "Nano Banana", "换夜景", req_me, 1000L, 91000L)
+  let _ = sess.on_server_msg(CollabServerMsg::AiActivity(stale), 1200L)
+  debug_assert(st.frame.phase == AiPhase::Reading, "stale seq dropped")
+
+  // Transition to working at t=1200ms (only 200ms into reading) -> must enforce >= 900ms dwell (depart at 1900ms!)
+  let f2 = mk_activity("act_1", 2, AiPhase::Working, "n_hero", "n_out", 0, 0, "image_model", "Nano Banana", "换夜景", req_me, 1000L, 91000L)
+  let _ = sess.on_server_msg(CollabServerMsg::AiActivity(f2), 1200L)
+  debug_assert(st.flight_start_ms == 1900L, "min 900ms reading dwell enforced")
+  debug_assert(st.flight_progress(1850L, false) == 0.0, "not departed before 1900ms")
+  let mid = st.flight_progress(2050L, false)
+  debug_assert(mid > 0.5 && mid < 0.99, "critically damped spring mid-flight")
+  debug_assert(st.flight_progress(2050L, true) == 1.0, "reduced_motion snaps immediately")
+  debug_assert(st.ring_arc_fraction(2050L, false) == 0.25, "working 1/4 arc")
+
+  // Done at t=3000ms: closes 220ms -> holds 400ms -> fades 320ms -> prunes at 3940ms
+  let f3 = mk_activity("act_1", 3, AiPhase::Done, "n_hero", "n_out", 0, 0, "image_model", "Nano Banana", "换夜景", req_me, 1000L, 91000L)
+  let _ = sess.on_server_msg(CollabServerMsg::AiActivity(f3), 3000L)
+  debug_assert(st.ring_arc_fraction(3220L, false) > 0.99, "done closes arc to 100% in 220ms")
+  debug_assert(st.cursor_opacity(3600L) > 0.99, "holds full opacity during 400ms hold")
+  debug_assert(st.cursor_opacity(3780L) < 0.6 && st.cursor_opacity(3780L) > 0.1, "fading during 320ms tail")
+  let (still, pruned) = sess.tick(4000L, 0.016, doc)
+  debug_assert(!still && pruned && !sess.has_active_anim(4000L), "pruned after 940ms -> idle_2s == 0")
+
+  // Late-join via hello.activities snaps straight to working (0ms dwell, no flight replay)
+  let late = mk_activity("act_late", 3, AiPhase::Working, "n_hero", "n_out", 1, 2, "video_model", "Veo", "", None, 4000L, 10000L)
+  let _ = sess.on_server_msg(CollabServerMsg::Hello("c_me", 5000L, "r2", [late]), 5000L)
+  let st_late = match sess.ai_activities.get("act_late") {
+    Some(x) => x
+    None => { debug_assert(false, "act_late missing"); return }
+  }
+  debug_assert(st_late.late_join && st_late.flight_progress(5000L, false) == 1.0, "late join snaps directly to working")
+
+  // Expiry at 10000ms triggers immediate 320ms fade and prunes at 10350ms
+  let _ = sess.tick(10000L, 0.016, doc)
+  debug_assert(st_late.expired && st_late.terminal_ms == 10000L, "expired marks terminal")
+  let (still2, pruned2) = sess.tick(10350L, 0.016, doc)
+  debug_assert(!still2 && pruned2 && !sess.has_active_anim(10350L), "expired cursor pruned -> idle_2s == 0")
+}
+
+test "collab v3: 7-slot deterministic avoidance, 24-cursor cap, and virtual placeholder fallback" {
+  // 7-slot avoidance: 3 cursors at exact same tip get distinct non-overlapping slots
+  let inputs = [
+    AiSlotInput::{ id: "a", started_at_ms: 100L, tip_x: 300.0, tip_y: 250.0, pill_w: 110.0, pill_h: 24.0 },
+    AiSlotInput::{ id: "b", started_at_ms: 200L, tip_x: 300.0, tip_y: 250.0, pill_w: 110.0, pill_h: 24.0 },
+    AiSlotInput::{ id: "c", started_at_ms: 300L, tip_x: 300.0, tip_y: 250.0, pill_w: 110.0, pill_h: 24.0 },
+  ]
+  let placed = layout_ai_cursor_slots(inputs, 1200.0, 800.0)
+  debug_assert(placed.length() == 3, "3 slots placed")
+  debug_assert(
+    placed[0].slot_index != placed[1].slot_index &&
+    placed[1].slot_index != placed[2].slot_index &&
+    placed[0].slot_index != placed[2].slot_index,
+    "distinct non-overlapping slots chosen",
+  )
+
+  // Reading anchor wraps lane >= 3 with +24pt horizontal shift
+  let (r0x, r0y) = ai_reading_anchor(100.0, 100.0, 300.0, 200.0, 0)
+  let (r3x, r3y) = ai_reading_anchor(100.0, 100.0, 300.0, 200.0, 3)
+  debug_assert(abs_d(r3x - r0x - 24.0) < 0.01 && abs_d(r3y - r0y) < 0.01, "lane 3 shifts +24pt right from lane 0")
+
+  // 24-cursor cap + deterministic virtual placeholder fallback (non-overlapping)
+  let sess = CollabSession::new(CollabPeerInfo::empty())
+  let hero = BoardNode::new_image("n_hero", "Hero", 60.0, 100.0, 240.0, 180.0, 1200, 900, 1, BoardAsset::empty(), 1000L)
+  let doc = BoardDoc::{ ..BoardDoc::new("b1", "B", "c1", 1000L), nodes: [hero] }
+  for i in 0..<28 {
+    let f = mk_activity("act_" + i.to_string(), 1, AiPhase::Working, "n_hero", "", i, i % 8, if i % 2 == 0 { "image_model" } else { "video_model" }, "W", "", None, 1000L + i.to_int64() * 10L, 90000L)
+    let _ = sess.on_server_msg(CollabServerMsg::AiActivity(f), 2000L)
+  }
+  let vis = sess.visible_ai_cursors()
+  debug_assert(vis.length() == 24, "hard cap at 24 most recently started AI cursors")
+  let vrects = sess.virtual_placeholders(doc)
+  debug_assert(vrects.length() == 24, "24 virtual placeholders generated")
+  // First two virtual placeholders must not overlap each other
+  debug_assert(vrects[0].y != vrects[1].y || vrects[0].x != vrects[1].x, "virtual placeholders placed without overlap")
+  // Video virtual placeholder uses 16:9 aspect ratio (round(240 * 9 / 16) == 135)
+  let mut saw_video_h = false
+  for vr in vrects {
+    if abs_d(vr.h - 135.0) < 1.0 { saw_video_h = true }
+  }
+  debug_assert(saw_video_h, "video_model virtual placeholder uses 16:9 height")
+}
+
+test "collab v3: close codes 4004/4008/4010 and concurrent drag live ghost + 1500ms stale guard" {
+  let sess = CollabSession::new(CollabPeerInfo::{ ..CollabPeerInfo::empty(), conn_id: "c_me", user_id: "u_me" })
+  let n1 = BoardNode::new_image("n1", "Card", 100.0, 100.0, 200.0, 150.0, 200, 150, 1, BoardAsset::empty(), 1000L)
+  let doc = BoardDoc::{ ..BoardDoc::new("b1", "B", "c1", 1000L), nodes: [n1] }
+
+  // Concurrent drag: local holds n1 -> remote live becomes dashed ghost, settles after 1500ms silence
+  let _ = sess.on_server_msg(CollabServerMsg::Live("c_other", [LiveOp::{ id: "n1", x: 180.0, y: 140.0, w: 200.0, h: 150.0, ts: None, te: None }]), 1000L, local_dragging_ids=["n1"])
+  debug_assert(sess.live_ops.length() == 1 && sess.live_ops[0].is_ghost, "concurrent drag creates dashed ghost")
+  let _ = sess.tick(2600L, 0.016, doc)
+  debug_assert(sess.live_ops.length() == 1 && sess.live_ops[0].settling, "stale > 1500ms triggers settle")
+
+  // Close codes: 4008 reconnects with backoff; 4004 enters ReadOnlyEnded and clears state
+  match sess.on_ws_close(collab_close_silence, 3000L) {
+    CollabConnState::Reconnecting(1, next_ms) => debug_assert(next_ms == 3500L, "4008 backoff 500ms")
+    _ => debug_assert(false, "expected Reconnecting")
+  }
+  debug_assert(sess.on_ws_close(collab_close_revoked, 4000L) == CollabConnState::ReadOnlyEnded, "4004 enters ReadOnlyEnded")
+  debug_assert(sess.is_ended() && sess.is_read_only() && sess.live_ops.length() == 0, "4004 read-only & cleared")
+}
+
+test "P1-1: BoardEngine production writes stamp field-level HLC and 7-day tombstones" {
+  let n1 = BoardNode::new_image("n1", "Hero", 10.0, 20.0, 200.0, 150.0, 800, 600, 1, BoardAsset::empty(), 1000L)
+  let n2 = BoardNode::new_image("n2", "Side", 300.0, 20.0, 200.0, 150.0, 800, 600, 2, BoardAsset::empty(), 1000L)
+  let base = BoardDoc::{ ..BoardDoc::new("b1", "B", "c1", 1000L), nodes: [n1, n2] }
+
+  // Peer A drags n1 to x=100 at 1100ms (shift-nudge +90px via BoardEngine) and deletes n2 at 1150ms.
+  let eng_a = BoardEngine::new(base)
+  eng_a.set_hlc_actor("u_alice")
+  eng_a.selected = ["n1"]
+  for _ in 0..<9 {
+    debug_assert(eng_a.nudge_selected(1, 0, true, 1100L), "nudge x by +10")
+  }
+  let a_n1 = eng_a.find_node("n1").unwrap_or(n1)
+  debug_assert(abs_d(a_n1.x - 100.0) < 0.01, "A moved n1 to x=100")
+  debug_assert(node_field_hlc(a_n1, "x").starts_with("0000000001100:"), "A stamped x field_hlc at 1100ms")
+
+  eng_a.selected = ["n2"]
+  debug_assert(eng_a.delete_selected(1150L), "A deleted n2")
+  debug_assert(eng_a.doc.tombstones.length() == 1 && eng_a.doc.tombstones[0].0 == "n2", "A recorded tombstone for n2")
+
+  // Peer B crops n1 to u0=0.25 at 1200ms via BoardEngine (never touched x or n2).
+  let eng_b = BoardEngine::new(base)
+  eng_b.set_hlc_actor("u_bob")
+  debug_assert(eng_b.enter_crop("n1"), "B entered crop")
+  debug_assert(eng_b.set_working_crop(BoardCrop::{ u0: 0.25, v0: 0.0, u1: 1.0, v1: 1.0 }), "B set crop u0=0.25")
+  debug_assert(eng_b.commit_crop(1200L), "B committed crop at 1200ms")
+  let b_n1 = eng_b.find_node("n1").unwrap_or(n1)
+  debug_assert(node_field_hlc(b_n1, "crop").starts_with("0000000001200:"), "B stamped crop field_hlc at 1200ms")
+
+  // Merge in BOTH directions: must preserve x=100 AND crop.u0=0.25, and n2 must NOT resurrect!
+  let m_ab = merge_boards_at(base, eng_a.doc, eng_b.doc, 1300L)
+  let m_ba = merge_boards_at(base, eng_b.doc, eng_a.doc, 1300L)
+  debug_assert(m_ab.nodes.length() == 1 && m_ab.nodes[0].id == "n1", "n2 stays deleted (A<-B)")
+  debug_assert(m_ba.nodes.length() == 1 && m_ba.nodes[0].id == "n1", "n2 stays deleted (B<-A)")
+  debug_assert(abs_d(m_ab.nodes[0].x - 100.0) < 0.01 && abs_d(m_ab.nodes[0].crop.u0 - 0.25) < 0.001, "A<-B keeps both x=100 and u0=0.25")
+  debug_assert(abs_d(m_ba.nodes[0].x - 100.0) < 0.01 && abs_d(m_ba.nodes[0].crop.u0 - 0.25) < 0.001, "B<-A keeps both x=100 and u0=0.25")
+  debug_assert(m_ab.tombstones.length() == 1 && m_ba.tombstones.length() == 1, "tombstone preserved on both peers")
+}
+
+test "P1-2: 3-way merge deterministically de-overlaps concurrent newly created nodes on both peers" {
+  let src = BoardNode::new_image("n_src", "Source", 0.0, 0.0, 400.0, 300.0, 800, 600, 1, BoardAsset::empty(), 1000L)
+  let base = BoardDoc::{ ..BoardDoc::new("b1", "B", "c1", 1000L), nodes: [src] }
+
+  // Both peers concurrently derive a new card from n_src at identical (432, 0).
+  let n_a = BoardNode::{
+    ..BoardNode::new_image("n_a", "Derived A", 432.0, 0.0, 400.0, 300.0, 800, 600, 2, BoardAsset::empty(), 2000L),
+    lineage: BoardLineage::{ parent_node_id: Some("n_src"), source_task_id: None, action: Some("quick_edit"), prompt: None },
+  }
+  let n_b = BoardNode::{
+    ..BoardNode::new_image("n_b", "Derived B", 432.0, 0.0, 400.0, 300.0, 800, 600, 2, BoardAsset::empty(), 2100L),
+    lineage: BoardLineage::{ parent_node_id: Some("n_src"), source_task_id: None, action: Some("upscale"), prompt: None },
+  }
+  let doc_a = BoardDoc::{ ..base, nodes: [src, n_a], updated_at_ms: 2000L }
+  let doc_b = BoardDoc::{ ..base, nodes: [src, n_b], updated_at_ms: 2100L }
+
+  let m_ab = merge_boards_at(base, doc_a, doc_b, 2200L)
+  let m_ba = merge_boards_at(base, doc_b, doc_a, 2200L)
+  debug_assert(m_ab.nodes.length() == 3 && m_ba.nodes.length() == 3, "both derived nodes kept")
+
+  let find_xy = fn(doc : BoardDoc, id : String) -> (Double, Double) {
+    for n in doc.nodes {
+      if n.id == id { return (n.x, n.y) }
+    }
+    (-999.0, -999.0)
+  }
+  let (ax1, ay1) = find_xy(m_ab, "n_a")
+  let (bx1, by1) = find_xy(m_ab, "n_b")
+  let (ax2, ay2) = find_xy(m_ba, "n_a")
+  let (bx2, by2) = find_xy(m_ba, "n_b")
+
+  // Earlier node n_a stays at (432, 0); later node n_b is relocated below it with zero overlap.
+  debug_assert(abs_d(ax1 - 432.0) < 0.01 && abs_d(ay1 - 0.0) < 0.01, "earlier n_a keeps (432, 0)")
+  debug_assert(abs_d(bx1 - 432.0) < 0.01 && by1 >= 332.0, "later n_b stacked below without overlap")
+  // Both peers converge to the exact same coordinates!
+  debug_assert(abs_d(ax1 - ax2) < 0.01 && abs_d(ay1 - ay2) < 0.01, "n_a converges identically")
+  debug_assert(abs_d(bx1 - bx2) < 0.01 && abs_d(by1 - by2) < 0.01, "n_b converges identically")
+}
+
+test "R2 P0-1 & P1-8: legacy actor never empty, 15-field HLC interop, and node_max_hlc protects newer field edits from older tombstones" {
+  // HlcClock::new("") defaults to "local"; format_hlc(..., "") defaults to "legacy".
+  let empty_clk = HlcClock::new("")
+  debug_assert(empty_clk.actor_id == "local", "empty actor_id defaults to local")
+  let h0 = empty_clk.next(1000L)
+  debug_assert(h0.ends_with(":local"), "HlcClock never emits empty actor")
+  debug_assert(format_hlc(1000L, 0, "") == "0000000001000:0000:legacy", "format_hlc never emits empty actor")
+
+  // Legacy node (hlc == "") first edit must stamp non-empty "legacy" base hlc (never ":0000:").
+  let legacy = BoardNode::new_image("n_leg", "Legacy", 10.0, 20.0, 200.0, 150.0, 200, 150, 1, BoardAsset::empty(), 1000L)
+  let edited = stamp_node_field_hlcs(Some(legacy), BoardNode::{ ..legacy, x: 50.0, updated_at_ms: 2000L }, format_hlc(2000L, 0, "alice"))
+  debug_assert(edited.hlc == "0000000001000:0000:legacy", "legacy base hlc uses legacy actor, got \{edited.hlc}")
+  debug_assert(node_field_hlc(edited, "x") == "0000000002000:0000:alice", "changed field x stamped with alice")
+
+  // All 15 mutable fields merge independently by field_hlcs (Pion <-> Web parity).
+  let base_n = BoardNode::{
+    ..BoardNode::new_image("n_15", "Base", 0.0, 0.0, 100.0, 100.0, 100, 100, 1, BoardAsset::empty(), 1000L),
+    hlc: format_hlc(1000L, 0, "base"),
+  }
+  let local_n = stamp_node_field_hlcs(Some(base_n), BoardNode::{
+    ..base_n,
+    kind: "video",
+    title: "LocalTitle",
+    x: 42.0,
+    w: 320.0,
+    natural_w: 640,
+    z_index: 7,
+    asset: BoardAsset::{ ..BoardAsset::empty(), file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-a.png" },
+    video: Some(BoardVideoMeta::new(5000)),
+    pending_task: Some(PendingTask::{ task_id: "t1", action: "upscale", status: "running", prompt: None, error: None }),
+    updated_at_ms: 2000L,
+  }, format_hlc(2000L, 0, "alice"))
+  let remote_n = stamp_node_field_hlcs(Some(base_n), BoardNode::{
+    ..base_n,
+    y: 99.0,
+    h: 240.0,
+    natural_h: 480,
+    locked: true,
+    crop: BoardCrop::{ u0: 0.1, v0: 0.2, u1: 0.8, v1: 0.9 },
+    lineage: BoardLineage::{ parent_node_id: Some("p0"), source_task_id: None, action: Some("crop"), prompt: None },
+    updated_at_ms: 2000L,
+  }, format_hlc(2000L, 0, "bob"))
+  let m15 = merge_two_nodes(local_n, remote_n)
+  debug_assert(m15.kind == "video" && m15.title == "LocalTitle" && abs_d(m15.x - 42.0) < 0.01 && abs_d(m15.w - 320.0) < 0.01, "local fields kept")
+  debug_assert(m15.natural_w == 640 && m15.z_index == 7 && m15.asset.file_path != "" && m15.video is Some(_) && m15.pending_task is Some(_), "local rich fields kept")
+  debug_assert(abs_d(m15.y - 99.0) < 0.01 && abs_d(m15.h - 240.0) < 0.01 && m15.natural_h == 480 && m15.locked, "remote fields kept")
+  debug_assert(abs_d(m15.crop.u0 - 0.1) < 0.001 && m15.lineage.parent_node_id == Some("p0"), "remote crop & lineage kept")
+
+  // P1-8: node_max_hlc protects a +200 field edit against a +100 tombstone even when n.hlc is +50.
+  let n_base = BoardNode::{ ..BoardNode::new_image("n_live", "Live", 0.0, 0.0, 100.0, 100.0, 100, 100, 1, BoardAsset::empty(), 50L), hlc: format_hlc(50L, 0, "init") }
+  let n_edited = stamp_node_field_hlcs(Some(n_base), BoardNode::{ ..n_base, x: 88.0, updated_at_ms: 200L }, format_hlc(200L, 0, "alice"))
+  debug_assert(node_max_hlc(n_edited) == format_hlc(200L, 0, "alice"), "node_max_hlc reflects highest field_hlcs entry")
+  let base_doc = BoardDoc::{ ..BoardDoc::new("b_t", "T", "c1", 50L), nodes: [n_base] }
+  let local_doc = BoardDoc::{ ..base_doc, nodes: [n_edited], updated_at_ms: 200L }
+  let remote_doc = BoardDoc::{ ..base_doc, nodes: [], tombstones: [("n_live", BoardTombstone::{ hlc: format_hlc(100L, 0, "bob"), deleted_at_ms: 100L })], updated_at_ms: 100L }
+  let merged_t = merge_boards_at(base_doc, local_doc, remote_doc, 250L)
+  debug_assert(merged_t.nodes.length() == 1 && abs_d(merged_t.nodes[0].x - 88.0) < 0.01, "tombstone +100 must NOT kill +200 field edit")
+}
+
+test "R2 P0-2: field-level delta undo/redo preserves remote crop while reverting local move" {
+  let n0 = BoardNode::{
+    ..BoardNode::new_image("n1", "Card", 10.0, 20.0, 200.0, 150.0, 200, 150, 1, BoardAsset::empty(), 1000L),
+    hlc: format_hlc(1000L, 0, "init"),
+  }
+  let base_doc = BoardDoc::{ ..BoardDoc::new("b_undo", "Undo", "c1", 1000L), nodes: [n0] }
+  let eng = BoardEngine::new(base_doc)
+  eng.set_hlc_actor("alice")
+  eng.selected = ["n1"]
+  debug_assert(eng.nudge_selected(1, 0, true, 2000L), "alice nudges x from 10 to 20")
+  debug_assert(abs_d(eng.doc.nodes[0].x - 20.0) < 0.01, "x is 20")
+
+  // Simulate remote peer bob cropping the same node and merging into eng.doc.
+  let bob_crop = BoardCrop::{ u0: 0.2, v0: 0.1, u1: 0.8, v1: 0.9 }
+  let remote_n = stamp_node_field_hlcs(Some(n0), BoardNode::{ ..n0, crop: bob_crop, updated_at_ms: 2500L }, format_hlc(2500L, 0, "bob"))
+  let remote_doc = BoardDoc::{ ..base_doc, nodes: [remote_n], updated_at_ms: 2500L }
+  eng.doc = merge_boards_at(base_doc, eng.doc, remote_doc, 2600L)
+  debug_assert(abs_d(eng.doc.nodes[0].x - 20.0) < 0.01 && eng.doc.nodes[0].crop == bob_crop, "merged has both move and crop")
+
+  // Alice undoes her move -> x reverts to 10, bob's crop & field_hlc["crop"] MUST survive!
+  debug_assert(eng.undo(3000L), "undo succeeds")
+  let after_undo = eng.doc.nodes[0]
+  debug_assert(abs_d(after_undo.x - 10.0) < 0.01, "x reverted to 10")
+  debug_assert(after_undo.crop == bob_crop, "remote crop preserved across undo")
+  debug_assert(node_field_hlc(after_undo, "crop") == format_hlc(2500L, 0, "bob"), "remote crop field_hlc preserved")
+
+  // Alice redoes her move -> x returns to 20, bob's crop STILL survives!
+  debug_assert(eng.redo(3100L), "redo succeeds")
+  let after_redo = eng.doc.nodes[0]
+  debug_assert(abs_d(after_redo.x - 20.0) < 0.01 && after_redo.crop == bob_crop, "redo restores move and preserves remote crop")
+}
+
+test "R2 P0-3: merge_boards_at does not silently truncate past 2000 nodes" {
+  let base_nodes : Array[BoardNode] = []
+  for i in 0..<1999 {
+    base_nodes.push(BoardNode::new_image("b_" + i.to_string(), "N", i.to_double(), 0.0, 10.0, 10.0, 10, 10, i, BoardAsset::empty(), 1000L))
+  }
+  let base = BoardDoc::{ ..BoardDoc::new("b_cap", "Cap", "c1", 1000L), nodes: base_nodes }
+  let local_nodes = base_nodes.copy()
+  local_nodes.push(BoardNode::new_image("loc_new", "L", 5000.0, 0.0, 10.0, 10.0, 10, 10, 2000, BoardAsset::empty(), 2000L))
+  let remote_nodes = base_nodes.copy()
+  remote_nodes.push(BoardNode::new_image("rem_new", "R", 6000.0, 0.0, 10.0, 10.0, 10, 10, 2001, BoardAsset::empty(), 2100L))
+  let merged = merge_boards_at(base, BoardDoc::{ ..base, nodes: local_nodes }, BoardDoc::{ ..base, nodes: remote_nodes }, 2200L)
+  debug_assert(merged.nodes.length() == 2001, "1999+1+1 returns 2001 without silent truncation, got \{merged.nodes.length()}")
+}
+
+test "R2 P1-5: bump_deoverlap_hlc advances position HLC so two-round merge stays zero-overlap" {
+  debug_assert(bump_deoverlap_hlc("0000000002000:0000:alice") == "0000000002000:0001:merge", "increments counter with merge actor")
+  debug_assert(bump_deoverlap_hlc("0000000002000:9999:alice") == "0000000002001:0000:merge", "rolls over 9999 to ms+1")
+
+  let src = BoardNode::new_image("n_src", "Src", 0.0, 0.0, 400.0, 300.0, 800, 600, 1, BoardAsset::empty(), 1000L)
+  let base = BoardDoc::{ ..BoardDoc::new("b_r2", "B", "c1", 1000L), nodes: [src] }
+  let n_a = BoardNode::{
+    ..BoardNode::new_image("n_a", "A", 432.0, 0.0, 400.0, 300.0, 800, 600, 2, BoardAsset::empty(), 2000L),
+    hlc: format_hlc(2000L, 0, "alice"),
+    lineage: BoardLineage::{ parent_node_id: Some("n_src"), source_task_id: None, action: Some("upscale"), prompt: None },
+  }
+  let n_b = BoardNode::{
+    ..BoardNode::new_image("n_b", "B", 432.0, 0.0, 400.0, 300.0, 800, 600, 2, BoardAsset::empty(), 2100L),
+    hlc: format_hlc(2100L, 0, "bob"),
+    lineage: BoardLineage::{ parent_node_id: Some("n_src"), source_task_id: None, action: Some("upscale"), prompt: None },
+  }
+  let doc_a = BoardDoc::{ ..base, nodes: [src, n_a], updated_at_ms: 2000L }
+  let doc_b = BoardDoc::{ ..base, nodes: [src, n_b], updated_at_ms: 2100L }
+
+  // Round 1: Peer A merges doc_b -> n_b relocated and its x/y field_hlcs bumped to :0001:merge.
+  let round1 = merge_boards_at(base, doc_a, doc_b, 2200L)
+  let mut r1_b = n_b
+  for n in round1.nodes { if n.id == "n_b" { r1_b = n } }
+  debug_assert(r1_b.y >= 332.0, "round1 relocates n_b")
+  debug_assert(node_field_hlc(r1_b, "x") == "0000000002100:0001:merge", "round1 bumps x hlc")
+  debug_assert(node_field_hlc(r1_b, "y") == "0000000002100:0001:merge", "round1 bumps y hlc")
+
+  // Round 2: Peer B (still holding its stale doc_b with n_b at y=0) merges round1 -> n_b MUST NOT re-overlap!
+  let round2 = merge_boards_at(base, doc_b, round1, 2300L)
+  let mut r2_a = n_a
+  let mut r2_b = n_b
+  for n in round2.nodes {
+    if n.id == "n_a" { r2_a = n }
+    if n.id == "n_b" { r2_b = n }
+  }
+  debug_assert(!rects_overlap(r2_a.x, r2_a.y, r2_a.w, r2_a.h, r2_b.x, r2_b.y, r2_b.w, r2_b.h, 8.0), "round2 permanently zero-overlap")
+  debug_assert(abs_d(r2_b.y - r1_b.y) < 0.01, "round2 keeps relocated y")
+}
+
+test "R2 P1-6 & P1-7 & P1-Perf: collision-free node IDs, reconnect Hello catchup, and 24-cap O(1) virtual_placeholders cache" {
+  // P1-6: Two peers with different actor_id at same ms & seq produce distinct safe node IDs.
+  let e1 = BoardEngine::new(BoardDoc::new("b1", "B", "c1", 1000L))
+  let e2 = BoardEngine::new(BoardDoc::new("b1", "B", "c1", 1000L))
+  e1.set_hlc_actor("user_alice_001")
+  e2.set_hlc_actor("user_alice_002")
+  let id1 = e1.next_node_id(5000L)
+  let id2 = e2.next_node_id(5000L)
+  debug_assert(id1 != id2 && id1.length() < 128 && id2.length() < 128, "distinct safe node IDs: \{id1} vs \{id2}")
+
+  // P1-7: Hello with newer revision after previous rev returns Some(revision); same rev returns None.
+  let cs = CollabSession::new(CollabPeerInfo::{ ..CollabPeerInfo::empty(), user_id: "u1" })
+  cs.last_rev = "rev_1"
+  debug_assert(cs.on_server_msg(CollabServerMsg::Hello("c1", 1000L, "rev_1", []), 1000L) is None, "same rev no reload")
+  debug_assert(cs.on_server_msg(CollabServerMsg::Hello("c2", 2000L, "rev_2", []), 2000L) == Some("rev_2"), "newer rev on reconnect triggers catchup")
+  debug_assert(cs.last_rev == "rev_2", "last_rev updated")
+
+  // P1-Perf: 30 activities capped to 24 upfront and cached O(1) until ai_activities_ver or doc changes.
+  let doc = BoardDoc::new("b_perf", "Perf", "c1", 1000L)
+  for i in 0..<30 {
+    let f = AiActivityFrame::{
+      id: "act_" + i.to_string(),
+      seq: 1,
+      phase: AiPhase::Working,
+      source_node_id: "",
+      node_id: "",
+      lane: 0,
+      color_index: i % 8,
+      worker: AiWorkerInfo::{ kind: "image_model", label: "Gen" },
+      action_label: "Generating",
+      requester: None,
+      started_at_ms: 1000L + i.to_int64(),
+      expires_at_ms: 60000L,
+    }
+    let _ = cs.on_server_msg(CollabServerMsg::AiActivity(f), 1100L)
+  }
+  let v1 = cs.virtual_placeholders(doc)
+  let v2 = cs.virtual_placeholders(doc)
+  debug_assert(v1.length() == 24 && v2.length() == 24 && v1 == v2, "virtual_placeholders capped at 24 and cached")
+  let doc2 = BoardDoc::{ ..doc, updated_at_ms: 2000L }
+  let v3 = cs.virtual_placeholders(doc2)
+  debug_assert(v3.length() == 24, "cache refreshes on doc change")
+}

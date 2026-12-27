@@ -1,0 +1,299 @@
+// The app's pages against the real server (COMMA_LIVE_PART=pages), as app.pion runs them with no window: what is pressed
+// is found by its role and its words, and what is looked for is what the page draws. What no client may say in an
+// Agent's name (a long Task's messages, a question), the server says when run.sh is asked; one refusal goes through
+// gate.mjs (faults.pion).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_net"
+import "comma_protocol"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+// More than the app reads of a chat at first (50); the server searches the last 64 of them, so what is looked for is the 59th
+// from the end.
+let LINES : Int = 120
+
+fn shown(t : ui::Tester, words : String) -> Bool {
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.words == words && d.y > 44.0 && d.y + d.h < 860.0 { return true }
+  }
+  false
+}
+
+fn button(t : ui::Tester, label : String) -> Option[ui::SemNode] { t.query(view::Role::Button, label~) }
+
+fn press(t : ui::Tester, n : ui::SemNode) -> Unit { t.tap(n.rect.0 + n.rect.2 / 2.0, n.rect.1 + n.rect.3 / 2.0) }
+
+// What is on the page, for a step that never came.
+fn page_told(t : ui::Tester) -> String {
+  let out : Array[String] = []
+  for d in t.drawn() { if d.alpha > 0.5 && d.words != "" && out.length() < 160 { out.push(d.words) } }
+  "the page: " + out.join(" | ")
+}
+
+fn holds_message(m : comma_app_state::AppModel, conv : String, id : String) -> Bool {
+  for x in signals::untracked(fn() { m.thread_messages(conv) }) { if x.id == id { return true } }
+  false
+}
+
+pub fn pages_part(w : World, gate_url : String, at : comma_net::Origin, api : comma_net::Origin, mail : comma_net::Origin, cache : String) -> Int {
+  let run = new_run(w, "pages", gate_url, api, mail, cache)
+  let gate = Gate::{ run, at, set: [] }
+
+  // === The first start: a Task whose messages come while the app runs, so that it holds them all; the next start finds
+  // the last 50 of them kept =============================================================================================
+  let l = run.launch()
+  l.sign_in_steps()
+  l.section = "find"
+  let mut task = ""
+  let hidden = "Line 62 bluebird"
+  let last = "Line " + LINES.to_string() + " end"
+  l.step("a long Task", WORK_MS, fn(_f : Bool) -> Bool {
+    if task == "" {
+      let (st, answer) = run.write("POST", comma_protocol::workspace_tasks_path(run.ws), comma_protocol::start_task_body("live-" + run.mark + "-long", "A long Task of " + run.mark))
+      task = json::parse(answer).unwrap_or(json::Json::Null).get_str("task_id").unwrap_or("")
+      run.why = "a Task was not made: " + st.to_string() + " " + answer
+      return false
+    }
+    let (done, how) = settled(run, task)
+    run.why = how
+    if !done { return false }
+    io_println("NEED_LINES " + run.group + " " + task)
+    true
+  })
+  l.step("the long Task's end kept on this device", WORK_MS, fn(_f : Bool) -> Bool {
+    if run.server_says(task, last) < 1 { return false }
+    let at = comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(task))
+    if signals::untracked(fn() { l.m.route.get() }) != at { l.act(comma_app_state::AppAction::Navigate(at)) }
+    run.why = "held: " + kept_text(l.core, run.group, task)
+    run.why.ends_with(":" + last)
+  })
+  l.go(["sign-in"])
+  if run.left.contains("sign-in") { return run.ended() }
+
+  // === The second start, over what the first kept ======================================================================
+  run.say("the app starts again")
+  let l = run.launch(pages=true)
+  let m = l.m
+  guard l.page is Some(t) else { return 2 }
+  let told = fn() -> String { page_told(t) }
+  l.section = "again"
+  l.step("the sign-in kept", WORK_MS, fn(_f : Bool) -> Bool { l.at_home() })
+
+  // --- #9196: a match the open chat does not hold ------------------------------------------------------------------------
+  l.section = "find"
+  let mut match_id = ""
+  l.step("the long Task open at its end", WORK_MS, fn(f : Bool) -> Bool {
+    if f { l.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(task)))) }
+    if !shown(t, last) { return false }
+    // (what is searched is made after the messages are)
+    let found = run.get_json(comma_protocol::conversation_search_path(run.group, task, "bluebird"))
+    let hits = found.get_array("data").unwrap_or([])
+    run.why = "the search's answer: " + comma_protocol::encode(found)
+    if hits.length() == 0 { return false }
+    match_id = hits[0].get_str("message_id").unwrap_or("")
+    let held = signals::untracked(fn() { m.thread_messages(task) }).length()
+    run.check(hits.length() == 1 && match_id != "" && held > 0 && !holds_message(m, task, match_id), "the server finds the word in one message, and the open chat does not hold that one, of " + held.to_string())
+    true
+  }, late=told)
+  l.step("the match brought into sight", STEP_MS, fn(f : Bool) -> Bool {
+    if f {
+      l.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen(task)))
+      l.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("bluebird")))
+    }
+    run.why = "held: " + holds_message(m, task, match_id).to_string()
+    if !holds_message(m, task, match_id) || !shown(t, hidden) || shown(t, last) { return false }
+    run.check(true, "found, it is read with the messages around it, and the page shows it")
+    l.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchClose))
+    true
+  }, late=told)
+
+  // --- #9167: a question in a folded thread --------------------------------------------------------------------------------
+  l.section = "folded"
+  let more = fn(n : Int) -> Bool { button(t, comma_app::msg("chat_dock_attention_more_aria", args=[("formattedCount", n.to_string())])) is Some(_) }
+  let mut root = ""
+  // (the chat's stream held while the questions come, so that the app has them all from one read: a folded reply that
+  // comes while the stream is between two connections, its root already told, is not told by the next one)
+  let home = fn() -> String { l.core.home_chat().conversation_id.unwrap_or("") }
+  l.step("the chat asked for with its threads folded", WORK_MS, fn(f : Bool) -> Bool {
+    if f {
+      l.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+      gate.take("stream", "GET", comma_protocol::conversation_path(run.group, home()) + "/events", hold=true)
+      l.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "true"))))
+    }
+    gate.holds("stream") > 0
+  })
+  l.step("the questions on the server", STEP_MS, fn(f : Bool) -> Bool {
+    if f { io_println("NEED_QUESTIONS " + run.group + " " + home()) }
+    for x in run.get_json(comma_protocol::threads_path(run.group, home())).get_array("data").unwrap_or([]) {
+      if comma_protocol::encode(x).contains("\"has_pending_card\":true") { root = x.get_str("root_message_id").unwrap_or("") }
+      run.why = comma_protocol::encode(x)
+    }
+    if root == "" { return false }
+    let _ = gate.end("stream")
+    true
+  })
+  // (what the dock is judged on, a step of its own: until it holds, an empty dock would say nothing of folded questions)
+  l.step("the folded question read, and the chat's last on the page", STEP_MS, fn(_f : Bool) -> Bool {
+    let waits = signals::untracked(fn() { m.rt_bar(root) }) is Some(b) && b.pending_card
+    // (the thread is read ahead once its root says a card waits: from then on the app has the folded question to show)
+    let read = l.core.router_thread_questions(comma_core::RouterThreadTarget::{ workspace: run.ws, group: run.group, conversation: home(), root_message_id: root }).length()
+    // (the last of them all)
+    let mut come = false
+    for d in t.drawn() { if d.alpha > 0.5 && d.words == "Keep the meeting notes?" { come = true } }
+    run.why = "the thread's root says a card waits: " + waits.to_string() + "; questions read of the thread: " + read.to_string() + "; the chat's last on the page: " + come.to_string()
+    if !waits || read != 1 || !come { return false }
+    run.check(true, "the app has the folded question, and the chat's last is on the page")
+    true
+  }, late=told)
+  // (so many looks in a row that said the same: what was read is on the page by the next look)
+  let mut twos = 0
+  let mut threes = 0
+  l.step("the chat's own question alone in the dock", STEP_MS, fn(_f : Bool) -> Bool {
+    // (two wait in the dock: the chat's newest question, which took the place of the one before it, and the long Task,
+    // done and to be accepted; the folded one would be a third)
+    twos = if more(2) { twos + 1 } else { 0 }
+    threes = if more(3) { threes + 1 } else { 0 }
+    run.why = "two wait in the dock: " + (twos > 0).to_string() + "; a third stays there: " + (threes >= 3).to_string()
+    if twos < 3 { return false }
+    run.check(true, "threads folded, the dock has the chat's newest question and the long Task to accept, and the folded question waits in its thread")
+    true
+  }, late=told)
+
+  // --- #9050: another person's request with no computer about ---------------------------------------------------------------
+  l.section = "request"
+  let title = "Audit the notes of " + run.mark
+  let other = "lin-other-" + run.mark + "-" + (comma_net::os_random_i64() & 0xFFFFFFL).to_string() + "@example.com"
+  let mut challenge = ""
+  let mut request = ""
+  l.step("another person's request", WORK_MS, fn(_f : Bool) -> Bool {
+    let kind = comma_protocol::ClientKind::Electron
+    let plain = fn(path : String, bearer : Option[String], body : json::Json) -> (Int, json::Json) {
+      let (st, answer) = ask(w, api, "POST", path, bearer, Some(comma_protocol::encode(body)))
+      if st < 200 || st >= 300 { run.why = path + ": " + st.to_string() + " " + answer }
+      (st, json::parse(answer).unwrap_or(json::Json::Null))
+    }
+    if challenge == "" {
+      challenge = plain(comma_protocol::AUTH_EMAIL_LOGIN_PATH, None, comma_protocol::email_login_body(other, kind)).1.get_str("challenge_id").unwrap_or("")
+      return false
+    }
+    let code = mailed_code(w, mail, other)
+    if code == "" { return false }
+    let theirs = Some(plain(comma_protocol::AUTH_EMAIL_VERIFY_PATH, None, comma_protocol::verify_body(challenge, code, kind, "linux")).1.get_str("token").unwrap_or(""))
+    let invite = plain(comma_protocol::task_request_grants_path(run.ws), Some(run.bearer), comma_protocol::jobj([])).1
+    let link = invite.get_str("invite_url").unwrap_or("").split("invite=")
+    let (joined, _) = plain(comma_protocol::task_request_invite_accept_path(link[link.length() - 1]), theirs, comma_protocol::jobj([]))
+    let (sent, made) = plain(comma_protocol::task_request_send_path(invite.get_str("id").unwrap_or("")), theirs, comma_protocol::send_request_body(title, "live-" + run.mark, ""))
+    request = made.get_str("id").unwrap_or("")
+    run.check(joined == 200 && sent == 201 && request != "", "another person joins by a link and sends a request (" + joined.to_string() + ", " + sent.to_string() + ")" + (if sent == 201 { "" } else { " " + run.why }))
+    true
+  })
+  l.step("the request's place", STEP_MS, fn(f : Bool) -> Bool {
+    if f { l.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox))) }
+    let create = button(t, comma_app::msg("task_requests_accept"))
+    if create is None {
+      let place = match signals::untracked(fn() { m.route.get() }) {
+        comma_app_state::Route::Home => "Home"
+        comma_app_state::Route::Place(comma_app_state::Nav::Inbox) => "the Inbox"
+        comma_app_state::Route::InboxOpen(id) => "the Inbox, open at " + id
+        _ => "another place"
+      }
+      // (a row just made has no size yet: it is pressed once it is laid out)
+      let row = button(t, title)
+      match row { Some(n) => if n.rect.2 > 0.0 { press(t, n) }; None => () }
+      run.why = "the request is not open; the app is at " + place + ", its row is there: " + (row is Some(_)).to_string()
+      return false
+    }
+    let cloud = button(t, comma_app::msg("station_task_cloud")) is Some(_)
+    let ready = create is Some(n) && !n.disabled
+    run.why = "in the cloud: " + cloud.to_string() + "; Create: " + ready.to_string()
+    if !cloud || !ready { return false }
+    run.check(true, "with no computer about, it is put in the cloud, and can be created")
+    true
+  }, late=told)
+  let mut created = false
+  l.step("the request's Task", WORK_MS, fn(_f : Bool) -> Bool {
+    // (the toasts of the request and of who joined have a button, so they stay until they are closed, and they lie over
+    // Create: each is closed first by its cross, as a person would, the lowest one the one in front)
+    if !created {
+      let mut front : Option[ui::SemNode] = None
+      for n in t.all(view::Role::Button, label="Dismiss notification") {
+        if front is Some(x) && x.rect.1 >= n.rect.1 { continue }
+        front = Some(n)
+      }
+      if front is Some(n) {
+        run.why = "a toast is over the page"
+        press(t, n)
+        return false
+      }
+      t.click(view::Role::Button, label=comma_app::msg("task_requests_accept"))
+      created = true
+    }
+    for x in run.get_json(comma_protocol::incoming_task_requests_path(run.ws, None)).get_array("data").unwrap_or([]) {
+      if x.get_str("id") != Some(request) { continue }
+      let made = x.get("task").unwrap_or(json::Json::Null).get_str("id").unwrap_or("")
+      run.why = x.get_str("status").unwrap_or("") + " " + made
+      if x.get_str("status") == Some("accepted") && run.server_task(made).get_str("id") == Some(made) {
+        run.check(true, "Create makes its Task on the server")
+        return true
+      }
+    }
+    false
+  }, late=told)
+
+  // --- #9096: Home with no chat to attach to -------------------------------------------------------------------------------
+  l.section = "attach"
+  let add = fn() -> Option[ui::SemNode] { button(t, comma_app::msg("ui_ai_add_attachment")) }
+  // (a notice is on the page as its toast: the pages take it off the model's queue at once)
+  let asked = fn() -> Bool {
+    for d in t.drawn() { if d.alpha > 0.5 && d.words == comma_app::msg("desktop_add_files_unavailable") { return true } }
+    false
+  }
+  let mut looks = 0
+  l.step("the Add button without a chat", STEP_MS, fn(f : Bool) -> Bool {
+    if f {
+      gate.clear()
+      l.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+      let nobody = run.group.slice(0, run.group.length() - 1) + (if run.group.ends_with("A") { "B" } else { "A" })
+      let (st, body) = run.write("POST", comma_protocol::assistant_chat_path(nobody), comma_protocol::assistant_chat_body())
+      run.check(st == 404, "the server refuses the chat of a group there is not (" + st.to_string() + ")")
+      gate.take("home", "POST", comma_protocol::assistant_chat_path(run.group), answer=Some((st, json::parse(body).unwrap_or(json::Json::Null))))
+      l.act(comma_app_state::AppAction::RetryHomeChat)
+    }
+    let home = signals::untracked(fn() { m.home_chat.get() })
+    guard add() is Some(n) else { return false }
+    run.why = "Home's chat: " + home + "; the button is off: " + n.disabled.to_string()
+    if gate.met("home") < 1 || home != "hidden" || !n.disabled { return false }
+    if looks == 0 { press(t, n) }
+    // (what a press brings is on the page a look or two later: see the next step)
+    looks += 1
+    if looks < 8 && !asked() { return false }
+    run.check(!asked(), "Home's chat refused, the button stays, unavailable, and does nothing")
+    true
+  }, late=told)
+  let mut pressed = false
+  l.step("the Add button with its chat back", WORK_MS, fn(f : Bool) -> Bool {
+    if f {
+      let _ = gate.end("home")
+      l.act(comma_app_state::AppAction::RetryHomeChat)
+    }
+    guard add() is Some(n) else { return false }
+    if !pressed {
+      if signals::untracked(fn() { m.home_chat.get() }) != "ready" || n.disabled { return false }
+      press(t, n)
+      pressed = true
+    }
+    // (there is no window to choose a file in: the app says so)
+    run.why = "pressed"
+    if !asked() { return false }
+    run.check(true, "its chat back, the button asks for files again")
+    true
+  }, late=told)
+  l.go(["again"])
+  gate.clear()
+  run.ended()
+}

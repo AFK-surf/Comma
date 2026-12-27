@@ -8852,5 +8852,10 @@
   "whiteboard_video_editor": "视频编辑",
   "whiteboard_video_editor_close": "关闭视频编辑",
   "whiteboard_prev_item": "上一项",
-  "whiteboard_next_item": "下一项"
+  "whiteboard_next_item": "下一项",
+  "whiteboard_edit_entry": "白板编辑",
+  "whiteboard_collab_reconnecting": "正在重新连接",
+  "whiteboard_collab_task_ended_readonly": "任务已结束，仅可查看",
+  "whiteboard_ai_worker_image": "图片模型",
+  "whiteboard_ai_worker_video": "视频模型"
 }

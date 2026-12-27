@@ -305,7 +305,7 @@ extension ChatTranscriptView {
     }
 
     private func extras(_ message: ChatItem, taskPresentation: ChatTaskPresentation? = nil, availableWidth: CGFloat, includeAttachments: Bool = true) -> some View {
-        MessageExtras(message: message, taskPresentation: taskPresentation, store: store, people: people, taskSummary: resolvedTaskSummary(id:), openTask: openTask,
+        MessageExtras(message: message, taskPresentation: taskPresentation, store: store, workspace: pane.workspace, people: people, taskSummary: resolvedTaskSummary(id:), openTask: openTask,
                       openMiniApp: { app in
             let review = pane.conversation
             let publication = pane.isTask && pane.conversationID == app.conversationID && review?.canAcceptReview == true

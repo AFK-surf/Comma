@@ -375,12 +375,177 @@ defmodule SalixAgent.WorkspaceDecisionsContextTest do
     assert String.ends_with?(long_line, "...")
   end
 
-  defp decision(id, subject, value, updated_at) do
+  test "strips redundant leading Slack location prefixes while preserving semantic qualifiers and guardrails" do
+    no_channel_id = "2026-12-24 #eng-release（DEMO-718，线程 20261224.000100）：保留无频道ID前缀"
+    all_caps_word = "2026-12-24 #eng (CODEOWNERS): Keep uppercase token without digits"
+    changelog_word = "2026-12-24 #eng (CHANGELOG): Keep changelog token without digits"
+    cassandra_plain = "2026-12-24 (CASSANDRA4): 升级前必须做快照"
+    cassandra_chan = "2026-12-24 #ops (CASSANDRA4): 升级前必须做快照"
+    uncorroborated_c0 = "2026-12-24 (C07ABC12345): 保留无佐证前缀"
+    empty_body = "2026-12-24 #eng（C07ABC12345，线程 1798300000.000100）：   "
+    c07_ref = "https://example.slack.com/archives/C07ABC12345/p1798300000000100"
+
+    set_decisions([
+      decision(
+        "dec_zh",
+        "中文前缀",
+        "2026-12-24 在 #eng-ops（C07ABC12345，线程 1798300000.000100）：发布前先跑冒烟测试",
+        1100
+      ),
+      decision(
+        "dec_zh_nospace",
+        "紧凑在前缀",
+        "2026-12-24 在#eng（C07ABC12345，线程 1798300000.000100）：合入前核对回滚步骤",
+        1000
+      ),
+      decision(
+        "dec_en",
+        "English prefix",
+        "2026-12-25T04:51Z in #eng-release (C09ABCDEF12, thread 1798300000.000100): Require two reviewers",
+        900
+      ),
+      decision(
+        "dec_range_zh",
+        "区间保留定语",
+        "2026-12-24～12-26 在 #cft-dev（C07ABC12345，p1798300000000100，据外部机器人汇报，未本机复核）：先查知识库再提问",
+        800
+      ),
+      decision(
+        "dec_range_dash",
+        "连字符保留范围",
+        "2026-12-24-12-26 #cft-dev（C07ABC12345，讨论发布配置自动同步期间）：固定版本号再发布",
+        700,
+        [c07_ref]
+      ),
+      decision(
+        "dec_en_qual",
+        "English qualifier",
+        "2026-12-25 04:51Z in #ops (C09ABCDEF12, thread 1798300000.000100/1798300005.000200, unverified relay): Keep canary at 10%",
+        600
+      ),
+      decision(
+        "dec_preserve_comma",
+        "保留定语逗号与大写词",
+        "2026-12-24 #eng（C07ABC12345，线程 1798300000.000100，仅限 README,CODEOWNERS）：修改需双人复核",
+        500
+      ),
+      decision(
+        "dec_thread_number",
+        "非时间戳thread保留",
+        "2026-12-24 #eng (C07ABC12345, thread 2): Keep rule",
+        450,
+        [%{"ref" => c07_ref}]
+      ),
+      decision("dec_no_cid", "无频道ID", no_channel_id, 400),
+      decision("dec_codeowners", "无数字CODEOWNERS", all_caps_word, 350),
+      decision("dec_changelog", "无数字CHANGELOG", changelog_word, 300),
+      decision("dec_cassandra_plain", "版本名不误删", cassandra_plain, 250),
+      decision("dec_cassandra_chan", "带频道版本名不误删", cassandra_chan, 200),
+      decision("dec_uncorroborated", "无佐证C0保留", uncorroborated_c0, 150),
+      decision("dec_empty_body", "空正文", empty_body, 100)
+    ])
+
+    rendered = WorkspaceDecisionsContext.cmft_render(@project_id)
+    assert rendered =~ "- 中文前缀: 发布前先跑冒烟测试"
+    assert rendered =~ "- 紧凑在前缀: 合入前核对回滚步骤"
+    assert rendered =~ "- English prefix: Require two reviewers"
+    assert rendered =~ "- 区间保留定语: （据外部机器人汇报，未本机复核）先查知识库再提问"
+    assert rendered =~ "- 连字符保留范围: （讨论发布配置自动同步期间）固定版本号再发布"
+    assert rendered =~ "- English qualifier: (unverified relay) Keep canary at 10%"
+    assert rendered =~ "- 保留定语逗号与大写词: （仅限 README,CODEOWNERS）修改需双人复核"
+    assert rendered =~ "- 非时间戳thread保留: (thread 2) Keep rule"
+    assert rendered =~ "- 无频道ID: #{no_channel_id}"
+    assert rendered =~ "- 无数字CODEOWNERS: #{all_caps_word}"
+    assert rendered =~ "- 无数字CHANGELOG: #{changelog_word}"
+    assert rendered =~ "- 版本名不误删: #{cassandra_plain}"
+    assert rendered =~ "- 带频道版本名不误删: #{cassandra_chan}"
+    assert rendered =~ "- 无佐证C0保留: #{uncorroborated_c0}"
+    assert rendered =~ "- 空正文: #{String.trim(empty_body)}"
+    refute rendered =~ "C07ABC12345，线程 1798300000.000100）：发布前"
+    refute rendered =~ "C09ABCDEF12"
+
+    # Changing trailing uppercase qualifier after a corroborated channel ID changes Cloud digest and re-emits.
+    set_decisions([
+      decision(
+        "dec_q",
+        "Scope",
+        "2026-12-24 #eng (C07ABC12345, CODEOWNERS): Require review",
+        100,
+        [c07_ref]
+      )
+    ])
+
+    assert {:delta, d1} = ContextProviders.prepare_activation_delta(%{}, router_config())
+    assert [m1] = decision_messages(d1)
+    assert m1["content"] =~ "- Scope: (CODEOWNERS) Require review"
+    session = adopt(%{}, d1)
+
+    set_decisions([
+      decision(
+        "dec_q",
+        "Scope",
+        "2026-12-24 #eng (C07ABC12345, CHANGELOG): Require review",
+        200,
+        [c07_ref]
+      )
+    ])
+
+    assert {:delta, d2} = ContextProviders.prepare_activation_delta(session, router_config())
+    assert [m2] = decision_messages(d2)
+    assert m2["content"] =~ "- Scope: (CHANGELOG) Require review"
+
+    assert d2.provider_state[WorkspaceDecisionsContext.provider()]["digest"] !=
+             d1.provider_state[WorkspaceDecisionsContext.provider()]["digest"]
+
+    # Changing version scope CASSANDRA4 -> CASSANDRA5 keeps prefix verbatim and re-emits Cloud digest.
+    set_decisions([decision("dec_cas", "DB", "2026-12-24 (CASSANDRA4): 升级前必须做快照", 300)])
+    assert {:delta, c1} = ContextProviders.prepare_activation_delta(%{}, router_config())
+    assert [cm1] = decision_messages(c1)
+    assert cm1["content"] =~ "- DB: 2026-12-24 (CASSANDRA4): 升级前必须做快照"
+    cas_session = adopt(%{}, c1)
+
+    set_decisions([decision("dec_cas", "DB", "2026-12-24 (CASSANDRA5): 升级前必须做快照", 400)])
+    assert {:delta, c2} = ContextProviders.prepare_activation_delta(cas_session, router_config())
+    assert [cm2] = decision_messages(c2)
+    assert cm2["content"] =~ "- DB: 2026-12-24 (CASSANDRA5): 升级前必须做快照"
+
+    assert c2.provider_state[WorkspaceDecisionsContext.provider()]["digest"] !=
+             c1.provider_state[WorkspaceDecisionsContext.provider()]["digest"]
+  end
+
+  test "reveals rule bodies across 21 prefix-heavy decisions within the 4096-byte budget" do
+    entries =
+      for i <- 1..21 do
+        prefix =
+          "2026-12-24～12-26 在 #eng-cft-proactive-ops（C07ABC12345，线程 1798300000.000100/1798300005.000200）："
+
+        decision(
+          "dec_prefix_#{i}",
+          "规矩#{i}",
+          prefix <> "核心规则正文#{i}：先核对主干状态与负责人再动作。",
+          3000 + i
+        )
+      end
+
+    set_decisions(entries)
+    rendered = WorkspaceDecisionsContext.cmft_render(@project_id)
+    assert is_binary(rendered)
+    assert byte_size(rendered) <= 4_096
+    assert String.valid?(rendered)
+    refute rendered =~ "C07ABC12345"
+    refute rendered =~ "1798300000.000100"
+
+    for i <- 1..21 do
+      assert rendered =~ "- 规矩#{i}: 核心规则正文#{i}：先核对主干状态与负责人再动作。"
+    end
+  end
+
+  defp decision(id, subject, value, updated_at, source_refs \\ []) do
     %{
       entry_id: id,
       kind: "decision",
       updated_at: updated_at,
-      payload: %{"subject" => subject, "value" => value, "source_refs" => []}
+      payload: %{"subject" => subject, "value" => value, "source_refs" => source_refs}
     }
   end
 

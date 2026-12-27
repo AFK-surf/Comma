@@ -1,4 +1,4 @@
-// What stands between the app and the server for run.sh's `faults` part, and for that part alone: every request goes on
+// What stands between the app and the server for run.sh's `faults` and `pages` parts, and for those alone: every request goes on
 // to the server and every answer back as they are, but for those a rule is set for. A rule can hold a request, or
 // answer it in the server's place: what it shows is what the client does with such an answer, not when the server gives
 // one. A rule is one sign-in's (its bearer) and one method and path's, so runs beside each other never meet, and it
@@ -8,6 +8,7 @@
 //   GET    /__gate/<id>  {hits, held}
 //   DELETE /__gate/<id>  the same, once more: the rule is gone, and what it held goes on (to its `answer`, if it has one)
 import http from "node:http";
+import net from "node:net";
 
 const server = { host: "comma", port: 4200 };
 const rules = new Map();
@@ -54,8 +55,19 @@ function control(request, response) {
     request.setEncoding("utf8");
     request.on("data", (more) => (text += more));
     request.on("end", () => {
-      rules.set(id, { times: Infinity, ...JSON.parse(text), hits: 0, held: [] });
+      let said;
+      try {
+        said = JSON.parse(text);
+      } catch {
+        return say(response, 400, { error: "a rule is JSON" });
+      }
+      if (!said?.hold && !Number.isInteger(said?.answer?.status)) {
+        return say(response, 400, { error: "a rule holds, or has an answer with a status" });
+      }
+      rules.set(id, { times: Infinity, ...said, hits: 0, held: [] });
       say(response, 200, { hits: 0, held: 0 });
+      // (one set again lets go of what the one before held, as its DELETE would)
+      for (const go of rule?.held ?? []) go();
     });
     return;
   }
@@ -64,6 +76,23 @@ function control(request, response) {
   if (request.method === "DELETE") {
     rules.delete(id);
     for (const go of rule.held) go();
+  }
+}
+
+// (a WebSocket: no rule is one's; its bytes go through as they are, both ways)
+function upgraded(request, socket, head) {
+  const onward = net.connect(server, () => {
+    const lines = [`${request.method} ${request.url} HTTP/1.1`];
+    for (let i = 0; i < request.rawHeaders.length; i += 2) lines.push(`${request.rawHeaders[i]}: ${request.rawHeaders[i + 1]}`);
+    onward.write(`${lines.join("\r\n")}\r\n\r\n`);
+    onward.write(head);
+    onward.pipe(socket).pipe(onward);
+  });
+  for (const [one, other] of [[onward, socket], [socket, onward]]) {
+    one.on("error", () => other.destroy());
+    one.on("close", () => other.destroy());
+    // (one side done, the other is given a moment to say its last)
+    one.on("end", () => setTimeout(() => other.destroy(), 5000).unref());
   }
 }
 
@@ -90,4 +119,5 @@ http
     if (rule.hold) rule.held.push(go);
     else go();
   })
+  .on("upgrade", upgraded)
   .listen(4300, "0.0.0.0");

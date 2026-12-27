@@ -18,7 +18,10 @@ export function install(
   delete shell.commaUiNonce;
   const say = (wire: string) =>
     post(`{"nonce":${JSON.stringify(nonce)},"msg":${wire}}`);
-  const host = installDynamicUiHost(say);
+  // The height is said below, as the page gives it to the frame.
+  const host = installDynamicUiHost((wire) => {
+    if ((JSON.parse(wire) as { type: string }).type !== "height") say(wire);
+  });
   let told = "";
   new MutationObserver(() => {
     const height = document.body.style.height;

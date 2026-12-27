@@ -822,3 +822,17 @@ test "P-624 a notebook of no cells says so down the middle of the Chat Sidebar, 
   low(s, "none.ipynb", "Drive's")
   set_file_reader(None)
 }
+
+test "D2 a notebook's text cell and its Markdown output draw the math among their words" {
+  let marks = fn(x : String) -> Int {
+    let text = "{\"cells\":[{\"cell_type\":\"markdown\",\"source\":\"Take \{x} on\"},{\"cell_type\":\"code\",\"source\":\"\",\"outputs\":[" + nbt_data([("text/markdown", "So \{x} here")]) + "]}],\"nbformat\":4,\"nbformat_minor\":5}"
+    let m = comma_app_state::AppModel::new(tasks=[])
+    let t = ui::Tester::tree(fn(r : view::View) { let _ = r.box(fn(s : view::View) { notebook_node(s, m, "a.ipynb", text.to_bytes()) }) }, w=700.0, h=500.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(300.0)
+    let n = t.drawn_shapes().length()
+    for w in t.words() { debug_assert(!w.0.contains("$"), w.0) }
+    t.dispose()
+    n
+  }
+  debug_assert(marks("$x$") == marks("x") + 2, "both: \{marks("$x$")} of \{marks("x")}")
+}

@@ -445,6 +445,7 @@ export function runtimeBootstrap(
         mapTiles,
         mapCredit,
         mapSnapshots,
+        picture,
       } = initial.data;
       applyTokens(tokens);
       cardProgress = cardState;
@@ -496,6 +497,8 @@ export function runtimeBootstrap(
         JSON.stringify(payload).length > 262144
       )
         throw Error("Invalid UI payload");
+      // A picture is drawn unseen, so it runs no program.
+      if (picture === true && !isDeclarative) throw Error("UI has no picture");
       const content = document.createElement("div");
       content.className = "wc-root";
       content.style.display = "flow-root";
@@ -2545,6 +2548,31 @@ export function runtimeBootstrap(
         });
       }
       send({ type: "ready" });
+      // For a host that keeps a picture of the UI: once its images and its entrance
+      // have finished, or have had four seconds to.
+      const settle = async () => {
+        const images = [...content.querySelectorAll("img")].map((image) => {
+          image.loading = "eager";
+          if (image.getAttribute("src") && image.complete) return undefined;
+          return new Promise<void>((resolve) => {
+            image.addEventListener("load", () => resolve(), { once: true });
+            image.addEventListener("error", () => resolve(), { once: true });
+          });
+        });
+        const entrance = (document.getAnimations?.() ?? [])
+          .filter((animation) =>
+            Number.isFinite(Number(animation.effect?.getComputedTiming().endTime))
+          )
+          .map((animation) => animation.finished.catch(() => {}));
+        await Promise.race([
+          Promise.all([...images, ...entrance]),
+          new Promise((resolve) => setTimeout(resolve, 4000)),
+        ]);
+        // An image that just loaded grew the content before its observer ran.
+        reportHeight();
+        if (!stopped) send({ type: "settled" });
+      };
+      if (picture === true) void settle();
     } catch (error) {
       stop(error instanceof Error ? error.message : "UI could not start");
     }

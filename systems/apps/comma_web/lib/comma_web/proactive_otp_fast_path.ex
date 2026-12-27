@@ -208,6 +208,7 @@ defmodule CommaWeb.ProactiveOtpFastPath do
 
       fast_item =
         matter
+        |> Map.put("locale", locale)
         |> Map.put("decision", "interrupt")
         |> Map.put("urgency", "high")
         |> Map.put("role", "act")

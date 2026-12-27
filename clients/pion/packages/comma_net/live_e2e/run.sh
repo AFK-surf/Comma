@@ -3,7 +3,7 @@
 # self-host stack (compose.yaml) from the image CI built of `main`, with an empty database, runs this package against it,
 # and removes every container, volume and network it made, however it ends. Only the model is scripted
 # (systems/scripts/local-llm-mock.mjs), and in one part of the probes some answers on their way to the client (gate.mjs).
-# By hand or nightly; with the image here already about two minutes, about eight with --controls.
+# By hand or nightly; with the image here already about two minutes, about ten with --controls.
 #
 #   PIONC=<pionc2> clients/pion/packages/comma_net/live_e2e/run.sh [--controls] [--repeat <n>]
 #     --controls       also builds of the client with one thing broken in each (`control` below lists them); each must
@@ -176,17 +176,23 @@ export COMPOSE_FILE=$stack/compose.yaml:$stack/selfhost/compose.test.yaml:$here/
 
 package=packages/comma_net/live_e2e
 build() { (cd "$1" && timeout --foreground -k 5 600 "$pionc" build --release "$package" -o "$tmp/$2") >"$tmp/build-$2.log" 2>&1; }
-# A copy of the client with one line of it broken: <name> <file> <sed script>.
+# A copy of the client with one thing in it broken: <name> <file> <sed script>, and again where it is in two files.
 plant() {
-  mkdir "$tmp/$1.src"
+  local name=$1
+  shift
+  mkdir "$tmp/$name.src"
   # (what a package names outside clients/pion is found from the copy too)
-  cp -R "$pion/." "$tmp/$1.src/"
-  sed -i "$3" "$tmp/$1.src/$2"
-  if cmp -s "$pion/$2" "$tmp/$1.src/$2"; then die "control $1: its line is no longer in $2"; fi
+  cp -R "$pion/." "$tmp/$name.src/"
+  while [ $# -gt 0 ]; do
+    sed -i "$2" "$tmp/$name.src/$1"
+    if cmp -s "$pion/$1" "$tmp/$name.src/$1"; then die "control $name: its line is no longer in $1"; fi
+    shift 2
+  done
 }
-# The controls: <name> <the part it runs> <the step that must fail> <what its log must say was done before>.
+# The controls: <name> <the part it runs> <the step that must fail> <what its log must say was done before>, and, where
+# that step could end the same way without the broken thing seen, <what its failure must say was seen>.
 control_list=()
-control() { control_list+=("$1|$2|$3|$4"); }
+control() { control_list+=("$1|$2|$3|$4|${5-}"); }
 if [ "$controls" = 1 ]; then
   control no-feed core "the change feed" "it wrote to the Task (202)"
   plant no-feed packages/comma_protocol/src/api.pion 's|/conversations/events?changes=1|/conversations/events?changes=0|'
@@ -228,6 +234,19 @@ if [ "$controls" = 1 ]; then
   # #9086: Home's chat still shown once refused
   control refused-shown faults "the refused chat gone" "the server refuses the chat of a group"
   plant refused-shown packages/comma_core/src/home.pion 's/self\.leave_home(confirmed=true)/self.leave_home(confirmed=false)/'
+  # #9196: a match the chat does not hold is waited for, and never read.
+  control match-unread pages "the match brought into sight" "the open chat does not hold that one"
+  plant match-unread packages/comma_app/src/chat.pion 's/^\( *\)mdl\.act(.*MoreCmd::MessageContext(thread, target).*$/\1()/'
+  # #9167: the dock takes in the questions of folded threads too.
+  control folded-asked pages "the chat's own question alone in the dock" "ok   the app has the folded question, and the chat's last is on the page" "a third stays there: true"
+  plant folded-asked packages/comma_bridge/src/router_threads.pion 's/^  let (msgs, roots) = l\.folded_requests$/  let (held, roots) = l.folded_requests\n  let msgs = held.copy()\n  for a in l.ahead_said {\n    for q in self.ports.core.router_thread_questions(l.target(a.0)) {\n      if q.card.message_id != a.0 { attach(msgs, q.card.message_id, comma_app_state::Part::Card(comma_app_state::Card::Question(q.card.message_id, q.card.prompt, [], comma_app_state::question_plain))) }\n    }\n  }/' \
+    packages/comma_app/src/attention.pion '/^  \/\/ 1\. Open or failed/,/^  for m in messages {$/s/^  for m in messages {$/  let all = messages.copy()\n  for m in folded { all.push(m) }\n  for m in all {/'
+  # #9050: with no computer, a request waits for one.
+  control no-place pages "the request's place" "another person joins by a link"
+  plant no-place packages/comma_app/src/inbox.pion 's/^  self\.chosen\.set(Some(if next != "" { \(.*\) } else { .* }))$/  if next != "" { self.chosen.set(Some(\1)) }/'
+  # #9096: Home's Add button as if its chat were there.
+  control add-always pages "the Add button without a chat" "the server refuses the chat of a group"
+  plant add-always packages/comma_app/src/chat.pion 's/let no_add = fn() { off() || !m.takes_files(thread) }/let no_add = fn() { off() }/'
 fi
 (
   build "$pion" probe || exit 1
@@ -251,6 +270,9 @@ wait $! || {
     echo "== $name"; ask logs --tail 20 "$name" 2>&1 | cut -c1-300 || true
   done
   die "the server did not start"; }
+# (the search in a chat, opened as a release does once every server runs it)
+ask exec "$project-comma-1" /bin/sh /selfhost/entrypoint.sh rpc 'IO.puts("search: #{inspect(SalixStore.ConversationSearch.open_after_rollout("live_e2e"))}")' >"$tmp/search.log" 2>&1 </dev/null || true
+grep -qF 'search: {:ok, :opened}' "$tmp/search.log" || die "the server's search was not opened: $(tail -c 600 "$tmp/search.log" | tr '\r\n' '  ')"
 echo "live_e2e: images $((t1 - t0)) s, an empty database to a ready server $((SECONDS - t1)) s"
 wait "$builder" || { tail -n 20 "$tmp"/build-*.log | cut -c1-600; die "the client did not build (each in 10 minutes)"; }
 
@@ -268,30 +290,41 @@ fresh_model() {
     if ask exec "$project-comma-1" curl -s -m 2 -o /dev/null http://llm-mock:23123/; then return 0; fi
     sleep 0.25
   done
+  [ "$(ask inspect --format '{{.State.Running}}' "$project-comma-1" 2>/dev/null)" = true ] || die "the server stopped before the probes had ended"
   die "the scripted model did not come back"
 }
+# (Elixir: what the Group's Router says in a chat, waking no one, in answer to a message or to none)
+router_says='say = fn group, chat, to, content -> {:ok, agents} = SalixIM.GroupDirectory.list_group_agents(group); router = Enum.find(agents, &(&1["role"] == "router")); {:ok, sent} = SalixIM.Provider.call_api(router["agent_id"], "internal", "internal.send_message", %{"connect_id" => "internal", "params" => %{"conversation_id" => chat, "reply_to_message_id" => to, "delivery_filter" => %{"participant_ids" => []}, "content" => content}}); sent["message_id"] end; text = fn words -> %{"type" => "text", "text" => words} end; ask = fn words -> %{"type" => "question", "prompt" => words, "choices" => ["Yes", "No"], "skip_behavior" => "dismiss"} end;'
 # <binary> <log> <part>: one probe, with an address and a cache of its own; what no client may do to a Task (delete it,
-# make it fail), and a second workspace of the account's, is done on the server when it asks.
+# make it fail), a second workspace of the account's, and what only an Agent says (a long Task's messages; two questions
+# in the chat and one in a thread of it), is done on the server when it asks.
 probe() {
   mkdir "$tmp/$2.d"
   COMMA_LIVE_API=http://127.0.0.1:$COMMA_LIVE_PORT COMMA_LIVE_MAILPIT=http://127.0.0.1:$COMMA_MAILPIT_PORT \
     COMMA_LIVE_GATE=http://127.0.0.1:$COMMA_LIVE_GATE_PORT COMMA_LIVE_CACHE=$tmp/$2.d/cache.db COMMA_LIVE_PART=$3 timeout --foreground -k 5 600 "$tmp/$1" 2>&1 | while IFS= read -r line; do
     printf '%s\n' "$line"
-    if [[ "$line" =~ ^NEED_(DELETE|FAIL|WORKSPACE)\ ([A-Za-z0-9_-]+)(\ ([A-Za-z0-9_-]+))?$ ]]; then
-      local id=${BASH_REMATCH[2]} task="\"${BASH_REMATCH[2]}\", \"${BASH_REMATCH[4]}\"" does
+    if [[ "$line" =~ ^NEED_(DELETE|FAIL|LINES|QUESTIONS)\ ([A-Za-z0-9_-]+)(\ ([A-Za-z0-9_-]+))$ || "$line" =~ ^NEED_(WORKSPACE)\ ([A-Za-z0-9_-]+)$ ]]; then
+      local id=${BASH_REMATCH[2]} task="\"${BASH_REMATCH[2]}\", \"${BASH_REMATCH[4]-}\"" does with=
       case "${BASH_REMATCH[1]}" in
         DELETE) does="delete: #{inspect(SalixCluster.TaskSchedules.delete_conversation($task))}" ;;
         FAIL) does="fail: #{inspect(elem(SalixCluster.TaskSchedules.update_conversation($task, %{\"status\" => \"failed\"}), 0))}" ;;
         WORKSPACE) does="workspace: #{inspect(elem(Comma.Workspaces.create_for_user(\"$id\", %{\"name\" => \"Second\"}), 0))}" ;;
+        LINES)
+          with="$router_says for i <- 1..120, do: say.($task, nil, [text.(\"Line #{i} #{if i == 62, do: \"bluebird\", else: \"end\"}\")]);"
+          does="lines: :ok" ;;
+        QUESTIONS)
+          with="$router_says root = say.($task, nil, [text.(\"Plan the offsite\")]); say.($task, root, [text.(\"Pick one.\"), ask.(\"Which week suits the offsite?\")]); for q <- [\"Send the weekly digest?\", \"Keep the meeting notes?\"], do: say.($task, nil, [text.(\"A thought.\"), ask.(q)]);"
+          does="questions: :ok" ;;
       esac
-      ask exec "$project-comma-1" /bin/sh /selfhost/entrypoint.sh rpc "IO.puts(\"   [server] $does\")" \
-        2>&1 </dev/null | grep -F '[server]' || echo "   [server] that was not carried out"
+      ask exec "$project-comma-1" /bin/sh /selfhost/entrypoint.sh rpc "$with IO.puts(\"   [server] $does\")" \
+        >"$tmp/$2.rpc" 2>&1 </dev/null || true
+      grep -F '[server]' "$tmp/$2.rpc" || echo "   [server] that was not carried out: $(grep -vF '[info]' "$tmp/$2.rpc" | tail -c 1500 | tr '\r\n' '  ')"
     fi
   done >"$tmp/$2.log"
 }
 stopped=0
 runs=()
-for ((i = 1; i <= repeat; i++)); do runs+=("probe|core-$i|core" "probe|tasks-$i|tasks" "probe|faults-$i|faults"); done
+for ((i = 1; i <= repeat; i++)); do runs+=("probe|core-$i|core" "probe|tasks-$i|tasks" "probe|faults-$i|faults" "probe|pages-$i|pages"); done
 for c in ${control_list[@]+"${control_list[@]}"}; do
   IFS='|' read -r name part _ <<<"$c"
   runs+=("$name|$name|$part")
@@ -314,15 +347,15 @@ done
 
 bad=0
 told() { echo "== $1"; grep -vE '^ +\[core\]|\[stations/me\]' "$tmp/$1.log" | cut -c1-240 || echo "   (it said nothing)"; }
-# A control holds when what its step waits for was done on the server, and that step is the only one to fail:
-# <name> <the step> <what the log says was done>.
+# A control holds when what its step waits for was done before it, and that step is the only one to fail, for what the
+# control broke where that is said: <name> <the step> <what the log says was done> <what the failure says, or nothing>.
 must_fail() {
   local fails
   fails=$(grep -E '^\[[0-9]+ ms, \+[0-9]+\] FAIL ' "$tmp/$1.log" || true)
-  if grep -qF "$3" "$tmp/$1.log" && [ "$(grep -c . <<<"$fails")" = 1 ] && [[ "$fails" == *"FAIL waiting for $2 "* ]]; then
+  if grep -qF "$3" "$tmp/$1.log" && [ "$(grep -c . <<<"$fails")" = 1 ] && [[ "$fails" == *"FAIL waiting for $2 "*"$4"* ]]; then
     echo "ok   control $1 failed waiting for $2, and nowhere else"
   else
-    bad=1; told "$1"; echo "FAIL control $1 did not fail waiting for $2 alone"
+    bad=1; told "$1"; echo "FAIL control $1 did not fail waiting for $2 alone${4:+, with \"$4\"}"
   fi
 }
 for r in "${runs[@]}"; do
@@ -333,8 +366,8 @@ for r in "${runs[@]}"; do
   fi
 done
 for c in ${control_list[@]+"${control_list[@]}"}; do
-  IFS='|' read -r name _ where done_first <<<"$c"
-  must_fail "$name" "$where" "$done_first"
+  IFS='|' read -r name _ where done_first seen <<<"$c"
+  must_fail "$name" "$where" "$done_first" "$seen"
 done
 if [ "$stopped" = 1 ]; then bad=1; echo "FAIL the server stopped before the probes had ended (something else on this machine?): what they said means nothing"; fi
 echo "live_e2e: $([ "$bad" = 0 ] && echo PASS || echo FAIL), $((SECONDS - t0)) s in all"

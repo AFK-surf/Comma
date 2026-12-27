@@ -33,6 +33,10 @@ data class DynamicUiTarget(
 /** What the runtime frame said, after the host page's checks and these. Anything else is dropped. */
 sealed interface DynamicUiEvent {
     data object Ready : DynamicUiEvent
+    /** The drawing's height, in CSS pixels. */
+    data class Height(val value: Double) : DynamicUiEvent
+    /** Asked for a picture: the drawing and its images are there. */
+    data object Settled : DynamicUiEvent
     /** Text the widget proposes for the draft; the member adds it, and sends it later. */
     data class Request(val text: String) : DynamicUiEvent
     /** An HTTPS link without credentials; the member confirms it first. */
@@ -54,6 +58,8 @@ sealed interface DynamicUiEvent {
             fun text(name: String) = json.opt(name) as? String
             return when (json.opt("type")) {
                 "ready" -> Ready
+                "settled" -> Settled
+                "height" -> (json.opt("value") as? Number)?.toDouble()?.takeIf { it.isFinite() && it > 0 }?.let(::Height)
                 "request" -> text("value")?.takeIf { it.length <= MAX_TEXT }?.let(::Request)
                 "open-link" -> text("url")?.takeIf { it.length <= MAX_TEXT && isOpenableLink(it) }?.let(::OpenLink)
                 "error" -> Error(text("reason")?.take(MAX_REASON))

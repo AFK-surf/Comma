@@ -236,6 +236,7 @@ export class BrowserViews {
       controlling: false,
       error: null,
       pending: false,
+      closed: false,
       frame: null,
       controlVersion: "",
       target: 0,
@@ -295,9 +296,19 @@ export class BrowserViews {
         controlling: false,
         status: "loading",
         error: null,
+        closed: false,
       });
       const answer = yield* this.#post(view, "tabs", {}).pipe(Effect.result);
       if (Result.isFailure(answer)) {
+        if (gone(answer.failure)) {
+          this.#set(view, {
+            status: "disconnected",
+            controlling: false,
+            error: null,
+            closed: true,
+          });
+          return;
+        }
         this.#set(view, {
           status: "disconnected",
           error: busy(answer.failure) ? "busy" : "tabs",
@@ -375,6 +386,21 @@ export class BrowserViews {
   }
 
   /** A control command on the selected tab; its result applies only while the same tab is shown. */
+  #close(view: View, extra: Partial<BrowserViewValue> = {}): void {
+    view.target += 1;
+    view.queue = [];
+    this.#live.stop(view.topic);
+    this.#drains.stop(view.topic);
+    this.#set(view, {
+      pending: false,
+      status: "disconnected",
+      controlling: false,
+      error: null,
+      closed: true,
+      ...extra,
+    });
+  }
+
   #command(
     view: View,
     operation: z.output<typeof operationSchema>
@@ -388,11 +414,21 @@ export class BrowserViews {
       );
       if (this.#views.get(topicKey(view.topic)) !== view) return false;
       if (Result.isFailure(answer)) {
+        if (gone(answer.failure)) {
+          this.#close(view);
+          return true;
+        }
         this.#set(view, {
           pending: false,
           error: busy(answer.failure) ? "busy" : "control",
         });
         return false;
+      }
+      const closed = answer.success.status === "closed";
+      if (closed) {
+        view.controlVersion = answer.success.updated_at;
+        this.#close(view, { storageError: answer.success.storage_error ?? null });
+        return true;
       }
       if (view.target !== target) {
         this.#set(view, { pending: false });
@@ -404,7 +440,7 @@ export class BrowserViews {
         controlling: operation === "take_control",
         storageError: answer.success.storage_error ?? null,
       });
-      return answer.success.status === "closed";
+      return false;
     });
   }
 
@@ -420,16 +456,28 @@ export class BrowserViews {
             ? this.#post(view, "navigate", { tab_id: tab, url: next.url })
             : this.#post(view, "input", { tab_id: tab, input: next })
         ).pipe(Effect.result);
+        if (this.#views.get(topicKey(view.topic)) !== view) break;
         if (Result.isFailure(sent)) {
-          this.#set(view, {
-            controlling: false,
-            error: "input" satisfies BrowserViewError,
-          });
+          if (gone(sent.failure)) {
+            if (view.target === target) this.#close(view);
+            break;
+          }
+          if (view.target === target) {
+            this.#set(view, {
+              controlling: false,
+              error: "input" satisfies BrowserViewError,
+            });
+          }
           break;
         }
         if (next.type === "navigate") {
           // The tab is at a new address: the view names it. A failed read keeps the tabs it had.
           const read = yield* this.#post(view, "tabs", {}).pipe(Effect.result);
+          if (this.#views.get(topicKey(view.topic)) !== view) break;
+          if (Result.isFailure(read) && gone(read.failure)) {
+            if (view.target === target) this.#close(view);
+            break;
+          }
           if (Result.isSuccess(read) && view.target === target && read.success.tabs)
             this.#set(view, { tabs: read.success.tabs });
         }
@@ -452,6 +500,11 @@ function busy(error: CoreError): boolean {
   );
 }
 
+/** The browser is already closed or gone on the server. */
+function gone(error: CoreError): boolean {
+  return error.code === "browser_not_ready" || error.code === "browser_not_found";
+}
+
 function valueOf(view: View): BrowserViewValue {
   return {
     tabs: view.tabs,
@@ -461,6 +514,7 @@ function valueOf(view: View): BrowserViewValue {
     ...(view.storageError === undefined ? {} : { storageError: view.storageError }),
     error: view.error,
     pending: view.pending,
+    ...(view.closed ? { closed: true } : {}),
     frame: view.frame,
   };
 }

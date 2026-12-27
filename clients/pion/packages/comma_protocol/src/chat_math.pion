@@ -1155,6 +1155,12 @@ fn cm_blocks(blocks : Array[markdown::Block], mark : String) -> Array[markdown::
 }
 
 ///|
+/// `blocks`, read with `chat_math_rule`, with the math among their words as `Inline::Math`.
+pub fn chat_math_words(blocks : Array[markdown::Block]) -> Array[markdown::Block] {
+  cm_blocks(blocks, "")
+}
+
+///|
 /// How many bytes of `src` there are from the first math block not closed yet, 0 where there is none: `$$`, `\[` or a
 /// lone `[` that begins a block at the document's root, whose end may still come, blank lines and all.
 pub fn chat_math_open(src : String) -> Int {

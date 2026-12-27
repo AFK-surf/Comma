@@ -57,21 +57,18 @@ test "disk free: a root the person chose that is gone, or any root refused, says
   debug_assert(drive_free_bytes("/Users/lin/Locked", no_home, allow_home_fallback=true, read~) == -1L, "refused: none")
 }
 
-test "disk free: on this computer, a real root refused to this account reads none (POSIX)" (w : World) {
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
-  let dir = "/tmp/comma-disk-free-" + comma_net::os_random_i64().abs().to_string()
+test "disk free: on this computer, a real root refused to this account reads none" (w : World) {
+  let dir = px_dir(w, "disk-free")
   let _ = fs_mkdir_p(w, dir + "/locked/Comma Drive")
   if disk_free_reading(dir + "/locked/Comma Drive") < 0L {
     return
   }
-  let _ = proc_exec_capture(w, ["/bin/chmod", "000", dir + "/locked"])
+  debug_assert(px_shut(w, dir + "/locked"), "shut")
   // (refused where this runs as anyone but root; as root it is still there and reads its disk)
   let n = drive_free_bytes(dir + "/locked/Comma Drive", fn() { dir }, allow_home_fallback=true)
   let refused = disk_free_reading(dir + "/locked/Comma Drive") == -1L
-  let _ = proc_exec_capture(w, ["/bin/chmod", "755", dir + "/locked"])
-  let _ = proc_exec_capture(w, ["/bin/rm", "-rf", dir])
+  px_open(w, dir + "/locked")
+  px_done(w, dir)
   debug_assert(if refused { n == -1L } else { n >= 0L }, "refused: none, not the home's: " + n.to_string())
 }
 

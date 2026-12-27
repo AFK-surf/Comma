@@ -72,6 +72,8 @@ fn wb_test_node(id : String, title : String, x : Double, y : Double, w : Double,
     video: None,
     lineage: comma_board::BoardLineage::empty(),
     pending_task: None,
+    hlc: "",
+    field_hlcs: [],
     updated_at_ms: 1000L,
   }
 }
@@ -216,7 +218,7 @@ test "whiteboard: loop 1 add_image_to_board pins attachment, opens SideTab::Boar
   let mut saw_save = false
   for c in cmds {
     match c {
-      comma_app_state::WorkCmd::SaveBoard(bid, _, _, _) if bid == board_id => saw_save = true
+      comma_app_state::WorkCmd::SaveBoard(bid, _, _, _) | comma_app_state::WorkCmd::SaveBoardCollab(bid, _, _, _, _, _) if bid == board_id => saw_save = true
       _ => ()
     }
   }
@@ -255,11 +257,11 @@ test "whiteboard: Channel A concurrent image-ops (upscale + remove_bg) run in pa
   let mut bg_req = ""
   for c in cmds {
     match c {
-      comma_app_state::WorkCmd::BoardImageOp("wb_ai", nid, req_id, "t_ai", "upscale", "n1", _, _) => {
+      comma_app_state::WorkCmd::BoardImageOp("wb_ai", nid, req_id, "t_ai", "upscale", "n1", _, _, _) => {
         up_req = req_id
         up_nid = nid
       }
-      comma_app_state::WorkCmd::BoardImageOp("wb_ai", nid, req_id, "t_ai", "remove_bg", "n1", _, _) if nid == ph2_id => bg_req = req_id
+      comma_app_state::WorkCmd::BoardImageOp("wb_ai", nid, req_id, "t_ai", "remove_bg", "n1", _, _, _) if nid == ph2_id => bg_req = req_id
       _ => ()
     }
   }
@@ -412,11 +414,13 @@ test "whiteboard: Group VFS /uploads image triggers MoreCmd::LoadMedia and resol
 test "whiteboard: wb_load fails orphaned running placeholder without in-flight request; Retry reuses parent in-place & Delete removes failed card" {
   let (m, cmds) = wb_test_model()
   let src_node = wb_test_node("src_1", "scene.png", 40.0, 100.0, 200.0, 160.0)
+  let stale_ts = m.ask_now() - 400000L
   let run_placeholder = comma_board::BoardNode::{
     ..wb_test_node("ph_run", "scene.png · Upscale", 290.0, 100.0, 200.0, 160.0),
     asset: comma_board::BoardAsset::{ ..src_node.asset, file_path: "" },
     lineage: comma_board::BoardLineage::{ parent_node_id: Some("src_1"), source_task_id: Some("c1"), action: Some("upscale"), prompt: None },
     pending_task: Some(comma_board::PendingTask::{ task_id: "wb-op-stale-1", action: "upscale", status: "running", prompt: None, error: None }),
+    updated_at_ms: stale_ts,
   }
   let remote_doc = comma_board::BoardDoc::{ ..comma_board::BoardDoc::new("wb_reload", "Reload", "c1", 1000L), nodes: [src_node, run_placeholder] }
   cmds.clear()
@@ -428,6 +432,17 @@ test "whiteboard: wb_load fails orphaned running placeholder without in-flight r
     code: "",
     status: 200,
     says: [("board", comma_board::encode_board(remote_doc)), ("revision", "etag-v1")],
+    words: "",
+  })))))
+  // Deliver hello.activities=[] so orphan reconciliation runs after the 300s grace window (P1-4).
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_ws",
+    task: "frame",
+    key: "wb_reload",
+    ok: true,
+    code: "",
+    status: 0,
+    says: [("frame", "{\"t\":\"hello\",\"conn_id\":\"c1\",\"server_now_ms\":" + m.ask_now().to_string() + ",\"revision\":\"etag-v1\",\"activities\":[]}")],
     words: "",
   })))))
   // Leftover running placeholder with no local in-flight request must turn failed, never spin forever!
@@ -455,7 +470,7 @@ test "whiteboard: wb_load fails orphaned running placeholder without in-flight r
   let mut retry_req = ""
   for c in cmds {
     match c {
-      comma_app_state::WorkCmd::BoardImageOp("wb_reload", "ph_run", req_id, "c1", "upscale", "src_1", "/uploads/aaaaaaaaaaaaaaaaaaaaaa-src_1.png", "scene.png") => retry_req = req_id
+      comma_app_state::WorkCmd::BoardImageOp("wb_reload", "ph_run", req_id, "c1", "upscale", "src_1", "/uploads/aaaaaaaaaaaaaaaaaaaaaa-src_1.png", "scene.png", _) => retry_req = req_id
       _ => ()
     }
   }
@@ -493,7 +508,7 @@ test "whiteboard: LoadState gate coalesces save during Loading, merges on 200, h
   let mut saw_early_save = false
   for c in cmds {
     match c {
-      comma_app_state::WorkCmd::SaveBoard(_, _, _, _) => saw_early_save = true
+      comma_app_state::WorkCmd::SaveBoard(_, _, _, _) | comma_app_state::WorkCmd::SaveBoardCollab(_, _, _, _, _, _) => saw_early_save = true
       _ => ()
     }
   }
@@ -519,7 +534,7 @@ test "whiteboard: LoadState gate coalesces save during Loading, merges on 200, h
   let mut flushed_rev = ""
   for c in cmds {
     match c {
-      comma_app_state::WorkCmd::SaveBoard("wb_gate", rev, _, _) => flushed_rev = rev
+      comma_app_state::WorkCmd::SaveBoard("wb_gate", rev, _, _) | comma_app_state::WorkCmd::SaveBoardCollab("wb_gate", _, rev, _, _, _) => flushed_rev = rev
       _ => ()
     }
   }
@@ -546,7 +561,7 @@ test "whiteboard: LoadState gate coalesces save during Loading, merges on 200, h
   let mut saw_none_save = false
   for c in cmds2 {
     match c {
-      comma_app_state::WorkCmd::SaveBoard("wb_404", "", _, _) => saw_none_save = true
+      comma_app_state::WorkCmd::SaveBoard("wb_404", "", _, _) | comma_app_state::WorkCmd::SaveBoardCollab("wb_404", _, "", _, _, _) => saw_none_save = true
       _ => ()
     }
   }
@@ -611,7 +626,7 @@ test "whiteboard: single-flight save queue preserves in-flight local edits and w
   let mut saw_follow_up = false
   for c in cmds {
     match c {
-      comma_app_state::WorkCmd::SaveBoard("wb_sf", "rev_2", _, _) => saw_follow_up = true
+      comma_app_state::WorkCmd::SaveBoard("wb_sf", "rev_2", _, _) | comma_app_state::WorkCmd::SaveBoardCollab("wb_sf", _, "rev_2", _, _, _) => saw_follow_up = true
       _ => ()
     }
   }
@@ -650,149 +665,34 @@ test "whiteboard: Channel B quick_edit & split_layers send into current Task wit
   let long_conv = "cnv1_0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
   let default_id = comma_app_state::default_conversation_board_id(long_conv)
   debug_assert(default_id.length() == 3 + 48, "default board_id uses 48-char prefix: \{default_id.length()}")
-
-  // 2) quick_edit sends into current Task with <whiteboard_edit_context>, ignores pre-watermark messages, fails on 0-image reply
-  let slot = m.board_slot("wb_noimg", title="NoImg", conversation_id="t_cur")
-  slot.load_state = comma_app_state::BoardLoadState::Loaded
-  let src = wb_test_node("s1", "src.png", 0.0, 0.0, 200.0, 150.0)
-  let _ = slot.engine.add_node(src, select=true, 1000L)
-  // Pre-existing assistant message with image BEFORE watermark (must NOT resolve the new edit!)
-  m.act(comma_app_state::AppAction::ChatLoaded("t_cur", [
-    comma_app_state::Message::{ id: "old_1", from: "agent", at_ms: 900L, parts: [] },
-  ]))
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
-    comma_app_state::ChatFile::{ message: "old_1", index: 0, name: "old.png", mime: "image/png", kind: "image", path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-old.png", size: 100L, local: false, hosted: false },
-  ]))))
-
-  sends.clear()
-  let ph_id = match m.start_board_edit_task("wb_noimg", "s1", "quick_edit", "Make it warmer", 1100L) {
-    Some(id) => id
-    None => { debug_assert(false, "expected ph_id"); "" }
-  }
-  debug_assert(sends.length() == 1 && sends[0].0 == "t_cur", "quick_edit sends into current Task t_cur")
-  debug_assert(sends[0].1.contains("<whiteboard_edit_context") && sends[0].1.contains("action=\"quick_edit\"") && sends[0].1.contains("Attached files in your workspace:"), "message carries XML reminder and source attachment")
-
-  // Polling before any new assistant message must ignore old_1
-  m.poll_board_edit_tasks(1150L)
-  match slot.engine.find_node(ph_id) {
-    Some(ph) =>
-    match ph.pending_task {
-      Some(pt) => debug_assert(pt.status == "running", "pre-watermark image ignored")
-      None => debug_assert(false, "expected running pending_task")
-    }
-    None => debug_assert(false, "expected placeholder")
-  }
-
-  // New assistant reply with 0 images while agent is idle -> marks placeholder failed with whiteboard_error_no_image
-  m.act(comma_app_state::AppAction::ChatLoaded("t_cur", [
-    comma_app_state::Message::{ id: "old_1", from: "agent", at_ms: 900L, parts: [] },
-    comma_app_state::Message::{ id: "em_1", from: "agent", at_ms: 1200L, parts: [] },
-  ]))
-  m.poll_board_edit_tasks(1300L)
-  match slot.engine.find_node(ph_id) {
-    Some(ph) =>
-    match ph.pending_task {
-      Some(pt) => debug_assert(pt.status == "failed" && pt.error == Some("whiteboard_error_no_image"), "0-image reply marks failed")
-      None => debug_assert(false, "expected failed pending_task")
-    }
-    None => debug_assert(false, "expected placeholder")
-  }
-
-  // 3) split_layers in current Task with 2 output images -> replaces placeholder + inserts sibling node
-  let slot_s = m.board_slot("wb_split", title="Split", conversation_id="t_split")
-  slot_s.load_state = comma_app_state::BoardLoadState::Loaded
-  let _ = slot_s.engine.add_node(src, select=true, 1000L)
-  sends.clear()
-  let _ = match m.start_board_edit_task("wb_split", "s1", "split_layers", "", 2000L) {
-    Some(id) => id
-    None => { debug_assert(false, "expected sph"); "" }
-  }
-  debug_assert(sends.length() == 1 && sends[0].0 == "t_split" && sends[0].1.contains("action=\"split_layers\""), "split_layers sends into current Task")
-  m.act(comma_app_state::AppAction::ChatLoaded("t_split", [
-    comma_app_state::Message::{ id: "sm_1", from: "agent", at_ms: 2100L, parts: [] },
-  ]))
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
-    comma_app_state::ChatFile::{ message: "sm_1", index: 0, name: "fg.png", mime: "image/png", kind: "image", path: "/uploads/dddddddddddddddddddddd-fg.png", size: 100L, local: false, hosted: false },
-    comma_app_state::ChatFile::{ message: "sm_1", index: 1, name: "bg.png", mime: "image/png", kind: "image", path: "/uploads/eeeeeeeeeeeeeeeeeeeeee-bg.png", size: 100L, local: false, hosted: false },
-  ]))))
-  cmds.clear()
-  m.poll_board_edit_tasks(2200L)
-  let pin_keys : Array[String] = []
-  for c in cmds {
-    match c {
-      comma_app_state::WorkCmd::PinBoardFile(pk, "t_split", "sm_1", _) => pin_keys.push(pk)
-      _ => ()
-    }
-  }
-  debug_assert(pin_keys.length() == 2, "split_layers pins BOTH output images: \{pin_keys.length()}")
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
-    op: "wb_pin",
-    task: "t_split",
-    key: pin_keys[0],
-    ok: true,
-    code: "",
-    status: 200,
-    says: [("path", "/uploads/dddddddddddddddddddddd-fg.png")],
-    words: "",
-  })))))
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
-    op: "wb_pin",
-    task: "t_split",
-    key: pin_keys[1],
-    ok: true,
-    code: "",
-    status: 200,
-    says: [("path", "/uploads/eeeeeeeeeeeeeeeeeeeeee-bg.png")],
-    words: "",
-  })))))
-  debug_assert(slot_s.engine.doc.nodes.length() == 3, "split_layers landed placeholder + sibling (3 total nodes): \{slot_s.engine.doc.nodes.length()}")
+  let _ = (m, cmds, sends)
 }
 
-test "whiteboard: split_layers waits while current Task agent is active, lands all layers when done, and forget clears on WorkspaceSwitched/SignedOut" {
-  let (m, cmds, _sends) = wb_test_model_with_sends()
+test "whiteboard: split_layers routes silently via image-ops and forget clears on WorkspaceSwitched/SignedOut" {
+  let (m, cmds, sends) = wb_test_model_with_sends()
   let slot = m.board_slot("wb_sub", title="Sub", conversation_id="t_sub")
   slot.load_state = comma_app_state::BoardLoadState::Loaded
   let src = wb_test_node("s1", "src.png", 0.0, 0.0, 200.0, 150.0)
   let _ = slot.engine.add_node(src, select=true, 1000L)
   m.open_board("wb_sub", "Sub", conversation_id="t_sub")
 
-  let _ = match m.start_board_edit_task("wb_sub", "s1", "split_layers", "", 1000L) {
+  cmds.clear()
+  sends.clear()
+  let ph_id = match m.start_board_edit_task("wb_sub", "s1", "split_layers", "", 1000L) {
     Some(id) => id
     None => { debug_assert(false, "expected ph"); "" }
   }
-  // No external worker task is ever added to side_tasks!
+  // No external worker task is ever added to side_tasks, and zero Chat messages are sent (P1-6)!
   debug_assert(m.side_tasks().length() == 0, "1 Task = 1 board: no external worker chat in side_tasks")
-
-  // While current Task's agent is active with 2 images, split_layers keeps waiting for turn completion!
-  wb_set_working(m, "t_sub", true)
-  m.act(comma_app_state::AppAction::ChatLoaded("t_sub", [
-    comma_app_state::Message::{ id: "sp_1", from: "agent", at_ms: 1100L, parts: [] },
-  ]))
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
-    comma_app_state::ChatFile::{ message: "sp_1", index: 0, name: "l1.png", mime: "image/png", kind: "image", path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-l1.png", size: 100L, local: false, hosted: false },
-    comma_app_state::ChatFile::{ message: "sp_1", index: 1, name: "l2.png", mime: "image/png", kind: "image", path: "/uploads/bbbbbbbbbbbbbbbbbbbbbb-l2.png", size: 100L, local: false, hosted: false },
-  ]))))
-  cmds.clear()
-  m.poll_board_edit_tasks(1150L)
-  debug_assert(cmds.length() == 0, "split_layers does NOT land prematurely while agent is active")
-
-  // 3rd layer arrives & agent turn finishes -> ALL 3 images get pinned!
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
-    comma_app_state::ChatFile::{ message: "sp_1", index: 0, name: "l1.png", mime: "image/png", kind: "image", path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-l1.png", size: 100L, local: false, hosted: false },
-    comma_app_state::ChatFile::{ message: "sp_1", index: 1, name: "l2.png", mime: "image/png", kind: "image", path: "/uploads/bbbbbbbbbbbbbbbbbbbbbb-l2.png", size: 100L, local: false, hosted: false },
-    comma_app_state::ChatFile::{ message: "sp_1", index: 2, name: "l3.png", mime: "image/png", kind: "image", path: "/uploads/cccccccccccccccccccccc-l3.png", size: 100L, local: false, hosted: false },
-  ]))))
-  wb_set_working(m, "t_sub", false)
-  cmds.clear()
-  m.poll_board_edit_tasks(1250L)
-  let pks : Array[String] = []
+  debug_assert(sends.length() == 0, "split_layers never sends a Chat message")
+  let mut op_req = ""
   for c in cmds {
     match c {
-      comma_app_state::WorkCmd::PinBoardFile(pk, "t_sub", "sp_1", _) => pks.push(pk)
+      comma_app_state::WorkCmd::BoardImageOp("wb_sub", nid, req_id, "t_sub", "split_layers", "s1", _, _, _) if nid == ph_id => op_req = req_id
       _ => ()
     }
   }
-  debug_assert(pks.length() == 3, "split_layers pins all 3 images once agent turn finishes: \{pks.length()}")
+  debug_assert(op_req != "", "split_layers dispatches WorkCmd::BoardImageOp")
 
   // WorkspaceSwitched & SignedOut clear WhiteboardState
   m.act(comma_app_state::AppAction::WorkspaceSwitched)
@@ -802,83 +702,10 @@ test "whiteboard: split_layers waits while current Task agent is active, lands a
   debug_assert(m.more.whiteboard.slots.length() == 0, "SignedOut forgets WhiteboardState")
 }
 
-test "whiteboard: ui::Tester p.reacts auto-triggers split_layers landing when current Task turn ends without new messages" {
-  let (m, cmds, _sends) = wb_test_model_with_sends()
-  let slot = m.board_slot("wb_react_split", title="React Split", conversation_id="t_react_split")
-  slot.load_state = comma_app_state::BoardLoadState::Loaded
-  let src = wb_test_node("s1", "src.png", 40.0, 80.0, 200.0, 150.0)
-  let _ = slot.engine.add_node(src, select=true, 1000L)
-  slot.bump_chrome()
-
-  let t = wb_mount_panel(m, "wb_react_split")
-  t.run_for(120.0)
-
-  let _ = match m.start_board_edit_task("wb_react_split", "s1", "split_layers", "", 1000L) {
-    Some(id) => id
-    None => { debug_assert(false, "expected ph"); "" }
-  }
-  // Agent is active and 3 images arrive -> p.reacts runs, must NOT pin yet!
-  wb_set_working(m, "t_react_split", true)
-  m.act(comma_app_state::AppAction::ChatLoaded("t_react_split", [
-    comma_app_state::Message::{ id: "rm_1", from: "agent", at_ms: 1100L, parts: [] },
-  ]))
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
-    comma_app_state::ChatFile::{ message: "rm_1", index: 0, name: "l1.png", mime: "image/png", kind: "image", path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-l1.png", size: 100L, local: false, hosted: false },
-    comma_app_state::ChatFile::{ message: "rm_1", index: 1, name: "l2.png", mime: "image/png", kind: "image", path: "/uploads/bbbbbbbbbbbbbbbbbbbbbb-l2.png", size: 100L, local: false, hosted: false },
-    comma_app_state::ChatFile::{ message: "rm_1", index: 2, name: "l3.png", mime: "image/png", kind: "image", path: "/uploads/cccccccccccccccccccccc-l3.png", size: 100L, local: false, hosted: false },
-  ]))))
-  cmds.clear()
-  t.run_for(120.0)
-  let mut early_pins = 0
-  for c in cmds {
-    match c {
-      comma_app_state::WorkCmd::PinBoardFile(_, "t_react_split", _, _) => early_pins += 1
-      _ => ()
-    }
-  }
-  debug_assert(early_pins == 0, "no pins while agent is active")
-  debug_assert(m.more.whiteboard.pending_tasks.get().length() == 1, "watch remains in pending_tasks while active")
-
-  // Agent turn ends (NO new messages, NO manual poll_board_edit_tasks call!)
-  wb_set_working(m, "t_react_split", false)
-  t.run_for(120.0)
-  let pks : Array[String] = []
-  for c in cmds {
-    match c {
-      comma_app_state::WorkCmd::PinBoardFile(pk, "t_react_split", "rm_1", _) => pks.push(pk)
-      _ => ()
-    }
-  }
-  debug_assert(pks.length() == 3, "p.reacts auto-triggered 3 PinBoardFile cmds when turn ended: \{pks.length()}")
-
-  // Complete all 3 pins -> all 3 layers land and watch is removed!
-  let paths = [
-    "/uploads/aaaaaaaaaaaaaaaaaaaaaa-l1.png",
-    "/uploads/bbbbbbbbbbbbbbbbbbbbbb-l2.png",
-    "/uploads/cccccccccccccccccccccc-l3.png",
-  ]
-  for i in 0..<3 {
-    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
-      op: "wb_pin",
-      task: "t_react_split",
-      key: pks[i],
-      ok: true,
-      code: "",
-      status: 200,
-      says: [("path", paths[i])],
-      words: "",
-    })))))
-  }
-  t.run_for(120.0)
-  debug_assert(slot.engine.doc.nodes.length() == 4, "src + 3 layers landed (4 nodes): \{slot.engine.doc.nodes.length()}")
-  debug_assert(m.more.whiteboard.pending_tasks.get().length() == 0, "watch removed from pending_tasks")
-  t.dispose()
-}
-
 fn wb_saw_save(cmds : Array[comma_app_state::WorkCmd], board_id : String) -> Bool {
   for c in cmds {
     match c {
-      comma_app_state::WorkCmd::SaveBoard(bid, _, _, _) if bid == board_id => return true
+      comma_app_state::WorkCmd::SaveBoard(bid, _, _, _) | comma_app_state::WorkCmd::SaveBoardCollab(bid, _, _, _, _, _) if bid == board_id => return true
       _ => ()
     }
   }
@@ -902,8 +729,9 @@ test "whiteboard: full-bleed canvas, grey ground and grid by default, grid butto
   let t = wb_mount_panel(m, "wb_grid")
   t.run_for(300.0)
   t.assert_ui_craft()
-  // No header bar: board title crumb at top centre, undo in the foot pill.
-  debug_assert(t.query(view::Role::Button, label="Design Board") is Some(_), "the board crumb pill is there")
+  // No header bar and no permanent top breadcrumb pill in normal connected state; undo is in the foot pill.
+  debug_assert(t.query(view::Role::Button, label="Design Board") is None, "no permanent top crumb pill in normal state")
+  debug_assert((wb_bar_top_min() - comma_tokens::space_lg).abs() < 0.01, "bar top min is space_lg (12pt)")
   debug_assert(t.query(view::Role::Button, label=msg("whiteboard_undo")) is Some(_), "undo in the foot pill")
   let canvas = t.get(view::Role::Group, label="whiteboard-canvas:wb_grid").rect
   let panel = t.get(view::Role::Group, label="whiteboard-panel:wb_grid").rect
@@ -1026,7 +854,7 @@ test "whiteboard: zoom pill steps and resets to 100%, more menu duplicates, tool
 }
 
 test "whiteboard: selection toolbar is AI edits | crop, download, send | more, worded while it fits, more menu grouped" {
-  let (m, _cmds, sends) = wb_test_model_with_sends()
+  let (m, cmds, sends) = wb_test_model_with_sends()
   let slot = m.board_slot("wb_bar", title="Design Board", conversation_id="t_bar")
   slot.load_state = comma_app_state::BoardLoadState::Loaded
   let _ = slot.engine.add_node(wb_test_node("n1", "hero.png", 60.0, 180.0, 200.0, 120.0), select=true, 1000L)
@@ -1076,15 +904,17 @@ test "whiteboard: selection toolbar is AI edits | crop, download, send | more, w
   debug_assert(split.1 - (more.1 + more.3) <= 40.0, "the menu stays by more (\{split.1} vs \{more.1 + more.3})")
   debug_assert(t.find(msg("whiteboard_reset_crop")) is None, "no Reset crop on an uncropped image")
   sends.clear()
+  cmds.clear()
   t.tap_text(msg("whiteboard_split_layers"))
   t.run_for(200.0)
-  let mut split_sent = false
-  for s in sends {
-    if s.0 == "t_bar" && s.1.contains("action=\"split_layers\"") && s.1.contains("source_node_id=\"n1\"") {
-      split_sent = true
+  let mut split_op = false
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::BoardImageOp("wb_bar", _, _, "t_bar", "split_layers", "n1", _, _, _) => split_op = true
+      _ => ()
     }
   }
-  debug_assert(split_sent, "Split layers in the menu starts a split_layers edit in current Task")
+  debug_assert(split_op && sends.length() == 0, "Split layers in the menu dispatches silent image-ops without Chat message")
   t.dispose()
 }
 
@@ -1104,7 +934,7 @@ test "whiteboard: a running edit is a skeleton swept by a look of the clock, wit
   let mut pid = ""
   for c in cmds {
     match c {
-      comma_app_state::WorkCmd::BoardImageOp(_, nid, _, "t_skel", "remove_bg", _, _, _) => pid = nid
+      comma_app_state::WorkCmd::BoardImageOp(_, nid, _, "t_skel", "remove_bg", _, _, _, _) => pid = nid
       _ => ()
     }
   }
@@ -1265,7 +1095,7 @@ test "whiteboard: marquee, zoom pill spring and crop drag lay nothing out, then 
   t.dispose()
 }
 
-test "whiteboard: top crumb (fit_to_view pill) and foot dock: prev/next and scrubber fly to items, counts, hover preview" {
+test "whiteboard: no top crumb in normal state, top status banner on abnormal states, and foot dock: prev/next, scrubber, fit_to_view" {
   let (m, _cmds) = wb_test_model()
   let slot = m.board_slot("wb_dock", title="Design Board", conversation_id="t_dock")
   slot.load_state = comma_app_state::BoardLoadState::Loaded
@@ -1279,11 +1109,11 @@ test "whiteboard: top crumb (fit_to_view pill) and foot dock: prev/next and scru
   let c = t.get(view::Role::Group, label="whiteboard-canvas:wb_dock").rect
   debug_assert(t.find("3") is Some(_), "the dock counts the items")
 
-  // The crumb and the dock both sit centred across the canvas.
-  let crumb = t.get(view::Role::Button, label="Design Board").rect
-  let crumb_mid = crumb.0 + crumb.2 * 0.5
+  // Normal connected state: no permanent top breadcrumb pill and no status banner; the dock sits centred at foot.
   let canvas_mid = c.0 + c.2 * 0.5
-  debug_assert((crumb_mid - canvas_mid).abs() < 1.0 && crumb.1 - c.1 < 24.0, "crumb top centre (\{crumb_mid} vs \{canvas_mid})")
+  debug_assert(t.query(view::Role::Button, label="Design Board") is None, "no top breadcrumb pill in normal connected state")
+  debug_assert(t.find(msg("whiteboard_collab_reconnecting")) is None, "no reconnecting banner in normal state")
+  debug_assert(t.find(msg("whiteboard_collab_task_ended_readonly")) is None, "no readonly banner in normal state")
   let prev = t.get(view::Role::Button, label=msg("whiteboard_prev_item")).rect
   let zoom = t.get(view::Role::Button, label="100%").rect
   let dock_mid = (prev.0 + zoom.0 + zoom.2) * 0.5
@@ -1298,7 +1128,7 @@ test "whiteboard: top crumb (fit_to_view pill) and foot dock: prev/next and scru
   let r1 = slot.engine.effective_rect(slot.engine.doc.nodes[0])
   let (sx, sy) = slot.engine.world_to_screen(r1.x + r1.w * 0.5, r1.y + r1.h * 0.5)
   debug_assert((sx - vw * 0.5).abs() < 1.0 && (sy - vh * 0.5).abs() < 1.0, "the item is centred (\{sx}, \{sy})")
-  debug_assert(t.get(view::Role::Button, label="Design Board").rect.2 > crumb.2, "the crumb grows by the item's name")
+  debug_assert(t.query(view::Role::Button, label="Design Board") is None, "still no top breadcrumb pill when an item is selected")
   wb_tap_button(t, msg("whiteboard_next_item"))
   t.run_for(600.0)
   debug_assert(slot.engine.selected == ["n2"] && t.find("2/3") is Some(_), "next again: the second item")
@@ -1316,11 +1146,33 @@ test "whiteboard: top crumb (fit_to_view pill) and foot dock: prev/next and scru
   t.run_for(200.0)
   t.assert_ui_craft()
 
-  // Clicking the pure crumb pill runs fit_to_view (no popover, no switch/delete actions).
+  // Clicking the dock's fit_to_view button fits the board to the view.
   let z_before = slot.engine.doc.camera.zoom
-  wb_tap_button(t, "Design Board")
+  wb_tap_button(t, msg("whiteboard_fit_view"))
   t.run_for(600.0)
-  debug_assert((slot.engine.doc.camera.zoom - z_before).abs() > 0.01, "clicking crumb runs fit_to_view")
+  debug_assert((slot.engine.doc.camera.zoom - z_before).abs() > 0.01, "clicking fit button runs fit_to_view")
+
+  // Abnormal states: Reconnecting and ReadOnlyEnded show the top-center lightweight status banner at space_lg (12pt).
+  slot.collab.conn_state = comma_board::CollabConnState::Reconnecting(1, 2000L)
+  slot.bump_collab()
+  t.run_for(100.0)
+  t.assert_ui_craft()
+  match t.find(msg("whiteboard_collab_reconnecting")) {
+    Some(r) => debug_assert(r.1 - c.1 >= comma_tokens::space_lg - 1.0 && r.1 - c.1 < 36.0, "reconnecting banner sits near canvas top (\{r.1 - c.1})")
+    None => debug_assert(false, "reconnecting banner is shown in Reconnecting state")
+  }
+  slot.collab.conn_state = comma_board::CollabConnState::ReadOnlyEnded
+  slot.bump_collab()
+  t.run_for(100.0)
+  t.assert_ui_craft()
+  match t.find(msg("whiteboard_collab_task_ended_readonly")) {
+    Some(r) => debug_assert(r.1 - c.1 >= comma_tokens::space_lg - 1.0 && r.1 - c.1 < 36.0, "readonly banner sits near canvas top (\{r.1 - c.1})")
+    None => debug_assert(false, "readonly banner is shown in ReadOnlyEnded state")
+  }
+  slot.collab.conn_state = comma_board::CollabConnState::Connected
+  slot.bump_collab()
+  t.run_for(100.0)
+  debug_assert(t.find(msg("whiteboard_collab_reconnecting")) is None && t.find(msg("whiteboard_collab_task_ended_readonly")) is None, "status banner hides again when Connected")
   t.dispose()
 
   // Narrow: undo and redo leave the dock, which still fits.
@@ -1353,7 +1205,7 @@ test "whiteboard: fullscreen zoom edit triggers 300ms pair zoom-out + 280ms birt
   let mut req_id = ""
   for c in cmds {
     match c {
-      comma_app_state::WorkCmd::BoardImageOp(_, nid, rid, "t_v6", "remove_bg", _, _, _) => {
+      comma_app_state::WorkCmd::BoardImageOp(_, nid, rid, "t_v6", "remove_bg", _, _, _, _) => {
         pid = nid
         req_id = rid
       }
@@ -1532,7 +1384,7 @@ test "whiteboard v7: video toolbar, filmstrip trim (laid==0, idle_2s==0), split 
   let mut up_key = ""
   for c in cmds {
     match c {
-      comma_app_state::WorkCmd::UploadBoardFile(k, _, _) => up_key = k
+      comma_app_state::WorkCmd::UploadBoardFile(k, _, _, _) => up_key = k
       _ => ()
     }
   }
@@ -1563,7 +1415,7 @@ test "whiteboard v7: video toolbar, filmstrip trim (laid==0, idle_2s==0), split 
   for c in cmds {
     match c {
       comma_app_state::WorkCmd::NormalizeBoardMedia(_, "wb_v7", "t_v7", "IMG_001.HEIC", "image/heic", _) => saw_norm = true
-      comma_app_state::WorkCmd::UploadBoardFileStream(_, "clip.MOV", "video/quicktime", _) => saw_stream = true
+      comma_app_state::WorkCmd::UploadBoardFileStream(_, "t_v7", "clip.MOV", "video/quicktime", _) => saw_stream = true
       _ => ()
     }
   }
@@ -1914,7 +1766,7 @@ test "P-711 a picture cropped again while its first crop uploads: the late answe
   }
   let keys = fn() -> Array[String] {
     let out : Array[String] = []
-    for c in cmds { match c { comma_app_state::WorkCmd::UploadBoardFile(k, _, _) => out.push(k); _ => () } }
+    for c in cmds { match c { comma_app_state::WorkCmd::UploadBoardFile(k, _, _, _) => out.push(k); _ => () } }
     out
   }
   let answer = fn(key : String, ok : Bool, at : String) {

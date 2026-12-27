@@ -763,6 +763,7 @@ fn Core::file_route(self : Core, src : comma_protocol::FileSource) -> Result[Str
   }
   let member = match src {
     comma_protocol::FileSource::Attachment(g, c, _, _) => !self.own_group(g) && self.listed_task(c) is None
+    comma_protocol::FileSource::GroupFile(g, task, _) => task != "" && self.membership_of(task) is Some(_) && !self.own_group(g)
     _ => false
   }
   match comma_protocol::file_source_path(src, member) {

@@ -246,6 +246,8 @@ defmodule SalixIM.ProviderTest do
               telegram_updates: [],
               wechat_body: %{"ret" => 0, "msgs" => []},
               wechat_cdn_status: 200,
+              wechat_cdn_statuses: [],
+              wechat_upload_url_responses: [],
               wechat_send_response: {200, %{"ret" => 0}},
               feishu_reply_response:
                 {200,
@@ -287,6 +289,12 @@ defmodule SalixIM.ProviderTest do
 
     def wechat_cdn_status(status),
       do: Agent.update(__MODULE__, &%{&1 | wechat_cdn_status: status})
+
+    def wechat_cdn_statuses(statuses) when is_list(statuses),
+      do: Agent.update(__MODULE__, &%{&1 | wechat_cdn_statuses: statuses})
+
+    def wechat_upload_url_responses(responses) when is_list(responses),
+      do: Agent.update(__MODULE__, &%{&1 | wechat_upload_url_responses: responses})
 
     def wechat_send_response(status, body),
       do: Agent.update(__MODULE__, &%{&1 | wechat_send_response: {status, body}})
@@ -463,10 +471,24 @@ defmodule SalixIM.ProviderTest do
             auth: conn |> get_req_header("authorization") |> List.first()
           })
 
-          json(conn, 200, %{
-            "ret" => 0,
-            "upload_full_url" => "http://#{conn.host}:#{conn.port}/cdn/upload"
-          })
+          response =
+            Agent.get_and_update(__MODULE__, fn state ->
+              case state.wechat_upload_url_responses do
+                [next | rest] -> {next, %{state | wechat_upload_url_responses: rest}}
+                [] -> {nil, state}
+              end
+            end)
+
+          case response do
+            {status, body} ->
+              json(conn, status, body)
+
+            nil ->
+              json(conn, 200, %{
+                "ret" => 0,
+                "upload_full_url" => "http://#{conn.host}:#{conn.port}/cdn/upload"
+              })
+          end
 
         {"POST", ["ilink", "bot", "sendmessage"]} ->
           params = decode_request_body(raw)
@@ -494,9 +516,17 @@ defmodule SalixIM.ProviderTest do
             content_type: conn |> get_req_header("content-type") |> List.first()
           })
 
+          status =
+            Agent.get_and_update(__MODULE__, fn state ->
+              case state.wechat_cdn_statuses do
+                [next | rest] -> {next, %{state | wechat_cdn_statuses: rest}}
+                [] -> {state.wechat_cdn_status, state}
+              end
+            end)
+
           conn
           |> put_resp_header("x-encrypted-param", "encrypted-download-param")
-          |> send_resp(Agent.get(__MODULE__, & &1.wechat_cdn_status), "cdn response")
+          |> send_resp(status, "cdn response")
 
         {"POST", ["open-apis", "auth", "v3", "tenant_access_token", "internal"]} ->
           params = decode_request_body(raw)
@@ -13785,6 +13815,79 @@ defmodule SalixIM.ProviderTest do
                  "http_status=429",
                  "retry_after=30"
                ]
+    end
+
+    test "retries idempotent media upload calls on transient HTTP 5xx without retrying sendmessage",
+         %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
+      start_supervised!(MockProviderRuntime)
+      base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
+
+      seed_connect(group_id, "wx-retry-5xx", "wechat", %{
+        "tenant_id" => tenant,
+        "status" => "connected",
+        "wechat_id" => "wx-retry-user",
+        "base_url" => "#{base_url}",
+        "token" => "wx-token",
+        "latest_context_token" => "ctx-retry"
+      })
+
+      seed_agent_vfs(agent_id, %{"/attachments/report.pdf" => "PDF-RETRY-BYTES"})
+
+      # CDN upload transient 500 -> 200 succeeds on retry.
+      MockProviderRuntime.wechat_cdn_statuses([500, 200])
+
+      assert {:ok, %{"filename" => "report.pdf", "message_id" => msg_id_1}} =
+               call(agent_id, "wechat", "wechat.reply_file", "wx-retry-5xx", %{
+                 "path" => "/attachments/report.pdf"
+               })
+
+      assert is_binary(msg_id_1)
+      assert length(MockProviderRuntime.requests(:wechat_upload_url)) == 1
+      assert length(MockProviderRuntime.requests(:wechat_cdn_upload)) == 2
+      assert length(MockProviderRuntime.requests(:wechat_send)) == 1
+
+      # getuploadurl transient 503 -> 200 succeeds on retry.
+      MockProviderRuntime.wechat_upload_url_responses([{503, %{"errmsg" => "overloaded"}}])
+
+      assert {:ok, %{"filename" => "report.pdf", "message_id" => msg_id_2}} =
+               call(agent_id, "wechat", "wechat.reply_file", "wx-retry-5xx", %{
+                 "path" => "/attachments/report.pdf"
+               })
+
+      assert is_binary(msg_id_2)
+      assert length(MockProviderRuntime.requests(:wechat_upload_url)) == 3
+      assert length(MockProviderRuntime.requests(:wechat_cdn_upload)) == 3
+      assert length(MockProviderRuntime.requests(:wechat_send)) == 2
+
+      # sendmessage HTTP 500 is never retried (at-most-once delivery).
+      MockProviderRuntime.wechat_send_response(500, %{"errmsg" => "internal error"})
+
+      assert {:error, error} =
+               call(agent_id, "wechat", "wechat.reply_text", "wx-retry-5xx", %{
+                 "text" => "do not duplicate"
+               })
+
+      assert error =~ "clawbot api ilink/bot/sendmessage 500"
+      assert length(MockProviderRuntime.requests(:wechat_send)) == 3
+    end
+
+    test "missing context_token explains how to restore replies and keeps context_token_missing error class",
+         %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
+      seed_connect(group_id, "wx-no-ctx", "wechat", %{
+        "tenant_id" => tenant,
+        "status" => "connected",
+        "wechat_id" => "wx-no-ctx-user",
+        "base_url" => "https://wechat.example",
+        "token" => "wx-token"
+      })
+
+      assert {:error, reason} =
+               call(agent_id, "wechat", "wechat.reply_text", "wx-no-ctx", %{"text" => "hello"})
+
+      assert reason ==
+               "WeChat context_token is not available yet: the reply window expired or no inbound message has been received; ask the user to send a message to the WeChat bot to restore replies instead of retrying."
+
+      assert SalixIM.Provider.failure_log_fields(reason) == ["error_class=context_token_missing"]
     end
 
     test "disabled wechat connects are not callable",

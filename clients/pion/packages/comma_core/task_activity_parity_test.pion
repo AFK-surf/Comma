@@ -576,3 +576,67 @@ test "chat merge sorts sequenced pages and prepends older mixed pages" {
     debug_assert(rl_ids(p, "t1") == ["m1", "m2", "m3"], "history before tail")
   }
 }
+
+// (a Task, or Home's chat, opened from what this device kept of it: persist.ts `history`, conversationChannel.ts
+// `loadOlder`, `readActivityHistory`)
+test "kept history: a Task opened unchanged from what was kept reads what is before it, for its thread and its Activity" {
+  let h = lv_host()
+  to_open(h, to_detail([nt_router("m73", 73, "Later"), nt_router("m74", 74, "Last")]))
+  let page = ahead_base + "t_run/messages"
+  for activity in [false, true] {
+    let r = ahead_restart(h)
+    r.cmd(.OpenTaskIn("g_1", "t_run"))
+    debug_assert(rl_ids(r, "t_run") == ["m73", "m74"], "what was kept")
+    debug_assert(r.respond("GET", ahead_base + "t_run?after_seq=74", 304, ""), "unchanged")
+    debug_assert(r.core.chat("g_1", "t_run").has_older, "older ones offered")
+    if activity {
+      r.cmd(.ReadTaskActivity("t_run"))
+      debug_assert(r.has_request("GET", page + "?limit=200&before=73&view=activity"), "read for the Activity")
+    } else {
+      r.cmd(.LoadOlder("t_run"))
+      debug_assert(r.respond("GET", page + "?limit=100&before=73", 200, "{\"data\":[" + nt_router("m1", 1, "First") + "],\"covered\":{\"first\":1,\"last\":72},\"has_older\":false}"), "read for the thread")
+      debug_assert(rl_ids(r, "t_run") == ["m1", "m73", "m74"] && !r.core.chat("g_1", "t_run").has_older, "back to the first")
+    }
+  }
+}
+
+test "kept history: a Task kept from its first message has nothing before it to read" {
+  let h = lv_host()
+  to_open(h, to_detail([nt_router("m1", 1, "First"), nt_router("m2", 2, "Last")]))
+  let r = ahead_restart(h)
+  r.cmd(.OpenTaskIn("g_1", "t_run"))
+  debug_assert(!r.core.chat("g_1", "t_run").has_older, "kept whole")
+  r.cmd(.LoadOlder("t_run"))
+  r.cmd(.ReadTaskActivity("t_run"))
+  debug_assert(!r.has_request("GET", ahead_base + "t_run/messages"), "nothing asked")
+}
+
+test "kept history: Home's chat, before its stream answers" {
+  let h = nt_home([nt_msg("a60", 60, "agent", "Newest")])
+  let r = ahead_restart(h)
+  r.cmd(.OpenHomeChat)
+  debug_assert(rl_ids(r, "r_1") == ["a60"], "what was kept: " + rl_ids(r, "r_1").join(","))
+  r.cmd(.LoadOlder("r_1"))
+  debug_assert(r.has_request("GET", NT_HOME_PAGE + "?limit=100&before=60"), "older ones read")
+}
+
+test "kept history: a Task kept without the ranges read (an older core's) offers nothing before it till it is read" {
+  let h = lv_host()
+  to_open(h, to_detail([nt_router("m73", 73, "Later"), nt_router("m74", 74, "Last")]))
+  let key = h.core.task_key("g_1", "t_run")
+  let kept = match h.core.snapshot(key) { Some(v) => comma_protocol::encode(v); None => "" }
+  debug_assert(kept.contains("\"ranges\":[[73,74]]"), kept)
+  h.core.out = []
+  h.core.save_snapshot(key, comma_protocol::parse_body(kept.replace("\"ranges\":[[73,74]]", "\"ranges\":[]").to_bytes()))
+  let asked = h.core.out
+  h.core.out = []
+  for e in asked { h.run(e) }
+  h.pump()
+  let r = ahead_restart(h)
+  r.cmd(.OpenTaskIn("g_1", "t_run"))
+  debug_assert(rl_ids(r, "t_run") == ["m73", "m74"] && !r.core.chat("g_1", "t_run").has_older, "not known")
+  r.cmd(.LoadOlder("t_run"))
+  debug_assert(!r.has_request("GET", ahead_base + "t_run/messages"), "nothing asked")
+  debug_assert(r.respond("GET", ahead_base + "t_run", 200, to_detail([nt_router("m73", 73, "Later"), nt_router("m74", 74, "Last")])), "read")
+  debug_assert(r.core.chat("g_1", "t_run").has_older, "then known")
+}

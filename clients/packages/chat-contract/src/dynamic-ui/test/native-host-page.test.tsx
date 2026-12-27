@@ -3,6 +3,7 @@ import { stubProperty } from "@comma/test-utils/stub-property";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cardIconNames } from "../cardTypes";
 import { installDynamicUiHost } from "../native-host";
+import { install as installPionHost } from "../pion-host";
 
 afterEach(() => {
   document.body.replaceChildren();
@@ -51,6 +52,65 @@ describe("the phone host page", () => {
     runtime.start();
     runtime.postMessage({ type: "brand-icons", names: ["github", 7] });
     expect(await answered).toEqual({ type: "brand-icons", icons: { github: "" } });
+    host.stop();
+  });
+
+  it("tells the Pion app each height once", async () => {
+    stubProperty(HTMLIFrameElement.prototype, "sandbox", {
+      get(this: HTMLIFrameElement) {
+        return Object.defineProperty({}, "value", {
+          set: (tokens: string) => this.setAttribute("sandbox", tokens),
+        });
+      },
+    });
+    const told: { type: string; value?: number }[] = [];
+    const host = installPionHost((text) => told.push(JSON.parse(text).msg));
+    const frame = document.querySelector("iframe")!;
+    const posted = vi.spyOn(frame.contentWindow!, "postMessage");
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: frame.contentWindow,
+        data: { type: "comma-ui:ready" },
+      })
+    );
+    host.start({ payload: {} });
+    await vi.waitFor(() => expect(posted).toHaveBeenCalled());
+    const [, , transfer] = posted.mock.calls.at(-1) as unknown as [
+      unknown,
+      string,
+      MessagePort[],
+    ];
+    transfer[0]!.postMessage({ type: "height", value: 240 });
+    transfer[0]!.postMessage({ type: "ready" });
+    await vi.waitFor(() => expect(told.map((m) => m.type)).toContain("ready"));
+    await vi.waitFor(() =>
+      expect(told.filter((m) => m.type === "height")).toEqual([
+        { type: "height", value: 240 },
+      ])
+    );
+    host.stop();
+  });
+
+  it("takes the widget's colour scheme, so its frame stays see-through", async () => {
+    stubProperty(HTMLIFrameElement.prototype, "sandbox", {
+      get(this: HTMLIFrameElement) {
+        return Object.defineProperty({}, "value", {
+          set: (tokens: string) => this.setAttribute("sandbox", tokens),
+        });
+      },
+    });
+    const host = installDynamicUiHost(() => {});
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: document.querySelector("iframe")!.contentWindow,
+        data: { type: "comma-ui:ready" },
+      })
+    );
+    const page = document.documentElement.style;
+    await host.start({ payload: {}, theme: { scheme: "dark" } });
+    expect(page.colorScheme).toBe("dark");
+    host.post({ type: "theme", theme: { scheme: "light" } });
+    expect(page.colorScheme).toBe("light");
     host.stop();
   });
 

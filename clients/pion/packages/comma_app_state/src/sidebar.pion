@@ -577,6 +577,9 @@ fn AppModel::sidebar_close(self : AppModel, ids : Array[String]) -> Array[Effect
               self.agent_browser.set(AgentBrowserState::{ ..cur, docked_bindings: docked })
             }
           }
+          SideTab::Board(b) => {
+            self.close_board_ws(b.board_id)
+          }
           _ => ()
         }
       }
@@ -1238,14 +1241,38 @@ fn AppModel::drive_follow(self : AppModel) -> Array[Effect] {
   let fx : Array[Effect] = []
   for id in self.drive_held {
     if !now.contains(id) {
+      self.drive_names.remove(id)
       fx.push(Effect::Surface(SurfaceFx::ForgetFile(id)))
     }
   }
   self.drive_held.clear()
   for id in now {
     self.drive_held.push(id)
+    if self.drive_names.get(id) is None {
+      match find_file(signals::untracked(fn() { self.files.get() }), id) {
+        Some(f) => self.drive_names.set(id, f.name)
+        None => ()
+      }
+    }
   }
   fx
+}
+
+// (the files as listed anew: each open tab's by the name it has there)
+fn AppModel::drive_names_follow(self : AppModel) -> Unit {
+  let files = signals::untracked(fn() { self.files.get() })
+  for id in self.drive_held {
+    match find_file(files, id) {
+      Some(f) => self.drive_names.set(id, f.name)
+      None => ()
+    }
+  }
+}
+
+///|
+/// The name the Drive file `id` of an open tab was last listed by, "" for one no tab holds.
+pub fn AppModel::drive_tab_name(self : AppModel, id : String) -> String {
+  self.drive_names.get(id).unwrap_or("")
 }
 
 ///|
@@ -1504,6 +1531,88 @@ fn AppModel::sidebar_pages_held(self : AppModel) -> Unit {
     self.ui.browser_tabs.set(keep)
   }
   self.pages_changed()
+}
+
+// (a non-page side tab removed from any kept route sidebar so returning to that route never revives a dead tab)
+fn AppModel::sidebar_close_kept_tab(self : AppModel, id : String) -> Unit {
+  let kept : Array[(String, SidebarSession)] = []
+  let mut changed = false
+  for k in self.sidebar.kept {
+    let s = k.1
+    let mut found = false
+    for x in s.tabs {
+      if x.id() == id {
+        found = true
+      }
+    }
+    if !found {
+      kept.push(k)
+      continue
+    }
+    changed = true
+    let keep_tabs : Array[SideTab] = []
+    let kin : Array[SideTab] = []
+    let mut at = 0
+    let mut removed_kind : Option[Int] = None
+    for x in s.tabs {
+      if x.id() == id {
+        removed_kind = Some(x.kind())
+      }
+    }
+    for x in s.tabs {
+      if x.id() == id {
+        at = kin.length()
+      } else {
+        keep_tabs.push(x)
+        match removed_kind {
+          Some(rk) if x.kind() == rk => kin.push(x)
+          _ => ()
+        }
+      }
+    }
+    let pinned : Array[String] = []
+    for p in s.pinned {
+      if p != id {
+        pinned.push(p)
+      }
+    }
+    let tab_at = if s.tab_at == id {
+      match after_closed(kin, at) {
+        Some(x) => x.id()
+        None => ""
+      }
+    } else {
+      s.tab_at
+    }
+    let chat_at = if s.chat_at == id {
+      match after_closed(kin, at) {
+        Some(x) => x.id()
+        None => ""
+      }
+    } else {
+      s.chat_at
+    }
+    let left = SidebarSession::{ ..s, tabs: keep_tabs, tab_at, chat_at, pinned }
+    let tab = if s.tab != SidebarTab::Tabs || keep_tabs.length() > 0 {
+      Some(s.tab)
+    } else if s.pages.length() > 0 {
+      Some(SidebarTab::Browser)
+    } else if s.histories.length() > 0 && signals::untracked(fn() { self.session_history_enabled() }) {
+      Some(SidebarTab::History)
+    } else if s.files.tabs.length() > 0 {
+      Some(SidebarTab::Files)
+    } else {
+      None
+    }
+    match tab {
+      Some(t) => kept.push((k.0, SidebarSession::{ ..left, tab: t }))
+      None => if s.histories.length() > 0 { kept.push((k.0, SidebarSession::{ ..left, open: false })) }
+    }
+  }
+  if changed {
+    self.sidebar.kept = kept
+    self.pages_changed()
+  }
 }
 
 // (every web page of every conversation's sidebar closed: one left with nothing else is closed as it is shown again)

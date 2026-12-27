@@ -1,0 +1,191 @@
+// Menu keys travel through the window, including a task's More button and the menus nested in the Drive rail.
+// Check what Enter would do. Every task's Archive item looks the same, even when it belongs to another row.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn focus_menu_button(t : ui::Tester, label : String) -> Unit {
+  t.act(view::Role::Button, view::Action::Focus, label~)
+  debug_assert(focused_is(t, view::Role::Button, label), "focus on " + label)
+}
+
+fn press_menu_key(t : ui::Tester, by_f10 : Bool) -> Unit {
+  if by_f10 { t.key(ui::key_code_f10, mods=ui::mod_shift_key) } else { t.key(ui::key_code_context_menu) }
+  t.run_for(300.0)
+}
+
+fn task_menu_keys(board : Bool, focus : String, expected : String, more~ : Bool = false) -> Unit {
+  let now = comma_app_state::fixture_now_ms
+  let tasks = [
+    tbg_task("t-a", "Compare staging builds", comma_app_state::TaskState::Done, now),
+    tbg_task("t-b", "Clean the old logs", comma_app_state::TaskState::Done, now - 1000L),
+  ]
+  if focus == "Running task" {
+    tasks.push(tbg_task("t-run", focus, comma_app_state::TaskState::InProgress, now))
+  }
+  let actual : Array[String] = []
+  for by_f10 in [true, false] {
+    let m = if board { tbg_board(tasks) } else { tbg_list(tasks) }
+    let fx = effects_of(m)
+    let t = page(m)
+    t.run_for(300.0)
+    debug_assert(tbg_card(t, tasks[0].title).rect.1 < tbg_card(t, tasks[1].title).rect.1, "A above B")
+    if focus == "" {
+      debug_assert(t.focused() is None, "no focus on entry")
+    } else {
+      focus_menu_button(t, focus)
+      if more {
+        focus_menu_button(t, msg("tasks_archive"))
+      }
+    }
+    press_menu_key(t, by_f10)
+    let opened = t.query(view::Role::MenuItem, label=msg("tasks_archive")) is Some(_)
+    if opened {
+      t.key(ui::key_enter)
+      t.run_for(300.0)
+    }
+    let ids : Array[String] = []
+    for e in fx {
+      if e is comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ArchiveTask(id)) {
+        ids.push(id)
+      }
+    }
+    debug_assert(ids.length() == (if opened { 1 } else { 0 }), "one request per menu: " + ids.join(","))
+    actual.push(if opened { ids[0] } else { "none" })
+    t.dispose()
+  }
+  debug_assert(actual == [expected, expected], "Shift+F10 / ContextMenu then Enter on '\{focus}' (More=\{more}): " + actual.join(" / ") + ", expected " + expected)
+}
+
+test "focused context menu: first list row and the row below it" {
+  task_menu_keys(false, "Compare staging builds", "t-a")
+  task_menu_keys(false, "Clean the old logs", "t-b")
+}
+
+test "focused context menu: More belongs to the first list row" {
+  task_menu_keys(false, "Compare staging builds", "t-a", more=true)
+}
+
+test "focused context menu: list group heading" {
+  task_menu_keys(false, msg("tasks_done"), "none")
+}
+
+test "focused context menu: running list row" {
+  task_menu_keys(false, "Running task", "none")
+}
+
+test "focused context menu: list without focus" {
+  task_menu_keys(false, "", "none")
+}
+
+test "focused context menu: first board card and its More button" {
+  task_menu_keys(true, "Compare staging builds", "t-a")
+  task_menu_keys(true, "Compare staging builds", "t-a", more=true)
+}
+
+test "focused context menu: board outside an archivable card" {
+  task_menu_keys(true, "Running task", "none")
+  task_menu_keys(true, "", "none")
+}
+
+fn drive_key_menu(t : ui::Tester, label : String, by_f10 : Bool, expected : Array[String]) -> Unit {
+  focus_menu_button(t, label)
+  press_menu_key(t, by_f10)
+  let menus : Array[String] = []
+  for n in t.all(view::Role::Menu) { menus.push(n.label) }
+  debug_assert(menus == expected, "focus on " + label + ", menus: " + menus.join(","))
+}
+
+test "focused context menu: a local space and its More open that space's menu" {
+  for by_f10 in [true, false] {
+    let (_m, _fx, t) = sm_drive()
+    let more = msg("drive_space_more_actions", args=[("spaceName", "Documents")])
+    drive_key_menu(t, "Documents", by_f10, [more])
+    debug_assert(t.query(view::Role::MenuItem, label=msg("drive_space_menu_rename")) is Some(_), "rename Documents")
+    t.key(ui::key_escape)
+    t.run_for(400.0)
+    drive_key_menu(t, more, by_f10, [more])
+    t.dispose()
+  }
+}
+
+test "focused context menu: a remote space blocks the rail's blank menu" {
+  for by_f10 in [true, false] {
+    let (_m, _fx, t) = sm_drive()
+    drive_key_menu(t, "Task Files", by_f10, [])
+    t.dispose()
+  }
+}
+
+test "focused context menu: no Drive rail menu from the toolbar, still available on a right press" {
+  for by_f10 in [true, false] {
+    let (_m, _fx, t) = sm_drive()
+    drive_key_menu(t, msg("drive_filters"), by_f10, [])
+    let rail = t.get(view::Role::Group, label=msg("drive_spaces")).rect
+    t.right_click(rail.0 + rail.2 / 2.0, rail.1 + rail.3 - 40.0)
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::MenuItem, label=msg("drive_rail_menu_new_folder")) is Some(_), "blank rail menu")
+    t.dispose()
+  }
+}
+
+fn home_menu_url(t : ui::Tester, label : String, by_f10 : Bool, expected : String) -> Unit {
+  focus_menu_button(t, label)
+  press_menu_key(t, by_f10)
+  if expected == "" {
+    debug_assert(t.query(view::Role::Menu, label=msg("chat_link_menu")) is None, "no link menu on " + label)
+  } else {
+    debug_assert(t.query(view::Role::Menu, label=msg("chat_link_menu")) is Some(_), "link menu on " + label)
+    ui::clipboard_set("")
+    t.click(view::Role::MenuItem, label=msg("chat_copy_link"))
+    t.run_for(300.0)
+    debug_assert(t.clipboard() == expected, "link on " + label + ": " + t.clipboard())
+  }
+}
+
+test "focused context menu: the first meeting's own link among several on Home" {
+  for by_f10 in [true, false] {
+    let m = comma_app_state::AppModel::new(tasks=[], clock=comma_app_state::fixture_now_ms)
+    let t = fr_page(m)
+    let meeting = comma_app_state::RoutineDetail::{
+      ..comma_app_state::routine_detail_none,
+      app_id: "googlecalendar",
+      source_name: "Google Calendar",
+      origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, relationship: "invited_you", occurred_at: comma_app_state::fixture_now_ms },
+    }
+    let a = fr_row("a", "Design review at 10:00", "https://calendar.google.com/calendar/event?eid=a", meeting)
+    let b = fr_row("b", "Planning at 11:00", "https://calendar.google.com/calendar/event?eid=b", meeting)
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([a, b])))
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Button, label=b.title) is Some(_), "second meeting is mounted")
+    home_menu_url(t, a.title, by_f10, a.source_url)
+    home_menu_url(t, greeting_subtitle(m), by_f10, "")
+    t.dispose()
+  }
+}
+
+test "focused context menu: Home cards leave the footer and the deck controls alone" {
+  for by_f10 in [true, false] {
+    let (_m, _fx, t) = hb_reel([hd_row("a", "Design", "https://example.com/a"), hd_row("b", "Planning", "https://example.com/b")])
+    home_menu_url(t, msg("home_deck_action_done"), by_f10, "")
+    home_menu_url(t, msg("home_review_refresh_briefing"), by_f10, "")
+    t.dispose()
+  }
+}
+
+test "focused context menu: the focused card source wins even with the pointer over its footer" {
+  for by_f10 in [true, false] {
+    let a = hd_row("a", "Design", "https://example.com/a")
+    let b = hd_row("b", "Planning", "https://example.com/b")
+    let (_m, _fx, t) = hb_reel([a, b])
+    let done = t.get(view::Role::Button, label=msg("home_deck_action_done")).rect
+    t.move_to(done.0 + done.2 / 2.0, done.1 + done.3 / 2.0)
+    let source = msg("mail_preview_open_in", args=[("provider", "Gmail")])
+    home_menu_url(t, source, by_f10, a.source_url)
+    fr_press(t, en_zh("Next", "下一条"))
+    t.run_shown(400.0)
+    home_menu_url(t, source, by_f10, b.source_url)
+    t.dispose()
+  }
+}

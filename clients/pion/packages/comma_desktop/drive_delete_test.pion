@@ -8,15 +8,14 @@ import "comma_bridge"
 import "comma_core"
 import "comma_i18n"
 import "comma_protocol"
-import "comma_store"
 import "comma_ui"
 import "signals"
 import "ui"
 import "view"
 
-// (the stand-in: its sources in `sources`, the other devices' spaces in `elsewhere`; a listing is the folder's files;
-// their origin `key:own`, one version, but as the sed script `said` says; `peers` and `versions` what `peer ls` and
-// `status` say; no listing with `no-list`; `delete` as the real one: the file alone, refused for a folder, for all with `refuse`, for one path with `refuse-one`)
+// (the stand-in: its sources in `sources`, the other devices' spaces in `elsewhere`; a listing is the folder's files (none
+// of a space with no folder here), their origin `key:own`, one version, but as the sed script `said` says; `peers` and `versions` what `peer ls` and
+// `status` say; no listing with `no-list`; what went wrong in one, in `why`; `delete` as the real one: the file alone, refused for a folder, for all with `refuse`, for one path with `refuse-one`)
 let dd_cli : String = "#!/bin/sh\nset -eu\ncd \"$2\"\nN=$(pwd)\ntouch said\nshift 2\necho \"$*\" >> calls\n" +
   "dir_of() { grep \"^$1  fs  \" sources | head -1 | sed 's/^.*  fs  //'; }\n" +
   "case \"$1\" in\n" +
@@ -34,14 +33,14 @@ let dd_cli : String = "#!/bin/sh\nset -eu\ncd \"$2\"\nN=$(pwd)\ntouch said\nshif
   "  if [ -f refuse ] || { [ -f refuse-one ] && [ \"$(cat refuse-one)\" = \"$rel\" ]; }; then echo 'the node is read-only' >&2; exit 1; fi\n" +
   "  if [ -d \"$at\" ] && [ ! -L \"$at\" ]; then echo 'a directory' >&2; exit 1; fi\n" +
   "  rm -f \"$at\"; echo deleted ;;\n" +
-  "mcp) if [ -f no-list ]; then exit 1; fi; while IFS= read -r line; do\n" +
+  "mcp) exec 2>> why; if [ -f no-list ]; then exit 1; fi; while IFS= read -r line; do\n" +
   "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n" +
   "  [ -n \"$id\" ] || continue\n" +
   "  case \"$line\" in\n" +
   "  *initialize*) r='{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}' ;;\n" +
   "  *synch_spaces*) r='{\"content\":[],\"isError\":false,\"structuredContent\":{\"spaces\":['$( { sed 's/^\\([^ ]*\\)  fs  \\(.*\\)$/{\"id\":\"\\1\",\"source_kind\":\"filesystem\",\"source_path\":\"\\2\"}/' sources; sed 's/^\\([^ ]*\\) .*/{\"id\":\"\\1\"}/' elsewhere; } | paste -s -d , -)']}}' ;;\n" +
   "  *) sp=$(printf '%s' \"$line\" | sed -n 's/.*\"space\":\"\\([^\"]*\\)\".*/\\1/p')\n" +
-  "    r='{\"content\":[],\"isError\":false,\"structuredContent\":{\"entries\":['$(cd \"$(dir_of \"$sp\")\" && find . -type f | sed 's/^..\\(.*\\)$/{\"path\":\"\\1\",\"kind\":\"file\",\"size\":3,\"origin\":\"key:own\",\"versions\":1}/' | sed -f \"$N/said\" | sort | paste -s -d , -)'],\"next_cursor\":null}}' ;;\n" +
+  "    r='{\"content\":[],\"isError\":false,\"structuredContent\":{\"entries\":['$(d=\"$(dir_of \"$sp\")\"; { [ -z \"$d\" ] || { cd \"$d\" && find . -type f; }; } | sed 's/^..\\(.*\\)$/{\"path\":\"\\1\",\"kind\":\"file\",\"size\":3,\"origin\":\"key:own\",\"versions\":1}/' | sed -f \"$N/said\" | sort | paste -s -d , -)'],\"next_cursor\":null}}' ;;\n" +
   "  esac\n" +
   "  printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}\\n' \"$id\" \"$r\"\n" +
   "done ;;\n" +
@@ -78,7 +77,7 @@ struct DdRig {
 }
 
 fn dd_rig(w : World, node~ : Bool = true, synch~ : String = "") -> DdRig {
-  let dir = match create_exclusive_temp_dir(comma_store::temp_dir(), prefix="dd-") { Some(d) => d; None => abort("test directory") }
+  let dir = px_dir(w, "dd")
   let _ = fs_mkdir_p(w, dir + "/node")
   let _ = fs_mkdir_p(w, dir + "/root/sub")
   let _ = fs_mkdir_p(w, dir + "/outside")
@@ -91,8 +90,7 @@ fn dd_rig(w : World, node~ : Bool = true, synch~ : String = "") -> DdRig {
   }
   let _ = fs_write(w, dir + "/node/sources", "comma-drive  fs  " + dir + "/root\n")
   let _ = fs_write(w, dir + "/node/elsewhere", "field-notes  other\n")
-  let _ = fs_write(w, dir + "/synch", dd_cli)
-  debug_assert(proc_exec_capture(w, ["/bin/chmod", "+x", dir + "/synch"]) is Ok(_), "the stand-in runs")
+  let bin = px_program(w, dir + "/synch", dd_cli)
   let cloud : Array[String] = []
   let refuse : Array[(Int, String)] = []
   let tree = signals::ref_new(dd_tree)
@@ -122,7 +120,7 @@ fn dd_rig(w : World, node~ : Bool = true, synch~ : String = "") -> DdRig {
   app.on_step(fn() { b.sync() })
   app.start()
   let link = SynchLink::new()
-  let host = install_synch_host(b, link, dir + "/node", dir + "/root", if synch != "" { synch } else { dir + "/synch" })
+  let host = install_synch_host(b, link, dir + "/node", dir + "/root", if synch != "" { synch } else { bin })
   b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
   b.act(comma_app_state::AppAction::SubmitEmail)
   b.act(comma_app_state::AppAction::TypeCode("424242"))
@@ -147,6 +145,8 @@ fn dd_rig(w : World, node~ : Bool = true, synch~ : String = "") -> DdRig {
     link.send(SynchCmd::Refresh)
   }
   dd_settle(w, r)
+  // (else what is shown is the folder's own files, not what the node said)
+  debug_assert(r.st.node_status == "ready", "the node listed: " + r.st.node_reason + " " + fs_read(w, dir + "/node/why").unwrap_or(""))
   dd_shows(w, r, node)
   b.act(comma_app_state::AppAction::OpenDriveSpace("comma-drive"))
   dd_settle(w, r)
@@ -191,7 +191,7 @@ fn dd_settle(w : World, r : DdRig) -> Unit {
 fn dd_done(w : World, r : DdRig) -> Unit {
   r.t.dispose()
   comma_app::set_drive_writer(None)
-  let _ = proc_exec_capture(w, ["/bin/rm", "-rf", r.dir])
+  px_done(w, r.dir)
 }
 
 fn dd_listed(r : DdRig, id : String) -> Bool {
@@ -282,7 +282,6 @@ fn dd_local_delete(w : World, r : DdRig) -> Unit {
 }
 
 test "Drive delete: a file of this computer's Drive is deleted by its node, the hosted Drive's file of the same id left alone; said, its preview closed" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = dd_rig(w)
   dd_local_delete(w, r)
   debug_assert(dd_calls(w, r, "delete") == ["delete comma-drive/notes.md"], "that file asked of the node, once")
@@ -291,7 +290,6 @@ test "Drive delete: a file of this computer's Drive is deleted by its node, the 
 }
 
 test "Drive delete: refused by the node, said as its refusal: the file, its preview and the selection stay, the dialog closes" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = dd_rig(w)
   let _ = fs_write(w, r.dir + "/node/refuse", "1")
   dd_ask_many(r, ["notes.md"])
@@ -305,7 +303,6 @@ test "Drive delete: refused by the node, said as its refusal: the file, its prev
 }
 
 test "Drive delete: several are deleted in the order asked, up to the first the node refuses; the ones after it stay" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = dd_rig(w)
   let _ = fs_write(w, r.dir + "/root/zz.md", "zzz")
   r.link.send(SynchCmd::Refresh)
@@ -330,7 +327,6 @@ test "Drive delete: several are deleted in the order asked, up to the first the 
 }
 
 test "Drive delete: the dialog stays till the node answers, and a second press asks nothing more" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = dd_rig(w)
   dd_ask(r, "notes.md")
   dd_confirm(r)
@@ -345,7 +341,6 @@ test "Drive delete: the dialog stays till the node answers, and a second press a
 }
 
 test "Drive delete: a hosted file goes by the server at the version shown; one changed since is said by its name and stays" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = dd_rig(w, node=false)
   r.refuse.push((409, "{\"error\":\"changed\"}"))
   dd_ask(r, "plan.md")
@@ -369,7 +364,6 @@ test "Drive delete: a hosted file goes by the server at the version shown; one c
 }
 
 test "Drive delete: a hosted file listed anew at another version while the confirmation is open goes at the version it opened with" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = dd_rig(w, node=false)
   let etag_now = fn() {
     for f in r.app.host.core.drive().files {
@@ -393,7 +387,6 @@ test "Drive delete: a hosted file listed anew at another version while the confi
 }
 
 test "Drive delete: the file shown from another source by the time it is confirmed: nothing is deleted, here or on the server" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   // (the hosted Drive's file confirmed once this computer's node shows one of the same id, and the other way round)
   for node in [false, true] {
     let r = dd_rig(w, node~)
@@ -408,9 +401,8 @@ test "Drive delete: the file shown from another source by the time it is confirm
 }
 
 test "Drive delete: the worker asks the node only for files it listed in a folder shared from here, never a folder, a link out or a path out" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = dd_rig(w)
-  debug_assert(proc_exec_capture(w, ["/bin/ln", "-s", r.dir + "/outside", r.dir + "/root/out"]) is Ok(_), "a link out")
+  debug_assert(px_link(w, r.dir + "/outside", r.dir + "/root/out"), "a link out")
   r.st.spaces.push(("team", "", "", true))
   for id in ["synch:comma-drive:sub", "synch:comma-drive:out/mine.md", "synch:comma-drive:../outside/mine.md", "synch:team:a.md", "synch:nowhere:a.md", "f-1"] {
     let told : Array[(Int, String)] = []
@@ -456,7 +448,6 @@ test "Drive New folder: a folder's space id is its name as a namespace, never on
 }
 
 test "Drive New folder: the folder picked is shared as a new space of its own id, opened and said, System Files left; refused, the node's words" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = dd_rig(w)
   let folder = r.dir + "/Field Notes"
   let _ = fs_mkdir_p(w, folder)

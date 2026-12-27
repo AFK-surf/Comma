@@ -1896,8 +1896,15 @@ defmodule SalixIM.ConversationActor do
   defp handle_command({:mail_interaction, owner, agent, command}, _from, state) do
     {command, opts} =
       case command do
-        %{internal_pending_present: {entry, _} = request} ->
-          {entry["pending"]["command"], [recovery: request]}
+        %{internal_check: check} ->
+          {check, [recovery: command[:recovery]]}
+
+        %{internal_check_entry: entry, mode: mode} ->
+          {entry["pending"]["command"], [recovery: {entry, mode}]}
+
+        %{internal_pending_present: {entry, mode}} ->
+          mode = if mode == :retry, do: :legacy_retry, else: mode
+          {entry["pending"]["command"], [recovery: {entry, mode}]}
 
         _ ->
           {command, []}
@@ -4255,57 +4262,105 @@ defmodule SalixIM.ConversationActor do
   defp due_metadata(meta, _), do: meta
 
   # The caller can time out while the append is still in this mailbox. Read
-  # both delivery identities here, and fence the write against the reservation.
+  # the delivery identities here and fence the write against the reservation.
+  defp resume_present(state, owner, agent, command, {:ok, conv}, :probe) do
+    entry = SalixIM.MailInteraction.raw_entry(conv, command["key"])
+    obs = command["message_id"]
+
+    if entry["pending"] || (entry && entry["owner_id"] != owner) do
+      {:ok, false}
+    else
+      with {:ok, receipt} <- present_receipt(state, owner, agent, command, obs, nil),
+           do: {:ok, is_map(receipt["covered_by"])}
+    end
+  end
+
   defp resume_present(state, owner, agent, command, {:ok, conv}, recovery) do
-    alias SalixIM.{ConversationPGStore, MailInteraction}
+    alias SalixIM.MailInteraction
     key = command["key"]
     id = command["request_id"]
     entry = MailInteraction.raw_entry(conv, key)
-    generation = entry["generation"]
     {expected, mode} = recovery || {entry, :retry}
 
-    replay? =
+    check? =
       match?("check:" <> _, id) and command["action"] == "present" and
-        command["automatic"] == true and entry["pending"]["command"] == command
+        command["automatic"] == true and is_binary(key)
 
-    obs = entry["message_id"]
-
-    same_observation? =
-      is_binary(obs) and
-        (command["message_id"] == obs or
-           (is_map(command["direct_home"]) and is_nil(command["message_id"]) and
-              id == "check:" <> Base.encode16(:crypto.hash(:sha256, key <> obs), case: :lower)))
+    replay? = entry["pending"]["command"] == command
+    generation = command["generation"] || 0
+    obs = if replay?, do: entry["message_id"], else: command["message_id"]
 
     cond do
-      not replay? and is_nil(recovery) ->
-        :ok
+      not check? ->
+        if is_nil(recovery), do: :ok, else: {:error, :mail_source_changed}
 
-      not replay? or entry != expected or entry["owner_id"] != owner or
-        entry["state"] != "active" or entry["automatic"] != true or
-        entry["request_id"] != id or not same_observation? or
-        not is_integer(command["generation"] || 0) or
-          generation != (command["generation"] || 0) + 1 ->
+      not replay? and not is_nil(recovery) ->
         {:error, :mail_source_changed}
 
-      true ->
-        scope = ConversationPGStore.new(state.group_id, state.conversation_id)
+      is_nil(entry["pending"]) and entry["owner_id"] == owner and entry["request_id"] == id and
+        is_map(entry["covered_by"]) and
+          MailInteraction.command_witness(entry) == MailInteraction.command_witness(command) ->
+        {:error, {:already_presented, entry["covered_by"]}}
 
-        with {:ok, messages} <-
-               ConversationPGStore.messages_by_request_identities(scope, [
-                 "idempotency:router-input:mail-interaction:" <> key <> ":" <> id,
-                 "client_request:proactive-direct:" <> id,
-                 "client_request:proactive-code:" <> id
-               ]) do
-          receipt = present_receipt(messages, key, owner, agent, generation)
+      # Reserve owns competing commands and exact retries of a finalized command.
+      not replay? and
+          (entry["pending"] != nil or entry["request_id"] == id or
+             (is_map(entry) and entry["owner_id"] != owner)) ->
+        :ok
+
+      not is_integer(generation) or not is_binary(obs) or
+          (not replay? and entry["generation"] != command["generation"]) ->
+        {:error, :mail_source_changed}
+
+      replay? and
+          (entry != expected or entry["owner_id"] != owner or
+             entry["state"] != "active" or entry["automatic"] != true or
+             entry["request_id"] != id or entry["generation"] != generation + 1 or
+             not same_present_observation?(command, obs)) ->
+        {:error, :mail_source_changed}
+
+      get_in(command, ["direct_home", "metadata", "generation"]) not in [nil, generation + 1] ->
+        {:error, :delivery_state_unknown}
+
+      true ->
+        # Only a reservation can identify a current delivery. Eviction resets the counter.
+        target = if replay?, do: entry["generation"]
+
+        with {:ok, receipt} <- present_receipt(state, owner, agent, command, obs, target) do
+          {partial, receipt} = Map.pop(receipt, :partial, false)
+          prior = receipt["covered_by"]
 
           cond do
-            receipt == :unknown ->
-              {:error, :delivery_state_unknown}
-
             mode == :probe ->
               {:ok, receipt != %{}}
 
-            mode == :retry and
+            is_map(mode) and partial and not is_map(command["direct_home"]) ->
+              {:error, :delivery_state_unknown}
+
+            is_map(mode) ->
+              finish_pending_present(state, entry, receipt, mode, partial)
+
+            not replay? ->
+              if prior, do: {:error, {:already_presented, prior}}, else: :ok
+
+            mode == :legacy_retry and not is_nil(prior) ->
+              {:error, :delivery_state_unknown}
+
+            mode == :cover_only and (partial or receipt == %{}) ->
+              {:ok, false}
+
+            mode not in [:retry, :legacy_retry, :cover_only] ->
+              {:error, :mail_source_changed}
+
+            partial and prior != nil ->
+              if command["direct_home"],
+                do: %{"covered_by" => prior},
+                else: {:error, :delivery_state_unknown}
+
+            prior ->
+              finish_pending_present(state, entry, %{"covered_by" => prior}, mode)
+
+            mode != :cover_only and
                 (receipt == %{} or
                    (is_map(command["direct_home"]) and is_binary(receipt["home_message_id"]))) ->
               if MailInteraction.enabled?(conv, owner),
@@ -4321,37 +4376,153 @@ defmodule SalixIM.ConversationActor do
 
   defp resume_present(_, _, _, _, error, _), do: error
 
-  defp present_receipt(messages, key, owner, agent, generation) do
-    Enum.reduce_while(messages, %{}, fn msg, acc ->
-      meta = msg["metadata"]
-
-      cond do
-        meta["mail_source"] != key or meta["proactive_owner"] != owner ->
-          {:halt, :unknown}
-
-        msg["actor_type"] == "system" and meta["event_type"] == "mail.present" and
-            meta["generation"] == generation ->
-          {:cont, Map.put(acc, "presented_seq", msg["seq"])}
-
-        meta["proactive_direct"] == true and msg["actor_type"] == "agent" and
-          msg["agent_id"] == agent and meta["generation"] in [nil, generation] ->
-          {:cont,
-           acc
-           |> Map.put_new("presented_seq", msg["seq"])
-           |> Map.put("home_message_id", msg["message_id"])}
-
-        true ->
-          {:halt, :unknown}
-      end
-    end)
+  defp same_present_observation?(command, obs) do
+    command["message_id"] == obs or
+      (is_map(command["direct_home"]) and is_nil(command["message_id"]) and
+         check_identity?(command, obs))
   end
 
-  defp finish_pending_present(state, entry, receipt, mode) do
+  defp check_identity?(command, obs) do
+    command["request_id"] ==
+      "check:" <> Base.encode16(:crypto.hash(:sha256, command["key"] <> obs), case: :lower)
+  end
+
+  defp present_receipt(state, owner, agent, command, obs, target) do
+    alias SalixIM.ConversationPGStore
+    scope = ConversationPGStore.new(state.group_id, state.conversation_id)
+    key = command["key"]
+    id = command["request_id"]
+    router = "idempotency:router-input:mail-interaction:" <> key <> ":" <> id
+    direct = "client_request:proactive-direct:" <> id
+    code = "client_request:proactive-code:" <> id
+
+    with {:ok, messages} <-
+           ConversationPGStore.messages_by_request_identities(scope, [router, direct, code],
+             strict: true
+           ),
+         {:ok, participant} <- unique_membership_id(state, {:agent, agent}) do
+      Enum.reduce_while(messages, {:ok, %{}}, fn msg, {:ok, acc} ->
+        meta = msg["metadata"]
+        identity = msg["request_identity"]
+
+        generation =
+          cond do
+            not is_map(meta) or meta["mail_source"] != key or meta["proactive_owner"] != owner ->
+              :unknown
+
+            identity == router and msg["actor_type"] == "system" and msg["kind"] == "app_event" and
+              meta["event_type"] == "mail.present" and is_integer(meta["generation"]) and
+                match?(%{"participant_ids" => [^participant]}, msg["delivery_filter"]) ->
+              {:ok, meta["generation"]}
+
+            identity in [direct, code] and meta["proactive_direct"] == true and
+              msg["actor_type"] == "agent" and msg["kind"] == "message" and
+              msg["agent_id"] == agent and is_nil(acc["home_message_id"]) ->
+              prefix =
+                if identity == code, do: "proactive-code-ctx:", else: "proactive-direct-ctx:"
+
+              direct_generation(scope, prefix, msg, obs, target)
+
+            true ->
+              :unknown
+          end
+
+        case generation do
+          {:ok, ^target} when identity == router ->
+            {:cont, {:ok, Map.put(acc, "presented_seq", msg["seq"])}}
+
+          {:ok, current} when current in [target, :partial] ->
+            if is_nil(command["direct_home"]) or
+                 exact_home_retry?(command, owner, agent, participant, msg) do
+              receipt =
+                acc
+                |> Map.put_new("presented_seq", msg["seq"])
+                |> Map.put("home_message_id", msg["message_id"])
+                |> Map.put(:partial, current == :partial)
+
+              {:cont, {:ok, receipt}}
+            else
+              {:halt, {:error, :delivery_state_unknown}}
+            end
+
+          {:ok, prior} when is_integer(prior) and prior > 0 ->
+            if check_identity?(command, obs) do
+              witness = %{"generation" => prior, "message_id" => msg["message_id"]}
+              {:cont, {:ok, Map.put_new(acc, "covered_by", witness)}}
+            else
+              {:halt, {:error, :delivery_state_unknown}}
+            end
+
+          {:error, _} = error ->
+            {:halt, error}
+
+          _ ->
+            {:halt, {:error, :delivery_state_unknown}}
+        end
+      end)
+    end
+  end
+
+  # A legacy Home message alone has no generation. Only its linked context can
+  # prove an earlier delivery. Without context only an exact retry can append it.
+  defp direct_generation(scope, prefix, msg, obs, target) do
+    meta = msg["metadata"]
+    home = msg["message_id"]
+    key = meta["mail_source"]
+    owner = meta["proactive_owner"]
+    identity = "idempotency:" <> prefix <> home
+
+    case SalixIM.ConversationPGStore.messages_by_request_identities(scope, [identity],
+           strict: true
+         ) do
+      {:ok, []} ->
+        if is_integer(target) and meta["generation"] in [nil, target],
+          do: {:ok, :partial},
+          else: :unknown
+
+      {:ok, [ctx]} ->
+        input = ctx["agent_input"]
+
+        with %{"actor_type" => "system", "kind" => "app_event"} <- ctx,
+             %{
+               "context_only" => true,
+               "mail_source" => ^key,
+               "proactive_owner" => ^owner,
+               "home_message_id" => ^home
+             } <- ctx["metadata"],
+             true <- is_map(input),
+             payload when is_binary(payload) <- input[:content] || input["content"],
+             {:ok, %{"msg_id" => ^home, "key" => ^key, "obs" => ^obs, "generation" => generation}}
+             when is_integer(generation) <- Jason.decode(payload),
+             true <- meta["generation"] in [nil, generation] do
+          {:ok, generation}
+        else
+          _ -> :unknown
+        end
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp exact_home_retry?(command, owner, agent, participant, msg) do
+    with {:ok, attrs} <- ConversationMessage.prepare(direct_home_attrs(command, owner, agent)) do
+      rec =
+        attrs |> Map.put("participant_id", participant) |> Map.reject(fn {_, v} -> is_nil(v) end)
+
+      ConversationMessage.request_identity(rec) == msg["request_identity"] and
+        ConversationMessage.request_fingerprint(rec) == msg["request_fingerprint"]
+    else
+      _ -> false
+    end
+  end
+
+  defp finish_pending_present(state, entry, receipt, mode, repair? \\ false) do
     at = now()
 
     effects =
       if is_map(mode) do
-        Map.merge(Map.delete(receipt, "home_message_id"), %{
+        Map.merge(Map.drop(receipt, ~w(home_message_id covered_by)), %{
           "state" => "handled",
           "generation" => entry["generation"] + 1,
           "changed_at" => at,
@@ -4361,8 +4532,12 @@ defmodule SalixIM.ConversationActor do
         receipt
       end
 
-    with :ok <- mail_schedule_effect(state, entry, entry["pending"]["command"]),
-         do: commit_reserved_mail(state, entry, effects, [])
+    if repair? do
+      effects
+    else
+      with :ok <- mail_schedule_effect(state, entry, entry["pending"]["command"]),
+           do: commit_reserved_mail(state, entry, effects, [])
+    end
   end
 
   defp commit_reserved_mail(state, entry, effects, opts) do
@@ -4384,7 +4559,10 @@ defmodule SalixIM.ConversationActor do
                else: {:error, :mail_source_changed}
            end) do
       publish_conversation_status(state, updated)
-      {:ok, MailInteraction.public(MailInteraction.raw_entry(updated, key))}
+
+      if prior = effects["covered_by"],
+        do: {:error, {:already_presented, prior}},
+        else: {:ok, MailInteraction.public(MailInteraction.raw_entry(updated, key))}
     end
   end
 
@@ -4418,7 +4596,10 @@ defmodule SalixIM.ConversationActor do
          :ok <- check_direct_home_preconditions(state, group, command),
          snapshot = ConversationStore.load_raw(state.store_pid),
          :ok <- check_prior_due(state, owner_id, command, snapshot),
-         :ok <- resume_present(state, owner_id, agent_id, command, snapshot, opts[:recovery]),
+         resume
+         when resume == :ok or is_map_key(resume, "covered_by") or
+                is_map_key(resume, "resolution") <-
+           resume_present(state, owner_id, agent_id, command, snapshot, opts[:recovery]),
          eviction_opts = mail_eviction_opts(snapshot, agent_id, owner_id, command),
          {:ok, _previous, reserved} <-
            ConversationStore.update_with_previous(state.store_pid, fn current ->
@@ -4545,6 +4726,8 @@ defmodule SalixIM.ConversationActor do
               }
               |> Map.reject(fn {_, value} -> value in [nil, ""] end)
 
+            # A context repair must succeed before we record coverage or close the reservation.
+            effects = if resume == :ok, do: effects, else: resume
             commit_reserved_mail(state, value, effects, eviction_opts)
           end
 
@@ -5087,6 +5270,29 @@ defmodule SalixIM.ConversationActor do
     end
   end
 
+  defp direct_home_attrs(command, owner_id, router_agent_id) do
+    direct = command["direct_home"]
+
+    home_metadata =
+      (direct["metadata"] || %{})
+      |> Map.put("mail_source", command["key"])
+      |> Map.put("proactive_owner", owner_id)
+      |> Map.put("proactive_automatic", command["automatic"] == true)
+      |> due_metadata(command)
+
+    client_request_prefix = direct_string(direct["client_request_prefix"], "station-task:")
+
+    %{
+      "kind" => "message",
+      "actor_type" => "agent",
+      "agent_id" => router_agent_id,
+      "content" => direct["content"] || [],
+      "client_request_id" => client_request_prefix <> command["request_id"],
+      "delivery_filter" => %{"participant_ids" => []},
+      "metadata" => home_metadata
+    }
+  end
+
   # Server-owned direct Home projection for admitted still.fail stops:
   # 1) idempotently append the pre-built Home message as the Router (zero wake)
   # 2) before MailInteraction commit, idempotently stage a compact 1-line
@@ -5099,25 +5305,7 @@ defmodule SalixIM.ConversationActor do
 
     with :ok <- mail_schedule_effect(state, value, command),
          {:ok, router_pid} <- unique_membership_id(state, {:agent, router_agent_id}) do
-      home_metadata =
-        (direct["metadata"] || %{})
-        |> Map.put("mail_source", command["key"])
-        |> Map.put("proactive_owner", owner_id)
-        |> Map.put("proactive_automatic", command["automatic"] == true)
-        |> due_metadata(command)
-
-      client_request_prefix = direct_string(direct["client_request_prefix"], "station-task:")
-
-      home_attrs = %{
-        "kind" => "message",
-        "actor_type" => "agent",
-        "agent_id" => router_agent_id,
-        "content" => direct["content"] || [],
-        "client_request_id" => client_request_prefix <> command["request_id"],
-        "delivery_filter" => %{"participant_ids" => []},
-        "metadata" => home_metadata
-      }
-
+      home_attrs = direct_home_attrs(command, owner_id, router_agent_id)
       {home_reply, state} = append_owned_message(state, home_attrs, router_agent_id)
       {home_reply, state} = finish_owned_append(home_reply, state)
 
@@ -8047,6 +8235,9 @@ defmodule SalixIM.ConversationActor do
         "participant_id" => participant_id,
         "source_message_id" => source_id
       })
+      |> then(fn map ->
+        if state.preset_reflection? == true, do: Map.put(map, "min_tier", "high"), else: map
+      end)
 
     payload |> Map.delete(:session_id) |> Map.put(:trusted_origin, origin)
   end

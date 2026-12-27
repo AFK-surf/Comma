@@ -35,6 +35,7 @@ extern "C" fn comma_duplex_close(h : Int) -> Unit
 extern "C" fn comma_mactls_wrap(fd : Int, host : Ptr, verify_cert : Int, err_buf : Ptr, err_cap : Int) -> Int
 extern "C" fn comma_mactls_read(h : Int, buf : Ptr, cap : Int) -> Int
 extern "C" fn comma_mactls_write(h : Int, buf : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int
+extern "C" fn comma_mactls_set_timeout(h : Int, write : Int, timeout_ms : Int) -> Int
 extern "C" fn comma_mactls_protocol(h : Int, buf : Ptr, cap : Int) -> Int
 extern "C" fn comma_mactls_close(h : Int) -> Unit
 extern "C" fn comma_test_tls_listen(host : Ptr, port : Int, cert : Ptr, key : Ptr, out_port : Ptr, err_buf : Ptr, err_cap : Int) -> Int
@@ -571,9 +572,12 @@ pub fn plain_set_write_timeout(fd : Int, timeout_ms : Int) -> Bool {
 }
 
 ///|
-/// Configures `SO_SNDTIMEO` on a TLS session's underlying TCP descriptor.
+/// How long a write of a TLS connection may go with nothing taken before it fails (`timeout_ms <= 0`: as long as it
+/// takes); after one that failed, nothing more is written.
 pub fn secure_set_write_timeout(c : SecureConn, timeout_ms : Int) -> Bool {
-  unsafe { comma_sock_set_write_timeout(c.fd, timeout_ms) } == 0
+  let sock = unsafe { comma_sock_set_write_timeout(c.fd, timeout_ms) } == 0
+  let tls = unsafe { comma_mactls_set_timeout(c.handle, 1, timeout_ms) } == 0
+  sock && tls
 }
 
 ///|
@@ -583,9 +587,11 @@ pub fn plain_set_read_timeout(fd : Int, timeout_ms : Int) -> Bool {
 }
 
 ///|
-/// Configures `SO_RCVTIMEO` on a TLS session's underlying TCP descriptor (`timeout_ms <= 0` clears).
+/// How long a read of a TLS connection may wait before it ends with nothing (`timeout_ms <= 0`: as long as it takes).
 pub fn secure_set_read_timeout(c : SecureConn, timeout_ms : Int) -> Bool {
-  unsafe { comma_sock_set_read_timeout(c.fd, timeout_ms) } == 0
+  let sock = unsafe { comma_sock_set_read_timeout(c.fd, timeout_ms) } == 0
+  let tls = unsafe { comma_mactls_set_timeout(c.handle, 0, timeout_ms) } == 0
+  sock && tls
 }
 
 // --- Full-duplex non-blocking TLS/TCP stream (single-thread owner + Send-safe DuplexWaker) ---------------------------

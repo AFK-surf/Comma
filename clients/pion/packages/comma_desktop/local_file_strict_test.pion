@@ -131,12 +131,10 @@ test "local files strict: a record that is a link is not one, and nothing is don
   debug_assert(ls_fs_exists(s.root + "/objects/" + e.object_id) && ls_fs_kind(p) == "other", "the object or the link went")
 }
 
-test "local files strict: a registration the server took is one only once its record is written" {
+test "local files strict: a registration the server took is one only once its record is written" (w : World) {
   // (the object gone, the record not a valid draft, or the write failing: the send ends ambiguous, nothing sent, the
   // snapshot as it was; registration.ts:166-172)
   for kind in ["object gone", "record invalid", "write fails"] {
-    // (the write is made to fail by the directory's mode, which Windows has not; the other two run there)
-    if kind == "write fails" && desktop_os() == DesktopOs::Windows { continue }
     let dir = lfc_dir()
     let (st, events) = lfs_ready_worker(dir)
     let src = dir + "/a.txt"
@@ -150,12 +148,12 @@ test "local files strict: a registration the server took is one only once its re
     match kind {
       "object gone" => { let _ = ls_fs_remove(st.snapshots.root + "/objects/" + oid) }
       "record invalid" => { let _ = fs_write_atomic(rec, ls_fs_read_text(rec).unwrap_or("").replace("{", "{\"extra\":true,"), mode_0600=true) }
-      _ => { let _ = unsafe { comma_browser_chmod_path(entries.as_cstr(), 365) } }
+      _ => { debug_assert(px_shut(w, entries, write=true), "shut to writes") }
     }
     let before = ls_fs_read_text(rec)
     events.clear()
     station_step_at(1100L, "", st, StationCmd::LocalFileRefResult(7, r, 0, ""), emit)
-    let _ = unsafe { comma_browser_chmod_path(entries.as_cstr(), 448) }
+    px_open(w, entries)
     let failed = match lfs_last(events) {
       Some(StationEv::LocalFilesFailed(7, "conv_1", "local_file_ambiguous")) => events.length() == 1
       _ => false
@@ -250,26 +248,23 @@ test "local files strict: one file's unanswered registration says nothing of the
   debug_assert(a != b && a_state == "registered" && b_gone, "A registered at its second ask, B refused and released: " + a_state)
 }
 
-test "local files strict: a binding that fails loses nothing: registered, kept to eight days from its registering" {
+test "local files strict: a binding that fails loses nothing: registered, kept to eight days from its registering" (w : World) {
   let dir = lfc_dir()
   let s = LocalFileSnapshotStore::new(dir)
   let r = 1000000L
   let e = lfc_snap(s, dir, "unbound", r - 1000L)
   debug_assert(s.mark_state(e.local_file_ref, "registered", now_ms=r).is_ok(), "registered")
   let entries = s.root + "/entries"
-  // (the binding is made to fail by the directory's mode, which Windows has not; what the record is kept to runs there)
-  if desktop_os() != DesktopOs::Windows {
-    let _ = unsafe { comma_browser_chmod_path(entries.as_cstr(), 365) }
-    let bound = s.mark_state(e.local_file_ref, "bound", now_ms=r + LOCAL_FILE_DRAFT_TTL_MS + 1000L)
-    let _ = unsafe { comma_browser_chmod_path(entries.as_cstr(), 448) }
-    debug_assert(bound.is_err() && lfc_state(s, e) == "registered", "the binding wrote")
-  }
+  debug_assert(px_shut(w, entries, write=true), "shut to writes")
+  let bound = s.mark_state(e.local_file_ref, "bound", now_ms=r + LOCAL_FILE_DRAFT_TTL_MS + 1000L)
+  px_open(w, entries)
+  debug_assert(bound.is_err() && lfc_state(s, e) == "registered", "the binding wrote")
   // (the Electron app's bound record goes at min(commit, R + 24 h) + 7 days <= R + 8 days at the latest)
   debug_assert(s.cleanup_expired(r + 8L * LOCAL_FILE_DRAFT_TTL_MS - 1L) == 0 && lfc_there(s, e), "gone before R + 8 days")
   debug_assert(s.cleanup_expired(r + 8L * LOCAL_FILE_DRAFT_TTL_MS) == 1 && lfc_gone(s, e), "kept past R + 8 days")
 }
 
-test "local files strict: an object left by a removed record is taken by a later pass over the objects that reaches it" {
+test "local files strict: an object left by a removed record is taken by a later pass over the objects that reaches it" (w : World) {
   let dir = lfc_dir()
   let s = LocalFileSnapshotStore::new(dir)
   let t0 = 1000000L
@@ -286,13 +281,9 @@ test "local files strict: an object left by a removed record is taken by a later
   let (_, done0) = s.cleanup_startup(now, fn(_ : String) { t0 }, limit=1)
   debug_assert(!done0, "the objects' pass ended in one batch of one")
   // (the record goes, its object does not)
-  let _ = unsafe { comma_browser_chmod_path(objects.as_cstr(), 365) }
+  debug_assert(px_shut(w, objects, write=true), "shut to writes")
   let n = s.cleanup_expired(now)
-  let _ = unsafe { comma_browser_chmod_path(objects.as_cstr(), 448) }
-  // (no mode keeps the object on Windows: put back, the same orphan for the passes below)
-  if desktop_os() == DesktopOs::Windows {
-    let _ = native_write_private(objects + "/" + gone.object_id, "left".to_bytes())
-  }
+  px_open(w, objects)
   debug_assert(n == 1 && !ls_fs_exists(s.root + "/entries/" + gone.object_id + ".json") && ls_fs_exists(objects + "/" + gone.object_id), "record gone, object left")
   // (this launch's pass goes on past it to its end: the orphan behind its cursor is not taken)
   let mut done = false
@@ -368,11 +359,7 @@ test "local files strict: a managed directory that is a link is not walked into"
   debug_assert(n == 0 && done && ls_fs_exists(victim), "removed " + n.to_string() + " through a link")
 }
 
-test "local files r4: T1 handle check rejects unreadable chmod 000 object and keeps draft bytes unchanged" {
-  // (POSIX: Windows has no mode bits that shut a directory or a file to its owner)
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
+test "local files r4: T1 handle check rejects unreadable chmod 000 object and keeps draft bytes unchanged" (w : World) {
   let dir = lfc_dir()
   let (st, events) = lfs_ready_worker(dir)
   let emit = fn(ev : StationEv) { events.push(ev) }
@@ -385,9 +372,9 @@ test "local files r4: T1 handle check rejects unreadable chmod 000 object and ke
   let entry_path = st.snapshots.root + "/entries/" + obj_id + ".json"
   let obj_path = st.snapshots.root + "/objects/" + obj_id
   let before = ls_fs_read_text(entry_path).unwrap_or("")
-  debug_assert(unsafe { comma_browser_chmod_path(obj_path.as_cstr(), 0) } == 0, "chmod 000")
+  debug_assert(px_shut(w, obj_path), "shut")
   station_step_at(1100L, "", st, StationCmd::LocalFileRefResult(11, ref_id, 0, ""), emit)
-  let _ = unsafe { comma_browser_chmod_path(obj_path.as_cstr(), 384) }
+  px_open(w, obj_path)
   let failed_ambiguous = match lfs_last(events) {
     Some(StationEv::LocalFilesFailed(11, _, "local_file_ambiguous")) => true
     _ => false
@@ -496,4 +483,40 @@ test "local files r4: T1 handle check opens non-blocking and rejects writerless 
   }
   debug_assert(failed_ambiguous, "FIFO object must fail send as local_file_ambiguous without hanging")
   debug_assert(ls_fs_read_text(entry_path).unwrap_or("") == before, "draft record bytes must stay unchanged")
+}
+
+test "local files strict: a record that is no plain file is no record, even a link to one that is" (w : World) {
+  let dir = lfc_dir()
+  let s = LocalFileSnapshotStore::new(dir)
+  let e = lfc_snap(s, dir, "note", 1000L)
+  let rec = s.root + "/entries/" + e.object_id + ".json"
+  debug_assert(s.read_record_strict(e.local_file_ref) is LfsRead::Valid(_, _), "a plain file: read")
+  let moved = dir + "/moved.json"
+  debug_assert(ls_fs_rename(rec, moved) && px_link(w, moved, rec), "a link in its place")
+  debug_assert(s.read_record_strict(e.local_file_ref) is LfsRead::Invalid, "a link: none")
+  debug_assert(s.mark_state(e.local_file_ref, "registered", now_ms=1000L).is_err(), "and not written through")
+  debug_assert(ls_fs_remove(rec) && fs_mkdir_private(rec), "a directory in its place")
+  debug_assert(s.read_record_strict(e.local_file_ref) is LfsRead::Invalid, "a directory: none")
+  debug_assert(ls_fs_rmdir_empty(rec) && s.read_record_strict(e.local_file_ref) is LfsRead::Missing, "nothing there: missing")
+}
+
+test "local files strict: a record that cannot be read is not taken for none, whichever of its places is shut" (w : World) {
+  let dir = lfc_dir()
+  let s = LocalFileSnapshotStore::new(dir)
+  let e = lfc_snap(s, dir, "note", 1000L)
+  let entries = s.root + "/entries"
+  let rec = entries + "/" + e.object_id + ".json"
+  // (the store: its `entries` not told of; `entries`: the record not told of; the record alone: there, and not read)
+  for shut in [s.root, entries, rec] {
+    debug_assert(px_shut(w, shut), "shut: " + shut)
+    // (as root a mode stops nothing: then there is nothing to show)
+    let root = desktop_os() != DesktopOs::Windows && ls_fs_read_text(rec) is Some(_)
+    let read = s.read_record_strict(e.local_file_ref)
+    let marked = s.mark_state(e.local_file_ref, "registered", now_ms=1000L)
+    px_open(w, shut)
+    debug_assert(root || read is LfsRead::Unknown, "not known, with this shut: " + shut)
+    debug_assert(root || marked.is_err(), "and not written over, with this shut: " + shut)
+    debug_assert(root || (s.read_record_strict(e.local_file_ref) is LfsRead::Valid(x, _) && x.state == "draft"), "as it was once open again: " + shut)
+  }
+  px_done(w, dir)
 }

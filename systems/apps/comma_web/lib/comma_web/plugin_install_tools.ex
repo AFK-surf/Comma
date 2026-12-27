@@ -12,10 +12,14 @@ defmodule CommaWeb.PluginInstallTools do
   Blender) is installed from Comma on that computer, so it gets no card.
   The card's install is the Plugins page's; `Comma.Plugins.install/4` ends
   every call waiting for the plugin.
+
+  Feishu and Lark also get a card when they are installed but the owner's own
+  account is not signed in: the same card then goes on with the scan that is
+  missing, and the sign-in ends the call.
   """
 
   alias Comma.{Accounts, Workspaces}
-  alias CommaWeb.ChannelLinkTools
+  alias CommaWeb.{ChannelLinkTools, PluginConnections}
   alias SalixAgent.{GroupContext, PluginStore}
   alias SalixIM.Conversations
 
@@ -31,27 +35,41 @@ defmodule CommaWeb.PluginInstallTools do
           {:error, {:unknown_plugin, Enum.map(plugins, &listed/1)}}
 
         %{"installed" => true} = plugin ->
-          {:ok, %{"status" => "installed", "plugin" => brief(plugin)}}
+          if PluginConnections.sign_in_needed?(workspace, user["id"], plugin_id),
+            do: {:ok, pending(plugin, workspace, target_conversation_id)},
+            else: {:ok, installed(plugin)}
 
         plugin ->
-          if device_plugin?(workspace, plugin_id) do
-            {:error, {:device_plugin, plugin["name"]}}
-          else
-            pending = %{
-              "status" => "pending",
-              "plugin" => brief(plugin),
-              "workspace_id" => workspace["id"]
-            }
-
-            pending =
-              if is_binary(target_conversation_id) and target_conversation_id != "",
-                do: Map.put(pending, "conversation_id", target_conversation_id),
-                else: pending
-
-            {:ok, pending}
-          end
+          if device_plugin?(workspace, plugin_id),
+            do: {:error, {:device_plugin, plugin["name"]}},
+            else: {:ok, pending(plugin, workspace, target_conversation_id)}
       end
     end
+  end
+
+  # Whether they can be sent for depends on their grant and the organization's
+  # policy at that time: `personal_im` checks both on each call.
+  defp installed(%{"id" => id} = plugin) when id in ["feishu", "lark"] do
+    %{
+      "status" => "installed",
+      "plugin" => brief(plugin),
+      "message" =>
+        "The owner's own #{plugin["name"]} account is signed in to Comma; no CLI, App ID or App Secret is needed. Read with im_api.#{id}.*. This does not say that sending as them is allowed: only the personal_im tools, when you have them, decide that."
+    }
+  end
+
+  defp installed(plugin), do: %{"status" => "installed", "plugin" => brief(plugin)}
+
+  defp pending(plugin, workspace, target_conversation_id) do
+    pending = %{
+      "status" => "pending",
+      "plugin" => brief(plugin),
+      "workspace_id" => workspace["id"]
+    }
+
+    if is_binary(target_conversation_id) and target_conversation_id != "",
+      do: Map.put(pending, "conversation_id", target_conversation_id),
+      else: pending
   end
 
   defp resolve_requester(plugin_id, ctx) do

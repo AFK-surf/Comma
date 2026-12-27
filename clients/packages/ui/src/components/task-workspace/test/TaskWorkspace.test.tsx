@@ -5,7 +5,7 @@ import { Toaster, toast } from "../../toast";
 import { describe, expect, it, vi } from "vitest";
 import { motionDuration } from "../../../tokens";
 import {
-  CircleDashedIcon,
+  StatusWaitingIcon,
   ExclamationTriangleIcon,
   SettingsSliderHorizontalIcon,
   SquareCursorIcon,
@@ -591,7 +591,7 @@ describe("TaskWorkspace", () => {
       name: "Worker",
     });
     expect(statusEntry).toHaveAttribute("data-appearance", "sidebar");
-    expect(containsIconGlyph(statusEntry, <CircleDashedIcon />)).toBe(true);
+    expect(containsIconGlyph(statusEntry, <StatusWaitingIcon />)).toBe(true);
     expect(containsIconGlyph(workerEntry, <SquareCursorIcon />)).toBe(true);
     await user.click(statusEntry);
 

@@ -56,8 +56,8 @@ export interface FloatingToolbarAnchor {
   viewportH: number;
 }
 
-/** Space the board pill keeps at the top-left, and the HUD pills at the bottom. */
-const TOOLBAR_TOP_INSET = 52;
+/** Top canvas margin and bottom space kept clear for the HUD dock. */
+const TOOLBAR_TOP_INSET = 12;
 const TOOLBAR_BOTTOM_INSET = 92;
 const TOOLBAR_GAP_ABOVE_SELECTION = 66;
 
@@ -80,7 +80,7 @@ const QUICK_EDIT_SPACE = 48;
 
 /**
  * Where the quick edit field opens for a bar at `top`: above the bar when it
- * fits under the board breadcrumb, so it covers neither the selection nor its
+ * fits within the canvas top margin, so it covers neither the selection nor its
  * neighbours; else below the bar.
  */
 export function quickEditPlacement(top: number): "above" | "below" {
@@ -97,6 +97,8 @@ export interface FloatingToolbarProps {
   selectedCount: number;
   canCrop: boolean;
   canResetCrop?: boolean | undefined;
+  /** Hides AI editing actions (Quick edit, Remove BG, Upscale, Split layers) for External Email Guests. */
+  hideAiActions?: boolean | undefined;
   isBusy?: boolean | undefined;
   outerRef?: RefObject<HTMLDivElement | null> | undefined;
   onBarWidthChange?: ((width: number) => void) | undefined;
@@ -191,6 +193,7 @@ export const FloatingToolbar = memo(function FloatingToolbar({
   selectedCount,
   canCrop,
   canResetCrop = false,
+  hideAiActions = false,
   isBusy = false,
   outerRef,
   onBarWidthChange,
@@ -266,7 +269,8 @@ export const FloatingToolbar = memo(function FloatingToolbar({
 
   const showResetCrop = Boolean(single && canResetCrop && onResetCrop);
   const canvasItems = Boolean(onDuplicate || showResetCrop);
-  const hasOverflow = single || canvasItems || Boolean(onDelete);
+  const showSplitLayers = single && !hideAiActions;
+  const hasOverflow = showSplitLayers || canvasItems || Boolean(onDelete);
 
   return (
     <div
@@ -290,32 +294,36 @@ export const FloatingToolbar = memo(function FloatingToolbar({
       >
         {single ? (
           <>
-            <ToolbarAction
-              label={messages.whiteboard_quick_edit()}
-              icon={<BubblePlusIcon />}
-              showLabel
-              emphasized
-              isDisabled={isBusy}
-              testId="whiteboard-action-quick-edit"
-              onPress={() => setQuickEditOpen((v) => !v)}
-            />
-            <ToolbarAction
-              label={messages.whiteboard_remove_bg()}
-              icon={<RemoveBackgroundIcon />}
-              showLabel={!compact}
-              isDisabled={isBusy}
-              testId="whiteboard-action-remove-bg"
-              onPress={() => onEditAction("remove_bg")}
-            />
-            <ToolbarAction
-              label={messages.whiteboard_upscale()}
-              icon={<HdIcon />}
-              showLabel={!compact}
-              isDisabled={isBusy}
-              testId="whiteboard-action-upscale"
-              onPress={() => onEditAction("upscale")}
-            />
-            <ToolbarDivider />
+            {!hideAiActions ? (
+              <>
+                <ToolbarAction
+                  label={messages.whiteboard_quick_edit()}
+                  icon={<BubblePlusIcon />}
+                  showLabel
+                  emphasized
+                  isDisabled={isBusy}
+                  testId="whiteboard-action-quick-edit"
+                  onPress={() => setQuickEditOpen((v) => !v)}
+                />
+                <ToolbarAction
+                  label={messages.whiteboard_remove_bg()}
+                  icon={<RemoveBackgroundIcon />}
+                  showLabel={!compact}
+                  isDisabled={isBusy}
+                  testId="whiteboard-action-remove-bg"
+                  onPress={() => onEditAction("remove_bg")}
+                />
+                <ToolbarAction
+                  label={messages.whiteboard_upscale()}
+                  icon={<HdIcon />}
+                  showLabel={!compact}
+                  isDisabled={isBusy}
+                  testId="whiteboard-action-upscale"
+                  onPress={() => onEditAction("upscale")}
+                />
+                <ToolbarDivider />
+              </>
+            ) : null}
             {canCrop ? (
               <ToolbarAction
                 label={messages.whiteboard_crop()}
@@ -376,7 +384,7 @@ export const FloatingToolbar = memo(function FloatingToolbar({
                     else if (key === "delete") onDelete?.();
                   }}
                 >
-                  {single ? (
+                  {showSplitLayers ? (
                     <MenuItem
                       id="split-layers"
                       icon={<LayersTwoIcon />}
@@ -385,7 +393,7 @@ export const FloatingToolbar = memo(function FloatingToolbar({
                       {messages.whiteboard_split_layers()}
                     </MenuItem>
                   ) : null}
-                  {single && canvasItems ? <MenuSeparator /> : null}
+                  {showSplitLayers && canvasItems ? <MenuSeparator /> : null}
                   {onDuplicate ? (
                     <MenuItem
                       id="duplicate"
@@ -407,7 +415,7 @@ export const FloatingToolbar = memo(function FloatingToolbar({
                   ) : null}
                   {onDelete ? (
                     <>
-                      {single || canvasItems ? <MenuSeparator /> : null}
+                      {showSplitLayers || canvasItems ? <MenuSeparator /> : null}
                       <MenuItem
                         id="delete"
                         icon={<TrashCanIcon />}

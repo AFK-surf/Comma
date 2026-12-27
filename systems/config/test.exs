@@ -219,7 +219,8 @@ config :comma_web,
   port: 0,
   api_token: "test-token",
   session_cookie: [secure: false],
-  colab_install_reconciler_enabled: false
+  colab_install_reconciler_enabled: false,
+  whiteboard_ai_activity_tick: false
 
 config :comma_core, :auth,
   challenge_store: Comma.AuthChallengeStore.Memory,

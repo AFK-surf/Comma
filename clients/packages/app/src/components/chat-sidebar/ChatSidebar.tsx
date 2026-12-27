@@ -122,6 +122,7 @@ import {
   parseSystemFileLink,
 } from "../links/useLinkPreview";
 import { AscPanel, type AscTaskTarget } from "../app-store-connect/AscPanel";
+import { WhiteboardFlyPortal } from "../whiteboard/WhiteboardFlyPortal";
 import { WhiteboardPanel } from "../whiteboard/WhiteboardPanel";
 import {
   defaultConversationBoardId,
@@ -930,6 +931,7 @@ export function ChatSidebarSurface({
   ]);
   return (
     <AscHandOffContext.Provider value={ascHandOff}>
+      <WhiteboardFlyPortal />
       <RightSidebar
         activeTab={activeTab}
         ariaLabel="Chat sidebar"
@@ -1161,7 +1163,7 @@ export function ChatSidebarSurface({
                     conversationId={page.conversationId}
                     boardId={page.boardId}
                     initialTitle={page.title}
-                    isActive={shown}
+                    isActive={open && shown}
                     onTitleChange={(nextTitle) =>
                       updateWhiteboardTitle(displayedHost, page.id, nextTitle)
                     }

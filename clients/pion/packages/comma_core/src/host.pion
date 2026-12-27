@@ -195,6 +195,7 @@ pub enum Effect {
   // Ends the call's socket and desktop audio devices (`graceful = true` drains queued `session.end` + Close(1000) first).
   VoiceCallClose(Int, Bool)
   LiveControlOpen(Int, Int, String, String, String); LiveControlSend(Int, String); LiveControlSendBinary(Int, ImmBytes); LiveControlClose(Int)
+  WhiteboardWsOpen(Int, String); WhiteboardWsSend(Int, String); WhiteboardWsClose(Int)
   // This device's endpoint on the mesh (id, its 32-byte key in hex ("" the host makes one), the control plane's
   // relays, its route policy): answered by `MeshOpened`.
   MeshOpen(Int, String, Array[String], String)
@@ -269,6 +270,7 @@ pub enum Input {
   VoiceCallMessage(Int, String)
   VoiceCallClosed(Int, Int, String)
   LiveControlOpened(Int); LiveControlFrame(Int, String); LiveControlClosed(Int, Int, String)
+  WhiteboardWsOpened(Int); WhiteboardWsFrame(Int, String); WhiteboardWsClosed(Int, Int, String)
   // The endpoint is bound: its id and the key it was bound with (hex), or why not.
   MeshOpened(Int, Result[(String, String), String])
   MeshDone(Int, MeshResult)

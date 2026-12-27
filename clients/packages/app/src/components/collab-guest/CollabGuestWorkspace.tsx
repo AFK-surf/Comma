@@ -3,7 +3,11 @@ import { AiInput } from "@comma/ui/components/ai-input";
 import { Button } from "@comma/ui/components/Button";
 import { ContentHeader } from "@comma/ui/components/content-header";
 import { FileTypeIcon } from "@comma/ui/components/file-type-icon";
-import { MoreHorizontalIcon } from "@comma/ui/components/icons";
+import {
+  CrossLargeIcon,
+  MoreHorizontalIcon,
+  SquareGridCircleIcon,
+} from "@comma/ui/components/icons";
 import {
   Menu,
   MenuItem,
@@ -22,9 +26,29 @@ import {
 import type { ConversationFileSource } from "../../runtime-files/fileSources";
 import { ShellIconButton } from "../ShellIconButton";
 import { UserAvatar } from "../UserAvatar";
+import { useOptionalCommaClientSettings } from "../commaClientSettings";
 import { formatAttachmentSize } from "../chat/thread/attachments/attachmentLabels";
 import { ConversationThread } from "../chat/thread/ConversationThread";
-import { ThreadWorkerNameContext } from "../chat/thread/threadContexts";
+import {
+  ThreadWhiteboardOpenContext,
+  ThreadWorkerNameContext,
+  type ThreadWhiteboardOpenTarget,
+} from "../chat/thread/threadContexts";
+import {
+  createGuestWhiteboardClient,
+  type WhiteboardClient,
+} from "../whiteboard/whiteboardApi";
+import { defaultConversationBoardId } from "../whiteboard/engine/schema";
+import {
+  WhiteboardPanel,
+  type WhiteboardFocusTarget,
+} from "../whiteboard/WhiteboardPanel";
+import { WhiteboardFlyPortal } from "../whiteboard/WhiteboardFlyPortal";
+import {
+  pressedMedia,
+  whiteboardBoardKey,
+  whiteboardFly,
+} from "../whiteboard/whiteboardFlyTransition";
 import { RouterDisplayNameProvider } from "../router-identity/RouterIdentityProvider";
 import {
   InlineTaskLinkAdapterProvider,
@@ -146,6 +170,7 @@ export function CollabGuestWorkspace({
   uploading,
   uploadError,
   onClearUploadError,
+  whiteboardEnabled,
 }: {
   client: CollabGuestClient;
   sessionToken: string;
@@ -160,16 +185,75 @@ export function CollabGuestWorkspace({
   uploading: boolean;
   uploadError: string | null;
   onClearUploadError: () => void;
+  whiteboardEnabled?: boolean | undefined;
 }) {
   const messages = useCommaMessages();
+  const clientSettings = useOptionalCommaClientSettings();
+  const isWhiteboardEnabled =
+    whiteboardEnabled ?? clientSettings?.whiteboardEnabled === true;
   const [draft, setDraft] = useState("");
   const [sendError, setSendError] = useState<string | null>(null);
   const [clientFileError, setClientFileError] = useState<string | null>(null);
+  const [whiteboardOpen, setWhiteboardOpen] = useState(false);
+  const effectiveWhiteboardOpen = isWhiteboardEnabled && whiteboardOpen;
+  const [pendingGuestFocusTarget, setPendingGuestFocusTarget] =
+    useState<WhiteboardFocusTarget | null>(null);
+  const focusSeqRef = useRef(0);
+  // The picture of the last press: what "Edit in Whiteboard" is about.
+  const pressedMediaRef = useRef<ReturnType<typeof pressedMedia>>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const routeRef = useRef<HTMLElement | null>(null);
   const fold = useTaskPanelFold(routeRef, true);
-  const panelOpen = useTaskPanelOpen(fold);
+  const panelOpen = useTaskPanelOpen(fold) && !effectiveWhiteboardOpen;
   const { task } = taskData;
+  // Mirrors backend `Comma.Collaborations.open_task` (`closed_status?`):
+  // completed tasks remain readable/collaborative; only cancelled/archived/deleted are closed.
+  const taskEnded =
+    task.status === "cancelled" ||
+    task.status === "archived" ||
+    task.status === "deleted";
+
+  const guestWhiteboardClient: WhiteboardClient = useMemo(
+    () => createGuestWhiteboardClient(client, sessionToken),
+    [client, sessionToken]
+  );
+  const guestBoardId = useMemo(
+    () => defaultConversationBoardId(task.conversation_id),
+    [task.conversation_id]
+  );
+  const openGuestWhiteboard = useCallback(
+    (target: ThreadWhiteboardOpenTarget) => {
+      if (!isWhiteboardEnabled) return;
+      const msg = messagesList.find((entry) => entry.id === target.messageId);
+      const attachment = msg?.attachments[target.attachmentIndex];
+      const media = pressedMediaRef.current;
+      const naturalWidth =
+        media instanceof HTMLVideoElement ? media.videoWidth : media?.naturalWidth;
+      const naturalHeight =
+        media instanceof HTMLVideoElement ? media.videoHeight : media?.naturalHeight;
+      // Before the pane opens: the chat reflows beside it.
+      const flightId = whiteboardFly.begin({
+        boardKey: whiteboardBoardKey(task.group_id, guestBoardId),
+        mediaKey: `${target.messageId}:${target.attachmentIndex}`,
+        media,
+      });
+      focusSeqRef.current += 1;
+      setPendingGuestFocusTarget({
+        messageId: target.messageId,
+        attachmentIndex: target.attachmentIndex,
+        filePath: attachment?.path,
+        fileName: target.fileName,
+        mimeType: attachment?.mimeType,
+        kind: attachment?.mimeType?.startsWith("video/") ? "video" : "image",
+        naturalWidth,
+        naturalHeight,
+        flightId,
+        requestId: focusSeqRef.current,
+      });
+      setWhiteboardOpen(true);
+    },
+    [guestBoardId, isWhiteboardEnabled, messagesList, task.group_id]
+  );
 
   const appHref = useCallback(
     (appId: string, version: number | undefined) =>
@@ -240,8 +324,12 @@ export function CollabGuestWorkspace({
       className="comma-chat-route comma-collab-guest flex min-h-0 w-full min-w-0 flex-1 flex-col bg-main-panel-bg"
       data-testid="collab-guest-workspace"
       data-variant="route"
+      onClickCapture={(event) => {
+        pressedMediaRef.current = pressedMedia(event.target) ?? pressedMediaRef.current;
+      }}
       ref={routeRef}
     >
+      <WhiteboardFlyPortal />
       <input
         className="hidden"
         onChange={(event) => void handleFileChange(event)}
@@ -258,6 +346,18 @@ export function CollabGuestWorkspace({
             · {messages.collab_guest_hosted_by({ host: task.host_name })}
           </span>
         </div>
+        {isWhiteboardEnabled ? (
+          <Button
+            aria-pressed={effectiveWhiteboardOpen}
+            data-testid="collab-guest-whiteboard-toggle"
+            hierarchy={effectiveWhiteboardOpen ? "secondary-gray" : "tertiary-gray"}
+            iconLeading={<SquareGridCircleIcon className="size-4" />}
+            onPress={() => setWhiteboardOpen((open) => !open)}
+            size="small"
+          >
+            {messages.whiteboard_edit_entry()}
+          </Button>
+        ) : null}
         {/* A narrow page folds the details behind the header's trigger, as a Task's route does. */}
         {panelOpen ? null : (
           <DialogTrigger>
@@ -283,32 +383,40 @@ export function CollabGuestWorkspace({
           </DialogTrigger>
         )}
       </ContentHeader>
-      <div className="comma-chat-body" data-panel-open={panelOpen ? "true" : "false"}>
+      <div
+        className="comma-chat-body relative"
+        data-panel-open={panelOpen ? "true" : "false"}
+        data-whiteboard-open={effectiveWhiteboardOpen ? "true" : "false"}
+      >
         <div className="comma-chat-main" data-testid="collab-guest-thread">
           {/* Comma's replies wear its name, as the guest asks it by: "@Comma". */}
           <RouterDisplayNameProvider value="Comma">
             <ThreadWorkerNameContext.Provider value="Comma">
-              <InlineTaskLinkAdapterProvider adapter={passiveInlineTaskLinkAdapter}>
-                <ConversationThread
-                  afterMessages={
-                    chatMessages.length === 0 ? (
-                      <p className="text-sm text-tertiary">
-                        {messages.collab_guest_messages_empty()}
-                      </p>
-                    ) : null
-                  }
-                  conversationId={GUEST_SCOPE}
-                  conversationKind="agent_task"
-                  defaultAssistantActorRole="worker"
-                  groupId={GUEST_SCOPE}
-                  messages={chatMessages}
-                  onDiscard={noop}
-                  onOpenAttachment={openAttachment}
-                  onRetry={noop}
-                  showMessageActions={false}
-                  workspaceId={GUEST_SCOPE}
-                />
-              </InlineTaskLinkAdapterProvider>
+              <ThreadWhiteboardOpenContext.Provider
+                value={isWhiteboardEnabled ? openGuestWhiteboard : undefined}
+              >
+                <InlineTaskLinkAdapterProvider adapter={passiveInlineTaskLinkAdapter}>
+                  <ConversationThread
+                    afterMessages={
+                      chatMessages.length === 0 ? (
+                        <p className="text-sm text-tertiary">
+                          {messages.collab_guest_messages_empty()}
+                        </p>
+                      ) : null
+                    }
+                    conversationId={GUEST_SCOPE}
+                    conversationKind="agent_task"
+                    defaultAssistantActorRole="worker"
+                    groupId={GUEST_SCOPE}
+                    messages={chatMessages}
+                    onDiscard={noop}
+                    onOpenAttachment={openAttachment}
+                    onRetry={noop}
+                    showMessageActions={false}
+                    workspaceId={GUEST_SCOPE}
+                  />
+                </InlineTaskLinkAdapterProvider>
+              </ThreadWhiteboardOpenContext.Provider>
             </ThreadWorkerNameContext.Provider>
           </RouterDisplayNameProvider>
           <div className="comma-chat-composer-zone">
@@ -361,14 +469,50 @@ export function CollabGuestWorkspace({
             </div>
           </div>
         </div>
-        <aside
-          aria-hidden={!panelOpen}
-          aria-label={messages.task_panel_region()}
-          className="comma-task-panel"
-          data-open={panelOpen ? "true" : "false"}
-        >
-          <div className="comma-task-panel-inner">{panelOpen ? details : null}</div>
-        </aside>
+        {effectiveWhiteboardOpen ? (
+          <div
+            className="comma-collab-guest-whiteboard-pane relative flex min-h-0 min-w-0 flex-1 flex-col border-l border-primary bg-main-panel-bg"
+            data-testid="collab-guest-whiteboard-pane"
+          >
+            <div className="comma-collab-guest-whiteboard-mobile-bar items-center justify-between border-b border-primary px-md py-xs">
+              <span className="text-sm font-medium text-primary">
+                {messages.whiteboard_edit_entry()}
+              </span>
+              <Button
+                aria-label={messages.whiteboard_video_editor_close()}
+                data-testid="collab-guest-whiteboard-close"
+                hierarchy="tertiary-gray"
+                iconLeading={<CrossLargeIcon className="size-4" />}
+                iconOnly
+                onPress={() => setWhiteboardOpen(false)}
+                size="small"
+              />
+            </div>
+            <div className="relative min-h-0 flex-1">
+              <WhiteboardPanel
+                boardId={guestBoardId}
+                conversationId={task.conversation_id}
+                focusTarget={pendingGuestFocusTarget}
+                groupId={task.group_id}
+                hideAiActions
+                initialTitle={task.title}
+                isGuest
+                readOnly={taskEnded}
+                whiteboardClient={guestWhiteboardClient}
+                workspaceId={task.group_id}
+              />
+            </div>
+          </div>
+        ) : (
+          <aside
+            aria-hidden={!panelOpen}
+            aria-label={messages.task_panel_region()}
+            className="comma-task-panel"
+            data-open={panelOpen ? "true" : "false"}
+          >
+            <div className="comma-task-panel-inner">{panelOpen ? details : null}</div>
+          </aside>
+        )}
       </div>
     </section>
   );

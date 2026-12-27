@@ -629,11 +629,25 @@ defmodule SalixIM.ConversationServer do
     end
   end
 
-  def mail_interaction(group_id, conversation_id, owner_id, agent_id, command),
-    do: call(group_id, conversation_id, {:mail_interaction, owner_id, agent_id, command})
+  # Older owners reject the missing top-level key before reserving a check.
+  def mail_interaction(group, home, owner, agent, command) do
+    check =
+      match?(
+        %{"automatic" => true, "action" => "present", "request_id" => "check:" <> _},
+        command
+      )
+
+    request = if check, do: %{internal_check: command}, else: command
+    call(group, home, {:mail_interaction, owner, agent, request})
+  end
+
+  def probe_check({group, home, owner, agent}, key, obs, id) do
+    command = %{"key" => key, "message_id" => obs, "request_id" => id}
+    mail_interaction(group, home, owner, agent, %{internal_check: command, recovery: :probe})
+  end
 
   def reconcile_pending_present({group, home, owner, agent}, entry, mode) do
-    mail_interaction(group, home, owner, agent, %{internal_pending_present: {entry, mode}})
+    mail_interaction(group, home, owner, agent, %{internal_check_entry: entry, mode: mode})
   end
 
   @doc """

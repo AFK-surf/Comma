@@ -78,7 +78,7 @@ fn test_info() -> comma_core::HostInfo {
 }
 
 // The demo app signed in (the email and the code typed, as a person signs in): at Home.
-fn signed_in() -> Run {
+fn signed_in(platform~ : comma_app_state::Platform = comma_app_state::Platform::Linux) -> Run {
   let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
   let cmds : Array[String] = []
   let opened : Array[String] = []
@@ -90,7 +90,7 @@ fn signed_in() -> Run {
       app.dispatch(c)
     },
     open_url: fn(u : String) { opened.push(u) },
-    platform: comma_app_state::Platform::Linux,
+    platform,
     traffic_lights: false,
   }
   let b = Bridge::new(ports)

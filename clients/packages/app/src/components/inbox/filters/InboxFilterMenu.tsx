@@ -6,6 +6,7 @@ import {
   Filter2Icon,
   NoteTextIcon,
   SquareGridCircleIcon,
+  StatusWaitingIcon,
 } from "@comma/ui/components/icons";
 import {
   Menu,
@@ -17,7 +18,6 @@ import {
 import {
   TaskSectionFilterPanel,
   TaskStatusFilterPanel,
-  taskNeutralIcon,
   taskToolbarIconButtonClassName,
   type TaskStatusCounts,
   type TaskFilterSection,
@@ -193,7 +193,7 @@ export function InboxFilterMenu({
           className="w-44 bg-popup-secondary px-sm py-sm shadow-2xl"
         >
           <SubmenuTrigger delay={motionDuration.submenuOpenDelay}>
-            <MenuItem {...submenuRowProps} icon={taskNeutralIcon()} id="status">
+            <MenuItem {...submenuRowProps} icon={<StatusWaitingIcon />} id="status">
               {messages.inbox_filter_task_status()}
             </MenuItem>
             <MenuPopover offset={0} placement="right top">

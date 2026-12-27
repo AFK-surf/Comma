@@ -134,6 +134,8 @@ export interface VideoToolbarProps {
   isPlaying: boolean;
   isEditorOpen: boolean;
   isTrimmed: boolean;
+  hideAiActions?: boolean | undefined;
+  canExtractFrame?: boolean | undefined;
   isExporting?: boolean | undefined;
   isBusy?: boolean | undefined;
   onBarWidthChange?: ((width: number) => void) | undefined;
@@ -154,6 +156,8 @@ export const VideoToolbar = memo(function VideoToolbar({
   isPlaying,
   isEditorOpen,
   isTrimmed,
+  hideAiActions = false,
+  canExtractFrame = true,
   isExporting = false,
   isBusy = false,
   onBarWidthChange,
@@ -250,15 +254,17 @@ export const VideoToolbar = memo(function VideoToolbar({
         aria-label={messages.whiteboard_toolbar_aria()}
       >
         {/* Zone 1: Quick edit, Video editor */}
-        <VideoToolbarAction
-          label={messages.whiteboard_quick_edit()}
-          icon={<BubblePlusIcon />}
-          showLabel={!compact}
-          isDisabled={isBusy}
-          active={quickEditOpen}
-          testId="whiteboard-action-quick-edit"
-          onPress={() => setQuickEditOpen((v) => !v)}
-        />
+        {!hideAiActions ? (
+          <VideoToolbarAction
+            label={messages.whiteboard_quick_edit()}
+            icon={<BubblePlusIcon />}
+            showLabel={!compact}
+            isDisabled={isBusy}
+            active={quickEditOpen}
+            testId="whiteboard-action-quick-edit"
+            onPress={() => setQuickEditOpen((v) => !v)}
+          />
+        ) : null}
         <VideoToolbarAction
           label={messages.whiteboard_video_editor()}
           icon={<VideoIcon />}
@@ -272,14 +278,16 @@ export const VideoToolbar = memo(function VideoToolbar({
         <ToolbarDivider />
 
         {/* Zone 2: Extract frame, Download, Send to chat */}
-        <VideoToolbarAction
-          label={messages.whiteboard_video_extract_frame()}
-          icon={<CameraIcon />}
-          showLabel={false}
-          isDisabled={isBusy}
-          testId="whiteboard-video-extract-frame"
-          onPress={onExtractFrame}
-        />
+        {canExtractFrame ? (
+          <VideoToolbarAction
+            label={messages.whiteboard_video_extract_frame()}
+            icon={<CameraIcon />}
+            showLabel={false}
+            isDisabled={isBusy}
+            testId="whiteboard-video-extract-frame"
+            onPress={onExtractFrame}
+          />
+        ) : null}
         <VideoToolbarAction
           label={downloadLabel}
           icon={<DownloadIcon />}
@@ -371,7 +379,7 @@ export const VideoToolbar = memo(function VideoToolbar({
         </MenuTrigger>
       </div>
 
-      {quickEditOpen ? (
+      {!hideAiActions && quickEditOpen ? (
         <form
           className={`absolute left-1/2 flex w-80 max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-xs rounded-xl p-xs group-data-[quick-edit=above]:bottom-full group-data-[quick-edit=above]:mb-md group-data-[quick-edit=below]:top-full group-data-[quick-edit=below]:mt-md ${whiteboardFloatingSurfaceClasses} ${whiteboardRaisedShadowClasses}`}
           data-testid="whiteboard-quick-edit-form"

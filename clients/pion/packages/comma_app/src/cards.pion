@@ -1441,7 +1441,7 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
       if a.status == "pending" && seconds.get() == 0 { comma_app_state::AskEnd::AskExpired } else { a.end(0L) }
     }
     let open = fn() { end() == comma_app_state::AskEnd::AskOpen }
-    let morph = agent_morph(slot, open)
+    let morph = agent_morph(slot, open, compact=a.kind is comma_app_state::AskKind::AskTaskCreate(_, _, _))
     let slot = morph.body
     morph.panel(open, fn(card : view::View) -> Unit {
       let _ = card.says(view::Live::Is(Some(view::said(view::Role::Group, label=a.title))))
@@ -3346,10 +3346,12 @@ fn forward_people_picker(parent : view::View, layer : comma_ui::Layer, m : comma
 
 // AgentCard.tsx: measure the new shape independently of the clipping viewport.
 // Swap the text in one tree; a receipt never paints over a live question.
-fn agent_morph(slot : view::View, open : () -> Bool) -> AgentMorph {
+// `compact` (`.comma-agent-card[data-compact]`: `width: container-xs`): narrower while open, its receipt as wide as any.
+fn agent_morph(slot : view::View, open : () -> Bool, compact~ : Bool = false) -> AgentMorph {
   let surface = comma_ui::eased_by(slot, open, 240.0, comma_tokens::Bezier::{ x1: 0.32, y1: 0.72, x2: 0.0, y2: 1.0 })
   let share = fn() { if ui::reduced_motion() { if open() { 1.0 } else { 0.0 } } else { surface.shown(slot) } }
-  let _ = slot.width(view::Live::Is(Some(comma_tokens::width_md))).max_width(view::Live::Is(Some(comma_tokens::width_md)), within=true).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+  let wide = fn() { Some(if compact && open() { comma_tokens::width_xs } else { comma_tokens::width_md }) }
+  let _ = slot.width(view::Live::By(wide)).max_width(view::Live::By(wide), within=true).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
   let ground = fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_popup_secondary, share(), c.bg_secondary) }
   comma_ui::face(slot, fn() { comma_tokens::radius_xl + (comma_tokens::radius_2xl - comma_tokens::radius_xl) * share() },
     ground,

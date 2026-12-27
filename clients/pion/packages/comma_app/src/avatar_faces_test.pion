@@ -141,3 +141,117 @@ test "avatar faces: a team's org icon replaced keeps the icon before it on the s
   debug_assert(shows(next) && !shows(old), "the new icon once here")
   t.dispose()
 }
+
+// (the person's own picture on Settings' Profile, or on their personal workspace's face; which of them the frame draws:
+// "sent" the one being sent, "av_1" / "av_2" a saved one, "" the initials)
+fn own_face_over(settings : Bool, then : (comma_app_state::AppModel, (comma_app_state::SettingsFeed) -> Unit, () -> String) -> Unit) -> Unit {
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, avatar_id: "av_1" }
+  let (m, t) = if settings {
+    let (m, t, _fx) = opened(comma_app_state::SettingsTab::Profile, feed~)
+    (m, t)
+  } else {
+    let m = comma_app_state::AppModel::new(tasks=[])
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
+    (m, ui::Tester::tree(fn(root : view::View) { workspace_face(root, m, fn() { None }) }, w=200.0, h=200.0, theme=comma_ui::ui_theme))
+  }
+  m.act(comma_app_state::AppAction::AccountSwitched("u_1"))
+  m.account.set(comma_app_state::Account::{ name: "Lin", email: "lin@example.com", workspace: "Lin" })
+  then(m, fn(f) { m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(f))) }, fn() {
+    t.run_for(300.0)
+    let mut on = ""
+    for d in t.drawn() {
+      if d.image is Some((src, _, _)) && d.alpha > 0.5 {
+        for kw in [("comma-avatar-pending/1", "sent"), ("team-avatar::av_1", "av_1"), ("team-avatar::av_2", "av_2")] {
+          let (k, w) = kw
+          if src.contains(k) && !on.contains(w) {
+            on = on + w
+          }
+        }
+      }
+    }
+    on
+  })
+  t.dispose()
+}
+
+fn af_read(m : comma_app_state::AppModel, rev : String, st : comma_app_state::MediaState) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media("team-avatar::" + rev, st))))
+}
+
+fn af_picture(shade : Byte) -> comma_app_state::MediaState {
+  comma_app_state::MediaState::MediaHere(pixels::png(2, 2, FixedArray::make(16, shade)), "image/png")
+}
+
+test "avatar faces: a picture saved stays as sent until the saved one is read, never the one before or the initials between" {
+  for settings in [true, false] {
+    // (no picture before it: the initials never come back; one before it: neither does that)
+    for before in ["", "av_1"] {
+      own_face_over(settings, fn(m, feed, on) {
+        let had = comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), avatar_id: before }
+        feed(had)
+        if before != "" {
+          af_read(m, before, af_picture(b'\xFF'))
+        }
+        debug_assert(on() == before, "at first: \{on()}")
+        feed(comma_app_state::SettingsFeed::{ ..had, avatar_pending: Some((1, pixels::png(2, 2, FixedArray::make(16, b'\x40')))) })
+        debug_assert(on() == "sent", "being sent: \{on()}")
+        feed(comma_app_state::SettingsFeed::{ ..had, avatar_id: "av_2" })
+        debug_assert(m.media_of("team-avatar::av_2") == Some(comma_app_state::MediaState::MediaAsked), "the saved one asked for")
+        debug_assert(on() == "sent", "saved, not read yet: still as sent (settings \{settings}, before \{before}): \{on()}")
+        af_read(m, "av_2", af_picture(b'\x80'))
+        debug_assert(on() == "av_2", "read: the saved one: \{on()}")
+      })
+    }
+  }
+}
+
+test "avatar faces: a picture sent is let go where the saved one is refused, its send fails, or another account is in" {
+  for settings in [true, false] {
+    let sending = fn(m : comma_app_state::AppModel, feed : (comma_app_state::SettingsFeed) -> Unit) -> comma_app_state::SettingsFeed {
+      let had = m.settings_feed.get()
+      af_read(m, "av_1", af_picture(b'\xFF'))
+      feed(comma_app_state::SettingsFeed::{ ..had, avatar_pending: Some((1, pixels::png(2, 2, FixedArray::make(16, b'\x40')))) })
+      had
+    }
+    own_face_over(settings, fn(m, feed, on) {
+      let had = sending(m, feed)
+      debug_assert(on() == "sent", "being sent")
+      feed(comma_app_state::SettingsFeed::{ ..had, avatar_id: "av_2" })
+      debug_assert(on() == "sent", "saved")
+      af_read(m, "av_2", comma_app_state::MediaState::MediaRefused("network"))
+      debug_assert(on() == "", "its read refused: the initials: \{on()}")
+      af_read(m, "av_2", comma_app_state::MediaState::MediaAsked)
+      debug_assert(on() == "", "read again: never back to what was sent: \{on()}")
+    })
+    own_face_over(settings, fn(m, feed, on) {
+      let had = sending(m, feed)
+      debug_assert(on() == "sent", "being sent")
+      feed(had)
+      debug_assert(on() == "av_1", "the send refused: the saved one back: \{on()}")
+    })
+    // (another account in, its own feed after it or drawn with it at once)
+    for together in [false, true] {
+      own_face_over(settings, fn(m, feed, on) {
+        let had = sending(m, feed)
+        debug_assert(on() == "sent", "being sent")
+        let switched = fn() {
+          m.act(comma_app_state::AppAction::AccountSwitched("u_2"))
+          m.act(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ name: "Kai", email: "kai@example.com", workspace: "Kai" }))
+          feed(comma_app_state::SettingsFeed::{ ..had, avatar_id: "av_2" })
+        }
+        if together {
+          signals::batch(switched)
+        } else {
+          switched()
+        }
+        debug_assert(!on().contains("sent"), "another account (settings \{settings}, together \{together}): never this one's: \{on()}")
+      })
+    }
+    own_face_over(settings, fn(m, feed, on) {
+      let had = sending(m, feed)
+      debug_assert(on() == "sent", "being sent")
+      feed(comma_app_state::SettingsFeed::{ ..had, avatar_id: "" })
+      debug_assert(on() == "", "no picture (signed out): the initials: \{on()}")
+    })
+  }
+}

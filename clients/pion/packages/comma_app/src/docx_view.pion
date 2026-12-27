@@ -2,8 +2,8 @@
 // the column that scrolls the preview, each white in either theme with its hairline and shadow, all of them made smaller
 // together where the widest is wider than the column. docx_set.pion says what goes where; here it is only drawn.
 //
-// Bounds: pages are set a part a frame (`docx_step`), those in view first, a chat card's until its picture is full
-// (`docx_card_most` at most); of what is set, only what is near the view is made (`docx_band`, a page's strip); a picture's
+// Bounds: pages are set a part a frame (`docx_step`, `docx_step_most_ms`), those in view first, a chat card's first alone
+// and until its picture is full; of what is set, only what is near the view is made (`docx_band`, a page's strip); a picture's
 // bytes are handed over as it is first made and let go with the document, and it is held no larger than it is worth
 // (`docx_shot_px`).
 
@@ -23,11 +23,11 @@ let docx_opens : Int = 24000
 
 let docx_step : Int = 16000
 
-// (how much of its first page a chat card sets in all: a page that takes more is shown as far as that goes)
-let docx_card_most : Int = 480000
-
 // (how long after one part the next is set: a frame)
 let docx_step_ms : Double = 16.0
+
+// (and how long one part takes at most, whatever its words cost: half of that)
+let docx_step_most_ms : Double = 8.0
 
 // (how tall a strip of a page is that is made at once, and how far past the view strips are made)
 let docx_band : Double = 512.0
@@ -134,14 +134,14 @@ struct DocxSet {
 
 let docx_drawn : signals::Ref[Int] = signals::ref_new(0)
 
-fn DocxSet::new(file : WordFile, faces : Array[Int]) -> DocxSet {
+fn DocxSet::new(file : WordFile, faces : Array[Int], clock~ : () -> Double = ui::work_clock_now) -> DocxSet {
   docx_drawn.v = docx_drawn.v + 1
   let pages : Array[DocxPage] = []
   for _p in file.pages {
     pages.push(DocxPage::{ set: None, taken: 0, bands: [], tall: [] })
   }
   let given : Array[Bool] = Array::make(file.pictures.length(), false)
-  DocxSet::{ file, meter: WordMeter::{ file, faces, widths: Map::new(), metrics: Map::new(), paras: 0, worked: 0, work: [] }, pages, tops: [], sizes: [], widest: 0.0, total: 0.0, places: Map::new(), next: 0, rev: signals::signal(0), key: "mem:docx-\{docx_drawn.v}-", given }
+  DocxSet::{ file, meter: WordMeter::{ file, faces, widths: Map::new(), metrics: Map::new(), paras: 0, worked: 0, work: [], clock, until: docx_endless, enough: docx_endless }, pages, tops: [], sizes: [], widest: 0.0, total: 0.0, places: Map::new(), next: 0, rev: signals::signal(0), key: "mem:docx-\{docx_drawn.v}-", given }
 }
 
 // (each page's size as it is known before it is set, in a column `room` wide: one that says no width has all of it till it
@@ -171,9 +171,10 @@ fn DocxSet::all_set(self : DocxSet) -> Bool {
   self.next >= self.pages.length()
 }
 
-// (the next `most` bytes of words set, of the first page from `y0` until `y1` that lacks any, or else of the first of all)
+// (the next `most` bytes of words set, or fewer where they take long, of the first page from `y0` until `y1` that lacks any, or else of the first of all)
 fn DocxSet::step(self : DocxSet, most : Int, y0 : Double, y1 : Double) -> Unit {
   let from = self.meter.worked
+  self.meter.until = (self.meter.clock)() + docx_step_most_ms
   // (the first page that is not all over `y0`)
   let mut first = 0
   let mut end = self.pages.length()
@@ -200,9 +201,20 @@ fn DocxSet::step(self : DocxSet, most : Int, y0 : Double, y1 : Double) -> Unit {
     while self.next < self.pages.length() && self.pages[self.next].is_done() {
       self.next = self.next + 1
     }
+    if self.meter.late() {
+      break
+    }
   }
   self.places_pages()
   signals::untracked(fn() { self.rev.set(self.rev.get() + 1) })
+}
+
+// (a step of the first page alone, wanted as far down as `foot`; whether there is no more to do)
+fn DocxSet::step_card(self : DocxSet, most : Int, foot : Double) -> Bool {
+  self.meter.enough = foot
+  self.step(most, 0.0, 1.0)
+  let come = match self.pages[0].set { Some(s) => s.come; None => 0.0 }
+  self.next > 0 || come > foot
 }
 
 fn DocxPage::is_done(self : DocxPage) -> Bool {
@@ -544,22 +556,14 @@ pub fn docx_card_node(slot : view::View, file : WordFile, wide : () -> Double, t
   d.starts(816.0)
   let w = fn() -> Double { let _ = d.rev.get(); d.sizes[0].0 }
   let k = fn() -> Double { most_of(wide(), 1.0) / w() }
-  // (a part a frame, as a preview: till the picture is full)
-  let full = fn() -> Bool {
-    let come = match d.pages[0].set { Some(s) => s.come; None => 0.0 }
-    d.all_set() || d.meter.worked >= docx_card_most || come * signals::untracked(k) > signals::untracked(tall)
-  }
-  d.step(docx_opens, 0.0, 1.0)
-  let goes_on : signals::Ref[() -> Unit] = signals::ref_new(fn() { })
-  goes_on.v = fn() {
-    if !full() {
-      let _ = slot.at_moment(slot.cause_at() + docx_step_ms, fn() {
-        d.step(docx_step, 0.0, 1.0)
-        goes_on.v()
-      })
+  // (a part a frame, as a preview: till the picture is full, however long that takes, as OfficeCover.tsx's)
+  let goes_on : signals::Ref[(Int) -> Unit] = signals::ref_new(fn(_most : Int) { })
+  goes_on.v = fn(most : Int) {
+    if !d.step_card(most, signals::untracked(tall) / signals::untracked(k)) {
+      let _ = slot.at_moment(slot.cause_at() + docx_step_ms, fn() { goes_on.v(docx_step) })
     }
   }
-  goes_on.v()
+  goes_on.v(docx_opens)
   drawn_smaller(slot, w, k, fn(card : view::View) {
     let _ = card.height(view::Live::By(fn() { let _ = d.rev.get(); Some(d.sizes[0].1) })).points(view::Live::Is(false))
     d.page_node(card, 0, fn() { let _ = d.rev.get(); (0.0, tall() / k()) }, fn(_link : Int) { () })

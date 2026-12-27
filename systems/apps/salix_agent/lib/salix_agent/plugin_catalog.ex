@@ -12,7 +12,7 @@ defmodule SalixAgent.PluginCatalog do
   the features that use it do nothing.
 
   Each entry is a map with `"id"`, `"name"`, `"summary"` (one line),
-  `"install_when"` (the requests its install card answers, or `""`),
+  `"install_when"` (the requests its card answers, installed or not, or `""`),
   `"device_local"` (it installs on the member's own computer) and `"mcp_ids"`
   (the built-in MCP definitions it binds).
   """

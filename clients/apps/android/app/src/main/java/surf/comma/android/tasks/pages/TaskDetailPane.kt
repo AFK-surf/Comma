@@ -172,7 +172,7 @@ internal class TaskDetailPane(
                 .onStart { if (repository.detail.value.taskId != taskId) emit(TaskDetailState(taskId)) },
             repository.observeTask(taskId).onEach { task -> task?.let { view.setTitle(strings.title(it)) } },
             repository.state.map { it.snapshot.labels }.distinctUntilChanged(),
-            expandedBriefs.combine(namesRead) { expanded, _ -> expanded },
+            combine(expandedBriefs, namesRead, surf.comma.android.dynamicui.DynamicUiPictures.get().version) { expanded, _, _ -> expanded },
             knownTasks,
         ) { detail, task, labels, expanded, known -> Shown(detail, task, labels, expanded, known) }
             .collect(::render)

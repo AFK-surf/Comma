@@ -464,18 +464,15 @@ fn space_rail(parent : view::View, f : Frame, writable : () -> Bool, fold : Rail
       let can_upload = fn() { writable() }
       let has_menu = fn() { can_upload() || loc_active() }
       let cm = comma_ui::ContextMenu::new()
+      // Invar asks the focused space's on_menu first, including a remote space that opens nothing.
+      // A key handler on the rail would run before that, even if restricted to focus within the rail.
       let _ = rail.on_menu(fn(ev : view::Menu) {
         if has_menu() {
-          cm.open_at(ev.x, ev.y)
-        }
-      })
-      let _ = rail.on_key(fn(k : view::Key) -> Bool {
-        if ((k.code == ui::key_code_f10 && k.mods == ui::mod_shift_key) || (k.code == ui::key_code_context_menu && k.mods == 0)) && has_menu() {
-          let (_, h) = rail.laid_size()
-          cm.open_at(0.0, h)
-          true
-        } else {
-          false
+          if ev.by == view::MenuBy::Keys {
+            cm.open_at(0.0, rail.laid_size().1)
+          } else {
+            cm.open_at(ev.x, ev.y)
+          }
         }
       })
       comma_ui::context_menu_node(f.layer, rail, cm, fn() {

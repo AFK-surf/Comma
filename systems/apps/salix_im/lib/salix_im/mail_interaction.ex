@@ -1663,7 +1663,9 @@ defmodule SalixIM.MailInteraction do
             else: Map.delete(map, "scope")
         end)
         |> then(fn map ->
-          if action in ~w(link_task notify), do: map, else: Map.delete(map, "presented_seq")
+          if action in ~w(link_task notify),
+            do: map,
+            else: Map.drop(map, ~w(presented_seq covered_by))
         end)
 
       {:ok, next}
@@ -3129,7 +3131,7 @@ defmodule SalixIM.MailInteraction do
   def public(value) do
     base =
       value
-      |> Map.drop(~w(pending last_command display_names presented_seq advised_text))
+      |> Map.drop(~w(pending last_command display_names presented_seq advised_text covered_by))
       |> Map.put("saving", not is_nil(value["pending"]))
 
     case SalixIM.ProactiveScope.compact(base["scope"]) do

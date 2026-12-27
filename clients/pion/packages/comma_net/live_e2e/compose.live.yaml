@@ -56,6 +56,8 @@ services:
     image: ${COMMA_LIVE_IMAGE}
     build: !reset null
     init: false
+    # (the search in a chat is off until a release names what it is kept under; run.sh then opens it)
+    environment: { SALIX_CONVERSATION_SEARCH_GENERATION: live }
     extra_hosts: *hosts
     ports: ["127.0.0.1:${COMMA_LIVE_PORT:?}:4200"]
     networks: { default: { ipv4_address: "${COMMA_LIVE_NET}.16" } }

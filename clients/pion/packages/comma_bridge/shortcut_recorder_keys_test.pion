@@ -90,10 +90,10 @@ test "Shortcut recorder: Q->1 records and triggers via handle_window_key, Escape
   t.run_shown(200.0)
   // Escape cancels recording without closing Settings; second Escape is left to Settings
   r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("app:new-task"))))
-  debug_assert(!escape_left_to_settings(m, ui::key_escape, 0), "recording takes Escape before Settings")
+  debug_assert(!escape_left_to_layers(root, m, ui::key_escape, 0), "recording takes Escape before Settings")
   debug_assert(handle_window_key(root, r.b, ui::key_escape, 0), "Escape consumed by recorder")
   debug_assert(signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::NoDialog && signals::untracked(fn() { m.settings.get() }) == Some(comma_app_state::SettingsTab::KeyboardShortcuts), "Escape cancelled recording, kept Settings open")
-  debug_assert(escape_left_to_settings(m, ui::key_escape, 0) && !handle_window_key(root, r.b, ui::key_escape, 0), "next Escape left to Settings overlay")
+  debug_assert(escape_left_to_layers(root, m, ui::key_escape, 0) && !handle_window_key(root, r.b, ui::key_escape, 0), "next Escape left to Settings overlay")
   // ShortcutError does not capture window keys (signed_in() runs on Linux, where GoSearch is Ctrl+K)
   r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("app:new-task"))))
   debug_assert(handle_window_key(root, r.b, key_k, ui::mod_ctrl), "Ctrl+K hits conflict")

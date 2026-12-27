@@ -74,6 +74,12 @@ export const iconRegistry = [
   },
   { exportName: "EyedropperIcon", invar: { name: "pipette" }, source: "invar" },
   {
+    exportName: "StatusWaitingIcon",
+    invar: { name: "status-waiting" },
+    source: "invar",
+  },
+  { exportName: "ZapIcon", invar: { name: "zap" }, source: "invar" },
+  {
     exportName: "CloudIcon",
     centralName: "IconCloud",
     variant: outlined,

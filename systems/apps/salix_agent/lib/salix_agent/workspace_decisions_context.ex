@@ -12,6 +12,10 @@ defmodule SalixAgent.WorkspaceDecisionsContext do
   @cleared "No active team workspace decisions remain."
   @footer "… additional decisions omitted; call knowledge.search(kinds: [\"decision\"]) for all."
   @truncated_footer "… some decisions truncated; call knowledge.search(kinds: [\"decision\"]) for full details."
+  @leading_slack_location_re ~r/\A20\d\d-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d)?Z?|[～~-](?:20\d\d-)?\d\d-\d\d)?(?:\s+(?:(?:在|in)\s*)?#[^\s（()）:：]+)?\s*(?:（([^（）]+)）|\(([^()]+)\))\s*[:：]\s*(.*)\z/us
+  @leading_channel_id_re ~r/\A\s*(C0[A-Z0-9]{7,})\s*(?:[，,]\s*|\z)/u
+  @leading_thread_ref_re ~r/\A(?:(?:线程|thread)\s+\d{10}\.\d{6}(?:\s*\/\s*\d{10}\.\d{6})*|p\d{13,})\s*(?:[，,]\s*|\z)/iu
+  @source_ref_token_split_re ~r/[^A-Z0-9]+/
 
   def provider, do: @provider
 
@@ -108,9 +112,11 @@ defmodule SalixAgent.WorkspaceDecisionsContext do
 
     raw_lines =
       Enum.map(entries, fn e ->
-        if e["subject"] == "" or e["value"] == "",
-          do: "- #{e["subject"]}#{e["value"]}",
-          else: "- #{e["subject"]}: #{e["value"]}"
+        value = strip_leading_slack_location(e["value"], e["source_refs"])
+
+        if e["subject"] == "" or value == "",
+          do: "- #{e["subject"]}#{value}",
+          else: "- #{e["subject"]}: #{value}"
       end)
 
     raw_bytes =
@@ -154,6 +160,63 @@ defmodule SalixAgent.WorkspaceDecisionsContext do
         true -> acc
       end
     end
+  end
+
+  defp strip_leading_slack_location(value, source_refs) when is_binary(value) do
+    with [_, zh_inner, en_inner, rest] <- Regex.run(@leading_slack_location_re, value),
+         rest when rest != "" <- String.trim(rest),
+         {open, close, inner, space} <-
+           if(zh_inner != "",
+             do: {"（", "）", zh_inner, ""},
+             else: {"(", ")", en_inner, " "}
+           ),
+         {:ok, channel_id, after_channel} <- consume_leading_channel_id(inner),
+         {remaining, removed_threads} <- strip_leading_thread_refs(after_channel, 0),
+         true <- removed_threads > 0 or source_ref_has_channel?(source_refs, channel_id) do
+      case remaining do
+        "" -> rest
+        _ -> open <> remaining <> close <> space <> rest
+      end
+    else
+      _ -> value
+    end
+  end
+
+  defp consume_leading_channel_id(text) do
+    case Regex.run(@leading_channel_id_re, text, return: :index) do
+      [{0, len}, {cid_start, cid_len}] ->
+        {:ok, binary_part(text, cid_start, cid_len),
+         binary_part(text, len, byte_size(text) - len)}
+
+      _ ->
+        :nomatch
+    end
+  end
+
+  defp strip_leading_thread_refs(text, count) do
+    case Regex.run(@leading_thread_ref_re, text, return: :index) do
+      [{0, len}] ->
+        text
+        |> binary_part(len, byte_size(text) - len)
+        |> strip_leading_thread_refs(count + 1)
+
+      _ ->
+        {String.trim(text), count}
+    end
+  end
+
+  defp source_ref_has_channel?(source_refs, channel_id) when is_list(source_refs) do
+    Enum.any?(source_refs, fn
+      %{"ref" => ref} when is_binary(ref) -> ref_contains_channel_token?(ref, channel_id)
+      ref when is_binary(ref) -> ref_contains_channel_token?(ref, channel_id)
+      _ -> false
+    end)
+  end
+
+  defp source_ref_has_channel?(_, _), do: false
+
+  defp ref_contains_channel_token?(ref, channel_id) do
+    channel_id in String.split(ref, @source_ref_token_split_re)
   end
 
   defp digest(rendered) do

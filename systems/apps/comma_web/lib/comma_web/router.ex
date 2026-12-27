@@ -281,6 +281,10 @@ defmodule CommaWeb.Router do
     CommaWeb.CollaborationGuestEndpoints.whiteboard_upload(conn, name)
   end
 
+  get "/v1/comma/public/collaborations/task/whiteboard/avatars/:user_id/:avatar_id" do
+    CommaWeb.CollaborationGuestEndpoints.whiteboard_avatar(conn, user_id, avatar_id)
+  end
+
   defp send_lifecycle_readiness(conn, surface) do
     lifecycle = Module.concat([Comma, PodLifecycle])
 
@@ -3362,6 +3366,18 @@ defmodule CommaWeb.Router do
     CommaWeb.Whiteboards.collab_upload(conn, group_id, task_id, name)
   end
 
+  post "/v1/comma/collaborations/:group_id/:task_id/whiteboard/pin-attachment" do
+    CommaWeb.Whiteboards.collab_pin_attachment(conn, group_id, task_id)
+  end
+
+  post "/v1/comma/collaborations/:group_id/:task_id/whiteboard/uploads" do
+    CommaWeb.Whiteboards.collab_upload_media(conn, group_id, task_id)
+  end
+
+  post "/v1/comma/collaborations/:group_id/:task_id/whiteboard/media-normalize" do
+    CommaWeb.Whiteboards.collab_normalize_media(conn, group_id, task_id)
+  end
+
   get "/v1/comma/workspaces/:workspace_id/cft-swarm-targets", workspace_policy: :operation do
     CommaWeb.SwarmTaskRequestEndpoints.targets(conn, workspace_id)
   end
@@ -3549,11 +3565,6 @@ defmodule CommaWeb.Router do
 
   post "/v1/comma/workspaces/:workspace_id/tasks", workspace_policy: :operation do
     CommaWeb.WindowTasks.start(conn, workspace_id)
-  end
-
-  post "/v1/comma/workspaces/:workspace_id/whiteboards/:board_id/edit-tasks",
-    workspace_policy: :operation do
-    CommaWeb.Whiteboards.start_edit_task(conn, workspace_id, board_id)
   end
 
   post "/v1/comma/workspaces/:workspace_id/whiteboards/:board_id/image-ops",
@@ -6170,6 +6181,10 @@ defmodule CommaWeb.Router do
 
   post "/v1/comma/groups/:group_id/whiteboards/:board_id/realtime-ticket" do
     CommaWeb.Whiteboards.realtime_ticket(conn, group_id, board_id)
+  end
+
+  get "/v1/comma/whiteboards/:group_id/:board_id/avatars/:user_id/:avatar_id" do
+    CommaWeb.Whiteboards.avatar(conn, group_id, board_id, user_id, avatar_id)
   end
 
   post "/v1/comma/groups/:group_id/files" do

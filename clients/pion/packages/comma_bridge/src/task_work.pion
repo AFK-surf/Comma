@@ -285,22 +285,29 @@ fn Bridge::task_work_effect(self : Bridge, c : comma_app_state::WorkCmd) -> Unit
     }
     comma_app_state::WorkCmd::LoadBoard(id) => go(comma_core::TaskWorkCmd::LoadBoard(id))
     comma_app_state::WorkCmd::SaveBoard(id, rev, doc_json, base_json) => go(comma_core::TaskWorkCmd::SaveBoard(id, rev, doc_json, base_json))
+    comma_app_state::WorkCmd::LoadBoardCollab(id, task_id) => go(comma_core::TaskWorkCmd::LoadBoardCollab(id, task_id))
+    comma_app_state::WorkCmd::SaveBoardCollab(id, task_id, rev, doc_json, base_json, conn_id) =>
+      go(comma_core::TaskWorkCmd::SaveBoardCollab(id, task_id, rev, doc_json, base_json, conn_id))
+    comma_app_state::WorkCmd::BoardRealtimeTicket(id, task_id) => go(comma_core::TaskWorkCmd::BoardRealtimeTicket(id, task_id))
+    comma_app_state::WorkCmd::BoardWsConnect(id, ws_url) => go(comma_core::TaskWorkCmd::BoardWsConnect(id, ws_url))
+    comma_app_state::WorkCmd::BoardWsSend(id, frame) => go(comma_core::TaskWorkCmd::BoardWsSend(id, frame))
+    comma_app_state::WorkCmd::BoardWsClose(id) => go(comma_core::TaskWorkCmd::BoardWsClose(id))
     comma_app_state::WorkCmd::PinBoardFile(pin_key, task, message, index) => go(comma_core::TaskWorkCmd::PinBoardFile(pin_key, task, message, index))
-    comma_app_state::WorkCmd::BoardImageOp(board_id, node_id, req_id, task, action, src_id, src_path, src_title) =>
-      go(comma_core::TaskWorkCmd::BoardImageOp(board_id, node_id, req_id, task, action, src_id, src_path, src_title))
-    comma_app_state::WorkCmd::UploadBoardFile(upload_key, filename, data) => {
+    comma_app_state::WorkCmd::BoardImageOp(board_id, node_id, req_id, task, action, src_id, src_path, src_title, prompt) =>
+      go(comma_core::TaskWorkCmd::BoardImageOp(board_id, node_id, req_id, task, action, src_id, src_path, src_title, prompt))
+    comma_app_state::WorkCmd::UploadBoardFile(upload_key, task_conversation_id, filename, data) => {
       let bytes_arr : Array[Byte] = []
       for i in 0..<data.length() {
         bytes_arr.push(data[i])
       }
-      go(comma_core::TaskWorkCmd::UploadBoardFile(upload_key, filename, ImmArray::from_array(bytes_arr)))
+      go(comma_core::TaskWorkCmd::UploadBoardFile(upload_key, task_conversation_id, filename, ImmArray::from_array(bytes_arr)))
     }
-    comma_app_state::WorkCmd::UploadBoardFileStream(upload_key, filename, mime_type, data) => {
+    comma_app_state::WorkCmd::UploadBoardFileStream(upload_key, task_conversation_id, filename, mime_type, data) => {
       let bytes_arr : Array[Byte] = []
       for i in 0..<data.length() {
         bytes_arr.push(data[i])
       }
-      go(comma_core::TaskWorkCmd::UploadBoardFileStream(upload_key, filename, mime_type, ImmArray::from_array(bytes_arr)))
+      go(comma_core::TaskWorkCmd::UploadBoardFileStream(upload_key, task_conversation_id, filename, mime_type, ImmArray::from_array(bytes_arr)))
     }
     comma_app_state::WorkCmd::NormalizeBoardMedia(upload_key, board_id, task_conversation_id, filename, mime_type, data) => {
       let bytes_arr : Array[Byte] = []

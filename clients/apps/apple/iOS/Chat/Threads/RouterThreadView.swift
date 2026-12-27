@@ -253,6 +253,7 @@ private struct ThreadMessageRow: View {
                 if let message = row.message {
                     // A Task the reply started shows as its card, as in the Router chat.
                     MessageExtras(message: message, taskPresentation: row.taskPresentation, store: store,
+                                  workspace: store.workspaces.first { $0.id == route.workspaceID },
                                   taskSummary: { store.taskSummary(id: $0) },
                                   openTask: { id in Task { await store.openTask(id: id, group: nil) } },
                                   openAttachment: { open(message, $0) }, availableWidth: width)

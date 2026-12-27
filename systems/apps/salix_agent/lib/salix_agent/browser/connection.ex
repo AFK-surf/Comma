@@ -14,6 +14,12 @@ defmodule SalixAgent.Browser.Connection do
   def storage_session(pid, session),
     do: SystemsRuntime.Server.call(pid, {:storage_session, session})
 
+  def await_upgrade(pid, timeout \\ 12_000) do
+    SystemsClock.call(pid, :await_upgrade, timeout)
+  catch
+    :exit, _ -> {:error, :browser_driver_unavailable}
+  end
+
   def origins(pid), do: SystemsRuntime.Server.call(pid, :origins)
   def forget_origin(pid, origin), do: SystemsRuntime.Server.call(pid, {:forget_origin, origin})
   def remember_origin(pid, origin), do: SystemsRuntime.Server.call(pid, {:origin, origin})
@@ -56,6 +62,7 @@ defmodule SalixAgent.Browser.Connection do
          conn: conn,
          ref: ref,
          ws: nil,
+         upgrade_waiters: [],
          status: nil,
          headers: [],
          timer: timer,
@@ -85,6 +92,14 @@ defmodule SalixAgent.Browser.Connection do
   end
 
   @impl true
+  def handle_call(:await_upgrade, from, %{ws: nil} = state) do
+    {:noreply, %{state | upgrade_waiters: [from | state.upgrade_waiters]}}
+  end
+
+  def handle_call(:await_upgrade, _from, state) do
+    {:reply, :ok, state}
+  end
+
   def handle_call({:command, method, params, session, timeout}, from, state) do
     cond do
       map_size(state.pending) >= 32 ->
@@ -199,18 +214,24 @@ defmodule SalixAgent.Browser.Connection do
         SystemsClock.cancel_timer(state.timer)
         SystemsClock.replied({__MODULE__, :upgrade})
 
-        Enum.reduce(Enum.sort(state.pending), %{state | conn: conn, ws: ws, headers: []}, fn {_,
-                                                                                              {_,
-                                                                                               _,
-                                                                                               message}},
-                                                                                             acc ->
-          send_json(acc, message)
+        Enum.each(state.upgrade_waiters, fn from ->
+          SystemsRuntime.Server.reply(from, :ok)
         end)
+
+        Enum.reduce(
+          Enum.sort(state.pending),
+          %{state | conn: conn, ws: ws, headers: [], upgrade_waiters: []},
+          fn {_, {_, _, message}}, acc ->
+            send_json(acc, message)
+          end
+        )
 
       _ ->
         throw(:connection_failed)
     end
   end
+
+  defp response({:data, _, _}, %{ws: nil}), do: throw(:connection_failed)
 
   defp response({:data, _, data}, state) do
     # Bound incomplete WebSocket messages as well as decoded CDP packets.
@@ -473,8 +494,19 @@ defmodule SalixAgent.Browser.Connection do
 
   @impl true
   def terminate(_, state) do
+    if is_nil(state.ws) do
+      SystemsClock.replied({__MODULE__, :upgrade})
+
+      Enum.each(state.upgrade_waiters, fn from ->
+        SystemsRuntime.Server.reply(from, {:error, :browser_driver_unavailable})
+      end)
+    end
+
+    pending_error =
+      if is_nil(state.ws), do: :browser_driver_unavailable, else: :browser_outcome_unknown
+
     Enum.each(state.pending, fn {_, {from, _, _}} ->
-      SystemsRuntime.Server.reply(from, {:error, :browser_outcome_unknown})
+      SystemsRuntime.Server.reply(from, {:error, pending_error})
     end)
 
     Mint.HTTP.close(state.conn)

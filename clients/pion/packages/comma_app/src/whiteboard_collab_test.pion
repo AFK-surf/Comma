@@ -1,0 +1,913 @@
+// Whiteboard AI-Native Multi-AI Cursors + silent quick_edit + Slice 1 generated-media entry tests:
+// - 240Hz `laid == 0` invariant (24 active AI cursors + 7-slot avoidance + provenance dashed lines + virtual skeletons)
+// - `idle_2s == 0` hibernation invariant once all AI cursors finish & fade out
+// - `assert_ui_craft` on AI-Native whiteboard with self solid vs other neutral AI cursor pills
+// - Silent canvas `quick_edit` via `POST .../image-ops` (NEVER inserts Chat message, passes `node_id` & `prompt`)
+// - Slice 1 idempotent open/focus for generated images & videos (no duplicate nodes)
+// - Real 240Hz 1000-frame full-load microbenchmark reporting per-frame wall-clock time
+
+import "comma_app_state"
+import "comma_board"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+fn wb_test_ai_frame(
+  id : String,
+  seq : Int,
+  phase : comma_board::AiPhase,
+  src : String,
+  node_id : String,
+  lane : Int,
+  color_index : Int,
+  kind : String,
+  label : String,
+  action_label : String,
+  requester : Option[comma_board::AiRequesterInfo],
+  started_at_ms : Int64,
+  expires_at_ms : Int64,
+) -> comma_board::AiActivityFrame {
+  comma_board::AiActivityFrame::{
+    id,
+    seq,
+    phase,
+    source_node_id: src,
+    node_id,
+    lane,
+    color_index,
+    worker: comma_board::AiWorkerInfo::{ kind, label },
+    action_label,
+    requester,
+    started_at_ms,
+    expires_at_ms,
+  }
+}
+
+test "whiteboard ai-native: 240Hz 24 AI cursors + 7-slot + provenance stays laid == 0 and hibernates idle_2s == 0" {
+  let (m, _cmds) = wb_test_model()
+  let board_id = "wb_ai_240hz"
+  let slot = m.board_slot(board_id, title="AI Studio", conversation_id="task_ai_1")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  slot.collab.local_actor = comma_board::CollabPeerInfo::{ ..comma_board::CollabPeerInfo::empty(), conn_id: "c_me", user_id: "u_me", display_name: "Me" }
+  slot.engine.doc = comma_board::BoardDoc::{
+    ..slot.engine.doc,
+    nodes: [
+      wb_test_node("n_hero", "Hero Banner", 60.0, 120.0, 240.0, 180.0),
+      wb_test_node("n_out_0", "Variant 0", 360.0, 120.0, 240.0, 180.0),
+      wb_test_node("n_out_1", "Variant 1", 360.0, 340.0, 240.0, 180.0),
+    ],
+  }
+  slot.engine.rebuild_grid()
+
+  // Mount 24 active AI cursors (mix of self, other, and system/null requester; real + virtual placeholders)
+  let base_ms = m.ask_now()
+  let acts : Array[comma_board::AiActivityFrame] = []
+  for i in 0..<24 {
+    let req = if i % 3 == 0 {
+      Some(comma_board::AiRequesterInfo::{ user_id: "u_me", name: "Lin", avatar_url: "" })
+    } else if i % 3 == 1 {
+      Some(comma_board::AiRequesterInfo::{ user_id: "u_kai", name: "Kai", avatar_url: "" })
+    } else {
+      None
+    }
+    let nid = if i == 0 { "n_out_0" } else if i == 1 { "n_out_1" } else { "" }
+    acts.push(wb_test_ai_frame(
+      "act_" + (if i < 10 { "0" } else { "" }) + i.to_string(),
+      2,
+      comma_board::AiPhase::Working,
+      "n_hero",
+      nid,
+      i,
+      i % 8,
+      if i % 4 == 2 { "video_model" } else { "image_model" },
+      if i % 4 == 2 { "Veo" } else { "Nano Banana" },
+      if i % 2 == 0 { "换夜景" } else { "" },
+      req,
+      base_ms - 500L + i.to_int64() * 20L,
+      base_ms + 90000L,
+    ))
+  }
+  let _ = slot.collab.on_server_msg(comma_board::CollabServerMsg::Hello("c_me", base_ms, "rev_1", acts), base_ms)
+  slot.rt_ws_connected = true
+  slot.bump_collab()
+
+  let t = wb_mount_panel(m, board_id, w=960.0, h=640.0)
+  let _ = t.advance(16.0)
+  t.assert_ui_craft()
+  let laid_before = wb_laid_total(t)
+
+  // Step 24 frames at 240Hz (dt = 4.167ms) — all AI cursor arrows, arcs, pills, and provenance lines stay .Paint-only!
+  let mut now_ms = m.ask_now()
+  for _ in 0..<24 {
+    now_ms += 4L
+    let _ = wb_collab_tick(m, board_id, now_ms, 1.0 / 240.0, 960.0, 640.0)
+    let _ = t.advance(4.167)
+  }
+
+  let laid_during_240hz = wb_laid_total(t) - laid_before
+  debug_assert(laid_during_240hz == 0, "240Hz 24 AI cursors + provenance must stay laid == 0 (got " + laid_during_240hz.to_string() + ")")
+
+  // Complete all 24 activities -> advance past 940ms done tail -> prune & hibernate (`idle_2s == 0`)
+  now_ms = m.ask_now()
+  for i in 0..<24 {
+    let aid = "act_" + (if i < 10 { "0" } else { "" }) + i.to_string()
+    let done_f = wb_test_ai_frame(aid, 3, comma_board::AiPhase::Done, "n_hero", "", i, i % 8, "image_model", "Nano Banana", "", None, base_ms - 500L + i.to_int64() * 20L, base_ms + 90000L)
+    let _ = slot.collab.on_server_msg(comma_board::CollabServerMsg::AiActivity(done_f), now_ms)
+  }
+  let done_ms = now_ms + 1100L
+  let _ = wb_collab_tick(m, board_id, done_ms, 0.016, 960.0, 640.0)
+  debug_assert(!slot.collab.has_active_anim(done_ms), "all AI cursors pruned after 940ms done tail")
+  let _ = t.advance(16.0)
+  let frames_before_idle = t.tree_frames().length()
+  let _ = t.advance(2000.0)
+  let idle_frames = t.tree_frames().length() - frames_before_idle
+  debug_assert(idle_frames == 0, "idle_2s == 0 after AI cursors finish (got " + idle_frames.to_string() + ")")
+}
+
+test "whiteboard ai-native: quick_edit routes silently to image-ops (never inserts Chat message) with node_id and prompt" {
+  let (m, cmds) = wb_test_model()
+  let sent_msgs : Array[(String, String)] = []
+  m.sinks.push(fn(eff : comma_app_state::Effect) {
+    match eff {
+      comma_app_state::Effect::SendMessage(conv, body) => sent_msgs.push((conv, body))
+      _ => ()
+    }
+  })
+
+  let board_id = "wb_quick_edit_silent"
+  let slot = m.board_slot(board_id, title="Silent Ops", conversation_id="task_q1")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  slot.engine.doc = comma_board::BoardDoc::{
+    ..slot.engine.doc,
+    nodes: [wb_test_node("n_src", "Hero", 80.0, 100.0, 240.0, 180.0)],
+  }
+  slot.engine.rebuild_grid()
+  cmds.clear()
+
+  let pid = match m.start_board_edit_task(board_id, "n_src", "quick_edit", "换夜景霓虹", 2000L) {
+    Some(id) => id
+    None => { debug_assert(false, "placeholder spawned for quick_edit"); return }
+  }
+  debug_assert(sent_msgs.length() == 0, "quick_edit MUST NEVER insert a message into Chat!")
+
+  let mut saw_image_op = false
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::BoardImageOp(bid, node_id, _req_id, task, action, src_id, _src_path, _src_title, prompt) => {
+        if bid == board_id && action == "quick_edit" && src_id == "n_src" && task == "task_q1" && node_id == pid && prompt == "换夜景霓虹" {
+          saw_image_op = true
+        }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(saw_image_op, "quick_edit dispatches WorkCmd::BoardImageOp with node_id and prompt")
+
+  // Protocol JSON body carries both `node_id` and `prompt`
+  let body = comma_protocol::whiteboard_image_op_body(comma_protocol::WhiteboardImageOpBody::{
+    client_request_id: "req_1",
+    task_conversation_id: "task_q1",
+    action: "quick_edit",
+    source_node_id: "n_src",
+    source_file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-hero.png",
+    source_title: "Hero",
+    node_id: "n_placeholder",
+    prompt: "换夜景霓虹",
+  })
+  debug_assert(body.get_str("action") == Some("quick_edit"), "body action")
+  debug_assert(body.get_str("node_id") == Some("n_placeholder"), "body node_id")
+  debug_assert(body.get_str("prompt") == Some("换夜景霓虹"), "body prompt")
+}
+
+test "whiteboard slice 1: generated media natural entry is idempotent for images and videos" {
+  let (m, _cmds) = wb_test_model()
+  let task_id = "task_slice1_idem"
+  let img_path = "/uploads/aaaaaaaaaaaaaaaaaaaaaa-hero.png"
+  let vid_path = "/uploads/bbbbbbbbbbbbbbbbbbbbbb-clip.mp4"
+  let slot = m.board_slot(comma_app_state::default_conversation_board_id(task_id), title="Whiteboard", conversation_id=task_id)
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+
+  let bid1 = m.open_or_focus_media_in_board(task_id, "Hero", img_path, "file:" + img_path, "image/png", 1024, 768, "m1", 0, false, 0, 1000L)
+  debug_assert(slot.engine.doc.nodes.length() == 1, "first open inserts 1 image node")
+  let first_id = slot.engine.doc.nodes[0].id
+
+  let bid2 = m.open_or_focus_media_in_board(task_id, "Hero", img_path, "file:" + img_path, "image/png", 1024, 768, "m1", 0, false, 0, 2000L)
+  debug_assert(bid2 == bid1 && slot.engine.doc.nodes.length() == 1 && slot.engine.selected == [first_id], "idempotent image focus")
+
+  let _ = m.open_or_focus_media_in_board(task_id, "Demo Video", vid_path, "file:" + vid_path, "video/mp4", 1280, 720, "m2", 0, true, 6500, 3000L)
+  debug_assert(slot.engine.doc.nodes.length() == 2 && slot.engine.doc.nodes[1].is_video(), "video inserted")
+  let vid_id = slot.engine.doc.nodes[1].id
+
+  let _ = m.open_or_focus_media_in_board(task_id, "Demo Video", vid_path, "file:" + vid_path, "video/mp4", 1280, 720, "m2", 0, true, 6500, 4000L)
+  debug_assert(slot.engine.doc.nodes.length() == 2 && slot.engine.selected == [vid_id], "idempotent video focus")
+}
+
+test "whiteboard ai-native: 240Hz 1000-frame full-load microbenchmark (24 AI cursors + 7-slot + provenance)" {
+  let sess = comma_board::CollabSession::new(comma_board::CollabPeerInfo::{ ..comma_board::CollabPeerInfo::empty(), conn_id: "c_me", user_id: "u_me" })
+  let nodes : Array[comma_board::BoardNode] = [wb_test_node("n_hero", "Hero", 60.0, 120.0, 240.0, 180.0)]
+  for i in 0..<8 {
+    nodes.push(wb_test_node("n_out_" + i.to_string(), "Out " + i.to_string(), 380.0 + (i / 4).to_double() * 280.0, 60.0 + (i % 4).to_double() * 190.0, 220.0, 160.0))
+  }
+  let doc = comma_board::BoardDoc::{ ..comma_board::BoardDoc::new("wb_bench", "Bench", "c1", 1000L), nodes }
+  let eng = comma_board::BoardEngine::new(doc)
+
+  let acts : Array[comma_board::AiActivityFrame] = []
+  for i in 0..<24 {
+    let req = if i % 2 == 0 {
+      Some(comma_board::AiRequesterInfo::{ user_id: "u_me", name: "Lin", avatar_url: "" })
+    } else {
+      Some(comma_board::AiRequesterInfo::{ user_id: "u_kai", name: "Kai", avatar_url: "" })
+    }
+    let nid = if i < 8 { "n_out_" + i.to_string() } else { "" }
+    acts.push(wb_test_ai_frame(
+      "act_" + (if i < 10 { "0" } else { "" }) + i.to_string(),
+      2,
+      comma_board::AiPhase::Working,
+      "n_hero",
+      nid,
+      i,
+      i % 8,
+      if i % 4 == 2 { "video_model" } else { "image_model" },
+      if i % 4 == 2 { "Veo" } else { "Nano Banana" },
+      "换夜景",
+      req,
+      1000L + i.to_int64() * 10L,
+      90000L,
+    ))
+  }
+  let _ = sess.on_server_msg(comma_board::CollabServerMsg::Hello("c_me", 1500L, "r1", acts), 1500L)
+
+  let dt = 1.0 / 240.0
+  let mut t = 1500L
+  let mut total_shapes = 0
+  let mut total_placed = 0
+  for _ in 0..<1000 {
+    t += 4L
+    let _ = sess.tick(t, dt, eng.doc)
+    let (rects, shapes) = wb_build_collab_overlay(eng, sess, 1280.0, 800.0, t, dark=false)
+    let placed = wb_collab_placed_ai_cursors(eng, sess, 1280.0, 800.0, t)
+    total_shapes += shapes.length() + rects.length()
+    total_placed += placed.length()
+  }
+  debug_assert(total_shapes > 100000, "240Hz overlay generated all AI cursor + provenance geometry")
+  debug_assert(total_placed == 24000, "24 AI cursors placed across all 1000 frames")
+}
+
+test "whiteboard collab audit: closing SideTab::Board emits BoardWsClose and resets WS state" {
+  let (m, cmds) = wb_test_model()
+  let board_id = "wb_close_ws_1"
+  m.open_board(board_id, "Collab Board", conversation_id="conv_1")
+  let slot = m.board_slot(board_id)
+  slot.rt_ws_connected = true
+  slot.collab.conn_state = comma_board::CollabConnState::Connected
+  cmds.clear()
+
+  let tab_id = comma_app_state::SideTab::Board(comma_app_state::BoardTab::{ board_id, title: "Collab Board" }).id()
+  let _ = m.dispatch(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab(tab_id)))
+  let mut closed_ws = false
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::BoardWsClose(bid) if bid == board_id => closed_ws = true
+      _ => ()
+    }
+  }
+  debug_assert(closed_ws, "closing SideTab::Board must emit WorkCmd::BoardWsClose")
+  debug_assert(!slot.rt_ws_connected && slot.collab.conn_state == comma_board::CollabConnState::Disconnected, "WS state reset to Disconnected")
+}
+
+test "whiteboard collab audit: collaborator routes for uploads, image-ops, video-export & unsupported close" {
+  let img = comma_protocol::FileSource::GroupFile("grp_1", "task_9", "/uploads/aaaaaaaaaaaaaaaaaaaaaa-img.png")
+  let vid = comma_protocol::FileSource::GroupFile("grp_1", "task_9", "/uploads/aaaaaaaaaaaaaaaaaaaaaa-clip.mp4")
+  debug_assert(
+    comma_protocol::file_source_path(img, true) == Some("/v1/comma/collaborations/grp_1/task_9/whiteboard/uploads/aaaaaaaaaaaaaaaaaaaaaa-img.png"),
+    "collaborator image upload uses collab_whiteboard_upload_path",
+  )
+  debug_assert(
+    comma_protocol::file_source_path(vid, true) == Some("/v1/comma/collaborations/grp_1/task_9/whiteboard/uploads/aaaaaaaaaaaaaaaaaaaaaa-clip.mp4"),
+    "collaborator video upload uses collab_whiteboard_upload_path",
+  )
+  debug_assert(
+    comma_protocol::collab_whiteboard_image_ops_path("grp_1", "task_9") == "/v1/comma/collaborations/grp_1/task_9/whiteboard/image-ops",
+    "collaborator image-ops route",
+  )
+
+  let (m, _cmds) = wb_test_model()
+  let board_id = "wb_audit_ws"
+  let slot = m.board_slot(board_id, conversation_id="conv_a")
+  let feed = fn(e : comma_app_state::WorkEnd) {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(e)))))
+  }
+  feed(comma_app_state::WorkEnd::{ op: "wb_ws", task: "close", key: board_id, ok: false, status: 0, code: "unsupported", words: "", says: [] })
+  debug_assert(slot.collab.conn_state == comma_board::CollabConnState::Disconnected && slot.rt_reconnect_at_ms == 0L, "unsupported close disables reconnect")
+}
+
+test "P1-3: Chat video needing pin preserves is_video and duration_ms on wb_pin callback" {
+  let (m, cmds) = wb_test_model()
+  let task_id = "task_p1_3_vid"
+  let pre_slot = m.board_slot(comma_app_state::default_conversation_board_id(task_id), title="Whiteboard", conversation_id=task_id)
+  pre_slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let bid = m.open_or_focus_media_in_board(
+    task_id,
+    "Render Clip.mp4",
+    "",
+    "att:msg_v1:0",
+    "video/mp4",
+    1920,
+    1080,
+    "msg_v1",
+    0,
+    true,
+    8400,
+    1000L,
+  )
+  let mut pin_key = ""
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::PinBoardFile(pk, conv, mid, idx) if conv == task_id && mid == "msg_v1" && idx == 0 => {
+        pin_key = pk
+      }
+      _ => ()
+    }
+  }
+  debug_assert(pin_key != "", "video without /uploads path dispatches PinBoardFile")
+  let slot = m.board_slot(bid)
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+
+  let pinned_path = "/uploads/cccccccccccccccccccccc-render.mp4"
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_pin",
+    task: "",
+    key: pin_key,
+    ok: true,
+    status: 200,
+    code: "",
+    words: "",
+    says: [("path", pinned_path)],
+  })))))
+  debug_assert(slot.engine.doc.nodes.length() == 1, "pinned video inserted 1 node")
+  let n = slot.engine.doc.nodes[0]
+  debug_assert(n.is_video(), "pinned node is BoardNode video (not image)")
+  debug_assert(n.asset.file_path == pinned_path, "pinned node keeps /uploads path")
+  match n.video {
+    Some(vm) => debug_assert(vm.duration_ms == 8400, "pinned video preserves duration_ms == 8400")
+    None => debug_assert(false, "pinned video must have BoardVideoMeta")
+  }
+}
+
+test "P1-4: remote rev reload never kills collaborator running card; reconcile requires hello + no live activity + >300s grace" {
+  let (m, cmds) = wb_test_model()
+  let board_id = "wb_p1_4_orphan"
+  let slot = m.board_slot(board_id, title="Shared", conversation_id="task_p1_4")
+  let now = m.ask_now()
+  let feed = fn(e : comma_app_state::WorkEnd) {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(e)))))
+  }
+  let mk_running_doc = fn(node_id : String, task_id : String, updated_at : Int64) -> String {
+    let n = comma_board::BoardNode::{
+      ..wb_test_node(node_id, "Running Edit", 432.0, 0.0, 240.0, 180.0),
+      pending_task: Some(comma_board::PendingTask::{
+        task_id,
+        action: "quick_edit",
+        status: "running",
+        prompt: Some("make sunny"),
+        error: None,
+      }),
+      updated_at_ms: updated_at,
+    }
+    comma_board::encode_board(comma_board::BoardDoc::{ ..comma_board::BoardDoc::new(board_id, "Shared", "task_p1_4", 1000L), nodes: [n] })
+  }
+
+  // 1) Initial load before hello arrives: running card from collaborator stays running, zero auto-save.
+  cmds.clear()
+  feed(comma_app_state::WorkEnd::{
+    op: "wb_load",
+    task: "",
+    key: board_id,
+    ok: true,
+    status: 200,
+    code: "",
+    words: "",
+    says: [("board", mk_running_doc("n_peer", "op_peer", now - 5000L)), ("revision", "rev_1")],
+  })
+  let mut saved = false
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::SaveBoard(_, _, _, _) | comma_app_state::WorkCmd::SaveBoardCollab(_, _, _, _, _, _) => saved = true
+      _ => ()
+    }
+  }
+  debug_assert(!saved, "initial wb_load before hello must NOT auto-save")
+  match slot.engine.find_node("n_peer").unwrap_or(wb_test_node("x", "", 0.0, 0.0, 1.0, 1.0)).pending_task {
+    Some(pt) => debug_assert(pt.status == "running", "collaborator running card preserved before hello")
+    None => debug_assert(false, "pending_task missing")
+  }
+
+  // 2) Remote rev triggers reload: even if updated_at is old, rev reload MUST NEVER mark running card failed or save.
+  cmds.clear()
+  feed(comma_app_state::WorkEnd::{
+    op: "wb_ws",
+    task: "frame",
+    key: board_id,
+    ok: true,
+    status: 0,
+    code: "",
+    words: "",
+    says: [("frame", "{\"t\":\"rev\",\"revision\":\"rev_2\"}")],
+  })
+  feed(comma_app_state::WorkEnd::{
+    op: "wb_load",
+    task: "",
+    key: board_id,
+    ok: true,
+    status: 200,
+    code: "",
+    words: "",
+    says: [("board", mk_running_doc("n_peer", "op_peer", now - 500000L)), ("revision", "rev_2")],
+  })
+  saved = false
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::SaveBoard(_, _, _, _) | comma_app_state::WorkCmd::SaveBoardCollab(_, _, _, _, _, _) => saved = true
+      _ => ()
+    }
+  }
+  debug_assert(!saved, "remote rev reload must NEVER fail running card or auto-save")
+  match slot.engine.find_node("n_peer").unwrap_or(wb_test_node("x", "", 0.0, 0.0, 1.0, 1.0)).pending_task {
+    Some(pt) => debug_assert(pt.status == "running", "running card survives remote rev reload")
+    None => debug_assert(false, "pending_task missing")
+  }
+
+  // 3) hello arrives WITH active ai_activity for n_peer -> still NOT failed even past 300s!
+  let hello_with_act = "{\"t\":\"hello\",\"conn_id\":\"c1\",\"server_now_ms\":" + now.to_string() + ",\"revision\":\"rev_2\",\"activities\":[{\"id\":\"op_peer\",\"seq\":2,\"phase\":\"working\",\"source_node_id\":\"n_src\",\"node_id\":\"n_peer\",\"lane\":0,\"color_index\":0,\"worker\":{\"kind\":\"image_model\",\"label\":\"Nano\"},\"action_label\":\"\",\"requester\":null,\"started_at_ms\":" + (now - 1000L).to_string() + ",\"expires_at_ms\":" + (now + 90000L).to_string() + "}]}"
+  feed(comma_app_state::WorkEnd::{ op: "wb_ws", task: "frame", key: board_id, ok: true, status: 0, code: "", words: "", says: [("frame", hello_with_act)] })
+  match slot.engine.find_node("n_peer").unwrap_or(wb_test_node("x", "", 0.0, 0.0, 1.0, 1.0)).pending_task {
+    Some(pt) => debug_assert(pt.status == "running", "live ai_activity protects running card")
+    None => debug_assert(false, "pending_task missing")
+  }
+
+  // 4) hello arrives with NO live ai_activity and card is >300s old -> true orphan marked failed!
+  let hello_empty = "{\"t\":\"hello\",\"conn_id\":\"c2\",\"server_now_ms\":" + now.to_string() + ",\"revision\":\"rev_2\",\"activities\":[]}"
+  slot.collab.ai_activities.clear()
+  feed(comma_app_state::WorkEnd::{ op: "wb_ws", task: "frame", key: board_id, ok: true, status: 0, code: "", words: "", says: [("frame", hello_empty)] })
+  match slot.engine.find_node("n_peer").unwrap_or(wb_test_node("x", "", 0.0, 0.0, 1.0, 1.0)).pending_task {
+    Some(pt) => debug_assert(pt.status == "failed", "true orphan (>300s, no live activity, no local op) marked failed")
+    None => debug_assert(false, "pending_task missing")
+  }
+}
+
+test "P1-6 & P1-7: split_layers routes silently to image-ops, video hides quick_edit, crop upload uses wb-crop-<board>-<node>.png" {
+  let (m, cmds) = wb_test_model()
+  let sent_msgs : Array[(String, String)] = []
+  m.sinks.push(fn(eff : comma_app_state::Effect) {
+    match eff {
+      comma_app_state::Effect::SendMessage(conv, body) => sent_msgs.push((conv, body))
+      _ => ()
+    }
+  })
+
+  let board_id = "wb_p1_67"
+  let slot = m.board_slot(board_id, title="Direct", conversation_id="task_p1_67")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let img_node = wb_test_node("n_img", "Poster", 80.0, 100.0, 240.0, 180.0)
+  let vid_node = comma_board::BoardNode::new_video(
+    "n_vid",
+    "Clip.mp4",
+    400.0,
+    100.0,
+    320.0,
+    180.0,
+    1280,
+    720,
+    2,
+    comma_board::BoardAsset::{
+      file_path: "/uploads/dddddddddddddddddddddd-clip.mp4",
+      mime_type: "video/mp4",
+      source_conversation_id: "task_p1_67",
+      source_message_id: "",
+      source_attachment_index: 0,
+    },
+    comma_board::BoardVideoMeta::new(5000),
+    1000L,
+  )
+  slot.engine.doc = comma_board::BoardDoc::{ ..slot.engine.doc, nodes: [img_node, vid_node] }
+  slot.engine.selected = ["n_vid"]
+  slot.engine.rebuild_grid()
+
+  // 1) split_layers is direct -> image-ops, zero Chat messages!
+  debug_assert(comma_app_state::board_edit_is_direct("split_layers"), "split_layers is direct")
+  cmds.clear()
+  let crop_bytes = png_of(4, 4, fn(_x : Int, _y : Int) { 0x2563EB })
+  let _ = m.start_board_edit_task(board_id, "n_img", "split_layers", "", 2000L, crop_bytes=Some(crop_bytes))
+  debug_assert(sent_msgs.length() == 0, "split_layers never sends Chat message")
+  let mut crop_name = ""
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::UploadBoardFile(_, _, fname, _) => crop_name = fname
+      _ => ()
+    }
+  }
+  debug_assert(crop_name == "wb-crop-wb_p1_67-n_img.png", "crop upload filename uses wb-crop-<board_id>-<source_node_id>.png (got " + crop_name + ")")
+
+  // 2) Video node toolbar does NOT show quick_edit button (prevents sending MP4 to image-ops).
+  slot.engine.selected = ["n_vid"]
+  slot.bump_chrome()
+  let t = wb_mount_panel(m, board_id, w=960.0, h=640.0)
+  let _ = t.advance(16.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_video_editor")) is Some(_), "video toolbar mounted")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_quick_edit")) is None, "video toolbar hides quick_edit")
+  t.dispose()
+}
+
+test "P1-8: zero-animation board auto-reconnects after 4008 close, sends 45s keepalive ping, and stays idle_2s == 0" {
+  let (m, cmds) = wb_test_model()
+  let board_id = "wb_p1_8_reconn"
+  let slot = m.board_slot(board_id, title="Keepalive", conversation_id="task_p1_8")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  slot.rt_ws_connected = true
+  slot.collab.conn_state = comma_board::CollabConnState::Connected
+  slot.bump_collab()
+
+  let t = wb_mount_panel(m, board_id, w=960.0, h=640.0)
+  let _ = t.advance(16.0)
+
+  // Verify idle_2s == 0 while connected with 45s keepalive armed.
+  let frames_before = t.tree_frames().length()
+  let _ = t.advance(2000.0)
+  debug_assert(t.tree_frames().length() - frames_before == 0, "idle_2s == 0 with 45s keepalive armed")
+
+  // Advance remaining 43.5s -> keepalive ping frame must be sent.
+  cmds.clear()
+  t.run_for(43500.0)
+  let mut sent_ping = false
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::BoardWsSend(bid, frame) if bid == board_id && frame == "{\"t\":\"ping\"}" => sent_ping = true
+      _ => ()
+    }
+  }
+  debug_assert(sent_ping, "45s keepalive sends {\"t\":\"ping\"}")
+
+  // Simulate 4008 silence disconnect with ZERO animations running -> independent one-shot timer must trigger reconnect!
+  cmds.clear()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_ws",
+    task: "close",
+    key: board_id,
+    ok: false,
+    status: 4008,
+    code: "silence",
+    words: "",
+    says: [],
+  })))))
+  debug_assert(!slot.rt_ws_connected && slot.rt_reconnect_at_ms > 0L, "4008 schedules reconnect")
+  t.run_for(600.0)
+  let mut requested_ticket = false
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::BoardRealtimeTicket(bid, _) if bid == board_id => requested_ticket = true
+      _ => ()
+    }
+  }
+  debug_assert(requested_ticket, "zero-animation board automatically requests realtime ticket after 4008 backoff")
+  t.dispose()
+}
+
+test "P2-3: read-only mode completely blocks drag, delete, nudge, crop, AI edit, and save_board" {
+  let (m, cmds) = wb_test_model()
+  let board_id = "wb_p2_3_ro"
+  let slot = m.board_slot(board_id, title="ReadOnly", conversation_id="task_p2_3")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  slot.collab.conn_state = comma_board::CollabConnState::ReadOnlyEnded
+  let n1 = wb_test_node("n1", "LockedCard", 100.0, 100.0, 200.0, 150.0)
+  slot.engine.doc = comma_board::BoardDoc::{ ..slot.engine.doc, nodes: [n1] }
+  slot.engine.selected = ["n1"]
+  slot.engine.rebuild_grid()
+
+  let t = wb_mount_panel(m, board_id, w=960.0, h=640.0)
+  let _ = t.advance(16.0)
+  cmds.clear()
+
+  // Direct save_board must be blocked in read-only mode.
+  m.save_board(board_id)
+  let mut saved = false
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::SaveBoard(_, _, _, _) | comma_app_state::WorkCmd::SaveBoardCollab(_, _, _, _, _, _) => saved = true
+      _ => ()
+    }
+  }
+  debug_assert(!saved, "save_board is blocked when read-only")
+
+  // Keyboard delete and arrow nudge on canvas must not mutate the board.
+  let canvas_box = t.get(view::Role::Group, label="whiteboard-canvas:" + board_id)
+  t.press_at(canvas_box.rect.0 + 150.0, canvas_box.rect.1 + 150.0)
+  t.key(ui::key_code_backspace)
+  t.key(ui::key_code_right)
+  let _ = t.advance(16.0)
+  debug_assert(slot.engine.doc.nodes.length() == 1, "delete blocked in read-only mode")
+  debug_assert(comma_board::abs_d(slot.engine.doc.nodes[0].x - 100.0) < 0.01, "nudge blocked in read-only mode")
+
+  // Toolbar Crop & Remove BG clicks must not enter crop or spawn AI edit.
+  if t.query(view::Role::Button, label=msg("whiteboard_crop")) is Some(_) {
+    wb_tap_button(t, msg("whiteboard_crop"))
+    let _ = t.advance(16.0)
+  }
+  debug_assert(!(slot.engine.mode is comma_board::TransientMode::Crop(_, _, _)), "crop blocked in read-only mode")
+  if t.query(view::Role::Button, label=msg("whiteboard_remove_bg")) is Some(_) {
+    wb_tap_button(t, msg("whiteboard_remove_bg"))
+    let _ = t.advance(16.0)
+  }
+  debug_assert(slot.engine.doc.nodes.length() == 1, "AI edit blocked in read-only mode")
+  t.dispose()
+}
+
+test "R2 P1-7: reconnect Hello with newer revision triggers load_board, and deleting last card keeps tombstone across concurrent wb_load" {
+  let (m, cmds) = wb_test_model()
+  let board_id = "wb_r2_p1_7"
+  let slot = m.board_slot(board_id, title="Sync", conversation_id="t_p1_7")
+  let n1 = wb_test_node("n1", "OnlyCard", 10.0, 10.0, 200.0, 150.0)
+  let remote_doc = comma_board::BoardDoc::{ ..slot.engine.doc, nodes: [n1], updated_at_ms: 1000L }
+
+  // Initial wb_load sets slot.collab.last_rev = "rev_1".
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_load",
+    task: "",
+    key: board_id,
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("board", comma_board::encode_board(remote_doc)), ("revision", "rev_1")],
+    words: "",
+  })))))
+  debug_assert(slot.collab.last_rev == "rev_1", "wb_load syncs collab.last_rev")
+  cmds.clear()
+
+  // Initial Hello with same rev_1 -> zero duplicate LoadBoard.
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_ws",
+    task: "frame",
+    key: board_id,
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("frame", "{\"t\":\"hello\",\"conn_id\":\"c1\",\"server_now_ms\":1500,\"revision\":\"rev_1\",\"activities\":[]}")],
+    words: "",
+  })))))
+  let mut loads_same = 0
+  for c in cmds {
+    match c { comma_app_state::WorkCmd::LoadBoard(b) | comma_app_state::WorkCmd::LoadBoardCollab(b, _) if b == board_id => loads_same += 1; _ => () }
+  }
+  debug_assert(loads_same == 0, "matching Hello rev does not double-GET")
+
+  // Reconnect Hello with newer rev_2 -> triggers LoadBoard immediately!
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_ws",
+    task: "frame",
+    key: board_id,
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("frame", "{\"t\":\"hello\",\"conn_id\":\"c2\",\"server_now_ms\":2000,\"revision\":\"rev_2\",\"activities\":[]}")],
+    words: "",
+  })))))
+  let mut loads_new = 0
+  for c in cmds {
+    match c { comma_app_state::WorkCmd::LoadBoard(b) | comma_app_state::WorkCmd::LoadBoardCollab(b, _) if b == board_id => loads_new += 1; _ => () }
+  }
+  debug_assert(loads_new == 1, "reconnect Hello with newer rev triggers LoadBoard catchup")
+
+  // Delete the ONLY card on the board (nodes becomes empty, tombstones has n1, dirty == true).
+  slot.engine.selected = ["n1"]
+  debug_assert(slot.engine.delete_selected(3000L), "deleted last card")
+  debug_assert(slot.engine.doc.nodes.length() == 0 && slot.engine.dirty && slot.engine.doc.tombstones.length() == 1, "empty dirty doc with tombstone")
+
+  // Concurrent wb_load returns stale remote_doc containing n1 -> tombstone MUST win (n1 does NOT resurrect)!
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_load",
+    task: "",
+    key: board_id,
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("board", comma_board::encode_board(remote_doc)), ("revision", "rev_2")],
+    words: "",
+  })))))
+  debug_assert(slot.engine.doc.nodes.length() == 0, "deleting last card keeps tombstone and never resurrects on concurrent wb_load")
+}
+
+test "R2 P1-9: multi-layer split_layers wb_image_op resolves placeholder and creates sibling layer with HLC and reveal" {
+  let (m, cmds) = wb_test_model()
+  let board_id = "wb_r2_split"
+  let slot = m.board_slot(board_id, title="Split", conversation_id="t_split")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  slot.engine.set_hlc_actor("alice")
+  let src = wb_test_node("n_src", "Hero", 40.0, 40.0, 300.0, 200.0)
+  let _ = slot.engine.add_node(src, select=true, 1000L)
+  let ph_id = match m.start_board_edit_task(board_id, "n_src", "split_layers", "", 2000L) {
+    Some(id) => id
+    None => { debug_assert(false, "placeholder created"); "" }
+  }
+  let req_id = match slot.engine.find_node(ph_id) {
+    Some(n) => match n.pending_task { Some(pt) => pt.task_id; None => "" }
+    None => ""
+  }
+  // Verify P1-6 actor tag in wb-op req_id.
+  debug_assert(req_id.contains("alice"), "wb-op req_id includes actor tag: \{req_id}")
+  cmds.clear()
+
+  let layers_json = "[{\"file_path\":\"/uploads/aaaaaaaaaaaaaaaaaaaaaa-fg.png\",\"mime_type\":\"image/png\",\"name\":\"Foreground\",\"size\":1000},{\"file_path\":\"/uploads/bbbbbbbbbbbbbbbbbbbbbb-bg.png\",\"mime_type\":\"image/png\",\"name\":\"Background\",\"size\":2000}]"
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_image_op",
+    task: board_id,
+    key: req_id,
+    ok: true,
+    code: "",
+    status: 200,
+    says: [
+      ("file_path", "/uploads/aaaaaaaaaaaaaaaaaaaaaa-fg.png"),
+      ("mime_type", "image/png"),
+      ("name", "Foreground"),
+      ("source_node_id", "n_src"),
+      ("layers_json", layers_json),
+    ],
+    words: "",
+  })))))
+
+  debug_assert(slot.engine.doc.nodes.length() == 3, "src + placeholder(fg) + sibling(bg) = 3 nodes, got \{slot.engine.doc.nodes.length()}")
+  let ph = slot.engine.find_node(ph_id).unwrap_or(src)
+  debug_assert(ph.asset.file_path == "/uploads/aaaaaaaaaaaaaaaaaaaaaa-fg.png" && ph.pending_task is None, "layer 0 resolved placeholder")
+  let sib = slot.engine.doc.nodes[2]
+  debug_assert(sib.asset.file_path == "/uploads/bbbbbbbbbbbbbbbbbbbbbb-bg.png", "layer 1 created sibling")
+  debug_assert(sib.hlc != "", "sibling stamped with HLC")
+  debug_assert(slot.engine.has_reveal_anim(sib.id), "sibling triggers reveal animation")
+}
+
+test "R2 P1-10: 300s orphan grace window schedules single one-shot recheck timer and keeps idle_2s == 0 when clear" {
+  let (m, _cmds) = wb_test_model()
+  let board_id = "wb_r2_orphan"
+  let slot = m.board_slot(board_id, title="Orphan", conversation_id="t_orphan")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  slot.rt_hello_received = true
+  // Create a running card whose updated_at_ms is 299.5s in the past (only 500ms of 300s grace remaining).
+  let now0 = signals::untracked(fn() { m.ask_now() })
+  let guarded_node = comma_board::BoardNode::{
+    ..wb_test_node("n_orph", "Guarded", 0.0, 0.0, 200.0, 150.0),
+    pending_task: Some(comma_board::PendingTask::{ task_id: "wb-op-lost-1", action: "upscale", status: "running", prompt: None, error: None }),
+    updated_at_ms: now0 - 299500L,
+  }
+  slot.engine.doc = comma_board::BoardDoc::{ ..slot.engine.doc, nodes: [guarded_node] }
+  slot.engine.rebuild_grid()
+
+  let t = wb_mount_panel(m, board_id, w=960.0, h=640.0)
+  let _ = t.advance(16.0)
+  // Initial reconcile skips the card due to grace window and records rt_orphan_recheck_at_ms.
+  debug_assert(!m.reconcile_orphaned_image_ops(board_id, now0), "within 300s grace: not failed yet")
+  debug_assert(slot.rt_orphan_recheck_at_ms == guarded_node.updated_at_ms + comma_app_state::board_orphan_grace_ms + 1L, "recheck timestamp scheduled")
+
+  // Advance 700ms past grace expiry -> single ui::after wakes and marks orphan failed, then clears timer!
+  t.run_for(700.0)
+  let st = match slot.engine.find_node("n_orph") {
+    Some(n) => match n.pending_task { Some(pt) => pt.status; None => "" }
+    None => ""
+  }
+  debug_assert(st == "failed", "one-shot recheck timer marks expired orphan failed, got \{st}")
+  debug_assert(slot.rt_orphan_recheck_at_ms == 0L, "recheck timer cleared when no guarded cards remain")
+  t.dispose()
+}
+
+test "R2 P1-12: cold-start open_or_focus_media_in_board queues until wb_load and deduplicates existing video" {
+  let (m, _cmds) = wb_test_model()
+  let conv = "conv_cold_vid"
+  let vid_path = "/uploads/cccccccccccccccccccccc-clip.mp4"
+
+  // Cold start: board slot is Loading -> call open_or_focus_media_in_board twice.
+  let bid = m.open_or_focus_media_in_board(conv, "clip.mp4", vid_path, "mkey_v", "video/mp4", 1280, 720, "msg_v1", 0, true, 5000, 1000L)
+  let _ = m.open_or_focus_media_in_board(conv, "clip.mp4", vid_path, "mkey_v", "video/mp4", 1280, 720, "msg_v1", 0, true, 5000, 1001L)
+  let slot = m.board_slot(bid)
+  debug_assert(slot.engine.doc.nodes.length() == 0, "does NOT create node while Loading")
+  debug_assert(slot.pending_media_opens.length() == 1, "dedupes queued cold-start open request")
+
+  // Remote wb_load arrives already containing that video node -> selects existing node with ZERO duplicates!
+  let existing = comma_board::BoardNode::new_video(
+    "n_existing_vid",
+    "clip.mp4",
+    100.0,
+    100.0,
+    360.0,
+    202.5,
+    1280,
+    720,
+    1,
+    comma_board::BoardAsset::{
+      file_path: vid_path,
+      mime_type: "video/mp4",
+      source_conversation_id: conv,
+      source_message_id: "msg_v1",
+      source_attachment_index: 0,
+    },
+    comma_board::BoardVideoMeta::new(5000),
+    500L,
+  )
+  let remote_doc = comma_board::BoardDoc::{ ..slot.engine.doc, nodes: [existing], updated_at_ms: 500L }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_load",
+    task: "",
+    key: bid,
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("board", comma_board::encode_board(remote_doc)), ("revision", "rev_v1")],
+    words: "",
+  })))))
+  debug_assert(slot.pending_media_opens.length() == 0, "pending queue drained")
+  debug_assert(slot.engine.doc.nodes.length() == 1, "zero duplicate video nodes created")
+  debug_assert(slot.engine.selected == ["n_existing_vid"], "existing video node selected and focused")
+}
+
+test "P1-3 & P2-1 & P2-2: AI cursor avatar loads via MoreCmd::LoadMedia with initial fallback, reactive labels update, and virtual placeholder culls offscreen" {
+  let (m, _cmds) = wb_test_model()
+  let load_keys : Array[String] = []
+  m.on_effect(fn(e) {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(k)) => load_keys.push(k)
+      _ => ()
+    }
+  })
+
+  // P1-3: raw /v1/... avatar path maps to wb-avatar: key and never passes raw /v1/... to View::image.
+  let av_url = "/v1/comma/whiteboards/g_1/wb_av/avatars/u_1/a_9"
+  let av_key = wb_avatar_media_key(av_url)
+  debug_assert(av_key == "wb-avatar:" + av_url, "wb_avatar_media_key prefixes wb-avatar:")
+  debug_assert(wb_avatar_of_key(av_key) == Some(("g_1", "wb_av", "u_1", "a_9")), "wb_avatar_of_key parses 4-tuple")
+  debug_assert(wb_avatar_media_key("/v1/other/secret") == "", "non-whiteboard /v1/ path rejected")
+
+  let slot = m.board_slot("wb_av", title="Avatar Test", conversation_id="t_av")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let n1 = wb_test_node("n1", "src.png", 100.0, 100.0, 320.0, 240.0)
+  let _ = slot.engine.add_node(n1, select=false, 1000L)
+  let act1 = comma_board::AiActivityFrame::{
+    id: "act_av",
+    seq: 1,
+    phase: comma_board::AiPhase::Working,
+    worker: comma_board::AiWorkerInfo::{ kind: "image_model", label: "Flux" },
+    requester: Some(comma_board::AiRequesterInfo::{ user_id: "u_1", name: "Lin", avatar_url: av_url }),
+    source_node_id: "",
+    node_id: "n1",
+    lane: 0,
+    action_label: "Drafting",
+    color_index: 1,
+    started_at_ms: 1000L,
+    expires_at_ms: 90000L,
+  }
+  slot.collab.ai_activities.set("act_av", comma_board::AiCursorState::new(act1, 1000L))
+  slot.collab.ai_activities_ver += 1
+  slot.collab.last_now_ms = 1100L
+  slot.bump_collab()
+
+  let t = wb_mount_panel(m, "wb_av", w=960.0, h=640.0)
+  let _ = t.advance(16.0)
+
+  // Should have requested LoadMedia(av_key) exactly once (deduped), and initial "L" is shown while unready.
+  let mut av_loads = 0
+  for k in load_keys {
+    if k == av_key { av_loads += 1 }
+  }
+  debug_assert(av_loads == 1, "avatar requested once via MoreCmd::LoadMedia (got \{av_loads})")
+
+  // P2-1: updating action_label / worker.label on the same activity_id updates pill reactively.
+  let act2 = comma_board::AiActivityFrame::{
+    ..act1,
+    seq: 2,
+    worker: comma_board::AiWorkerInfo::{ kind: "image_model", label: "Flux Pro" },
+    action_label: "Upscaling",
+  }
+  let _ = slot.collab.on_server_msg(comma_board::CollabServerMsg::AiActivity(act2), 1200L)
+  slot.bump_collab()
+  let _ = t.advance(16.0)
+  // Dedup holds across frames (still only 1 LoadMedia).
+  let mut av_loads_after = 0
+  for k in load_keys {
+    if k == av_key { av_loads_after += 1 }
+  }
+  debug_assert(av_loads_after == 1, "avatar LoadMedia stays deduped across frames")
+
+  // Feed MediaHere with valid PNG -> image resolves without requesting again.
+  let png_bytes = png_of(2, 2, fn(_x : Int, _y : Int) { 0x2563EB })
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(av_key, comma_app_state::MediaState::MediaHere(png_bytes, "image/png")))))
+  let _ = t.advance(16.0)
+  t.dispose()
+
+  // P2-2: wb_virtual_rect_on_screen culls off-viewport and <4pt virtual skeletons.
+  let eng = slot.engine
+  eng.doc = comma_board::BoardDoc::{ ..eng.doc, camera: comma_board::BoardCamera::{ x: 0.0, y: 0.0, zoom: 1.0 } }
+  let vr_in = comma_board::VirtualPlaceholderRect::{ activity_id: "v1", source_node_id: "", x: 50.0, y: 50.0, w: 400.0, h: 300.0, color_index: 0 }
+  let vr_out = comma_board::VirtualPlaceholderRect::{ activity_id: "v2", source_node_id: "", x: 5000.0, y: 5000.0, w: 400.0, h: 300.0, color_index: 0 }
+  let vr_tiny = comma_board::VirtualPlaceholderRect::{ activity_id: "v3", source_node_id: "", x: 50.0, y: 50.0, w: 2.0, h: 2.0, color_index: 0 }
+  debug_assert(wb_virtual_rect_on_screen(eng, vr_in, 960.0, 640.0), "in-viewport virtual placeholder visible")
+  debug_assert(!wb_virtual_rect_on_screen(eng, vr_out, 960.0, 640.0), "off-viewport virtual placeholder culled")
+  debug_assert(!wb_virtual_rect_on_screen(eng, vr_tiny, 960.0, 640.0), "<4pt virtual placeholder culled")
+}

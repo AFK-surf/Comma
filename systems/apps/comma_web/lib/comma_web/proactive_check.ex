@@ -1309,12 +1309,11 @@ defmodule CommaWeb.ProactiveCheck do
     end
 
     otp_locale_fn = fn ->
-      CommaWeb.ProactiveOwnerContext.resolve_home_locale(
-        ctx.group_id,
-        home,
-        [],
-        Comma.Accounts.locale(profile.user_id)
-      )
+      fallback = Comma.Accounts.locale(profile.user_id)
+
+      if CommaWeb.ProactiveOwner.personal_workspace_owner?(workspace, profile.user_id),
+        do: ProactiveOwnerContext.resolve_home_locale(ctx.group_id, home, [], fallback),
+        else: fallback
     end
 
     {fast_hits, escalates} =
@@ -1389,6 +1388,7 @@ defmodule CommaWeb.ProactiveCheck do
        ) do
     result =
       Delivery.dispose(workspace, ctx, home, profile, conv, item, message, now, :free,
+        locale: item["locale"],
         job_deadline_ms: job_deadline_ms
       )
 

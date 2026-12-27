@@ -1,6 +1,7 @@
 import { CoreClient } from "@comma/core-kernel/client";
 import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
+import { createCollabGuestClient } from "../src/hosts/collab-guest.ts";
 import {
   FakeHost,
   inProcessOpener,
@@ -393,5 +394,325 @@ describe("whiteboard core calls", () => {
       client.close();
       core.close();
     }
+  });
+
+  it("parses multi-layer split_layers responses with optional layers array", async () => {
+    const { host, core, client } = setup();
+    host.api.on("POST", "/v1/comma/workspaces/ws_1/whiteboards/wb_1/image-ops", () =>
+      json(200, {
+        file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-fg.png",
+        mime_type: "image/png",
+        name: "fg.png",
+        action: "split_layers",
+        layers: [
+          {
+            label: "foreground",
+            file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-fg.png",
+            mime_type: "image/png",
+            name: "fg.png",
+            size: 1024,
+          },
+          {
+            label: "background",
+            file_path: "/uploads/bbbbbbbbbbbbbbbbbbbbbb-bg.png",
+            mime_type: "image/png",
+            name: "bg.png",
+            size: 2048,
+          },
+        ],
+      })
+    );
+
+    try {
+      const res = await client.call("whiteboard.runImageOp", {
+        workspaceId: "ws_1",
+        boardId: "wb_1",
+        client_request_id: "wb-op-split-1",
+        task_conversation_id: "cnv1_t",
+        action: "split_layers",
+        source_node_id: "n_1",
+        source_file_path: "/uploads/cccccccccccccccccccccc-src.png",
+        source_title: "Poster",
+      });
+      expect(res).toEqual({
+        file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-fg.png",
+        mime_type: "image/png",
+        name: "fg.png",
+        action: "split_layers",
+        layers: [
+          {
+            label: "foreground",
+            file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-fg.png",
+            mime_type: "image/png",
+            name: "fg.png",
+            size: 1024,
+          },
+          {
+            label: "background",
+            file_path: "/uploads/bbbbbbbbbbbbbbbbbbbbbb-bg.png",
+            mime_type: "image/png",
+            name: "bg.png",
+            size: 2048,
+          },
+        ],
+      });
+    } finally {
+      client.close();
+      core.close();
+    }
+  });
+
+  it("parses real backend realtime-ticket responses without color_index and with null display_name", async () => {
+    const { host, core, client } = setup();
+    host.api.on(
+      "POST",
+      "/v1/comma/groups/grp_1/whiteboards/wb_rt/realtime-ticket",
+      () =>
+        json(200, {
+          ticket: "rt_tok_123",
+          ws_url: "wss://salix.example.test/v1/comma/whiteboard-realtime",
+          conn_id: "conn_1",
+          server_now_ms: 1_700_000_000_000,
+          actor: {
+            user_id: "usr_1",
+            display_name: null,
+            avatar_url:
+              "/v1/comma/collaborations/grp_1/wb_rt/members/usr_1/avatar/av_1",
+            role: "member",
+            is_guest: false,
+            can_write: true,
+          },
+        })
+    );
+    host.api.on(
+      "POST",
+      "/v1/comma/groups/grp_1/whiteboards/wb_bad/realtime-ticket",
+      () => json(200, { unexpected: true })
+    );
+
+    try {
+      const ok = await client.call("whiteboard.realtimeTicket", {
+        groupId: "grp_1",
+        boardId: "wb_rt",
+      });
+      expect(ok).toEqual({
+        kind: "ok",
+        ticket: {
+          ticket: "rt_tok_123",
+          ws_url: "wss://salix.example.test/v1/comma/whiteboard-realtime",
+          conn_id: "conn_1",
+          server_now_ms: 1_700_000_000_000,
+          actor: {
+            user_id: "usr_1",
+            display_name: "",
+            avatar_url:
+              "/v1/comma/collaborations/grp_1/wb_rt/members/usr_1/avatar/av_1",
+            role: "member",
+            is_guest: false,
+            can_write: true,
+          },
+        },
+      });
+
+      const bad = await client.call("whiteboard.realtimeTicket", {
+        groupId: "grp_1",
+        boardId: "wb_bad",
+      });
+      expect(bad).toEqual({
+        kind: "error",
+        status: 200,
+        message: "Invalid realtime ticket response",
+        nonRetryable: true,
+      });
+    } finally {
+      client.close();
+      core.close();
+    }
+  });
+
+  it("routes collaborator pinAttachment, uploadFile, uploadFileStream, and normalizeMedia to collaboration endpoints", async () => {
+    const { host, core, client } = setup();
+    const seenPaths: string[] = [];
+
+    host.api.on(
+      "POST",
+      "/v1/comma/collaborations/grp_c/cnv1_c/whiteboard/pin-attachment",
+      (req) => {
+        seenPaths.push(req.path);
+        expect(req.body).toEqual({
+          conversation_id: "cnv1_c",
+          message_id: "msg_9",
+          attachment_index: 2,
+        });
+        return json(200, {
+          path: "/uploads/collab-pinned.png",
+          name: "collab-pinned.png",
+          size: 99,
+        });
+      }
+    );
+    host.api.on(
+      "POST",
+      "/v1/comma/collaborations/grp_c/cnv1_c/whiteboard/uploads",
+      (req) => {
+        seenPaths.push(req.path);
+        const contentType =
+          req.headers?.find(([k]) => k.toLowerCase() === "content-type")?.[1] ?? "";
+        expect(contentType).toContain("multipart/form-data; boundary=");
+        return json(200, {
+          path: "/uploads/collab-up.png",
+          name: "collab-up.png",
+          size: 4,
+        });
+      }
+    );
+    host.api.on(
+      "POST",
+      "/v1/comma/collaborations/grp_c/cnv1_c/whiteboard/media-normalize",
+      (req) => {
+        seenPaths.push(req.path);
+        expect(req.path).toContain("task_conversation_id=cnv1_c");
+        expect(req.path).toContain("name=IMG_1.heic");
+        return json(200, {
+          file_path: "/uploads/collab-norm.jpg",
+          mime_type: "image/jpeg",
+          name: "collab-norm.jpg",
+          size: 2048,
+          natural_w: 800,
+          natural_h: 600,
+        });
+      }
+    );
+
+    try {
+      const pinned = await client.call("whiteboard.pinAttachment", {
+        groupId: "grp_c",
+        conversationId: "cnv1_c",
+        messageId: "msg_9",
+        attachmentIndex: 2,
+        scope: "collaborator",
+        taskId: "cnv1_c",
+      });
+      expect(pinned).toEqual({
+        path: "/uploads/collab-pinned.png",
+        name: "collab-pinned.png",
+        size: 99,
+      });
+
+      const uploaded = await client.call("whiteboard.uploadFile", {
+        groupId: "grp_c",
+        fileName: "collab-up.png",
+        bytes: new Uint8Array([1, 2, 3, 4]),
+        mimeType: "image/png",
+        scope: "collaborator",
+        taskId: "cnv1_c",
+      });
+      expect(uploaded).toEqual({
+        path: "/uploads/collab-up.png",
+        name: "collab-up.png",
+        size: 4,
+      });
+
+      const streamed = await client.call("whiteboard.uploadFileStream", {
+        groupId: "grp_c",
+        fileName: "clip.mp4",
+        bytes: new Uint8Array([0, 0, 0, 1]),
+        mimeType: "video/mp4",
+        scope: "collaborator",
+        taskId: "cnv1_c",
+      });
+      expect(streamed).toEqual({
+        path: "/uploads/collab-up.png",
+        name: "collab-up.png",
+        size: 4,
+      });
+
+      const normalized = await client.call("whiteboard.normalizeMedia", {
+        workspaceId: "ws_1",
+        boardId: "cnv1_c",
+        groupId: "grp_c",
+        scope: "collaborator",
+        taskConversationId: "cnv1_c",
+        fileName: "IMG_1.heic",
+        bytes: new Uint8Array([0, 0, 0, 24]),
+        mimeType: "image/heic",
+      });
+      expect(normalized).toEqual({
+        file_path: "/uploads/collab-norm.jpg",
+        mime_type: "image/jpeg",
+        name: "collab-norm.jpg",
+        size: 2048,
+        natural_w: 800,
+        natural_h: 600,
+      });
+      expect(seenPaths).toHaveLength(4);
+    } finally {
+      client.close();
+      core.close();
+    }
+  });
+
+  it("reads member/collaborator whiteboard-avatar via files.read and guest avatar via collab-guest", async () => {
+    const { host, core, client } = setup();
+    host.api.on("GET", "/v1/comma/whiteboards/g1/wb_t1/avatars/u1/av1", () => ({
+      status: 200,
+      headers: [["content-type", "image/webp"]],
+      body: new Uint8Array([9, 8, 7, 6]),
+    }));
+
+    try {
+      const memberAvatar = await client.call("files.read", {
+        source: "whiteboard-avatar",
+        group: "g1",
+        board: "wb_t1",
+        user: "u1",
+        revision: "av1",
+      });
+      expect(memberAvatar).toEqual({
+        bytes: new Uint8Array([9, 8, 7, 6]),
+        type: "image/webp",
+      });
+    } finally {
+      client.close();
+      core.close();
+    }
+
+    const seenGuestRequests: Array<{ url: string; auth: string | null }> = [];
+    const guestClient = createCollabGuestClient(
+      "https://salix.example.test",
+      "invite_tok_1",
+      (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        seenGuestRequests.push({
+          url: String(input),
+          auth: headers.get("authorization"),
+        });
+        return new Response(new Uint8Array([4, 3, 2, 1]), {
+          status: 200,
+          headers: { "content-type": "image/png" },
+        });
+      }) as typeof fetch
+    );
+    const guestAvatar = await guestClient.readWhiteboardAvatar(
+      "guest_tok_1",
+      "/v1/comma/public/collaborations/task/whiteboard/avatars/u1/av1"
+    );
+    expect(guestAvatar).toEqual({
+      bytes: new Uint8Array([4, 3, 2, 1]),
+      type: "image/png",
+    });
+    expect(seenGuestRequests).toEqual([
+      {
+        url: "https://salix.example.test/v1/comma/public/collaborations/task/whiteboard/avatars/u1/av1",
+        auth: "Bearer guest_tok_1",
+      },
+    ]);
+    // Rejects non-whiteboard-avatar paths
+    expect(
+      await guestClient.readWhiteboardAvatar(
+        "guest_tok_1",
+        "/v1/comma/whiteboards/g1/wb_t1/avatars/u1/av1"
+      )
+    ).toBeNull();
   });
 });

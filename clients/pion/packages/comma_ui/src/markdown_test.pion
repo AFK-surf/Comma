@@ -6,6 +6,7 @@ import "markdown"
 import "signals"
 import "text"
 import "ui"
+import "utf16"
 import "view"
 
 test "markdown inline_runs: bold, italic, strikethrough, inline code, formatted links and image alt" {
@@ -85,6 +86,31 @@ test "markdown block: headings H1-H4 hierarchy, paragraphs, blockquote bar and t
   }
   debug_assert(saw_bar, "blockquote draws vertical indicator bar")
   debug_assert(saw_hr, "thematic break draws horizontal rule")
+  t.dispose()
+}
+
+test "markdown block: a wrapped paragraph paints its last glyph past 8192 clusters" {
+  // One run, with one visible glyph per UTF-16 unit in the Tester. The source still
+  // contains the final Z even when the host stops shaping at 8192 clusters.
+  let paragraph = StringBuilder()
+  for _ in 0..<1024 { paragraph.write_string("中文abcdefgh") }
+  paragraph.write_string("终Z")
+  let src = paragraph.to_string()
+  let n = utf16::len(src)
+  let t = case(fn(p) {
+    let _ = markdown_block_node(p, src).width(view::Live::Is(Some(520.0)))
+  }, h=6000.0)
+  guard t.rich_of("中文") is Some((layout, _, _)) else { abort("missing paragraph") }
+  let glyphs = t.glyphs_shown()
+  debug_assert(layout.cluster_count() == n && glyphs.length() == n,
+    "of \{n} characters, laid out \{layout.cluster_count()} and painted \{glyphs.length()}")
+  let last = layout.line_count() - 1
+  debug_assert(last > 0 && layout.cluster_line_of(n - 1) == last, "the paragraph wraps through its last character")
+  let end = t.run_rects("Z")
+  debug_assert(end.length() == 1, "one box for the final Z")
+  let (x, y, w, h) = end[0]
+  let (x0, y0, x1, y1) = glyphs[n - 1]
+  debug_assert(x0 < x + w && x1 > x && y0 < y + h && y1 > y, "the final glyph is visible in its box")
   t.dispose()
 }
 
@@ -202,4 +228,18 @@ test "chat bubble: Mine right-aligned brand fill vs Others left-aligned message 
   }
   debug_assert(saw_mine_bg && saw_other_bg, "Mine uses bg_brand_solid (>=50px min width) and Others uses markdown_bg_message")
   t.dispose()
+}
+
+test "D2 markdown_math_blocks: math among words is math, a price and code are words" {
+  let blocks = markdown_math_blocks("`$z$`: take $x^2$ and $$y$$, $5 and $10")
+  let said : Array[String] = []
+  match blocks[0] {
+    markdown::Block::Paragraph(xs) if blocks.length() == 1 => {
+      for x in xs {
+        said.push(match x { markdown::Inline::Math(display, tex) => "math \{display} \{tex}"; markdown::Inline::Code(c) => "code " + c; markdown::Inline::Text(t) => t; _ => "?" })
+      }
+    }
+    _ => abort("one paragraph")
+  }
+  debug_assert(said.join("|") == "code $z$|: take |math false x^2| and |math true y|, $5 and $10", said.join("|"))
 }

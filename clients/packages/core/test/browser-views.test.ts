@@ -275,6 +275,55 @@ describe("an agent's browser in its panel", () => {
     expect(value()).toMatchObject({ tabs, status: "connecting", error: null });
   });
 
+  it("marks the view closed when tabs or commands get browser_not_ready or browser_not_found", async () => {
+    const t = setup();
+    let tabsStatus = 409;
+    let tabsCode = "browser_not_ready";
+    t.api.on("POST", path, (request) => {
+      const body = request.body as { operation: string };
+      if (body.operation === "tabs") return json(tabsStatus, { error: tabsCode });
+      if (body.operation === "close") return json(409, { error: "browser_not_ready" });
+      if (body.operation === "take_control")
+        return json(404, { error: "browser_not_found" });
+      return json(200, { ...binding(), tabs });
+    });
+    const value = t.watch(view);
+    await t.time.pass(100);
+    expect(value()).toMatchObject({
+      status: "disconnected",
+      controlling: false,
+      error: null,
+      closed: true,
+    });
+    expect(t.api.seen("GET", events)).toHaveLength(0);
+
+    tabsStatus = 404;
+    tabsCode = "browser_not_found";
+    await t.client.call("browserView.reconnect", ref);
+    await t.time.pass(100);
+    expect(value()).toMatchObject({
+      status: "disconnected",
+      controlling: false,
+      error: null,
+      closed: true,
+    });
+
+    expect(
+      await t.client.call("browserView.command", { ...ref, operation: "close" })
+    ).toEqual({ closed: true });
+    expect(
+      await t.client.call("browserView.command", { ...ref, operation: "take_control" })
+    ).toEqual({ closed: true });
+    await t.time.pass(100);
+    expect(value()).toMatchObject({
+      status: "disconnected",
+      controlling: false,
+      pending: false,
+      error: null,
+      closed: true,
+    });
+  });
+
   it("streams another tab once it is selected, letting go of control", async () => {
     const t = setup();
     t.api.on("POST", path, { ...binding(), tabs });
@@ -287,5 +336,71 @@ describe("an agent's browser in its panel", () => {
       `${events}?tab_id=t1&viewer_id=v1`,
       `${events}?tab_id=t2&viewer_id=v1`,
     ]);
+  });
+
+  it("marks view closed when input returns browser_not_ready while controlling", async () => {
+    const t = setup();
+    t.api.on("POST", path, (request) => {
+      const body = request.body as { operation: string };
+      if (body.operation === "tabs") return json(200, { ...binding(), tabs });
+      if (body.operation === "take_control")
+        return json(200, binding("human", "2026-12-26T00:00:01Z"));
+      if (body.operation === "navigate")
+        return json(409, { error: "browser_not_ready" });
+      return json(200, { ...binding(), tabs });
+    });
+    const value = t.watch(view);
+    await t.time.pass(100);
+    await t.client.call("browserView.command", { ...ref, operation: "take_control" });
+    await t.time.pass(50);
+    expect(value()?.controlling).toBe(true);
+
+    await t.client.call("browserView.input", {
+      ...ref,
+      input: { type: "navigate", url: "https://two.test" },
+    });
+    await t.time.pass(100);
+    expect(value()).toMatchObject({
+      status: "disconnected",
+      controlling: false,
+      error: null,
+      closed: true,
+    });
+  });
+
+  it("honors status=closed even when selectTab bumped target while close was in flight", async () => {
+    const t = setup();
+    let resolveClose: ((res: ReturnType<typeof json>) => void) | undefined;
+    t.api.on("POST", path, (request) => {
+      const body = request.body as { operation: string };
+      if (body.operation === "tabs") return json(200, { ...binding(), tabs });
+      if (body.operation === "close") {
+        return new Promise((resolve) => {
+          resolveClose = resolve;
+        });
+      }
+      return json(200, { ...binding(), tabs });
+    });
+    const value = t.watch(view);
+    await t.time.pass(100);
+
+    const closePromise = t.client.call("browserView.command", {
+      ...ref,
+      operation: "close",
+    });
+    await t.time.pass(20);
+    await t.client.call("browserView.selectTab", { ...ref, tab: "t2" });
+    resolveClose?.(
+      json(200, { ...binding("agent", "2026-12-26T00:00:02Z"), status: "closed" })
+    );
+    expect(await closePromise).toEqual({ closed: true });
+    await t.time.pass(50);
+    expect(value()).toMatchObject({
+      status: "disconnected",
+      controlling: false,
+      pending: false,
+      error: null,
+      closed: true,
+    });
   });
 });

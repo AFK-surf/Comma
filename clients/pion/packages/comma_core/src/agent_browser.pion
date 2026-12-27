@@ -65,6 +65,9 @@ struct AgentBrowserState {
   mut stream_reader : comma_protocol::SseReader
   mut queue : Array[comma_protocol::BrowserViewInput]
   mut draining : Bool
+  // Monotonic signal for a view that closed/expired remotely (including cross-session docked tabs).
+  mut gone_binding_seq : Int
+  mut gone_binding_key : String
   // Stable per-browser viewer UUIDs keyed by `ws:agent:session` so reopens keep the control lease.
   mut viewers : Map[String, String]
 }
@@ -98,6 +101,8 @@ fn new_agent_browser() -> AgentBrowserState {
     stream_reader: comma_protocol::SseReader::new(),
     queue: [],
     draining: false,
+    gone_binding_seq: 0,
+    gone_binding_key: "",
     viewers: Map::new(),
   }
 }
@@ -108,6 +113,11 @@ pub fn Core::session_browser(self : Core) -> Option[comma_protocol::SessionBrows
 
 pub fn Core::session_browser_server_empty(self : Core) -> Bool {
   self.live.agent_browser.server_empty
+}
+
+pub fn Core::gone_browser_view(self : Core) -> (Int, String) {
+  let b = self.live.agent_browser
+  (b.gone_binding_seq, b.gone_binding_key)
 }
 
 pub fn Core::browser_view(self : Core) -> Option[AgentBrowserView] {
@@ -143,6 +153,33 @@ fn is_browser_busy_code(code : String) -> Bool {
   code == "browser_outcome_pending" || code == "browser_driver_busy"
 }
 
+fn is_browser_gone_code(code : String) -> Bool {
+  code == "browser_not_ready" || code == "browser_not_found"
+}
+
+fn browser_binding_key(ws : String, agent : String, session : String) -> String {
+  if ws != "" && agent != "" && session != "" {
+    ws + ":" + agent + ":" + session
+  } else {
+    ""
+  }
+}
+
+fn Core::mark_browser_view_gone(self : Core, req_key : String, target : Int) -> Unit {
+  let b = self.live.agent_browser
+  let key = if req_key != "" { req_key } else { browser_binding_key(b.workspace, b.agent, b.session) }
+  if key != "" {
+    b.gone_binding_seq = b.gone_binding_seq + 1
+    b.gone_binding_key = key
+  }
+  if b.view_open && target == b.target {
+    self.close_browser_view()
+    self.refresh_session_browser()
+  } else if key != "" {
+    self.bump_agent_browser()
+  }
+}
+
 fn Core::close_agent_browser_stream(self : Core) -> Unit {
   let b = self.live.agent_browser
   match b.stream_id {
@@ -156,8 +193,10 @@ fn Core::close_agent_browser_stream(self : Core) -> Unit {
 }
 
 fn Core::forget_agent_browser(self : Core) -> Unit {
+  let gone_seq = self.live.agent_browser.gone_binding_seq
   self.close_agent_browser_stream()
   self.live.agent_browser = new_agent_browser()
+  self.live.agent_browser.gone_binding_seq = gone_seq
   self.bump_agent_browser()
 }
 
@@ -329,6 +368,7 @@ fn Core::browser_view_select_tab(self : Core, tab : String) -> Unit {
   }
   self.close_agent_browser_stream()
   b.controlling = false
+  b.pending = false
   b.tab = tab
   b.target = b.target + 1
   b.queue = []
@@ -344,10 +384,12 @@ fn Core::browser_view_reconnect(self : Core) -> Unit {
   }
   self.close_agent_browser_stream()
   b.controlling = false
+  b.pending = false
   b.target = b.target + 1
   b.queue = []
   b.draining = false
   self.browser_view_read_tabs(b.target)
+  self.refresh_session_browser()
 }
 
 fn Core::browser_view_read_tabs(self : Core, target : Int) -> Unit {
@@ -363,13 +405,25 @@ fn Core::browser_view_read_tabs(self : Core, target : Int) -> Unit {
   b.status = "loading"
   b.error = None
   self.bump_agent_browser()
+  let req_key = browser_binding_key(b.workspace, b.agent, b.session)
   let path = comma_protocol::browser_view_path(b.workspace, b.agent, b.session)
   let body = comma_protocol::encode_browser_command(b.viewer, "tabs", comma_protocol::jobj([]))
-  let _ = self.live_request("POST", path, Some(body), LiveReq::BrowserTabs(target, false))
+  let _ = self.live_request("POST", path, Some(body), LiveReq::BrowserTabs(target, false, req_key))
 }
 
-fn Core::on_browser_tabs(self : Core, target : Int, after_navigate : Bool, r : Result[json::Json, String]) -> Unit {
+fn Core::on_browser_tabs(self : Core, target : Int, after_navigate : Bool, req_key : String, r : Result[json::Json, String]) -> Unit {
   let b = self.live.agent_browser
+  match r {
+    Err(code) if is_browser_gone_code(code) => {
+      if b.view_open && target == b.target {
+        b.queue = []
+        b.draining = false
+      }
+      self.mark_browser_view_gone(req_key, target)
+      return
+    }
+    _ => ()
+  }
   if !b.view_open || target != b.target {
     return
   }
@@ -409,11 +463,14 @@ fn Core::on_browser_tabs(self : Core, target : Int, after_navigate : Bool, r : R
           self.bump_agent_browser()
         }
       }
-    Err(code) => {
-      b.status = "disconnected"
-      b.error = Some(if is_browser_busy_code(code) { "busy" } else { "tabs" })
-      self.bump_agent_browser()
-    }
+    Err(code) =>
+      if is_browser_gone_code(code) {
+        self.mark_browser_view_gone(req_key, target)
+      } else {
+        b.status = "disconnected"
+        b.error = Some(if is_browser_busy_code(code) { "busy" } else { "tabs" })
+        self.bump_agent_browser()
+      }
   }
 }
 
@@ -534,47 +591,55 @@ fn Core::browser_view_command(self : Core, operation : String) -> Unit {
   b.pending = true
   b.error = None
   self.bump_agent_browser()
+  let req_key = browser_binding_key(b.workspace, b.agent, b.session)
   let path = comma_protocol::browser_view_path(b.workspace, b.agent, b.session)
   let args = comma_protocol::jobj([("tab_id", comma_protocol::jstr(b.tab))])
   let body = comma_protocol::encode_browser_command(b.viewer, operation, args)
-  let _ = self.live_request("POST", path, Some(body), LiveReq::BrowserCommand(target, operation))
+  let _ = self.live_request("POST", path, Some(body), LiveReq::BrowserCommand(target, operation, req_key))
 }
 
-fn Core::on_browser_command(self : Core, target : Int, operation : String, r : Result[json::Json, String]) -> Unit {
+fn Core::on_browser_command(self : Core, target : Int, operation : String, req_key : String, r : Result[json::Json, String]) -> Unit {
   let b = self.live.agent_browser
-  if !b.view_open {
-    return
-  }
   match r {
-    Err(code) => {
-      b.pending = false
-      b.error = Some(if is_browser_busy_code(code) { "busy" } else { "control" })
-      self.bump_agent_browser()
-    }
-    Ok(v) => {
-      if target != b.target {
+    Err(code) =>
+      if is_browser_gone_code(code) {
+        if b.view_open && target == b.target {
+          b.pending = false
+        }
+        self.mark_browser_view_gone(req_key, target)
+      } else {
+        if !b.view_open || target != b.target {
+          return
+        }
         b.pending = false
+        b.error = Some(if is_browser_busy_code(code) { "busy" } else { "control" })
         self.bump_agent_browser()
-        return
       }
+    Ok(v) =>
       match comma_protocol::decode_browser_command_result(v, "$") {
-        Ok(res) => {
-          b.control_version = res.browser.updated_at
-          b.pending = false
-          b.controlling = operation == "take_control"
-          b.storage_error = res.browser.storage_error
-          self.bump_agent_browser()
+        Ok(res) =>
           if res.browser.status == "closed" {
-            self.refresh_session_browser()
+            if b.view_open && target == b.target {
+              b.control_version = res.browser.updated_at
+              b.pending = false
+              b.controlling = false
+              b.storage_error = res.browser.storage_error
+            }
+            self.mark_browser_view_gone(req_key, target)
+          } else if b.view_open && target == b.target {
+            b.control_version = res.browser.updated_at
+            b.pending = false
+            b.controlling = operation == "take_control"
+            b.storage_error = res.browser.storage_error
+            self.bump_agent_browser()
           }
-        }
-        Err(_) => {
-          b.pending = false
-          b.error = Some("control")
-          self.bump_agent_browser()
-        }
+        Err(_) =>
+          if b.view_open && target == b.target {
+            b.pending = false
+            b.error = Some("control")
+            self.bump_agent_browser()
+          }
       }
-    }
   }
 }
 
@@ -615,23 +680,35 @@ fn Core::browser_view_drain_next(self : Core, target : Int) -> Unit {
     rest.push(b.queue[i])
   }
   b.queue = rest
+  let req_key = browser_binding_key(b.workspace, b.agent, b.session)
   let path = comma_protocol::browser_view_path(b.workspace, b.agent, b.session)
   match next {
     comma_protocol::BrowserViewInput::Navigate(url) => {
       let args = comma_protocol::jobj([("tab_id", comma_protocol::jstr(b.tab)), ("url", comma_protocol::jstr(url))])
       let body = comma_protocol::encode_browser_command(b.viewer, "navigate", args)
-      let _ = self.live_request("POST", path, Some(body), LiveReq::BrowserInput(target, true))
+      let _ = self.live_request("POST", path, Some(body), LiveReq::BrowserInput(target, true, req_key))
     }
     _ => {
       let args = comma_protocol::jobj([("tab_id", comma_protocol::jstr(b.tab)), ("input", comma_protocol::encode_browser_input(next))])
       let body = comma_protocol::encode_browser_command(b.viewer, "input", args)
-      let _ = self.live_request("POST", path, Some(body), LiveReq::BrowserInput(target, false))
+      let _ = self.live_request("POST", path, Some(body), LiveReq::BrowserInput(target, false, req_key))
     }
   }
 }
 
-fn Core::on_browser_input(self : Core, target : Int, is_navigate : Bool, r : Result[json::Json, String]) -> Unit {
+fn Core::on_browser_input(self : Core, target : Int, is_navigate : Bool, req_key : String, r : Result[json::Json, String]) -> Unit {
   let b = self.live.agent_browser
+  match r {
+    Err(code) if is_browser_gone_code(code) => {
+      if b.view_open && target == b.target {
+        b.queue = []
+        b.draining = false
+      }
+      self.mark_browser_view_gone(req_key, target)
+      return
+    }
+    _ => ()
+  }
   if !b.view_open || target != b.target {
     return
   }
@@ -648,7 +725,7 @@ fn Core::on_browser_input(self : Core, target : Int, is_navigate : Bool, r : Res
         // Re-read tabs after navigate so the view names the new address (`browser-views.ts:430`).
         let path = comma_protocol::browser_view_path(b.workspace, b.agent, b.session)
         let body = comma_protocol::encode_browser_command(b.viewer, "tabs", comma_protocol::jobj([]))
-        let _ = self.live_request("POST", path, Some(body), LiveReq::BrowserTabs(target, true))
+        let _ = self.live_request("POST", path, Some(body), LiveReq::BrowserTabs(target, true, req_key))
       } else {
         self.browser_view_drain_next(target)
       }

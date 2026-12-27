@@ -95,25 +95,26 @@ defmodule SalixAgent.Browser.Driver do
   def init_connection(opts) do
     SystemsRuntime.Proc.trap_exit(true)
 
-    case Connection.start_link(Keyword.put(opts, :owner, SystemsRuntime.Proc.self())) do
-      {:ok, conn} ->
-        {:ok,
-         %{
-           commands:
-             SalixAgent.Browser.Storage.seed(
-               Commands.new(conn, Keyword.get(opts, :timeout, 15_000)),
-               Keyword.get(opts, :snapshot, SalixStore.BrowserStorage.empty())
-             ),
-           pending: nil,
-           pending_op: nil,
-           queue: :queue.new(),
-           idle: idle_timer(),
-           binding: Keyword.get(opts, :binding),
-           checkpoint_timer: nil,
-           checkpoint_worker: nil,
-           last_activity: SystemsClock.monotonic_time(:millisecond)
-         }}
-
+    with {:ok, conn} <-
+           Connection.start_link(Keyword.put(opts, :owner, SystemsRuntime.Proc.self())),
+         :ok <- Connection.await_upgrade(conn) do
+      {:ok,
+       %{
+         commands:
+           SalixAgent.Browser.Storage.seed(
+             Commands.new(conn, Keyword.get(opts, :timeout, 15_000)),
+             Keyword.get(opts, :snapshot, SalixStore.BrowserStorage.empty())
+           ),
+         pending: nil,
+         pending_op: nil,
+         queue: :queue.new(),
+         idle: idle_timer(),
+         binding: Keyword.get(opts, :binding),
+         checkpoint_timer: nil,
+         checkpoint_worker: nil,
+         last_activity: SystemsClock.monotonic_time(:millisecond)
+       }}
+    else
       _ ->
         {:stop, :browser_driver_unavailable}
     end

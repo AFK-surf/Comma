@@ -79,3 +79,103 @@ test "core: agent browser distinguishes busy disconnected tabs read from busy li
   )
   debug_assert(h.core.session_browser() is None, "closed browser removed from session discovery")
 }
+
+test "core: agent browser reconnect refreshes session discovery and browser_not_ready closes view cleanly" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::WatchSessionBrowser("w_1", "c_1", "p_1"))
+  let _ = h.respond("GET", "/v1/comma/workspaces/w_1/browsers?conversation_id=c_1&participant_id=p_1", 200, "{\"browsers\":[" + ab_binding_json("ready", "agent", "2026-12-09T10:00:00Z") + "]}")
+
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1"))
+  debug_assert(
+    h.respond("POST", "/v1/comma/workspaces/w_1/browsers/ag_1/s_1", 409, "{\"error\":\"browser_not_ready\"}"),
+    "tabs read returned browser_not_ready",
+  )
+  debug_assert(h.core.browser_view() is None, "expired view closed immediately on browser_not_ready")
+  let (seq1, key1) = h.core.gone_browser_view()
+  debug_assert(seq1 == 1 && key1 == "w_1:ag_1:s_1", "gone_browser_view recorded expired key")
+  debug_assert(
+    h.respond("GET", "/v1/comma/workspaces/w_1/browsers?conversation_id=c_1&participant_id=p_1", 200, "{\"browsers\":[]}"),
+    "session browser refreshed after browser_not_ready on tabs",
+  )
+  debug_assert(h.core.session_browser() is None, "session discovery cleared")
+
+  // Reopen, fail with transient error, reconnect refreshes session browser, then close getting browser_not_found closes cleanly
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1"))
+  let _ = h.respond("POST", "/v1/comma/workspaces/w_1/browsers/ag_1/s_1", 502, "{\"error\":\"upstream\"}")
+  h.cmd(CoreCmd::BrowserViewReconnect)
+  debug_assert(
+    h.respond("GET", "/v1/comma/workspaces/w_1/browsers?conversation_id=c_1&participant_id=p_1", 200, "{\"browsers\":[" + ab_binding_json("ready", "agent", "2026-12-09T10:00:10Z") + "]}"),
+    "reconnect triggered session browser refresh",
+  )
+  let _ = h.respond("POST", "/v1/comma/workspaces/w_1/browsers/ag_1/s_1", 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"agent\",\"busy\":false,\"updated_at\":\"2026-12-09T10:00:10Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"Blank\",\"url\":\"about:blank\"}]}")
+  h.cmd(CoreCmd::BrowserViewCommand("close"))
+  debug_assert(
+    h.respond("POST", "/v1/comma/workspaces/w_1/browsers/ag_1/s_1", 404, "{\"error\":\"browser_not_found\"}"),
+    "close returned browser_not_found",
+  )
+  debug_assert(h.core.browser_view() is None, "view closed on browser_not_found")
+  let (seq2, key2) = h.core.gone_browser_view()
+  debug_assert(seq2 == 2 && key2 == "w_1:ag_1:s_1", "gone_browser_view bumped on close 404")
+  debug_assert(
+    h.respond("GET", "/v1/comma/workspaces/w_1/browsers?conversation_id=c_1&participant_id=p_1", 200, "{\"browsers\":[]}"),
+    "session browser refreshed after browser_not_found on close",
+  )
+}
+
+test "core: stale command 409 from previous browser view does not close newly opened view" {
+  let h = signed_in_host()
+  let path_a = "/v1/comma/workspaces/w_1/browsers/ag_a/s_a"
+  let path_b = "/v1/comma/workspaces/w_1/browsers/ag_b/s_b"
+
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_a", "s_a", "v_1"))
+  debug_assert(
+    h.respond("POST", path_a, 200, "{\"agent_id\":\"ag_a\",\"session_id\":\"s_a\",\"status\":\"ready\",\"control\":\"agent\",\"busy\":false,\"updated_at\":\"2026-12-09T10:00:00Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"A\",\"url\":\"https://a.example\"}]}"),
+    "view A tabs loaded",
+  )
+
+  // Start command on view A, then switch to view B before A's command fails with 409.
+  h.cmd(CoreCmd::BrowserViewCommand("take_control"))
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_b", "s_b", "v_1"))
+  debug_assert(
+    h.respond("POST", path_b, 200, "{\"agent_id\":\"ag_b\",\"session_id\":\"s_b\",\"status\":\"ready\",\"control\":\"agent\",\"busy\":false,\"updated_at\":\"2026-12-09T10:00:01Z\",\"tabs\":[{\"tab_id\":\"t2\",\"title\":\"B\",\"url\":\"https://b.example\"}]}"),
+    "view B tabs loaded",
+  )
+
+  debug_assert(
+    h.respond("POST", path_a, 409, "{\"error\":\"browser_not_ready\"}"),
+    "stale command on view A returned 409",
+  )
+
+  // View A is reported gone by its own key, while view B stays open and unaffected.
+  let (gone_seq, gone_key) = h.core.gone_browser_view()
+  debug_assert(gone_seq == 1 && gone_key == "w_1:ag_a:s_a", "gone_browser_view reports stale view A key")
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.tab == "t2", "view B remains open")
+    None => debug_assert(false, "view B must not be closed by stale view A 409")
+  }
+}
+
+test "core: input returning browser_not_ready while controlling marks browser view gone" {
+  let h = signed_in_host()
+  let path = "/v1/comma/workspaces/w_1/browsers/ag_1/s_1"
+
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1"))
+  debug_assert(
+    h.respond("POST", path, 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"agent\",\"busy\":false,\"updated_at\":\"2026-12-09T10:00:00Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"Ex\",\"url\":\"https://example.com\"}]}"),
+    "tabs loaded",
+  )
+  h.cmd(CoreCmd::BrowserViewCommand("take_control"))
+  debug_assert(
+    h.respond("POST", path, 200, ab_binding_json("ready", "human", "2026-12-09T10:00:01Z")),
+    "control taken",
+  )
+
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::Navigate("https://example.org")))
+  debug_assert(
+    h.respond("POST", path, 409, "{\"error\":\"browser_not_ready\"}"),
+    "navigate input returned 409 browser_not_ready",
+  )
+  let (gone_seq, gone_key) = h.core.gone_browser_view()
+  debug_assert(gone_seq == 1 && gone_key == "w_1:ag_1:s_1", "gone_browser_view bumped on input 409")
+  debug_assert(h.core.browser_view() is None, "view closed on input 409")
+}

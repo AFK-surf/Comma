@@ -1,3 +1,5 @@
+import type { ReactNode } from "react";
+
 /**
  * Reserves the image group's footprint before its previews exist. It mirrors
  * the deck's own geometry — a collapsed stack paints one card, an expanded or
@@ -8,10 +10,12 @@ export function ChatImageGroupPlaceholder({
   align = "end",
   count,
   expanded,
+  renderCardOverlay,
 }: {
   align?: "start" | "end";
   count: number;
   expanded: boolean;
+  renderCardOverlay?: ((index: number) => ReactNode) | undefined;
 }) {
   const stackable = count > 3;
   const isExpanded = stackable ? expanded : true;
@@ -39,7 +43,9 @@ export function ChatImageGroupPlaceholder({
         data-stackable={stackable ? "true" : undefined}
       >
         {Array.from({ length: painted }, (_, index) => (
-          <div className="chat-panel-image-group-card" key={index} />
+          <div className="chat-panel-image-group-card" key={index}>
+            {renderCardOverlay ? renderCardOverlay(index) : null}
+          </div>
         ))}
       </div>
     </div>

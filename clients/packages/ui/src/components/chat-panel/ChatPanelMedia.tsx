@@ -13,7 +13,13 @@ import { readBrowserMediaBlob } from "@comma/core/browser-media";
 import { useCommaMessages } from "@comma/i18n/react";
 import { uiClock, type CancelUiTimer } from "../../clock";
 import { isReducedMotionEnabled, spacing } from "../../tokens";
-import { CheckIcon, CopyIcon, DownloadIcon, PictureInPictureIcon } from "../icons";
+import {
+  CheckIcon,
+  CopyIcon,
+  DownloadIcon,
+  PictureInPictureIcon,
+  SquareGridCircleIcon,
+} from "../icons";
 import { FileTypeIcon, resolveFileType } from "../file-type-icon";
 import { cx } from "../utils";
 import {
@@ -71,6 +77,7 @@ export interface ChatPanelImageProps {
   download?: ChatPanelMediaDownloadAction;
   onCopy?: () => Promise<void> | void;
   onContextMenu?: (event: ReactMouseEvent<HTMLElement>) => void;
+  onOpenWhiteboard?: () => void;
   previewTitle?: string;
   showCopyButton?: boolean;
   src: string;
@@ -105,6 +112,8 @@ export interface ChatPanelVideoProps {
   /** `anonymous` for a CORS-enabled source whose frames must stay readable. */
   crossOrigin?: "anonymous" | undefined;
   onContextMenu?: (event: ReactMouseEvent<HTMLElement>) => void;
+  /** Opens/focuses this generated video in the Task's Whiteboard (Slice 1 natural entry). */
+  onOpenWhiteboard?: () => void;
 }
 
 const defaultVideoAspectRatio = 16 / 9;
@@ -254,6 +263,7 @@ export const ChatPanelImage = ({
   download,
   onCopy,
   onContextMenu,
+  onOpenWhiteboard,
   previewTitle = "Generated image preview",
   showCopyButton = true,
   src,
@@ -363,6 +373,24 @@ export const ChatPanelImage = ({
         ) : null}
       </figure>
       <ChatPanelMediaPreview
+        actions={
+          onOpenWhiteboard ? (
+            <button
+              aria-label={messages.image_context_add_to_whiteboard()}
+              className="chat-panel-media-preview-whiteboard"
+              data-testid="chat-media-preview-whiteboard"
+              onClick={() => {
+                setPreviewOpen(false);
+                onOpenWhiteboard();
+              }}
+              title={messages.image_context_add_to_whiteboard()}
+              type="button"
+            >
+              <SquareGridCircleIcon className="size-4 shrink-0" />
+              <span>{messages.whiteboard_edit_entry()}</span>
+            </button>
+          ) : undefined
+        }
         instantMotion={previewInstantMotion}
         isOpen={previewOpen}
         onOpenChange={setPreviewOpen}
@@ -447,6 +475,7 @@ export const ChatPanelVideo = ({
   src,
   crossOrigin,
   onContextMenu,
+  onOpenWhiteboard,
 }: ChatPanelVideoProps) => {
   const messages = useCommaMessages();
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -685,6 +714,7 @@ export const ChatPanelVideo = ({
         <div
           className="chat-panel-video-stage"
           data-picture-in-picture={pictureInPicture ? "true" : undefined}
+          data-playing={controller.isPlaying ? "true" : "false"}
         >
           {/* oxlint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- Primary-modifier click is a pointer gesture; keyboard users open Full window from the expand control. */}
           <div className="chat-panel-video-surface" onClick={handleVideoSurfaceClick}>
@@ -694,6 +724,26 @@ export const ChatPanelVideo = ({
             <div className="chat-panel-video-frame-slot" ref={frameSlotRef} />
             {createPortal(previewOpen ? null : mediaElement, videoHost)}
           </div>
+          {onOpenWhiteboard && !pictureInPicture ? (
+            <button
+              aria-label={messages.image_context_add_to_whiteboard()}
+              className="chat-panel-whiteboard-entry"
+              data-surface="video"
+              data-testid="chat-media-whiteboard-entry"
+              onClick={(event) => {
+                event.stopPropagation();
+                onOpenWhiteboard();
+              }}
+              onPointerDown={(event) => event.stopPropagation()}
+              title={messages.image_context_add_to_whiteboard()}
+              type="button"
+            >
+              <SquareGridCircleIcon className="chat-panel-whiteboard-entry-icon" />
+              <span className="chat-panel-whiteboard-entry-label">
+                {messages.whiteboard_edit_entry()}
+              </span>
+            </button>
+          ) : null}
           {pictureInPicture ? (
             <div className="chat-panel-video-pip-placeholder">
               <PictureInPictureIcon className="size-3xl" />
@@ -719,6 +769,24 @@ export const ChatPanelVideo = ({
         </div>
       </figure>
       <ChatPanelMediaPreview
+        actions={
+          onOpenWhiteboard ? (
+            <button
+              aria-label={messages.image_context_add_to_whiteboard()}
+              className="chat-panel-media-preview-whiteboard"
+              data-testid="chat-media-preview-whiteboard"
+              onClick={() => {
+                setPreviewOpen(false);
+                onOpenWhiteboard();
+              }}
+              title={messages.image_context_add_to_whiteboard()}
+              type="button"
+            >
+              <SquareGridCircleIcon className="size-4 shrink-0" />
+              <span>{messages.whiteboard_edit_entry()}</span>
+            </button>
+          ) : undefined
+        }
         instantMotion={previewInstantMotion}
         isOpen={previewOpen}
         onOpenChange={setPreviewOpen}

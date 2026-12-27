@@ -156,7 +156,7 @@ let sr_cli : String = "#!/bin/sh\ncd \"$2\"\nshift 2\necho \"$*\" >> calls\n" +
 fn sr_state(dir : String, stop : AtomicInt) -> SynchWorkerState {
   let st = SynchWorkerState::new(abort=stop)
   st.data_dir = dir
-  st.synch_bin = dir + "/synch"
+  st.synch_bin = px_named(dir + "/synch")
   st.own_origin = "key:own"
   st.node_status = "ready"
   st.spaces.push(("notes", "Notes", dir, true))
@@ -191,7 +191,6 @@ fn sr_until(w : World, link : SynchLink, got : Array[String], done : () -> Bool)
 }
 
 test "P-474 worker: a device that does not answer holds up no other attachment and no command; given up, its read ends" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let dir = sr_fixture(w)
   let link = SynchLink::new()
   let stop = AtomicInt::new(0)
@@ -238,7 +237,6 @@ test "P-474 worker: a device that does not answer holds up no other attachment a
 }
 
 test "P-474 worker: a read ends at its deadline, and does not begin where it was given up or the node is not there" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let dir = sr_fixture(w)
   let st = sr_state(dir, AtomicInt::new(0))
   let job = fn(id : String) -> SynchAttachRead {

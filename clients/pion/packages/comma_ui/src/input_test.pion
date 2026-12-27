@@ -349,3 +349,24 @@ test "input: read_only clears IME composition preedit and preserves committed te
   debug_assert(!f.composing() && f.composed_said() == "hello" && f.text() == "hello" && edits.v == 0, "read_only must clear IME preedit: composing=\{f.composing()} composed=\{f.composed_said()} text=\{f.text()} edits=\{edits.v}")
   t.dispose()
 }
+
+test "an input's name and placeholder follow while it is up, what is typed kept" {
+  let zh = signals::signal(false)
+  let f = ui::Field::new()
+  let t = case(fn(p : view::View) {
+    let _ = input_node(p, f, label_by=fn() { if zh.get() { "搜索" } else { "Search" } }, placeholder_by=fn() { if zh.get() { "搜索设置" } else { "Search settings" } })
+  })
+  let says = fn(name : String, hint : String) {
+    match t.query(view::Role::TextField, label=name) { Some(n) => n.description == hint; None => false }
+  }
+  debug_assert(says("Search", "Search settings"), "as made")
+  zh.set(true)
+  t.run_shown(200.0)
+  debug_assert(says("搜索", "搜索设置"), "followed")
+  t.click(view::Role::TextField, label="搜索")
+  t.type_text("lin")
+  zh.set(false)
+  t.run_shown(200.0)
+  debug_assert(f.text() == "lin" && says("Search", ""), "what is typed kept")
+  t.dispose()
+}

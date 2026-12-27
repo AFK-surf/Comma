@@ -73,6 +73,8 @@ fn wb_shot_page(root : view::View, dark : Bool, background : String, show_grid :
     video: None,
     lineage: comma_board::BoardLineage::empty(),
     pending_task: None,
+    hlc: "",
+    field_hlcs: [],
     updated_at_ms: 1000L,
   }
   let n2 = comma_board::BoardNode::{
@@ -98,6 +100,8 @@ fn wb_shot_page(root : view::View, dark : Bool, background : String, show_grid :
     video: None,
     lineage: comma_board::BoardLineage::empty(),
     pending_task: None,
+    hlc: "",
+    field_hlcs: [],
     updated_at_ms: 1001L,
   }
   let _ = slot.engine.add_node(n1, select=true, 1000L)
@@ -220,6 +224,8 @@ fn wb_shot_page(root : view::View, dark : Bool, background : String, show_grid :
         prompt: None,
         error: None,
       }),
+      hlc: "",
+      field_hlcs: [],
       updated_at_ms: 1002L,
     }
     slot.engine.doc = comma_board::BoardDoc::{ ..slot.engine.doc, nodes: [v_left, v_right, skel_drop], camera: comma_board::BoardCamera::{ x: 24.0, y: 20.0, zoom: 0.96 } }
@@ -323,6 +329,161 @@ fn wb_shot_page(root : view::View, dark : Bool, background : String, show_grid :
   if scene != "" {
     slot.engine.snap = comma_board::SnapResult::{ dx: 0.0, dy: 0.0, lines: [], crosses: [], gaps: [] }
   }
+  if scene == "ai_cursors" || scene == "ai_demo" {
+    let now = m.ask_now()
+    slot.collab.local_actor = comma_board::CollabPeerInfo::{ ..slot.collab.local_actor, conn_id: "c_me", user_id: "u_me", display_name: "Lin" }
+    // Hero on the left; derived Nano Banana card + virtual Veo/Upscale skeletons cleanly stacked on the right.
+    let n_skel1 = comma_board::BoardNode::{
+      ..n2,
+      id: "n_var1",
+      title: "hero-night.png",
+      x: 290.0,
+      y: 80.0,
+      w: 224.0,
+      h: 126.0,
+      natural_w: 1920,
+      natural_h: 1080,
+      asset: comma_board::BoardAsset::empty(),
+      lineage: comma_board::BoardLineage::{
+        parent_node_id: Some("n_hero"),
+        source_task_id: Some("t_demo"),
+        action: Some("quick_edit"),
+        prompt: Some("换夜景"),
+      },
+      pending_task: Some(comma_board::PendingTask::{
+        task_id: "act_nb",
+        action: "quick_edit",
+        status: "running",
+        prompt: Some("换夜景"),
+        error: None,
+      }),
+    }
+    let hero_only = comma_board::BoardNode::{ ..slot.engine.doc.nodes[0], x: 24.0, y: 156.0, w: 204.0, h: 126.0 }
+    slot.engine.doc = comma_board::BoardDoc::{
+      ..slot.engine.doc,
+      nodes: [hero_only, n_skel1],
+      camera: comma_board::BoardCamera::{ x: 0.0, y: 20.0, zoom: 0.92 },
+    }
+    slot.engine.selected = []
+    slot.rt_ws_connected = true
+    let req_me = Some(comma_board::AiRequesterInfo::{ user_id: "u_me", name: "Lin", avatar_url: "" })
+    let req_kai = Some(comma_board::AiRequesterInfo::{ user_id: "u_kai", name: "Kai", avatar_url: "" })
+    let req_maya = Some(comma_board::AiRequesterInfo::{ user_id: "u_maya", name: "Maya", avatar_url: "" })
+    if scene == "ai_cursors" {
+      let acts : Array[comma_board::AiActivityFrame] = [
+        comma_board::AiActivityFrame::{
+          id: "act_nb",
+          seq: 2,
+          phase: comma_board::AiPhase::Working,
+          source_node_id: "n_hero",
+          node_id: "n_var1",
+          lane: 0,
+          color_index: 0,
+          worker: comma_board::AiWorkerInfo::{ kind: "image_model", label: "Nano Banana" },
+          action_label: "换夜景",
+          requester: req_me,
+          started_at_ms: now - 2000L,
+          expires_at_ms: now + 90000L,
+        },
+        comma_board::AiActivityFrame::{
+          id: "act_veo",
+          seq: 2,
+          phase: comma_board::AiPhase::Working,
+          source_node_id: "n_hero",
+          node_id: "",
+          lane: 1,
+          color_index: 2,
+          worker: comma_board::AiWorkerInfo::{ kind: "video_model", label: "Veo" },
+          action_label: "镜头推近",
+          requester: req_kai,
+          started_at_ms: now - 1800L,
+          expires_at_ms: now + 90000L,
+        },
+        comma_board::AiActivityFrame::{
+          id: "act_sys",
+          seq: 2,
+          phase: comma_board::AiPhase::Working,
+          source_node_id: "n_hero",
+          node_id: "",
+          lane: 2,
+          color_index: 1,
+          worker: comma_board::AiWorkerInfo::{ kind: "upscale", label: "Upscale" },
+          action_label: "",
+          requester: None,
+          started_at_ms: now - 1600L,
+          expires_at_ms: now + 90000L,
+        },
+        comma_board::AiActivityFrame::{
+          id: "act_rmbg",
+          seq: 1,
+          phase: comma_board::AiPhase::Reading,
+          source_node_id: "n_hero",
+          node_id: "",
+          lane: 3,
+          color_index: 3,
+          worker: comma_board::AiWorkerInfo::{ kind: "remove_bg", label: "Remove BG" },
+          action_label: "",
+          requester: req_maya,
+          started_at_ms: now - 1200L,
+          expires_at_ms: now + 90000L,
+        },
+      ]
+      let _ = slot.collab.on_server_msg(comma_board::CollabServerMsg::Hello("c_me", now - 600L, "rev_ai", acts), now - 600L)
+      // Mark act_rmbg as non-late-join reading so it stays on n_hero reading anchor!
+      match slot.collab.ai_activities.get("act_rmbg") {
+        Some(st) => {
+          slot.collab.ai_activities.set("act_rmbg", comma_board::AiCursorState::new(st.frame, now - 600L, late_join=false))
+        }
+        None => ()
+      }
+      slot.collab.last_now_ms = now
+      slot.bump_collab()
+    } else {
+      // ai_demo: full lifecycle (reading 900ms -> staggered spring flight -> working + provenance -> done close/hold/fade)
+      let f_nb_read = comma_board::AiActivityFrame::{
+        id: "act_nb",
+        seq: 1,
+        phase: comma_board::AiPhase::Reading,
+        source_node_id: "n_hero",
+        node_id: "n_var1",
+        lane: 0,
+        color_index: 0,
+        worker: comma_board::AiWorkerInfo::{ kind: "image_model", label: "Nano Banana" },
+        action_label: "换夜景",
+        requester: req_me,
+        started_at_ms: now,
+        expires_at_ms: now + 90000L,
+      }
+      let f_veo_read = comma_board::AiActivityFrame::{
+        id: "act_veo",
+        seq: 1,
+        phase: comma_board::AiPhase::Reading,
+        source_node_id: "n_hero",
+        node_id: "",
+        lane: 1,
+        color_index: 2,
+        worker: comma_board::AiWorkerInfo::{ kind: "video_model", label: "Veo" },
+        action_label: "镜头推近",
+        requester: req_kai,
+        started_at_ms: now + 40L,
+        expires_at_ms: now + 90000L,
+      }
+      let _ = slot.collab.on_server_msg(comma_board::CollabServerMsg::AiActivity(f_nb_read), now)
+      let _ = slot.collab.on_server_msg(comma_board::CollabServerMsg::AiActivity(f_veo_read), now)
+      slot.bump_collab()
+      let _ = ui::after(root, 400.0, fn() {
+        let t = now + 400L
+        let _ = slot.collab.on_server_msg(comma_board::CollabServerMsg::AiActivity(comma_board::AiActivityFrame::{ ..f_nb_read, seq: 2, phase: comma_board::AiPhase::Working }), t)
+        let _ = slot.collab.on_server_msg(comma_board::CollabServerMsg::AiActivity(comma_board::AiActivityFrame::{ ..f_veo_read, seq: 2, phase: comma_board::AiPhase::Working }), t)
+        slot.bump_collab()
+      })
+      let _ = ui::after(root, 2300.0, fn() {
+        let t = now + 2300L
+        let _ = slot.collab.on_server_msg(comma_board::CollabServerMsg::AiActivity(comma_board::AiActivityFrame::{ ..f_nb_read, seq: 3, phase: comma_board::AiPhase::Done }), t)
+        slot.bump_collab()
+      })
+    }
+  }
   if scene == "crop" {
     let _ = slot.engine.enter_crop("n_hero")
     let _ = slot.engine.set_working_crop(comma_board::BoardCrop::{ u0: 0.08, v0: 0.1, u1: 0.86, v1: 0.9 })
@@ -368,6 +529,8 @@ fn whiteboard_shots(dir : String, wanted : (String) -> Bool) -> Int {
     ("after-pion-v6-stacked-variations-2x", false, "default", true, "stacked", "wait 1200"),
     ("after-pion-v7-video-trim-2x", false, "default", true, "video_trim", "wait 1500\ntap Video editor\nwait 600"),
     ("after-pion-v7-video-split-drop-2x", false, "default", true, "video_split_drop", "wait 1200"),
+    ("wb-ai-cursors-light-2x", false, "default", true, "ai_cursors", "wait 400"),
+    ("wb-ai-cursors-dark-2x", true, "default", true, "ai_cursors", "wait 400"),
   ]
   for shot in shots {
     let (name, dark, background, show_grid, scene, script) = shot
@@ -511,6 +674,8 @@ fn wb_skel_page(root : view::View, dark : Bool, cards : Int, resolve_ms : Double
         prompt: None,
         error: None,
       }),
+      hlc: "",
+      field_hlcs: [],
       updated_at_ms: 1000L,
     })
   }
@@ -666,6 +831,259 @@ fn whiteboard_normal_skeleton_shots(dir : String, wanted : (String) -> Bool) -> 
     if !ok {
       failed += 1
     }
+  }
+  if ui::env("COMMA_SHOTS_ONLY").contains("wb-slice1-entry-2x") {
+    comma_ui::set_dark(Some(false))
+    let path = "\{dir}/wb-slice1-entry-2x.png"
+    let ok = film::picture(
+      fn(root : view::View) {
+        let layer = comma_ui::Layer::new()
+        comma_ui::layer_node(root, layer)
+        let key_img = "mem:wb-slice1/gen-hero"
+        ui::add_image(key_img, wb_skel_photo(960, 540, false))
+        let _ = root.owns(fn() { ui::forget_image(key_img) })
+        let _ = root.box(fn(stage : view::View) -> Unit {
+          let _ = stage.fill().padding(view::Live::Is((32.0, 32.0, 32.0, 32.0))).gap(view::Live::Is(24.0)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+          let wb = comma_ui::WhiteboardEntry::{
+            label: fn() { "Whiteboard" },
+            tip: fn() { "Whiteboard" },
+            eligible: fn(_i : Int) { true },
+            open: fn(_i : Int) { () },
+          }
+          let copy = comma_ui::image_copy(stage, fn(_src : String, done : (Bool) -> Unit) { done(true) })
+          let _ = comma_ui::image_group_node(
+            stage,
+            [comma_ui::group_image(key_img, "Generated landscape", width=960.0, height=540.0)],
+            start=true,
+            copy=copy,
+            whiteboard=wb,
+            layer=layer,
+          )
+        })
+      },
+      path~,
+      w=400.0,
+      h=260.0,
+      scale=2.0,
+      dark=false,
+      script="wait 200",
+      at=0.0,
+      theme=comma_ui::ui_theme,
+    )
+    film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+    if !ok { failed += 1 }
+    // Hover-expanded state: single image is 320x180 at (32, 32), so top-right button center is around (330, 54).
+    let hover_path = "\{dir}/wb-slice1-hover-2x.png"
+    let ok_hover = film::picture(
+      fn(root : view::View) {
+        let layer = comma_ui::Layer::new()
+        comma_ui::layer_node(root, layer)
+        let key_img = "mem:wb-slice1/gen-hero-hover"
+        ui::add_image(key_img, wb_skel_photo(960, 540, false))
+        let _ = root.owns(fn() { ui::forget_image(key_img) })
+        let _ = root.box(fn(stage : view::View) -> Unit {
+          let _ = stage.fill().padding(view::Live::Is((32.0, 32.0, 32.0, 32.0))).gap(view::Live::Is(24.0)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+          let wb = comma_ui::WhiteboardEntry::{
+            label: fn() { "Whiteboard" },
+            tip: fn() { "Whiteboard" },
+            eligible: fn(_i : Int) { true },
+            open: fn(_i : Int) { () },
+          }
+          let copy = comma_ui::image_copy(stage, fn(_src : String, done : (Bool) -> Unit) { done(true) })
+          let _ = comma_ui::image_group_node(
+            stage,
+            [comma_ui::group_image(key_img, "Generated landscape", width=960.0, height=540.0)],
+            start=true,
+            copy=copy,
+            whiteboard=wb,
+            layer=layer,
+          )
+        })
+      },
+      path=hover_path,
+      w=400.0,
+      h=260.0,
+      scale=2.0,
+      dark=false,
+      script="move 330 54\nwait 260",
+      at=0.0,
+      theme=comma_ui::ui_theme,
+    )
+    film::say("shots: \{hover_path} \{if ok_hover { "ok" } else { "failed" }}")
+    if !ok_hover { failed += 1 }
+  }
+  if ui::env("COMMA_SHOTS_ONLY").contains("wb-ai-cursor-closeup-2x") {
+    comma_ui::set_dark(Some(false))
+    let path = "\{dir}/wb-ai-cursor-closeup-2x.png"
+    let ok = film::picture(
+      fn(root : view::View) {
+        let m = comma_app_state::AppModel::new(w=560.0, h=380.0)
+        let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("whiteboardEnabled", "true"))))
+        comma_ui::set_theme(None)
+        let layer = comma_ui::Layer::new()
+        comma_ui::layer_node(root, layer)
+        let board_id = "wb_ai_closeup"
+        let slot = m.board_slot(board_id, title="AI Studio")
+        slot.load_state = comma_app_state::BoardLoadState::Loaded
+        slot.collab.local_actor = comma_board::CollabPeerInfo::{ ..comma_board::CollabPeerInfo::empty(), conn_id: "c_me", user_id: "u_me", display_name: "Lin" }
+        let k_hero = "mem:wb-close/hero"
+        ui::add_image(k_hero, wb_skel_photo(640, 400, false))
+        let _ = root.owns(fn() { ui::forget_image(k_hero) })
+        let mk_skel = fn(id : String, title : String, y : Double, act : String) -> comma_board::BoardNode {
+          comma_board::BoardNode::{
+            ..comma_board::BoardNode::new_image(id, title, 260.0, y, 224.0, 82.0, 640, 400, 2, comma_board::BoardAsset::empty(), 1000L),
+            pending_task: Some(comma_board::PendingTask::{
+              task_id: id,
+              action: act,
+              status: "running",
+              prompt: None,
+              error: None,
+            }),
+          }
+        }
+        slot.engine.doc = comma_board::BoardDoc::{
+          ..slot.engine.doc,
+          nodes: [
+            comma_board::BoardNode::new_image("n_src", "Hero.png", 32.0, 108.0, 168.0, 140.0, 640, 400, 1, comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: k_hero }, 1000L),
+            mk_skel("n_t1", "Night", 56.0, "quick_edit"),
+            mk_skel("n_t2", "Motion", 152.0, "video_model"),
+            mk_skel("n_t3", "Upscale", 248.0, "upscale"),
+          ],
+          camera: comma_board::BoardCamera::{ x: 0.0, y: 0.0, zoom: 1.0 },
+          canvas: comma_board::BoardCanvas::{ background: "default", show_grid: true },
+        }
+        slot.engine.rebuild_grid()
+        let base_ms = 1720000000000L
+        let acts : Array[comma_board::AiActivityFrame] = [
+          comma_board::AiActivityFrame::{
+            id: "close_self",
+            seq: 2,
+            phase: comma_board::AiPhase::Working,
+            source_node_id: "n_src",
+            node_id: "n_t1",
+            lane: 0,
+            color_index: 0,
+            worker: comma_board::AiWorkerInfo::{ kind: "image_model", label: "Nano Banana" },
+            action_label: "换夜景",
+            requester: Some(comma_board::AiRequesterInfo::{ user_id: "u_me", name: "Lin", avatar_url: "" }),
+            started_at_ms: base_ms - 800L,
+            expires_at_ms: base_ms + 90000L,
+          },
+          comma_board::AiActivityFrame::{
+            id: "close_other",
+            seq: 2,
+            phase: comma_board::AiPhase::Working,
+            source_node_id: "n_src",
+            node_id: "n_t2",
+            lane: 1,
+            color_index: 2,
+            worker: comma_board::AiWorkerInfo::{ kind: "video_model", label: "Veo" },
+            action_label: "生成动效",
+            requester: Some(comma_board::AiRequesterInfo::{ user_id: "u_kai", name: "Kai", avatar_url: "" }),
+            started_at_ms: base_ms - 600L,
+            expires_at_ms: base_ms + 90000L,
+          },
+          comma_board::AiActivityFrame::{
+            id: "close_sys",
+            seq: 2,
+            phase: comma_board::AiPhase::Working,
+            source_node_id: "n_src",
+            node_id: "n_t3",
+            lane: 2,
+            color_index: 1,
+            worker: comma_board::AiWorkerInfo::{ kind: "upscale", label: "Upscale 4x" },
+            action_label: "",
+            requester: None,
+            started_at_ms: base_ms - 400L,
+            expires_at_ms: base_ms + 90000L,
+          },
+        ]
+        let _ = slot.collab.on_server_msg(comma_board::CollabServerMsg::Hello("c_me", base_ms - 600L, "rev_c", acts), base_ms - 600L)
+        slot.collab.last_now_ms = base_ms
+        slot.rt_ws_connected = true
+        slot.bump_collab()
+        slot.bump_chrome()
+        let f = comma_app::Frame::{ model: m, layer }
+        comma_app::whiteboard_panel_node(root, f, comma_app_state::BoardTab::{ board_id, title: "AI Studio" })
+      },
+      path~,
+      w=560.0,
+      h=380.0,
+      scale=2.0,
+      dark=false,
+      script="wait 260",
+      at=0.0,
+      theme=comma_ui::ui_theme,
+      transitions_only=false,
+    )
+    film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+    if !ok { failed += 1 }
+  }
+  if ui::env("COMMA_SHOTS_ONLY").contains("wb-ai-cursors-demo-60fps") {
+    comma_ui::set_dark(Some(false))
+    let out = "\{dir}/wb-ai-cursors-demo-60fps.mp4"
+    let ok = film::film(
+      fn(root : view::View) { wb_shot_page(root, false, "default", true, "ai_demo") },
+      script="wait 3400",
+      out~,
+      w=1440.0,
+      h=900.0,
+      scale=1.0,
+      dark=false,
+      prepare="wait 120",
+      theme=comma_ui::ui_theme,
+      transitions_only=false,
+    )
+    film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+    if !ok { failed += 1 }
+  }
+  if ui::env("COMMA_SHOTS_ONLY").contains("wb-collab-240hz-bench") {
+    let sess = comma_board::CollabSession::new(comma_board::CollabPeerInfo::{ ..comma_board::CollabPeerInfo::empty(), conn_id: "c_me", user_id: "u_me" })
+    let nodes : Array[comma_board::BoardNode] = [
+      comma_board::BoardNode::new_image("n_hero", "Hero", 60.0, 120.0, 240.0, 180.0, 1024, 768, 1, comma_board::BoardAsset::empty(), 1000L),
+    ]
+    for i in 0..<8 {
+      nodes.push(comma_board::BoardNode::new_image("n_out_" + i.to_string(), "Out " + i.to_string(), 380.0 + (i / 4).to_double() * 280.0, 60.0 + (i % 4).to_double() * 190.0, 220.0, 160.0, 1024, 768, i + 2, comma_board::BoardAsset::empty(), 1000L))
+    }
+    let doc = comma_board::BoardDoc::{ ..comma_board::BoardDoc::new("wb_bench", "Bench", "c1", 1000L), nodes }
+    let eng = comma_board::BoardEngine::new(doc)
+    let acts : Array[comma_board::AiActivityFrame] = []
+    for i in 0..<24 {
+      let req = if i % 2 == 0 {
+        Some(comma_board::AiRequesterInfo::{ user_id: "u_me", name: "Lin", avatar_url: "" })
+      } else {
+        Some(comma_board::AiRequesterInfo::{ user_id: "u_kai", name: "Kai", avatar_url: "" })
+      }
+      let nid = if i < 8 { "n_out_" + i.to_string() } else { "" }
+      acts.push(comma_board::AiActivityFrame::{
+        id: "act_" + (if i < 10 { "0" } else { "" }) + i.to_string(),
+        seq: 2,
+        phase: comma_board::AiPhase::Working,
+        source_node_id: "n_hero",
+        node_id: nid,
+        lane: i,
+        color_index: i % 8,
+        worker: comma_board::AiWorkerInfo::{ kind: if i % 4 == 2 { "video_model" } else { "image_model" }, label: if i % 4 == 2 { "Veo" } else { "Nano Banana" } },
+        action_label: "换夜景",
+        requester: req,
+        started_at_ms: 1000L + i.to_int64() * 10L,
+        expires_at_ms: 90000L,
+      })
+    }
+    let _ = sess.on_server_msg(comma_board::CollabServerMsg::Hello("c_me", 1500L, "r1", acts), 1500L)
+    let dt = 1.0 / 240.0
+    let mut t = 1500L
+    let t0 = film::now_ms()
+    let mut total_shapes = 0
+    for _ in 0..<1000 {
+      t += 4L
+      let _ = sess.tick(t, dt, eng.doc)
+      let (rects, shapes) = comma_app::wb_build_collab_overlay(eng, sess, 1280.0, 800.0, t, dark=false)
+      total_shapes += rects.length() + shapes.length()
+    }
+    let elapsed_ms = film::now_ms() - t0
+    let per_frame_ms = elapsed_ms / 1000.0
+    film::say("wb-collab-240hz-bench: 1000 frames (24 AI cursors + 7-slot + provenance) total=\{elapsed_ms} ms, per_frame=\{per_frame_ms} ms (budget 4.167 ms), total_primitives=\{total_shapes}")
   }
   failed
 }

@@ -35,7 +35,8 @@ enum InTok {
   InMarked(MdMark, Array[InTok])
   InCode(String)
   InBreak
-  InMath(String)
+  // (its TeX, and whether `$$` is round it)
+  InMath(String, Bool)
   InRef(Bool, String, String, Int)
   // Markdown past what is read (`Lex::spend`), as written.
   InKept(String)

@@ -370,3 +370,83 @@ test "B23 Home: a send from history is visible before the host responds" {
   t.dispose()
   b.assert_current()
 }
+
+// A long Task with only messages 151..180 held, scrolled from its foot to the top.
+fn oan_older_top() -> (Oan, String, (Double) -> Unit) {
+  let rows : Array[String] = []
+  for i in 151..<181 { rows.push(oan_ask("u-\{i}", i, "")) }
+  let o = oan_task_open(rows)
+  let page = "/v1/comma/groups/g_p/conversations/t-long/messages?limit=100&before="
+  let area = o.t.get(view::Role::ScrollArea, label=comma_app::msg("chat_region")).rect
+  let wheel = fn(dy : Double) {
+    o.t.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, dy)
+    o.t.run_shown(400.0)
+    o.settle()
+  }
+  debug_assert(br_count_requests(o.host, "GET", page) == 0, "no history read at the foot")
+  wheel(-10000.0)
+  debug_assert(o.host.has_request("GET", page + "151"), "at the top: " + oan_waiting(o))
+  (o, page, wheel)
+}
+
+// Keep the Task still at the top. Each time a request goes out, show its loading state for a frame,
+// then the answer for a frame, just as the host syncs the bridge before drawing.
+fn oan_older_failure(failure : String) -> Unit {
+  let (o, page, wheel) = oan_older_top()
+  let path = page + "151"
+  let mut answered = 0
+  // Each pair of 16 ms frames gives the server one chance to reply. 125 pairs span four seconds.
+  let rounds = if failure == "500" { 125 } else { 8 }
+  for _ in 0..<rounds {
+    o.settle()
+    let read = match failure {
+      "500" => o.host.respond("GET", path, 500, "{\"error\":{\"code\":\"internal_error\"}}")
+      "offline" => o.host.fail("GET", path, "offline")
+      "bad_response" => o.host.respond("GET", path, 200, "{\"data\":false}")
+      _ => o.host.respond("GET", path, 200, "{\"data\":[],\"has_older\":true}")
+    }
+    if read { answered += 1 }
+    o.settle()
+  }
+  let sent = br_count_requests(o.host, "GET", page)
+  debug_assert(answered == 1 && sent == 1, "\{failure}: \{answered} answers, \{sent} requests while still at the top, expected one")
+  let error = match o.host.core.chat_view("t-long") { Some(c) => c.error.unwrap_or(""); None => "missing" }
+  let expected = match failure { "500" => "internal_error"; "offline" => "network"; "bad_response" => "bad_response"; _ => "" }
+  debug_assert(if expected == "" { error == "" } else { error.starts_with(expected) }, "the core received \{failure}: \{error}")
+  debug_assert(o.b.model.chat_error_for("t-long") == "", "the conversation remains readable")
+  wheel(10000.0)
+  debug_assert(br_count_requests(o.host, "GET", page) == 1, "nothing on the way down")
+  wheel(-10000.0)
+  debug_assert(o.host.respond("GET", path, 200, "{\"data\":[" + oan_ask("u-150", 150, "") + "],\"covered\":{\"first\":150,\"last\":150},\"has_older\":true}"), "back at the top retries the same page")
+  for _ in 0..<8 { o.settle() }
+  debug_assert(o.host.respond("GET", page + "150", 200, "{\"data\":[],\"has_older\":false}"), "the next page follows the new cursor")
+  for _ in 0..<8 { o.settle() }
+  debug_assert(br_count_requests(o.host, "GET", page) == 3, "one failure, one retry and one last page")
+  o.t.dispose()
+}
+
+test "Older history: HTTP 500 stops until the reader returns" {
+  oan_older_failure("500")
+}
+
+test "Older history: offline stops until the reader returns" {
+  oan_older_failure("offline")
+}
+
+test "Older history: an undecodable page stops until the reader returns" {
+  oan_older_failure("bad_response")
+}
+
+test "Older history: a page that makes no progress stops until the reader returns" {
+  oan_older_failure("unchanged")
+}
+
+test "Older history: a failure after a page with no visible messages also waits for the reader" {
+  let (o, page, _) = oan_older_top()
+  debug_assert(o.host.respond("GET", page + "151", 200, "{\"data\":[],\"covered\":{\"first\":101,\"last\":150},\"has_older\":true}"), "a page with nothing to show")
+  o.settle()
+  debug_assert(o.host.respond("GET", page + "101", 500, "{}"), "the core continues from the older range")
+  for _ in 0..<8 { o.settle() }
+  debug_assert(br_count_requests(o.host, "GET", page + "101") == 1, "the failed continuation is not requested again")
+  o.t.dispose()
+}

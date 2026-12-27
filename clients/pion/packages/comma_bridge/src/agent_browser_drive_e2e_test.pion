@@ -368,3 +368,53 @@ test "agent browser sends a key's code and keyCode and a press's count, buttons 
   sends(comma_app_state::AgentBrowserFx::Mouse("move", 10.0, 20.0, "none", 0, 1, 1), ["\"mouseMoved\"", "\"none\"", "\"clickCount\":1", "\"buttons\":0", "\"modifiers\":1"])
   sends(comma_app_state::AgentBrowserFx::Wheel(10.0, 20.0, 0.0, 40.0, 2), ["\"mouseWheel\"", "\"modifiers\":2"])
 }
+
+test "cross-session docked browser receiving browser_not_ready on close clears docked state cleanly" {
+  let r = signed_in()
+  let h = r.app.host
+  let m = r.b.model
+  let base = "/v1/comma/groups/g_demo/conversations/r-demo"
+  r.app.router_quiet = true
+  debug_assert(
+    h.stream_push(base + "/events", "event: participant_status\ndata: {\"type\":\"participant_status\",\"conversation_id\":\"r-demo\",\"participant_id\":\"p_1\",\"state\":\"active\"}\n\n"),
+    "participant status pushed",
+  )
+  r.b.sync()
+  r.b.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenFromHeader))
+  r.b.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Docked)))
+  r.b.sync()
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Docked, "browser docked")
+  debug_assert(m.agent_browser.get().docked_bindings.length() == 1, "docked binding tracked")
+  let docked = match m.agent_browser.get().binding {
+    Some(b) => b
+    None => {
+      debug_assert(false, "docked binding present")
+      return
+    }
+  }
+  let path = "/v1/comma/workspaces/" + docked.workspace_id + "/browsers/" + docked.agent_id + "/" + docked.session_id
+
+  // Navigate away so the docked browser's conversation is no longer watched
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  r.b.sync()
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Docked, "docked browser survives leaving conversation")
+  debug_assert(m.agent_browser.get().docked_bindings.length() == 1, "docked binding preserved off Home")
+
+  // Close returns 409 browser_not_ready (remote session expired while user is in another route)
+  r.b.agent_browser_fx(comma_app_state::AgentBrowserFx::Command("close"))
+  debug_assert(h.respond("POST", path, 409, "{\"error\":\"browser_not_ready\"}"), "close returned browser_not_ready")
+  r.b.sync()
+  let after = m.agent_browser.get()
+  debug_assert(after.place == comma_app_state::AgentBrowserPlace::Closed, "docked panel closed")
+  debug_assert(after.binding is None, "docked binding cleared")
+  debug_assert(after.docked_bindings.length() == 0, "docked_bindings pruned")
+  debug_assert(h.core.browser_view() is None, "core browser view closed")
+  debug_assert(!m.side_tab_open("agent-browser:ws_demo:ag_1:s_1"), "kept sidebar tab pruned")
+
+  // Returning to the original Home route must NOT revive the closed docked browser tab from sidebar.kept.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  r.b.sync()
+  debug_assert(!m.side_tab_open("agent-browser:ws_demo:ag_1:s_1"), "sidebar tab stays closed on Home")
+  debug_assert(!m.right_sidebar_open.get(), "right sidebar stays closed on Home")
+  r.b.assert_current()
+}

@@ -2249,6 +2249,146 @@ defmodule SalixAgent.LoopsTest do
                  Store.get(id)
       end
     end
+
+    test "Reconciler restarts non-zero exits on transient :owner_unreachable agent.notify failures",
+         %{sha: sha} do
+      delivery_failed = fn reason ->
+        "delivery failed: " <> (inspect(reason) |> String.slice(0, 256))
+      end
+
+      for {capability, message} <- [
+            {"agent.notify",
+             delivery_failed.(
+               {:owner_unreachable, "g:c", %ErlangError{original: {:erpc, :timeout}, reason: nil}}
+             )},
+            {"agent.notify",
+             delivery_failed.(
+               {:owner_unreachable, "g:c",
+                %ErlangError{original: {:erpc, :noconnection}, reason: nil}}
+             )},
+            {"agent.notify", delivery_failed.({:owner_unreachable, "g:c", :not_connected})},
+            {"agent.notify",
+             delivery_failed.(
+               {:owner_unreachable, "g:c",
+                {{%RuntimeError{
+                    message:
+                      "Finch was unable to provide a connection within the timeout of 5000ms"
+                  }, []}, {GenServer, :call, [:owner, :deliver, 5000]}}}
+             )},
+            {"agent.notify",
+             delivery_failed.(
+               {:owner_unreachable, "g:c",
+                {:timeout, {GenServer, :call, [:owner, :deliver, 5000]}}}
+             )},
+            {"agent.notify",
+             delivery_failed.(
+               {:owner_unreachable, "g:c",
+                {{%RuntimeError{
+                    message:
+                      "Finch was unable to provide a connection within the timeout of 5000ms"
+                  }, List.duplicate({:mod, :fun, 1, [file: ~c"a.ex", line: 1]}, 8)},
+                 {GenServer, :call, [:owner, :deliver, 5000]}}}
+             )},
+            {"agent.notify",
+             delivery_failed.(
+               {:owner_unreachable, "g:c",
+                {{%DBConnection.ConnectionError{message: "connection not available"}, []},
+                 {GenServer, :call, [:owner, :deliver, 5000]}}}
+             )}
+          ] do
+        loop = create!(new_agent_ctx!(), sha)
+        id = loop["loop_id"]
+        {:ok, _} = Loops.begin_incarnation(id, "node@a", "s1")
+
+        assert :ok =
+                 Reconciler.object_terminal(loop_ref(loop), "obj_t", %{
+                   "state" => "exited",
+                   "outcome" => %{"exit_code" => 2},
+                   "last_host_error" => %{"capability" => capability, "message" => message}
+                 })
+
+        assert {:ok, %{"status" => "active", "paused_by" => nil, "restart_count" => 1}} =
+                 Store.get(id)
+      end
+    end
+
+    test "Reconciler pauses on non-transient :owner_unreachable exception failures",
+         %{sha: sha} do
+      delivery_failed = fn reason ->
+        "delivery failed: " <> (inspect(reason) |> String.slice(0, 256))
+      end
+
+      for {capability, message} <- [
+            {"agent.notify",
+             delivery_failed.({:owner_unreachable, "g:c", :unsupported_mail_dismiss})},
+            {"agent.notify",
+             delivery_failed.(
+               {:owner_unreachable, "g:c",
+                %FunctionClauseError{module: Enum, function: :map, arity: 2}}
+             )},
+            {"agent.notify",
+             delivery_failed.(
+               {:owner_unreachable, "g:c",
+                {{%ArgumentError{message: "bad argument"}, []},
+                 {GenServer, :call, [:owner, :deliver, 5000]}}}
+             )}
+          ] do
+        loop = create!(new_agent_ctx!(), sha)
+        id = loop["loop_id"]
+        {:ok, _} = Loops.begin_incarnation(id, "node@a", "s1")
+
+        assert :ok =
+                 Reconciler.object_terminal(loop_ref(loop), "obj_p", %{
+                   "state" => "exited",
+                   "outcome" => %{"exit_code" => 2},
+                   "last_host_error" => %{"capability" => capability, "message" => message}
+                 })
+
+        assert {:ok, %{"status" => "paused", "paused_by" => "exited", "exit_code" => 2}} =
+                 Store.get(id)
+      end
+    end
+
+    test "Reconciler pauses on invalid shutdown config, truncated suffix, and non-notify :owner_unreachable failures",
+         %{sha: sha} do
+      delivery_failed = fn reason ->
+        "delivery failed: " <> (inspect(reason) |> String.slice(0, 256))
+      end
+
+      for {capability, message} <- [
+            {"agent.notify",
+             delivery_failed.(
+               {:owner_unreachable, "g:c",
+                {{:shutdown, {:failed_to_start_child, :worker, :invalid_config}},
+                 {GenServer, :call, [:owner, :deliver, 5000]}}}
+             )},
+            {"agent.notify",
+             delivery_failed.(
+               {:owner_unreachable, "g:c",
+                %ArgumentError{
+                  message: String.duplicate("x", 178) <> "unavailable: :unavailable"
+                }}
+             )},
+            {"loop.state.put",
+             delivery_failed.(
+               {:owner_unreachable, "g:c", %ErlangError{original: {:erpc, :timeout}, reason: nil}}
+             )}
+          ] do
+        loop = create!(new_agent_ctx!(), sha)
+        id = loop["loop_id"]
+        {:ok, _} = Loops.begin_incarnation(id, "node@a", "s1")
+
+        assert :ok =
+                 Reconciler.object_terminal(loop_ref(loop), "obj_p", %{
+                   "state" => "exited",
+                   "outcome" => %{"exit_code" => 2},
+                   "last_host_error" => %{"capability" => capability, "message" => message}
+                 })
+
+        assert {:ok, %{"status" => "paused", "paused_by" => "exited", "exit_code" => 2}} =
+                 Store.get(id)
+      end
+    end
   end
 
   # Exercises window open/rollover on the first call, advances the in-window

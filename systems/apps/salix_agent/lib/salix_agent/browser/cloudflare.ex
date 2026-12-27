@@ -18,7 +18,10 @@ defmodule SalixAgent.Browser.Cloudflare do
   # A single-session lookup avoids scanning the account. A failed lookup is
   # not expiry. Only a matching ended session or its explicit absence qualifies.
   def status(row, token) do
-    case request(row, token, :get, "/" <> row.provider_id, "session") do
+    case request(row, token, :get, "/" <> row.provider_id, "session",
+           connect_timeout: 3_000,
+           receive_timeout: 5_000
+         ) do
       {:ok, :expired} ->
         {:ok, :expired}
 
@@ -58,11 +61,14 @@ defmodule SalixAgent.Browser.Cloudflare do
     end
   end
 
-  defp request(row, token, method, suffix, resource \\ "browser") do
+  defp request(row, token, method, suffix, resource \\ "browser", timeouts \\ []) do
     options =
       if method == :post and is_list(row.options["allowed_domains"]),
         do: [json: %{guardrails: %{allowedDomains: row.options["allowed_domains"]}}],
         else: []
+
+    receive_timeout = Keyword.get(timeouts, :receive_timeout, 20_000)
+    connect_timeout = Keyword.get(timeouts, :connect_timeout, 10_000)
 
     case Req.request(
            options ++
@@ -71,8 +77,8 @@ defmodule SalixAgent.Browser.Cloudflare do
                url: @base <> row.account_id <> "/browser-run/devtools/" <> resource <> suffix,
                headers: [{"authorization", "Bearer " <> token}],
                retry: false,
-               receive_timeout: 20_000,
-               connect_options: [timeout: 10_000]
+               receive_timeout: receive_timeout,
+               connect_options: [timeout: connect_timeout]
              ]
          ) do
       {:ok, %{status: status, body: body}} when status in 200..299 ->

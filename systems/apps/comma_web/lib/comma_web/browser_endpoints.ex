@@ -38,8 +38,35 @@ defmodule CommaWeb.BrowserEndpoints do
           session_id: session_id
         })
 
-      {:ok,
-       if(match?(%{status: "ready"}, binding), do: [BrowserBindings.public(binding)], else: [])}
+      owner = %{
+        tenant_id: workspace["salix_tenant_id"],
+        group_id: workspace["default_group_id"],
+        agent_id: agent_id,
+        session_id: session_id
+      }
+
+      binding =
+        case binding do
+          %{status: "ready"} = ready ->
+            case SalixAgent.Browser.reconcile_expired(ready) do
+              {:ok, :expired} ->
+                nil
+
+              {:error, :browser_operation_superseded} ->
+                case BrowserBindings.get(owner) do
+                  %{status: "ready"} = current -> current
+                  _ -> nil
+                end
+
+              _ ->
+                ready
+            end
+
+          _ ->
+            nil
+        end
+
+      {:ok, if(binding, do: [BrowserBindings.public(binding)], else: [])}
     else
       _ -> {:error, :browser_forbidden}
     end
@@ -51,17 +78,27 @@ defmodule CommaWeb.BrowserEndpoints do
   defp scoped_browsers(_, _), do: {:error, :browser_forbidden}
 
   def clear_storage(conn, workspace_id) do
-    with {:ok, workspace, _user, _session} <- authorize(conn, workspace_id),
-         {:ok, :ok} <-
-           SalixStore.BrowserStorage.clear_idle(%{
-             tenant_id: workspace["salix_tenant_id"],
-             group_id: workspace["default_group_id"]
-           }) do
-      json(conn, 200, %{cleared: true})
-    else
-      {:error, :browser_shared_profile_in_use} ->
-        json(conn, 409, %{error: "browser_shared_profile_in_use"})
+    with {:ok, workspace, _user, _session} <- authorize(conn, workspace_id) do
+      scope = %{
+        tenant_id: workspace["salix_tenant_id"],
+        group_id: workspace["default_group_id"]
+      }
 
+      if active = BrowserBindings.active(scope) do
+        SalixAgent.Browser.reconcile_expired(active)
+      end
+
+      case SalixStore.BrowserStorage.clear_idle(scope) do
+        {:ok, :ok} ->
+          json(conn, 200, %{cleared: true})
+
+        {:error, :browser_shared_profile_in_use} ->
+          json(conn, 409, %{error: "browser_shared_profile_in_use"})
+
+        _ ->
+          json(conn, 403, %{error: "browser_forbidden"})
+      end
+    else
       _ ->
         json(conn, 403, %{error: "browser_forbidden"})
     end
@@ -71,7 +108,8 @@ defmodule CommaWeb.BrowserEndpoints do
     with {:ok, workspace, user, session} <- authorize(conn, workspace_id),
          {:ok, owner} <- owner(workspace, agent, session_id),
          %{"operation" => op, "viewer_id" => viewer} = body <- conn.body_params,
-         true <- op in ~w(tabs snapshot take_control return_control input navigate close clear_storage),
+         true <-
+           op in ~w(tabs snapshot take_control return_control input navigate close clear_storage),
          true <- valid_viewer?(viewer),
          args when is_map(args) <- Map.get(body, "args", %{}),
          true <- byte_size(Jason.encode!(args)) <= 16_384,

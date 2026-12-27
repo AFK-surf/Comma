@@ -3606,6 +3606,9 @@ defmodule SalixAgent.Tools do
       {:error, :not_configured} ->
         raise "web.search: no Exa API key configured (:salix_agent, :exa_api_key)"
 
+      {:error, {:http, 402}} ->
+        raise "web.search: Exa returned 402 (credits exhausted; use web.read_pages or web.http_request for known URLs, or ask an admin to top up Exa credits)"
+
       {:error, {:http, status}} ->
         raise "web.search: Exa returned #{status}"
 

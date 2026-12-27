@@ -49,6 +49,9 @@ export type MediaMenuSource = {
   /** The picture Copy Image puts on the clipboard, when it is not the file itself (a TIFF's decoded PNG). */
   copyImage?: ResolveFileBytes | undefined;
   video?: HTMLVideoElement;
+  kind?: "image" | "video" | undefined;
+  durationMs?: number | undefined;
+  posterPath?: string | undefined;
 };
 export type OpenMediaMenu = (
   event: MouseEvent<HTMLElement>,

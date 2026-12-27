@@ -126,6 +126,32 @@ test "a picture picked for the account is sent, its middle; what is no picture i
   d.done()
 }
 
+test "the account's picture saved stays as sent until the saved one is read" {
+  let d = drive("profile")
+  let m = d.b.model
+  let shows = fn(part : String) -> Bool {
+    for x in d.t.drawn() {
+      if x.image is Some((src, _, _)) && src.contains(part) && x.alpha > 0.5 {
+        return true
+      }
+    }
+    false
+  }
+  let feed = fn(f : comma_app_state::SettingsFeed) {
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(f)))
+    d.t.run_for(400.0)
+  }
+  let had = m.settings_feed.untracked()
+  feed(comma_app_state::SettingsFeed::{ ..had, avatar_pending: Some((1, pixels::png(2, 2, FixedArray::make(16, b'\x40')))) })
+  debug_assert(shows("comma-avatar-pending/1"), "being sent")
+  feed(comma_app_state::SettingsFeed::{ ..had, avatar_id: "av_9" })
+  debug_assert(shows("comma-avatar-pending/1"), "saved, not read yet: still as sent")
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media("team-avatar::av_9", comma_app_state::MediaState::MediaHere(pixels::png(2, 2, FixedArray::make(16, b'\x80')), "image/png")))))
+  d.t.run_for(400.0)
+  debug_assert(shows("team-avatar::av_9") && !shows("comma-avatar-pending/1"), "read: the saved one")
+  d.done()
+}
+
 test "what is told by a message's name is told in words" {
   let d = drive("home")
   d.b.model.say("", said="people_joined", said_args=[("name", "Kai")])

@@ -1552,15 +1552,17 @@ test "proactivity preview save & sources: the system's save panel, the path chec
 }
 
 test "proactivity preview native file calls: new 0600 file, fsync, a plain file replaced, a link there refused" (w : World) {
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
-  let dir = "/tmp/comma-preview-save-" + unsafe { comma_proc_pid() }.to_string()
-  let _ = fs_mkdir_private(dir)
+  let dir = px_dir(w, "preview-save")
   let fs = native_atomic_fs()
   let path = dir + "/prd.md"
   let _ = ls_fs_remove(path)
   let w1 = write_file_atomically(fs, path, "# one".to_bytes(), fn() { true }, temp_suffix=fn() { "a1" })
+  if desktop_os() == DesktopOs::Windows {
+    // (`native_atomic_fs` opens nothing there: the preview is macOS-only)
+    debug_assert(w1 == AtomicWriteResult::WriteFailed && ls_fs_list_dir_whole(dir) == Some([]), "refused, nothing left")
+    px_done(w, dir)
+    return
+  }
   debug_assert(w1 == AtomicWriteResult::Written && ls_fs_read_text(path) == Some("# one"), "written and in place")
   // The person confirmed replacing it in the save panel: the whole new file put in place, its temporary file gone.
   let w2 = write_file_atomically(fs, path, "# two".to_bytes(), fn() { true }, temp_suffix=fn() { "a2" })

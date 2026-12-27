@@ -28,10 +28,7 @@ import surf.comma.android.ui.kit.dp
 import surf.comma.android.ui.kit.label
 import surf.comma.android.ui.kit.rounded
 import surf.comma.android.ui.theme.DesignTypography.Level
-import surf.comma.android.ui.theme.NativeWebTokens
 import surf.comma.android.workspace.WorkspaceGraph
-import java.util.Locale
-import java.util.TimeZone
 
 /**
  * One chat widget in a full-height sheet, after a tap, as on iOS: one isolated runtime per sheet, destroyed when the
@@ -134,13 +131,8 @@ class DynamicUiSheet private constructor(
         }
         host = runtime
         stage.addView(runtime.webView, 0, FrameLayout.LayoutParams(-1, -1))
-        val theme = NativeWebTokens.values(activity, dark).mapKeys { it.key.removePrefix("--comma-") } +
-            mapOf("scheme" to (if (dark) "dark" else "light"),
-                "space" to "${css(R.dimen.spacing_xl)}px", "radius" to "${css(R.dimen.card_corner)}px")
-        runtime.start(model.initialization(theme, copy(), Locale.getDefault().toLanguageTag(), TimeZone.getDefault().id))
+        runtime.start(DynamicUiLook.initialization(activity, model, dark))
     }
-
-    private fun css(dimen: Int) = (activity.resources.getDimension(dimen) / activity.resources.displayMetrics.density).toInt()
 
     private fun receive(frame: DynamicUiFrame) {
         when (frame) {
@@ -157,24 +149,6 @@ class DynamicUiSheet private constructor(
         } catch (_: ActivityNotFoundException) {
         }
     }
-
-    /** The runtime's words, as the iOS app gives them. */
-    private fun copy(): Map<String, String> = mapOf(
-        "recommended" to R.string.dynamic_ui_copy_recommended, "alternatives" to R.string.dynamic_ui_copy_alternatives,
-        "high" to R.string.dynamic_ui_copy_high, "low" to R.string.dynamic_ui_copy_low,
-        "feelsLike" to R.string.dynamic_ui_copy_feels_like, "humidity" to R.string.dynamic_ui_copy_humidity,
-        "ongoing" to R.string.dynamic_ui_copy_ongoing, "directions" to R.string.dynamic_ui_copy_directions,
-        "range" to R.string.dynamic_ui_copy_range, "days" to R.string.dynamic_ui_copy_days,
-        "attribute" to R.string.dynamic_ui_copy_attribute, "option" to R.string.dynamic_ui_copy_option,
-        "checklistProgress" to R.string.dynamic_ui_copy_checklist_progress, "focus" to R.string.dynamic_ui_copy_focus,
-        "rest" to R.string.dynamic_ui_copy_rest, "paused" to R.string.dynamic_ui_copy_paused,
-        "timeUp" to R.string.dynamic_ui_copy_time_up, "timerCycle" to R.string.dynamic_ui_copy_timer_cycle,
-        "arrivesBy" to R.string.dynamic_ui_copy_arrives_by, "orderHeadline" to R.string.dynamic_ui_copy_order_headline,
-        "offline" to R.string.dynamic_ui_copy_offline, "upNext" to R.string.dynamic_ui_copy_up_next,
-        "partFailed" to R.string.dynamic_ui_copy_part_failed,
-        "diffRemoved" to R.string.dynamic_ui_copy_diff_removed,
-        "diffAdded" to R.string.dynamic_ui_copy_diff_added,
-    ).mapValues { activity.getString(it.value) } + ("versus" to "VS")
 
     override fun onRemoved() {
         linkDialog?.dismiss()
@@ -212,7 +186,8 @@ class DynamicUiSheet private constructor(
             val scope = CoroutineScope(SupervisorJob(activity.lifecycleScope.coroutineContext[Job]) +
                 kotlinx.coroutines.Dispatchers.Main.immediate)
             val model = DynamicUiModel(core, target, workspace.groupId,
-                DynamicUiModel.stateKey(BuildConfig.BACKEND_BASE_URL, account, workspace.id, target.id), current, scope)
+                DynamicUiModel.stateKey(BuildConfig.BACKEND_BASE_URL, account, workspace.id, target.id), current, scope,
+                onSaved = DynamicUiPictures.get()::changed)
             DynamicUiSheet(activity, model, scope, fillDraft).show()
         }
     }

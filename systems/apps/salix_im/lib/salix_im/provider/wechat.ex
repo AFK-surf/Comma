@@ -123,8 +123,12 @@ defmodule SalixIM.Provider.WeChat do
 
   defp wechat_reply_context(connect) do
     case str(connect["latest_context_token"]) do
-      "" -> {:error, "WeChat context_token is not available yet"}
-      token -> {:ok, token}
+      "" ->
+        {:error,
+         "WeChat context_token is not available yet: the reply window expired or no inbound message has been received; ask the user to send a message to the WeChat bot to restore replies instead of retrying."}
+
+      token ->
+        {:ok, token}
     end
   end
 
@@ -280,7 +284,13 @@ defmodule SalixIM.Provider.WeChat do
         }
 
         with {:ok, upload_resp} <-
-               wechat_api_post(base_url, "ilink/bot/getuploadurl", upload_req, token),
+               wechat_api_post(
+                 base_url,
+                 "ilink/bot/getuploadurl",
+                 upload_req,
+                 token,
+                 wechat_idempotent_retry_options()
+               ),
              {:ok, download_param} <-
                wechat_upload_to_cdn(upload_resp, file_key_hex, data, aes_key) do
           media_aes_key = Base.encode64(Base.encode16(aes_key, case: :lower))
@@ -385,7 +395,7 @@ defmodule SalixIM.Provider.WeChat do
                headers: [{"content-type", "application/octet-stream"}],
                decode_body: false,
                receive_timeout: 30_000
-             ] ++ wechat_retry_options()
+             ] ++ wechat_idempotent_retry_options()
            ) do
         {:ok, %{status: 200} = resp} ->
           case Req.Response.get_header(resp, "x-encrypted-param") do
@@ -402,7 +412,13 @@ defmodule SalixIM.Provider.WeChat do
     end
   end
 
-  defp wechat_api_post(base_url, endpoint, payload, token) do
+  defp wechat_api_post(
+         base_url,
+         endpoint,
+         payload,
+         token,
+         retry_options \\ wechat_retry_options()
+       ) do
     url = ensure_slash(base_url) <> endpoint
 
     case Req.post(
@@ -414,7 +430,7 @@ defmodule SalixIM.Provider.WeChat do
              # Check the status before decoding, so a bad error body keeps its status.
              decode_body: false,
              receive_timeout: @wechat_api_timeout_ms
-           ] ++ wechat_retry_options()
+           ] ++ retry_options
          ) do
       {:ok, %{status: status, body: body}} when status in 200..299 ->
         with {:ok, body} <- SalixIM.WeChatAPI.decode_body(body) do
@@ -564,6 +580,21 @@ defmodule SalixIM.Provider.WeChat do
       retry_delay: &(250 * Integer.pow(2, &1))
     ]
   end
+
+  defp wechat_idempotent_retry_options do
+    [
+      retry: &wechat_idempotent_retry?/2,
+      max_retries: @wechat_max_retries,
+      retry_delay: &(250 * Integer.pow(2, &1))
+    ]
+  end
+
+  defp wechat_idempotent_retry?(_request, %Req.Response{status: status})
+       when status in [500, 502, 503, 504],
+       do: true
+
+  defp wechat_idempotent_retry?(request, response_or_exception),
+    do: wechat_retry?(request, response_or_exception)
 
   defp wechat_retry?(_request, %Req.TransportError{reason: reason}),
     do: reason in @wechat_retryable_transport_reasons

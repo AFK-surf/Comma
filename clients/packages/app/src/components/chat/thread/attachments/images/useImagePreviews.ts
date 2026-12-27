@@ -22,7 +22,10 @@ import {
   useLocalFilePreviews,
   type LocalFilePreviewLoader,
 } from "../useLocalFilePreviews";
-import type { ThreadFileSource } from "../../threadContexts";
+import {
+  ThreadWhiteboardOpenContext,
+  type ThreadFileSource,
+} from "../../threadContexts";
 import { attachmentLabel } from "../attachmentLabels";
 import { schedulePreviewSettleDeadline } from "./previewSettleDeadline";
 import { readAttachmentImage } from "./readAttachmentImage";
@@ -120,6 +123,7 @@ export function useImagePreviews({
   );
 
   const openImageMenu = useContext(MediaMenuContext);
+  const openInWhiteboard = useContext(ThreadWhiteboardOpenContext);
   const groupedPreviews = useMemo(
     () =>
       attachments.flatMap((attachment, position) => {
@@ -154,6 +158,30 @@ export function useImagePreviews({
               onCopy: async () => copyImageBlob(await read()),
               src: preview.url,
               ...(attachment.uploadingId ? { uploading: true } : {}),
+              ...(fromAgent &&
+              !attachment.uploadingId &&
+              openInWhiteboard &&
+              sourceContext &&
+              attachment.attachmentIndex !== undefined
+                ? {
+                    onOpenWhiteboard: () =>
+                      openInWhiteboard({
+                        kind: "image",
+                        groupId: sourceContext.groupId,
+                        conversationId: sourceContext.conversationId,
+                        messageId,
+                        attachmentIndex: attachment.attachmentIndex!,
+                        fileName: attachmentLabel(attachment, messagesApi),
+                        ...(attachment.mimeType
+                          ? { mimeType: attachment.mimeType }
+                          : {}),
+                        ...(attachment.size !== undefined
+                          ? { size: attachment.size }
+                          : {}),
+                        resolve: read,
+                      }),
+                  }
+                : {}),
               ...(sourceContext && attachment.attachmentIndex !== undefined
                 ? {
                     onDragStart: (event) => {
@@ -208,6 +236,7 @@ export function useImagePreviews({
       call,
       fromAgent,
       openImageMenu,
+      openInWhiteboard,
       sourceContext,
       imagePositions,
       messageId,

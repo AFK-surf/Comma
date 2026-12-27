@@ -65,7 +65,6 @@ pub fn new_task_dialog(f : Frame) -> Unit {
       None => ()
     }
   })
-  let close = fn() { m.act(comma_app_state::AppAction::CloseNewTask) }
   // (funnel starting/together/asking through dedicated signals so `m.new_task` fan-out stays well below 64;
   // keeping last values while `m.new_task` is None matches `nt_kept` during exit fade)
   let starting_sig = signals::signal(false)
@@ -91,6 +90,12 @@ pub fn new_task_dialog(f : Frame) -> Unit {
     }
   })
   let starting = fn() { starting_sig.get() }
+  // (being made, it stays till it is made or refused: `if (!open && !pending) onClose()`)
+  let close = fn() {
+    if !signals::untracked(starting) {
+      m.act(comma_app_state::AppAction::CloseNewTask)
+    }
+  }
   let refused = nt_kept(m, fn() {
     match m.new_task.get() {
       Some(d) =>
@@ -479,7 +484,7 @@ pub fn new_task_dialog(f : Frame) -> Unit {
             let nf = ui::field(body, field, placeholder=msg("station_task_first_message"), min_lines=4, max_lines=12, enter_sends=false, command_sends=true, submitted=fn(_s : String) { create() }, files=take_files, edited=fn(s : String) {
               typed.set(s)
               m.act(comma_app_state::AppAction::NewTaskType(s))
-            }, size_by=fn() { comma_tokens::type_small.size }, line=comma_tokens::type_small.line, colors_by=fn() { let c = comma_ui::colors(); (c.text_primary, c.text_placeholder, c.fg_brand_primary) })
+            }, size_by=fn() { comma_tokens::type_small.size }, line=comma_tokens::type_small.line, colors_by=fn() { let c = comma_ui::colors(); (c.text_primary, c.text_placeholder, c.fg_brand_primary) }, read_only_by=starting)
             register_composer_field(nf, comma_app_state::new_task_thread, field)
             // (the message is where the person starts: NewStationTaskDialog.tsx focuses it as the window opens)
             let _ = nf.ask_focus()
@@ -519,7 +524,7 @@ pub fn new_task_dialog(f : Frame) -> Unit {
                   repo_chip(code, mf, draft_repo(m), starting)
                   branch_chip(code, mf, draft_repo(m), starting)
                 })
-                model_chip(row, mf)
+                model_chip(row, mf, starting)
               } else if kind == 1 {
                 recipient_chip(row, mf, starting)
               } else {
@@ -536,7 +541,11 @@ pub fn new_task_dialog(f : Frame) -> Unit {
                   }
                 }
               })
-              let _ = comma_ui::button_node(row, label, create, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, disabled~, disabled_ground=fn() { comma_ui::colors().ai_input_panel_bg_disabled }, disabled_edge=fn() { if comma_ui::is_dark() { 0L } else { comma_ui::colors().border_secondary } }, adornment=fn(v : view::View) { mod_enter_keys(v, m.platform == comma_app_state::Platform::MacOS, disabled) })
+              // (being made: LoadingCircleIcon turning before its words)
+              row.switch_by(starting, fn(slot : view::View, making : Bool) -> Unit {
+                let leading = if making { Some(ic("LoadingCircleIcon")) } else { None }
+                let _ = comma_ui::button_node(slot, label, create, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, leading?=leading, spins=making, disabled~, disabled_ground=fn() { comma_ui::colors().ai_input_panel_bg_disabled }, disabled_edge=fn() { if comma_ui::is_dark() { 0L } else { comma_ui::colors().border_secondary } }, adornment=fn(v : view::View) { mod_enter_keys(v, m.platform == comma_app_state::Platform::MacOS, disabled) })
+              })
             })
           })
           // (the drop's overlay over the composer card while files are held over it)
@@ -1066,7 +1075,7 @@ fn model_chip_glyph(g : view::View, vendor : String, ink : () -> Int64, field~ :
 // workspace's `Monoid default` or reported runtime models grouped by model brand; one of the account's computers its
 // station's runs (`runsOf`: each profile's models, the profile named where there is more than one); when no
 // models/runs are available disabled "Model" with 0 icons, matching NewStationTaskDialog.tsx:2347)
-fn model_chip(parent : view::View, f : Frame, field~ : Field = Field::Chip) -> Unit {
+fn model_chip(parent : view::View, f : Frame, starting : () -> Bool, field~ : Field = Field::Chip) -> Unit {
   let m = f.model
   let open = signals::signal(false)
   // (no place yet (`chosen === undefined`): no model, not even the cloud's, before the place it is for settles)
@@ -1116,7 +1125,7 @@ fn model_chip(parent : view::View, f : Frame, field~ : Field = Field::Chip) -> U
       })
       let chip = property_chip(slot, nt_kept(m, fn() { task_model_words(m) }), msg("station_task_model"), field~, fn() {
         comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) })
-      }, holds=fn() { open.get() }, note=chip_note, lead=fn(l : view::View, ink : () -> Int64) {
+      }, disabled=starting, holds=fn() { open.get() }, note=chip_note, lead=fn(l : view::View, ink : () -> Int64) {
         let _ = l.box(fn(icon_slot : view::View) -> Unit {
           let _ = icon_slot.shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
           icon_slot.switch_by(nt_kept(m, fn() { task_model_vendor(m) }), fn(g : view::View, v : String) -> Unit {
@@ -1262,7 +1271,7 @@ fn kind_chip(parent : view::View, f : Frame, starting : () -> Bool, field~ : Fie
       None => msg("station_task_new")
     }
   })
-  let chip = property_chip(parent, words, msg("station_task_kind"), field~, holds=fn() { open.get() }, fn() { if !starting() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } })
+  let chip = property_chip(parent, words, msg("station_task_kind"), field~, disabled=starting, holds=fn() { open.get() }, fn() { if !starting() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } })
   chip_menu(f.layer, chip, open, fn() {
     let (asking, together, person) = match m.new_task.get() { Some(d) => (d.asking, d.collaborators.length() > 0, d.recipient_name); None => (false, false, "") }
     let rows = [
@@ -1870,7 +1879,7 @@ fn machine_chip(parent : view::View, f : Frame, starting : () -> Bool, field~ : 
       comma_app_state::NewTaskPlaceNow::PlaceUnavailable(t) => place_icon(t)
     }
   })
-  let chip = property_chip(parent, now_words, msg("station_task_machine"), field~, fn() { if !starting() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } }, ghost=true, chevron=true, truncate=true, holds=fn() { open.get() }, lead=fn(l : view::View, ink : () -> Int64) {
+  let chip = property_chip(parent, now_words, msg("station_task_machine"), field~, fn() { if !starting() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } }, ghost=true, chevron=true, truncate=true, disabled=starting, holds=fn() { open.get() }, lead=fn(l : view::View, ink : () -> Int64) {
     l.switch_by(icon, fn(g : view::View, name : String) -> Unit {
       if name == "LoadingCircleIcon" {
         spins(comma_ui::icon_node(g, ic(name), mark_side(field), ink))
@@ -2955,7 +2964,7 @@ fn slash_choices(card : view::View, f : Frame, kind : () -> Int, sandbox : () ->
           xs.push((msg("coding_repo"), fn(v) { repo_chip(v, f, draft_repo(f.model), starting, field=Field::Line) }))
           xs.push((msg("coding_base_branch"), fn(v) { branch_chip(v, f, draft_repo(f.model), starting, field=Field::Line) }))
         }
-        xs.push((msg("station_task_model"), fn(v) { model_chip(v, f, field=Field::Line) }))
+        xs.push((msg("station_task_model"), fn(v) { model_chip(v, f, starting, field=Field::Line) }))
         xs
       }
       let line = comma_tokens::space_3xl + comma_tokens::space_xs
@@ -2987,14 +2996,12 @@ fn slash_choices(card : view::View, f : Frame, kind : () -> Int, sandbox : () ->
 
 ///|
 /// `/new-task`'s card in the chat (AgentRequestCard.tsx `TaskCreateRequestCard`, NewStationTaskDialog's `agentCard`):
-/// a compact Agent card (`[data-compact]`: `width: container-xs`) holding the New task window's choices while its
+/// a compact Agent card (`agent_morph`'s `compact`) holding the New task window's choices while its
 /// request asks: its title what it makes (a menu where the account works with people), then a property list (each a
 /// quiet label and its value's menu: where it runs, a coding session's repository and base branch, and the model; a
 /// request's recipient; a Task together's person), what holds it back, and its foot: "Remember" (`/new-task` makes the
 /// Task by itself with these choices from then on), Cancel and Create (⌘↵). Nothing counts down: the person asked.
 fn task_create_card(card : view::View, m : comma_app_state::AppModel, a : comma_app_state::AgentAsk, decline_failed : () -> Bool) -> Unit {
-  // (`.comma-agent-card[data-compact]`: `width: container-xs`)
-  let _ = card.width(view::Live::Is(Some(comma_tokens::width_xs))).max_width(view::Live::Is(Some(comma_tokens::width_xs)), within=true)
   let f = Frame::{ layer: chat_layer().unwrap_or(comma_ui::Layer::new()), model: m }
   let bound = fn() { m.new_task_for.get() == a.id }
   // (the choices are the window's draft: the card takes it while no window holds it)
@@ -3081,9 +3088,11 @@ fn task_create_card(card : view::View, m : comma_app_state::AppModel, a : comma_
     let _ = comma_ui::check_node(l, fn() { remember.get() }, fn(on : Bool) { comma_ui::cause(fn() { remember.set(on) }) }, fn() { msg("agent_request_task_create_remember") }, show_label=true, small_label=true, disabled=starting)
   }, fn(acts : view::View) {
     let _ = comma_ui::button_node(acts, fn() { msg("agent_request_task_create_cancel") }, fn() { m.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskDecline(a))) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, disabled=fn() { a.busy || starting() })
-    acts.switch_by(kind, fn(b : view::View, k : Int) -> Unit {
+    acts.switch_by(fn() { (kind(), starting()) }, fn(b : view::View, now : (Int, Bool)) -> Unit {
+      let (k, making) = now
+      let leading = if making { Some(ic("LoadingCircleIcon")) } else { None }
       let words = if k == 2 { "station_task_together_start" } else if k == 1 { "task_requests_send" } else { "station_task_create" }
-      let _ = comma_ui::button_node(b, fn() { msg(words) }, create, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, disabled=fn() { !ready() })
+      let _ = comma_ui::button_node(b, fn() { msg(words) }, create, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, leading?=leading, spins=making, disabled=fn() { !ready() })
     })
   })
 }

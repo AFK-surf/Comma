@@ -67,9 +67,14 @@ class DynamicUiWebHost(context: Context, private val onFrame: (DynamicUiFrame) -
         webView.webChromeClient = Chrome()
     }
 
-    /** Loads the host page and starts the widget with [init] once the page took the port. */
+    /** Loads the host page anew and starts the widget with [init] once the page took the port; ends the one before. */
     fun start(init: JSONObject) {
-        if (stopped || this.init != null) return
+        if (stopped) return
+        handler.removeCallbacks(timeout)
+        runCatching { port?.close() }
+        port = null
+        connected = false
+        started = false
         this.init = init
         webView.loadUrl("$ORIGIN/")
         handler.postDelayed(timeout, STARTUP_MS)
@@ -78,9 +83,13 @@ class DynamicUiWebHost(context: Context, private val onFrame: (DynamicUiFrame) -
     private fun connect() {
         if (port != null || stopped) return
         val channel = webView.createWebMessageChannel()
-        port = channel[0]
-        channel[0].setWebMessageCallback(object : WebMessagePort.WebMessageCallback() {
-            override fun onMessage(port: WebMessagePort, message: WebMessage) = receive(message.data)
+        val mine = channel[0]
+        port = mine
+        mine.setWebMessageCallback(object : WebMessagePort.WebMessageCallback() {
+            /** What the widget before this one still had on its way is not this one's. */
+            override fun onMessage(from: WebMessagePort, message: WebMessage) {
+                if (port === mine) receive(message.data)
+            }
         }, handler)
         webView.postWebMessage(WebMessage(HELLO, arrayOf(channel[1])), Uri.parse(ORIGIN))
     }
@@ -102,13 +111,21 @@ class DynamicUiWebHost(context: Context, private val onFrame: (DynamicUiFrame) -
         onFrame(frame)
     }
 
-    fun stop() {
-        if (stopped) return
-        stopped = true
+    /** False once the WebView is gone; it starts nothing any more. */
+    val alive: Boolean get() = !stopped
+
+    /** Ends the widget and keeps the WebView for the next [start]. */
+    fun end() {
         handler.removeCallbacks(timeout)
         runCatching { port?.postMessage(WebMessage(JSONObject().put("kind", "stop").toString())) }
         runCatching { port?.close() }
         port = null
+    }
+
+    fun stop() {
+        if (stopped) return
+        stopped = true
+        end()
         webView.stopLoading()
         webView.webChromeClient = null
         webView.destroy()

@@ -8,11 +8,11 @@ import "signals"
 import "ui"
 import "view"
 
-fn wsk_window(r : Run) -> ui::Tester {
+fn wsk_window(r : Run, platform~ : Int = 0) -> ui::Tester {
   ui::Tester::tree(fn(root : view::View) {
     render_app(root, r.b)
     install_keys(root, r.b)
-  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform~)
 }
 
 fn wsk_route(r : Run) -> comma_app_state::Route {
@@ -45,6 +45,171 @@ test "a menu open over a page: its letters are its own, Escape closes it alone; 
   t.dispose()
 }
 
+// A Task's document in the Chat Sidebar, with the window's shortcuts installed.
+fn wsk_document(markdown : String, mac~ : Bool = false) -> (Run, ui::Tester) {
+  let r = signed_in(platform=if mac { comma_app_state::Platform::MacOS } else { comma_app_state::Platform::Windows })
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-doc"))))
+  dv_reads(r, [dv_message(1, "agent", "report.md")])
+  let key = "att:m1:1"
+  let media = comma_app_state::MediaState::MediaHere(markdown.to_bytes(), "text/markdown")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(key, media))))
+  comma_app::preview_in_sidebar(r.b.model, key)
+  let t = wsk_window(r, platform=if mac { 0 } else { 3 })
+  t.run_shown(500.0)
+  debug_assert(r.b.model.right_sidebar_open.get() && t.query(view::Role::Group, label=comma_app::msg("file_preview_document_editor")) is Some(_), "report.md open for editing in the sidebar")
+  (r, t)
+}
+
+fn wsk_document_done(t : ui::Tester) -> Unit {
+  t.dispose()
+  comma_app::doc_editing_close("chat-doc:" + comma_app_state::doc_edit_key("t-doc", "att:m1:1", "report.md"))
+}
+
+fn wsk_equation(t : ui::Tester, label : String) -> Unit {
+  let (x, y, w, h) = t.get(view::Role::Image, label~).rect
+  for _ in 0..<2 {
+    t.tap(x + w / 2.0, y + h / 2.0)
+    t.run_shown(100.0)
+  }
+  debug_assert(t.get(view::Role::TextField, label=comma_app::msg("file_preview_document_editor_source")).focused && t.query(view::Role::Image, label~) is None, "the source in place of the drawing")
+}
+
+test "document Escape: on Windows a double-clicked equation is drawn again before a second press leaves the Task" {
+  let (r, t) = wsk_document("$$\nx^2\n$$")
+  let task = comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-doc"))
+  let board = comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)
+  let source = comma_app::msg("file_preview_document_editor_source")
+  wsk_equation(t, "x^2")
+  debug_assert(wsk_route(r) == task && t.field_words() == "$$\nx^2\n$$", "editing the equation's source in the Task")
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  debug_assert(wsk_route(r) == task, "Escape must leave the Task open; back on the board: \{wsk_route(r) == board}")
+  debug_assert(t.query(view::Role::TextField, label=source) is None && t.query(view::Role::Image, label="x^2") is Some(_), "the equation drawn again in place of the source")
+  t.key(ui::key_escape, repeat=true)
+  t.key_release(ui::key_escape)
+  debug_assert(wsk_route(r) == task, "holding Escape does not leave the Task")
+  t.key(ui::key_escape)
+  t.key_release(ui::key_escape)
+  debug_assert(wsk_route(r) == board, "pressed anew, Escape leaves the Task")
+  wsk_document_done(t)
+}
+
+test "document Escape: on macOS a half-written equation survives Escape before the draft is due" {
+  let (r, t) = wsk_document("$$\nx^2\n$$", mac=true)
+  let task = wsk_route(r)
+  wsk_equation(t, "x^2")
+  t.key(ui::key_code_select_all, mods=ui::mod_cmd)
+  t.type_text("$$x^2 +$$")
+  debug_assert(t.field_words() == "$$x^2 +$$", "changed, still in the field")
+  t.key(ui::key_escape)
+  t.key_release(ui::key_escape)
+  t.run_shown(600.0)
+  debug_assert(wsk_route(r) == task, "Escape in the source must keep the Task open on macOS")
+  let key = comma_app_state::doc_edit_key("t-doc", "att:m1:1", "report.md")
+  debug_assert(r.b.model.doc_edit(key).unwrap_or("").contains("x^2 +"), "the changed draft kept")
+  wsk_equation(t, "x^2 +")
+  debug_assert(t.field_words() == "$$x^2 +$$", "the same edit on reopening")
+  wsk_document_done(t)
+}
+
+test "document Escape: while composing, neither the source nor the Task closes" {
+  let (r, t) = wsk_document("$$\nx^2\n$$")
+  let task = wsk_route(r)
+  wsk_equation(t, "x^2")
+  t.compose("ni")
+  t.key(ui::key_escape)
+  t.key_release(ui::key_escape)
+  t.run_shown(300.0)
+  debug_assert(wsk_route(r) == task && t.get(view::Role::TextField, label=comma_app::msg("file_preview_document_editor_source")).focused, "Escape belongs to the input method")
+  t.compose("")
+  wsk_document_done(t)
+}
+
+test "document Escape: the palette over the Task keeps its own Escape after composition" {
+  let (r, t) = wsk_document("Notes")
+  let task = wsk_route(r)
+  r.b.act(comma_app_state::AppAction::OpenPalette)
+  t.run_shown(400.0)
+  debug_assert(t.get(view::Role::TextField, label=comma_app::msg("search_palette_label")).focused, "in the palette")
+  t.compose("ni")
+  t.key(ui::key_escape)
+  t.key_release(ui::key_escape)
+  debug_assert(r.b.model.palette.get() is Some(_) && wsk_route(r) == task, "the input method keeps Escape in the palette too")
+  t.compose("")
+  t.key(ui::key_escape)
+  debug_assert(r.b.model.palette.get() is None && wsk_route(r) == task, "then only the palette closes")
+  wsk_document_done(t)
+}
+
+fn wsk_selection_escape(button : String, field : String) -> Unit {
+  let (r, t) = wsk_document("See the plan")
+  let task = wsk_route(r)
+  t.click(view::Role::TextField, label=comma_app::msg("file_preview_document_editor"))
+  t.key(ui::key_code_end)
+  t.key(ui::key_code_left, mods=ui::mod_shift_key)
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=comma_app::msg(button))
+  t.run_shown(300.0)
+  let label = comma_app::msg(field)
+  debug_assert(t.get(view::Role::TextField, label~).focused, "writing in " + label)
+  t.key(ui::key_escape)
+  t.key_release(ui::key_escape)
+  t.run_shown(300.0)
+  debug_assert(wsk_route(r) == task && t.query(view::Role::TextField, label~) is None, "Escape closes only " + label)
+  wsk_document_done(t)
+}
+
+test "document Escape: the address of a link" {
+  wsk_selection_escape("file_preview_document_format_link", "file_preview_document_format_link")
+}
+
+test "document Escape: Ask about a selection" {
+  wsk_selection_escape("file_preview_document_edit_ask", "file_preview_document_edit_placeholder")
+}
+
+test "document Escape: the slash menu has it only while open" {
+  let (r, t) = wsk_document("Notes")
+  let task = wsk_route(r)
+  t.click(view::Role::TextField, label=comma_app::msg("file_preview_document_editor"))
+  t.key(ui::key_enter)
+  t.type_text("/")
+  t.run_shown(300.0)
+  let label = comma_app::msg("file_preview_document_blocks")
+  debug_assert(t.query(view::Role::Listbox, label~) is Some(_), "the slash menu open")
+  t.key(ui::key_escape)
+  t.key_release(ui::key_escape)
+  t.run_shown(300.0)
+  debug_assert(wsk_route(r) == task && t.query(view::Role::Listbox, label~) is None, "Escape closes only the slash menu")
+  t.key(ui::key_escape)
+  debug_assert(wsk_route(r) == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), "Escape from the page leaves the Task")
+  wsk_document_done(t)
+}
+
+test "document Escape: a document beside the chat leaves the composer's Escape alone" {
+  let (r, t) = wsk_document("Notes")
+  let label = comma_app::msg("chat_composer_placeholder")
+  t.click(view::Role::TextField, label~)
+  debug_assert(t.get(view::Role::TextField, label~).focused, "in the composer")
+  t.key(ui::key_escape)
+  debug_assert(wsk_route(r) == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), "Escape from the composer leaves the Task")
+  wsk_document_done(t)
+}
+
+test "document Escape: the composer's own menu gets Escape when it has the focus" {
+  let (r, t) = wsk_document("Notes")
+  let task = wsk_route(r)
+  let label = comma_app::msg("chat_mention_menu")
+  t.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  t.type_text("@")
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::List, label~) is Some(_), "the mention menu open")
+  t.key(ui::key_escape)
+  t.key_release(ui::key_escape)
+  t.run_shown(300.0)
+  debug_assert(wsk_route(r) == task && t.query(view::Role::List, label~) is None && t.field_words() == "@", "only the menu closed")
+  wsk_document_done(t)
+}
+
 test "Settings: a dropdown's letters are its own; on a shortcut's keys only Search runs; Back steps its pages" {
   let r = signed_in()
   let m = r.b.model
@@ -65,6 +230,7 @@ test "Settings: a dropdown's letters are its own; on a shortcut's keys only Sear
   wsk_letters(t, ['g', 'd'])
   debug_assert(wsk_route(r) == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "G D is the list's")
   t.key(ui::key_escape)
+  t.key_release(ui::key_escape)
   t.run_shown(400.0)
   debug_assert(signals::untracked(fn() { m.settings.get() }) != None, "Escape closes the list alone")
   r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))

@@ -517,12 +517,14 @@ fn Core::restore_chat(self : Core, c : ChatState) -> Unit {
       c.canonical = ms.length() > 0
       // (the ranges read, as kept with it; none kept (an earlier core's), none known: persist.ts `keptHistory`)
       c.coverage = if ms.length() == 0 { [] } else { kept_ranges(field("ranges", "chat_ranges:")) }
+      // (and whether the server has older ones than those: an unchanged answer (304) says nothing of it: persist.ts
+      // `history`, conversationChannel.ts `historyState`)
+      self.update_has_older(c)
       if snap is Some(v) && ms.length() == rows.length() {
         self.restore_task_metadata(c, v)
         // (kept by a core that knew nothing of where it was delegated from: read whole once as it opens, for an answer
         // read on from what is kept never says it)
         if !c.origin_said {
-          self.update_has_older(c)
           c.coverage = []
           c.etag = ""
         }

@@ -590,7 +590,8 @@ fn task_with_menu_on_dyn(wrap : view::View, target : view::View, f : Frame, read
       ensure_cm().open_at(ev.x, ev.y)
     }
   })
-  let _ = target.on_key(fn(k : view::Key) -> Bool {
+  // The row or card and its More button are siblings. Only their own wrapper may take the menu key.
+  let _ = wrap.on_focused_key(fn(k : view::Key) -> Bool {
     if signals::untracked(has_menu) && ((k.code == ui::key_code_f10 && k.mods == ui::mod_shift_key) || (k.code == ui::key_code_context_menu && k.mods == 0)) {
       let (_, h) = target.laid_size()
       ensure_cm().open_at(0.0, h)
@@ -964,7 +965,7 @@ fn task_filter_sections(m : comma_app_state::AppModel) -> Array[TaskFilterSectio
     let s2 = st
     statuses.push(TaskFilterOption::{ id: s2.id(), label: status_of(s2).label(locale()), count: of(by_status, s2.id()), lead: Some(fn(v : view::View, _ink : () -> Int64) { let _ = status_glyph_node(v, s2, comma_ui::tw(3.5)) }), group: "" })
   }
-  let status_sec = multi(comma_app_state::task_by_status, msg("tasks_filter_status"), "CircleDashedIcon", statuses)
+  let status_sec = multi(comma_app_state::task_by_status, msg("tasks_filter_status"), "StatusWaitingIcon", statuses)
   // (a status link read as the menu is made: the menu leaves when the page does, and never reads the route)
   out.push(TaskFilterSection::{ ..status_sec, chosen: match status_sec.chosen { Some(c) => Some(c); None => signals::untracked(fn() { status_link(m) }) } })
   // (Worker: right after Status (TaskStatusFilter), once a Task has a Coding Agent)
@@ -1007,7 +1008,7 @@ fn task_filter_sections(m : comma_app_state::AppModel) -> Array[TaskFilterSectio
   let rule_now = match now.chosen(comma_app_state::task_by_loop_rule) { Some(c) if c.length() > 0 => c[0]; _ => "" }
   let rules = loop_rule_options(metas, counts(comma_app_state::task_by_loop_rule), rule_now, tasks.length())
   if rules.length() > 0 {
-    out.push(TaskFilterSection::{ id: comma_app_state::task_by_loop_rule, label: msg("tasks_filter_loop_rule"), icon: "InfinityIcon", options: rules, single: true, chosen: Some([if rule_now == "" { all_tasks_choice } else { rule_now }]), pick: fn(key : String) {
+    out.push(TaskFilterSection::{ id: comma_app_state::task_by_loop_rule, label: msg("tasks_filter_loop_rule"), icon: "ZapIcon", options: rules, single: true, chosen: Some([if rule_now == "" { all_tasks_choice } else { rule_now }]), pick: fn(key : String) {
       let cur = signals::untracked(fn() { m.task_facets.get() })
       m.act(comma_app_state::AppAction::SetTaskFacets(cur.put(comma_app_state::task_by_loop_rule, if key == all_tasks_choice { None } else { Some([key]) })))
     } })

@@ -12,32 +12,24 @@ test "review snapshots: malformed timestamp preserves bytes" {
   let n = s.cleanup_expired(2L * LOCAL_FILE_DRAFT_TTL_MS)
   debug_assert(lfc_there(s,e) && n == 0, "malformed record removed count " + n.to_string())
 }
-test "review snapshots: inability to remove record preserves object" {
-  // (POSIX: Windows has no mode bits that shut a directory or a file to its owner)
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
+test "review snapshots: inability to remove record preserves object" (w : World) {
   let dir = lfc_dir()
   let s = LocalFileSnapshotStore::new(dir)
   let e = lfc_snap(s, dir, "note", 1000L)
   let entries = s.root + "/entries"
-  debug_assert(unsafe { comma_browser_chmod_path(entries.as_cstr(), 365) } == 0, "chmod")
+  debug_assert(px_shut(w, entries, write=true), "shut to writes")
   let n = s.cleanup_expired(2L * LOCAL_FILE_DRAFT_TTL_MS)
-  let _ = unsafe { comma_browser_chmod_path(entries.as_cstr(), 448) }
+  px_open(w, entries)
   debug_assert(lfc_there(s,e) && n == 0, "record retained but blob lost, count " + n.to_string())
 }
-test "review snapshots: unreadable index directory preserves indexed object" {
-  // (POSIX: Windows has no mode bits that shut a directory or a file to its owner)
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
+test "review snapshots: unreadable index directory preserves indexed object" (w : World) {
   let dir = lfc_dir()
   let s = LocalFileSnapshotStore::new(dir)
   let e = lfc_snap(s, dir, "note", 1000L)
   let entries = s.root + "/entries"
-  debug_assert(unsafe { comma_browser_chmod_path(entries.as_cstr(), 0) } == 0, "chmod")
+  debug_assert(px_shut(w, entries), "shut")
   let (n,done) = s.cleanup_startup(2L * LOCAL_FILE_ORPHAN_GRACE_MS, fn(_p : String) { 0L })
-  let _ = unsafe { comma_browser_chmod_path(entries.as_cstr(), 448) }
+  px_open(w, entries)
   debug_assert(lfc_there(s,e) && !done, "removed " + n.to_string() + " done=" + done.to_string())
 }
 test "review snapshots: zero budget is a no-op" {

@@ -6,6 +6,7 @@ import "comma_app_state"
 import "comma_core"
 import "comma_protocol"
 import "comma_ui"
+import "signals"
 import "ui"
 import "view"
 
@@ -48,7 +49,7 @@ fn trc_open(place : String) -> TrcRig {
   w31_sync(h, sigs, b)
   let detail = "{\"group_id\":\"g_1\",\"id\":\"t_1\",\"title\":\"Compare staging\",\"status\":\"active\",\"kind\":\"agent_task\",\"run\":{\"place\":" + place + ",\"model\":{\"kind\":\"platform\"}},\"message_count\":0,\"messages\":[]}"
   debug_assert(w31_answer_exact(h, "GET", comma_protocol::conversation_path("g_1", "t_1"), 200, detail), "its detail")
-  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1920.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b); install_keys(root, b) }, w=1920.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
   let r = TrcRig::{ h, sigs, b, t }
   r.frame()
   r.t.click(view::Role::Button, label=comma_app::msg("task_panel_run_model_platform") + " · " + comma_app::msg("task_run_switch"))
@@ -172,5 +173,49 @@ test "task run choices: a Task a station hosts: the computers alone, and the oth
   debug_assert(trc_choose(r, "gpt-6.1") == "", "no Salix route")
   debug_assert(r.h.find("GET", "/v1/comma/workspaces/ws_1/devices/dev_2") is Some(_), "the computer's station asked for")
   debug_assert(r.h.core.task_edit(id).switching && r.t.get(view::Role::Button, label=comma_app::msg("task_run_confirm")).disabled, "under way")
+  r.t.dispose()
+}
+
+// (Escape down, again `more` times while it is held, then let go)
+fn TrcRig::escape(self : TrcRig, more~ : Int = 0) -> Unit {
+  for _i in 0..=more {
+    self.t.key(ui::key_escape)
+    self.frame()
+  }
+  self.t.key_release(ui::key_escape)
+}
+
+fn TrcRig::dialog(self : TrcRig) -> Bool {
+  self.t.query(view::Role::Dialog, label=comma_app::msg("task_run_title")) is Some(_)
+}
+
+fn TrcRig::on_task(self : TrcRig) -> Bool {
+  signals::untracked(fn() { self.b.model.route.get() }) is comma_app_state::Route::Tasks(_, _, Some("t_1"))
+}
+
+test "task run choices: Escape closes the list, then the dialog, and only then leaves the Task" {
+  let sandbox = "{\"kind\":\"sandbox\",\"state\":\"ready\",\"task_models\":{\"claude\":[\"opus\"],\"codex\":[]}}"
+  // (its list opened first or not)
+  for listed in [true, false] {
+    let r = trc_open(sandbox)
+    debug_assert(r.dialog(), "open")
+    if listed {
+      trc_list(r)
+      debug_assert(trc_offers(r).length() > 0, "listed")
+      r.escape()
+      debug_assert(trc_offers(r).length() == 0 && r.dialog() && r.on_task(), "the list closed alone")
+    }
+    r.escape()
+    debug_assert(!r.dialog() && r.on_task(), "listed \{listed}: the dialog closed, the Task still open: dialog \{r.dialog()}, Task \{r.on_task()}")
+    r.escape()
+    debug_assert(!r.on_task(), "listed \{listed}: with nothing over it, back to the board")
+    r.t.dispose()
+  }
+  // (one press held past the dialog's close is not the page's too)
+  let r = trc_open(sandbox)
+  r.escape(more=3)
+  debug_assert(!r.dialog() && r.on_task(), "held: the dialog closed, the Task still open")
+  r.escape()
+  debug_assert(!r.on_task(), "pressed anew: back to the board")
   r.t.dispose()
 }

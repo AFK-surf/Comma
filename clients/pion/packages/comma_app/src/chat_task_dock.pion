@@ -280,7 +280,12 @@ fn dock_focus_bubble(slot : view::View, t : () -> comma_app_state::DockTask, sin
       })
     }
     match acts.open {
-      Some(go) => { let _ = plain_button(b, fn() { msg("tasks_open", args=[("title", dock_title(t()))]) }, fn() { go(signals::untracked(t)) }, body, hover_ground=false) }
+      Some(go) => {
+        // The drawer can cover the entire button while the leading edge of its bubble still shows.
+        let visible = signals::signal(true)
+        let button = plain_button(b, fn() { msg("tasks_open", args=[("title", dock_title(t()))]) }, fn() { go(signals::untracked(t)) }, body, disabled=fn() { !visible.get() }, hover_ground=false)
+        let _ = button.on_visibility(fn(seen, _) { visible.set(seen) })
+      }
       None => { let _ = b.box(body) }
     }
     if single {

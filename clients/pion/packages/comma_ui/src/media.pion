@@ -371,14 +371,14 @@ fn copy_glyph(parent : view::View, c : ImageCopy, front : () -> String, ink : ()
 // its glyphs in `markdown-image-icon-primary`. Hidden and `xs` up; under a mouse over the card it comes down over
 // state-change, with the keys in the card at once, and goes over feedback-in (`(hover: hover) and (pointer: fine)`:
 // never under a finger). Not there while the picture flies to or from the preview)
-fn image_toolbar(cell : view::View, c : ImageCopy, src : String, flying : () -> Bool, layer : Option[Layer]) -> Unit {
-  let _ = cell.box(fn(bar : view::View) -> Unit {
+fn image_toolbar(parent : view::View, card_host : view::View, c : ImageCopy, src : String, flying : () -> Bool, layer : Option[Layer]) -> Unit {
+  let _ = parent.box(fn(bar : view::View) -> Unit {
     let _ = bar.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_md), Some(comma_tokens::space_md), None))
     let shown = Eased::new(0.0)
     // (`:hover` is the card's or the bar's, which reaches past a card smaller than it: once shown it stays while the
     // pointer is on it; not shown it takes no pointer, so what lies past the card never brings it)
     let up = signals::ref_new(false)
-    bar.reacts(fn() { let mouse = ui::pointing() == ui::Pointing::Mouse; (mouse && cell.pointer_within(), mouse && bar.pointer_within(), cell.focus_within()) }, fn(w : (Bool, Bool, Bool)) -> Unit {
+    bar.reacts(fn() { let mouse = ui::pointing() == ui::Pointing::Mouse; (mouse && card_host.pointer_within(), mouse && bar.pointer_within(), card_host.focus_within()) }, fn(w : (Bool, Bool, Bool)) -> Unit {
       let (on_card, on_bar, keys) = w
       let over = on_card || (on_bar && up.v)
       up.v = over || keys
@@ -436,6 +436,151 @@ fn image_toolbar(cell : view::View, c : ImageCopy, src : String, flying : () -> 
 /// person's message) unless `start`. A lone picture with `copy` has its Copy toolbar at its top end (its tip in
 /// `layer`). Read out a figure (a group) named "N images"; no pictures, nothing read out (ChatPanelImageGroup renders
 /// nothing). The node.
+///|
+/// Natural "Edit in Whiteboard" entry for AI-generated chat images and videos (Slice 1).
+/// - Desktop resting: `28×28pt` circle icon-only; hover expands LEFT to show `label` (right edge fixed; Copy sits 4pt left).
+/// - Narrow card (`< 200pt`): stays `28×28pt` icon-only with `tip` tooltip.
+/// - Mobile (touch): `32pt` height pill always labeled (`44pt` touch hit target).
+/// - Lightbox header: `40pt` white pill leftmost in top-right actions.
+/// - Strictly NO collaborator avatars inside the button (online presence lives solely in the whiteboard top bar).
+pub struct WhiteboardEntry {
+  pub label : () -> String
+  pub tip : () -> String
+  pub eligible : (Int) -> Bool
+  pub open : (Int) -> Unit
+}
+
+fn image_whiteboard_pill(
+  parent : view::View,
+  card_host : view::View,
+  wb : WhiteboardEntry,
+  idx : Int,
+  flying : () -> Bool,
+  layer : Option[Layer],
+) -> view::View {
+  let is_touch = fn() { ui::pointing() != ui::Pointing::Mouse }
+  let wide_enough = fn() {
+    match card_host.laid_size_told() {
+      Some((w, _)) => w >= 200.0
+      None => true
+    }
+  }
+  let expanded = fn() {
+    is_touch() || (wide_enough() && (card_host.pointer_within() || card_host.focus_within()))
+  }
+  let b = headless::button(parent, wb.tip, fn(_v : view::View) { (wb.open)(idx) }, fn(b : view::View, _h : headless::Button) -> Unit {
+    let hand = eased_by(b, fn() { ui::pointing() == ui::Pointing::Mouse && b.pointed() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b
+    .points(view::Live::By(fn() { !flying() }))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .height(view::Live::By(fn() { Some(if is_touch() { 32.0 } else { 28.0 }) }))
+    .min_width(view::Live::By(fn() { Some(if is_touch() { 32.0 } else { 28.0 }) }))
+    .padding(view::Live::By(fn() {
+      if expanded() {
+        (comma_tokens::space_md, 0.0, comma_tokens::space_md + 2.0, 0.0)
+      } else {
+        (0.0, 0.0, 0.0, 0.0)
+      }
+    }))
+    .gap(view::Live::By(fn() { if expanded() { comma_tokens::space_xs } else { 0.0 } }))
+    .radius(view::Live::Is(comma_tokens::radius_full))
+    .ground(view::Live::By(fn() {
+      let c = colors()
+      mix(c.bg_popup_secondary, hand.shown(b), c.markdown_image_bg_primary)
+    }))
+    .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, colors().markdown_image_bar_border) }))
+    .cursor(view::Live::By(fn() { interactive_cursor() }))
+    let _ = icon_node(b, comma_icons::outlined_layout_grid_2, 14.0, fn() { colors().markdown_image_icon_primary })
+    b.show(expanded, at_once=true, fn(lbl : view::View) -> Unit {
+      let _ = lbl.box(fn(tw : view::View) -> Unit {
+        let _ = tw.words(view::Live::By(wb.label), look=words_in(comma_tokens::type_micro, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { colors().markdown_image_icon_primary }))
+      })
+    })
+    press_scale(b, comma_tokens::motion_scale_pressed)
+    ring_node(b, ink=focus_ink_gray())
+  })
+  match layer {
+    Some(l) => tooltip_node(l, b, fn() { if !expanded() { (wb.tip)() } else { "" } })
+    None => ()
+  }
+  b
+}
+
+fn image_card_top_right_actions(
+  parent : view::View,
+  card_host : view::View,
+  idx : Int,
+  src : String,
+  flying : () -> Bool,
+  copy : Option[ImageCopy],
+  wb : WhiteboardEntry,
+  layer : Option[Layer],
+) -> Unit {
+  // Right-anchored overlay container (`8pt` top/right inset, `4pt` gap so Copy sits 4pt left of Whiteboard).
+  // Container itself is pointer-transparent (`points = false`) so only visible buttons capture clicks.
+  let _ = parent.box(fn(tray : view::View) -> Unit {
+    let _ = tray
+    .over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_md), Some(comma_tokens::space_md), None))
+    .points(view::Live::Is(false))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_xs))
+    .alpha(view::Live::By(fn() { if flying() { 0.0 } else { 1.0 } }))
+    match copy {
+      Some(c) => {
+        let shown = Eased::new(0.0)
+        let up = signals::ref_new(false)
+        tray.reacts(fn() { let mouse = ui::pointing() == ui::Pointing::Mouse; (mouse && card_host.pointer_within(), mouse && tray.pointer_within(), card_host.focus_within()) }, fn(w : (Bool, Bool, Bool)) -> Unit {
+          let (on_card, on_bar, keys) = w
+          let over = on_card || (on_bar && up.v)
+          up.v = over || keys
+          if keys {
+            shown.go(tray, 1.0, 1.0, comma_tokens::ease_surface_smooth_out)
+          } else if over {
+            shown.go(tray, 1.0, comma_tokens::ms_state_change, comma_tokens::ease_surface_smooth_out)
+          } else {
+            shown.go(tray, 0.0, comma_tokens::ms_feedback_in, comma_tokens::ease_surface_smooth_out)
+          }
+        })
+        let seen = fn() { clamp01(shown.shown(tray)) }
+        let here = fn() { src }
+        let _ = tray.box(fn(cb : view::View) -> Unit {
+          let _ = cb
+          .alpha(view::Live::By(seen))
+          .points(view::Live::By(fn() { !flying() && seen() > 0.5 }))
+          .presses(view::Live::By(fn() { !flying() && seen() > 0.5 }))
+          let b = headless::button(cb, fn() { c.label(here) }, fn(v : view::View) { c.press(v, src, here) }, fn(b : view::View, _h : headless::Button) -> Unit {
+            let hand = eased_by(b, fn() { ui::pointing() == ui::Pointing::Mouse && b.pointed() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+            let _ = b
+            .width(view::Live::Is(Some(28.0)))
+            .height(view::Live::Is(Some(28.0)))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .radius(view::Live::Is(comma_tokens::radius_full))
+            .ground(view::Live::By(fn() {
+              let cl = colors()
+              mix(cl.markdown_image_hover, hand.shown(b), cl.markdown_image_bg_primary)
+            }))
+            .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, colors().markdown_image_bar_border) }))
+            .cursor(view::Live::By(fn() { interactive_cursor() }))
+            copy_glyph(b, c, here, fn() { colors().markdown_image_icon_primary })
+            press_scale(b, comma_tokens::motion_scale_pressed)
+            ring_node(b, ink=focus_ink_gray())
+          })
+          match layer {
+            Some(l) => tooltip_node(l, b, fn() { c.tip(here) })
+            None => ()
+          }
+        })
+      }
+      None => ()
+    }
+    let _ = image_whiteboard_pill(tray, card_host, wb, idx, flying, layer)
+  })
+}
+
 pub fn image_group_node(
   parent : view::View,
   images : Array[GroupImage],
@@ -444,7 +589,9 @@ pub fn image_group_node(
   start~ : Bool = false,
   expanded? : signals::Signal[Bool],
   copy? : ImageCopy,
+  whiteboard? : WhiteboardEntry,
   layer? : Layer,
+  overlay? : (view::View, Int, GroupImage, Bool) -> Unit,
 ) -> view::View {
   let count = images.length()
   let stackable = count > image_stack_threshold
@@ -560,6 +707,10 @@ pub fn image_group_node(
         }
         let _ = c.shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_xl)).alpha(view::Live::By(fn() { if flying.get() == im.src { 0.0 } else { 1.0 } }))
         card_picture(c, im, !single)
+        match overlay {
+          Some(f) => f(c, i, im, !single)
+          None => ()
+        }
         let _ = c.box(fn(e : view::View) -> Unit {
           let _ = e.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::Is(comma_tokens::radius_xl)).edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, colors().border_primary) }))
         })
@@ -575,20 +726,56 @@ pub fn image_group_node(
           if stackable {
             let _ = body.padding(view::Live::Is((image_fan_room_x, image_fan_room_y, image_fan_room_x, image_fan_room_y)))
           }
-          // (a lone picture with a Copy: its toolbar over its card, the two in one cell (`.chat-panel-image-group-cards`))
-          match copy {
-            Some(c) if count == 1 && !images[0].failed && !images[0].uploading => {
-              let im = images[0]
-              let _ = body.box(fn(cell : view::View) -> Unit {
-                let _ = card(cell, 0)
-                image_toolbar(cell, c, im.src, fn() { flying.get() == im.src }, layer)
-              })
-              return
-            }
-            _ => ()
+          // (a lone picture with Copy and/or Whiteboard entry: top-right actions in one cell)
+          if count == 1 && !images[0].failed && !images[0].uploading && (copy is Some(_) || whiteboard is Some(_)) {
+            let im = images[0]
+            let _ = body.box(fn(cell : view::View) -> Unit {
+              let _ = card(cell, 0)
+              match whiteboard {
+                Some(wb) => {
+                  let _ = cell.box(fn(ov : view::View) -> Unit {
+                    let _ = ov.over(view::Live::Is(true)).points(view::Live::Is(false))
+                    ov.pick(fn() { (wb.eligible)(0) }, fn(slot : view::View, has_wb : Bool) -> Unit {
+                      let _ = slot.over(view::Live::Is(true)).points(view::Live::Is(false))
+                      if has_wb {
+                        image_card_top_right_actions(slot, cell, 0, im.src, fn() { flying.get() == im.src }, copy, wb, layer)
+                      } else {
+                        match copy {
+                          Some(c) => image_toolbar(slot, cell, c, im.src, fn() { flying.get() == im.src }, layer)
+                          None => ()
+                        }
+                      }
+                    })
+                  })
+                }
+                None =>
+                  match copy {
+                    Some(c) => image_toolbar(cell, cell, c, im.src, fn() { flying.get() == im.src }, layer)
+                    None => ()
+                  }
+              }
+            })
+            return
           }
           for i in 0..<count {
-            let _ = card(body, i)
+            let im = images[i]
+            match whiteboard {
+              Some(wb) if !im.failed && !im.uploading => {
+                let _ = body.box(fn(cell : view::View) -> Unit {
+                  let _ = card(cell, i)
+                  let _ = cell.box(fn(ov : view::View) -> Unit {
+                    let _ = ov.over(view::Live::Is(true)).points(view::Live::Is(false))
+                    ov.show(fn() { (wb.eligible)(i) }, at_once=true, fn(slot : view::View) -> Unit {
+                      let _ = slot.over(view::Live::Is(true)).points(view::Live::Is(false))
+                      image_card_top_right_actions(slot, cell, i, im.src, fn() { flying.get() == im.src }, None, wb, layer)
+                    })
+                  })
+                })
+              }
+              _ => {
+                let _ = card(body, i)
+              }
+            }
           }
           return
         }
@@ -625,12 +812,29 @@ pub fn image_group_node(
                       let _ = c.box(fn(f : view::View) -> Unit { deck_face(f, im, way, fn() { flying.get() == im.src }) })
                       let _ = c.box(fn(m : view::View) -> Unit {
                         let _ = m.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::Is(comma_tokens::radius_xl)).clips(view::Live::Is(true))
+                        match overlay {
+                          Some(f) => f(m, i, im, true)
+                          None => ()
+                        }
                         card_marks(m, im)
                       })
                       let _ = c.on_menu(fn(mn : view::Menu) { menu(i, mn) })
                       press_scale(c, comma_tokens::motion_scale_pressed)
                       ring_node(c, ink=focus_ink_gray())
                     })
+                    // Stacked collapsed deck: show Whiteboard entry on the front card (`s == 0`) only.
+                    match whiteboard {
+                      Some(wb) if !im.failed && !im.uploading => {
+                        let _ = holder.box(fn(ov : view::View) -> Unit {
+                          let _ = ov.over(view::Live::Is(true)).points(view::Live::Is(false))
+                          ov.show(fn() { (wb.eligible)(i) }, at_once=true, fn(slot : view::View) -> Unit {
+                            let _ = slot.over(view::Live::Is(true)).points(view::Live::Is(false))
+                            image_card_top_right_actions(slot, holder, i, im.src, fn() { flying.get() == im.src }, None, wb, layer)
+                          })
+                        })
+                      }
+                      _ => ()
+                    }
                   } else {
                     // (a card behind: taking no press, read out by nothing; while it is thrown over the new front, drawn
                     // there (the layer over the deck) instead)
@@ -804,6 +1008,7 @@ pub fn lightbox_node(
   index : signals::Signal[Int],
   title~ : String = "Image preview",
   copy? : ImageCopy,
+  whiteboard? : WhiteboardEntry,
   download? : (Int) -> Unit,
   menu? : (view::View, view::Menu, String) -> Unit,
   owner? : view::View,
@@ -848,7 +1053,7 @@ pub fn lightbox_node(
       front.v = if at >= 0 && at < srcs.length() { srcs[at] } else { "" }
     })
     h.show(fn() { open.get() }, leave=comma_tokens::ms_state_change, fn(s : view::View) -> Unit {
-      lightbox_body(s, layer, images, open, index, title, copy, download, menu)
+      lightbox_body(s, layer, images, open, index, title, copy, whiteboard, download, menu)
     })
   })
 }
@@ -861,6 +1066,7 @@ fn lightbox_body(
   index : signals::Signal[Int],
   title : String,
   copy : Option[ImageCopy],
+  whiteboard : Option[WhiteboardEntry],
   download : Option[(Int) -> Unit],
   menu : Option[(view::View, view::Menu, String) -> Unit],
 ) -> Unit {
@@ -1164,11 +1370,42 @@ fn lightbox_body(
       }))
     })
   })
-  // (the actions at the top's end: `xl` in from the overlay's `3xl` padding)
+  // (the actions at the top's end: `xl` in from the overlay's `3xl` padding; Whiteboard 40pt pill leftmost)
   let _ = content.box(fn(top : view::View) -> Unit {
     let inset = comma_tokens::space_3xl + comma_tokens::space_xl
     let _ = top.over(view::Live::Is(true), edges=(None, Some(inset), Some(inset), None)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).alpha(view::Live::By(fn() { chrome(top) }))
     .scale(view::Live::By(fn() { if scaled { comma_tokens::motion_scale_action_pressed + (1.0 - comma_tokens::motion_scale_action_pressed) * chrome(top) } else { 1.0 } }))
+    match whiteboard {
+      Some(wb) => {
+        top.show(fn() { (wb.eligible)(at()) }, at_once=true, fn(wh : view::View) -> Unit {
+          let _ = headless::button(wh, wb.tip, fn(_v : view::View) {
+            let idx = signals::untracked(at)
+            close(false)
+            (wb.open)(idx)
+          }, fn(b : view::View, _h : headless::Button) -> Unit {
+            let hand = eased_by(b, fn() { lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+            let _ = b
+            .row(view::Live::Is(true))
+            .height(view::Live::Is(Some(comma_tokens::space_5xl)))
+            .padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_xl, 0.0)))
+            .gap(view::Live::Is(comma_tokens::space_sm))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            face(b, fn() { comma_tokens::radius_full }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_0_5, comma_tokens::palette_alpha_black10) }, shadow=fn() { elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+            let _ = b
+            .ground(view::Live::By(fn() { mix(mix(comma_tokens::palette_base_white, 0.9, comma_tokens::palette_base_black), hand.shown(b), comma_tokens::palette_base_white) }))
+            .radius(view::Live::Is(comma_tokens::radius_full))
+            let _ = icon_node(b, comma_icons::outlined_layout_grid_2, comma_tokens::space_xl, fn() { comma_tokens::palette_base_black })
+            let _ = b.box(fn(tw : view::View) -> Unit {
+              let _ = tw.words(view::Live::By(wb.label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)).ink(view::Live::Is(comma_tokens::palette_base_black))
+            })
+            press_scale(b, comma_tokens::motion_scale_pressed)
+            ring_node(b, ink=focus_ink_gray())
+          })
+        })
+      }
+      None => ()
+    }
     match copy {
       // (Copy (`copyImage`): the picture in front, by its `src`; what was said of another not shown, its answer let go)
       Some(c) => {
@@ -1625,6 +1862,9 @@ pub fn media_player_node(
   attached~ : () -> Bool = fn() { true },
   returning~ : signals::Signal[Bool] = signals::signal(false),
   menu? : (view::View, view::Menu) -> Unit,
+  whiteboard? : () -> Unit,
+  whiteboard_visible~ : () -> Bool = fn() { true },
+  whiteboard_label~ : () -> String = fn() { "Whiteboard" },
   labels~ : () -> PipLabels = fn() { PipLabels::{ title: "Picture in picture", expand: "Full window", back: "Back to video", close: "Close", playing: "Playing in picture in picture", here: "Play here" } },
   inline~ : Bool = false,
 ) -> view::View {
@@ -2049,6 +2289,53 @@ pub fn media_player_node(
             stage.show(fn() { !in_pip.get() }, fn(bh : view::View) -> Unit {
               let _ = bh.over(view::Live::Is(true)).points(view::Live::Is(false))
               video_bar(bh, stage, false)
+              // Slice 1: generated video natural "Edit in Whiteboard" entry (top-right 8pt, hidden while playing & unhovered, zero collision with bottom 40pt bar).
+              match whiteboard {
+                Some(on_wb) if inline => {
+                  bh.show(whiteboard_visible, at_once=true, fn(wslot : view::View) -> Unit {
+                    let _ = wslot.over(view::Live::Is(true)).points(view::Live::Is(false))
+                    let is_touch = fn() { ui::pointing() != ui::Pointing::Mouse }
+                    let wb_visible = fn() { !status().playing || stage.pointer_within() || stage.focus_within() || is_touch() }
+                    let wb_expanded = fn() { is_touch() || stage.pointer_within() || stage.focus_within() }
+                    let _ = wslot.box(fn(wt : view::View) -> Unit {
+                      let _ = wt
+                      .over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_md), Some(comma_tokens::space_md), None))
+                      .alpha(view::Live::By(fn() { if wb_visible() { 1.0 } else { 0.0 } }))
+                      .points(view::Live::By(wb_visible))
+                      .presses(view::Live::By(wb_visible))
+                      let _ = headless::button(wt, whiteboard_label, fn(_v : view::View) { on_wb() }, fn(b : view::View, _h : headless::Button) -> Unit {
+                        let hand = eased_by(b, fn() { lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+                        let _ = b
+                        .row(view::Live::Is(true))
+                        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                        .lies_along(view::Live::Is(view::Lies::Middle))
+                        .height(view::Live::By(fn() { Some(if is_touch() { 32.0 } else { 28.0 }) }))
+                        .min_width(view::Live::By(fn() { Some(if is_touch() { 32.0 } else { 28.0 }) }))
+                        .padding(view::Live::By(fn() {
+                          if wb_expanded() { (comma_tokens::space_md, 0.0, comma_tokens::space_md + 2.0, 0.0) } else { (0.0, 0.0, 0.0, 0.0) }
+                        }))
+                        .gap(view::Live::By(fn() { if wb_expanded() { comma_tokens::space_xs } else { 0.0 } }))
+                        .radius(view::Live::Is(comma_tokens::radius_full))
+                        .ground(view::Live::By(fn() {
+                          let c = colors()
+                          mix(c.markdown_sound_video_bg_hover, hand.shown(b), c.markdown_sound_video_bg_player_bar)
+                        }))
+                        .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, colors().markdown_sound_video_bar_border) }))
+                        .cursor(view::Live::By(fn() { interactive_cursor() }))
+                        let _ = icon_node(b, comma_icons::outlined_layout_grid_2, 14.0, fn() { colors().markdown_sound_video_icon_primary })
+                        b.show(wb_expanded, at_once=true, fn(lbl : view::View) -> Unit {
+                          let _ = lbl.box(fn(tw : view::View) -> Unit {
+                            let _ = tw.words(view::Live::By(whiteboard_label), look=words_in(comma_tokens::type_micro, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { colors().markdown_sound_video_text_primary }))
+                          })
+                        })
+                        press_scale(b, comma_tokens::motion_scale_pressed)
+                        ring_node(b, ink=focus_ink_gray())
+                      })
+                    })
+                  })
+                }
+                _ => ()
+              }
             })
           })
         })

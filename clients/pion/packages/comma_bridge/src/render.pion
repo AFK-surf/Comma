@@ -118,14 +118,15 @@ pub fn render_app(root : view::View, b : Bridge) -> Unit {
 }
 
 ///|
-/// Whether Escape (`code`, `mods`) is left to the window's own layers: while Settings or the New task window shows
-/// with no palette over it, Escape goes to what is topmost first (a dropdown's or a chip's menu, a dialog over it, then
-/// Settings or the New task window itself), as React Aria's overlays take it, so a menu or a dialog closes before what
-/// it is in does.
-pub fn escape_left_to_settings(m : comma_app_state::AppModel, code : Int, mods : Int) -> Bool {
+/// Whether Escape (`code`, `mods`) is left to the window's own layers: while Settings, the New task window or any other
+/// modal layer of `root`'s window (a page's dialog, a picture shown large) is up with no palette over it, Escape goes to
+/// what is topmost first (a dropdown's or a chip's menu, a dialog over it, then Settings or the New task window
+/// itself), as React Aria's overlays take it, so a menu or a dialog closes before what it is in does, and the page
+/// under it stays where it is.
+pub fn escape_left_to_layers(root : view::View, m : comma_app_state::AppModel, code : Int, mods : Int) -> Bool {
   code == ui::key_escape && mods == 0 && !shortcut_recording(m) && signals::untracked(fn() {
     m.palette.get() == None &&
-      (m.settings.get() != None || m.new_task.get() != None)
+      (m.settings.get() != None || m.new_task.get() != None || root.tree.modal_top() is Some(_))
   })
 }
 
@@ -173,16 +174,21 @@ pub fn handle_window_key(root : view::View, b : Bridge, code : Int, mods : Int) 
   handle_window_key_with(root, b, code, mods, None)
 }
 
-// (a key down, till it is let go: down once, again as it is held, or a shortcut's recorder's)
+// (a key down, till it is let go: down once, again as it is held, a shortcut's recorder's, or Escape left to the focus)
 #derive(Eq)
 enum KeyHeld {
   HeldOnce
   HeldAgain
   HeldRecorded
+  HeldEscape
 }
 
 fn handle_window_key_with(root : view::View, b : Bridge, code : Int, mods : Int, held : Option[Map[Int, KeyHeld]]) -> Bool {
-  if escape_left_to_settings(b.model, code, mods) {
+  if escape_left_to_layers(root, b.model, code, mods) {
+    // (held till it closes the last of them, its repeats are no shortcut of the page under it)
+    if held is Some(h) {
+      h.set(code, KeyHeld::HeldOnce)
+    }
     return false
   }
   let recording = shortcut_recording(b.model)
@@ -218,6 +224,9 @@ fn handle_window_key_with(root : view::View, b : Bridge, code : Int, mods : Int,
   }
   // (a menu's or a list's own key: a letter goes to a row by its name, Escape closes it and nothing under it)
   if mods == 0 && comma_ui::typed_keys_taken(root) {
+    if code == ui::key_escape {
+      hold(KeyHeld::HeldOnce)
+    }
     return false
   }
   // The page's shortcuts ignore OS auto-repeat, without swallowing text-field or navigation repeats: each goes on to the
@@ -226,6 +235,13 @@ fn handle_window_key_with(root : view::View, b : Bridge, code : Int, mods : Int,
   let tab = b.model.sidebar_takes(k) is Some(_)
   if down is Some(_) && !tab {
     hold(KeyHeld::HeldAgain)
+    return false
+  }
+  // As with a bubbling keydown, close a Task or thread only if the editor or other control left Escape.
+  // Mark just this press for handle_left_key: a repeat after the control closed must not close the Task.
+  // The palette takes Escape even over a web page, except while the input method has it.
+  if held is Some(_) && code == ui::key_escape && mods == 0 && (b.model.palette.untracked() is None || ui::window_composing()) {
+    hold(KeyHeld::HeldEscape)
     return false
   }
   hold(KeyHeld::HeldOnce)
@@ -237,6 +253,10 @@ fn handle_window_key_with(root : view::View, b : Bridge, code : Int, mods : Int,
   if held is Some(_) && !tab && b.model.waits_for_focus(k) {
     return false
   }
+  dispatch_window_key(root, b, k, held is Some(_))
+}
+
+fn dispatch_window_key(root : view::View, b : Bridge, k : comma_app_state::KeyPress, installed : Bool) -> Bool {
   let (r0, p0, n0, s0) = signals::untracked(fn() { (b.model.route.get(), b.model.palette.get(), b.model.new_task.get(), b.model.settings.get()) })
   let (rs0, k0) = signals::untracked(fn() { (b.model.right_sidebar_open.get(), b.model.keys.get()) })
   let (ro0, rt0) = signals::untracked(fn() { (b.model.ui.router_open.get(), (b.model.reply_target.get(), b.model.reply_thread.get())) })
@@ -245,7 +265,7 @@ fn handle_window_key_with(root : view::View, b : Bridge, code : Int, mods : Int,
   let h0 = b.model.settings_step.untracked()
   // (a field being typed in keeps its letters: the model reads no sequence then)
   let typing = ui::focused_editor_in_node(root)
-  let ours = held is Some(_) && b.model.page_chord(k, typing)
+  let ours = installed && b.model.page_chord(k, typing)
   b.act(comma_app_state::AppAction::Key(k, hostapi::now(), typing))
   let (r1, p1, n1, s1) = signals::untracked(fn() { (b.model.route.get(), b.model.palette.get(), b.model.new_task.get(), b.model.settings.get()) })
   let (rs1, k1) = signals::untracked(fn() { (b.model.right_sidebar_open.get(), b.model.keys.get()) })
@@ -257,7 +277,7 @@ fn handle_window_key_with(root : view::View, b : Bridge, code : Int, mods : Int,
   ours || r0 != r1 || p0 != p1 || n0 != n1 || s0 != s1 || rs0 != rs1 || k0 != k1 || ro0 != ro1 || rt0 != rt1 || v0 != v1 || t0 != t1 || h0 != h1
 }
 
-// (a key neither the window nor what has the focus took: the page's own chord outside a field, then the application
+// (a key neither the window nor what has the focus took: Escape, the page's own chord outside a field, then the application
 // menu's accelerator, `role` its roles')
 fn handle_left_key(root : view::View, b : Bridge, code : Int, mods : Int, held : Map[Int, KeyHeld], role : (Int, Int) -> Bool) -> Bool {
   let down = held.get(code)
@@ -265,6 +285,10 @@ fn handle_left_key(root : view::View, b : Bridge, code : Int, mods : Int, held :
     return false
   }
   let press = key_press_of(code, mods)
+  if down == Some(KeyHeld::HeldEscape) && press is Some(k) {
+    // A repeat can arrive through a web page without another call to handle_window_key_with.
+    return !ui::window_key_is_repeat() && dispatch_window_key(root, b, k, true)
+  }
   let typing = ui::focused_editor_in_node(root)
   if !typing && down != Some(KeyHeld::HeldAgain) && press is Some(k) && b.model.page_chord(k, false) && !comma_ui::on_shortcut_keys(root) {
     b.act(comma_app_state::AppAction::Key(k, hostapi::now(), false))
@@ -290,10 +314,10 @@ fn handle_left_key(root : view::View, b : Bridge, code : Int, mods : Int, held :
 
 // The window's shortcuts (Cmd/Ctrl+K, Cmd+,, Cmd+Alt+B, G then C/I/T/D/P, Escape, the Chat Sidebar's Ctrl+Tab and Cmd+W).
 // `ui::set_window_key_handler` has those taken before a page or a field; platform wrappers pass `before` instead of
-// replacing it, so the single handler keeps `held` auto-repeat filtering active. The other chords and what the application
-// menu's accelerators take (`AppModel::menu_key`, and `after`: its roles', each repeat too) wait till what has the focus,
-// a web page too, has left the key, as Electron hands them on (`ui::set_window_key_left_handler`: under a dialog too,
-// never while an input method composes).
+// replacing it, so the single handler keeps `held` auto-repeat filtering active. Outside the palette, Escape goes
+// to the focused control first. The other chords and the application menu's accelerators (`AppModel::menu_key`, and
+// `after`: its roles', each repeat too) also wait for the focus, including a web page, to leave the key to the window
+// (`ui::set_window_key_left_handler`: under a dialog too, never while an input method composes).
 // `left` says of a key, once `before` has not taken it, that whatever else has the keyboard (a web page) is asked first:
 // no shortcut is read of it till that has left it. `anew` says the key going down is a press of its own, no repeat of one
 // held: the app hears no release of a key it took from a page, which would else stay `held` and its next press be read as

@@ -124,6 +124,9 @@ function buildStubImportMap() {
     "/web-views.mjs": mod(
       "export function installWebViews() {}",
     ),
+    "/wb-ws-bridge.mjs": mod(
+      "export function createWbWsBridge() { return { open() { return false; }, send() { return false; }, close() {}, closeAll() {} }; }",
+    ),
     "/telegram-panel.mjs": mod(
       "export async function waitForTelegram() { return null; } export function attachTelegramPanelBridge() {}",
     ),

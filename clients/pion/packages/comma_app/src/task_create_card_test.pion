@@ -368,3 +368,48 @@ test "/new-task's card: a place picked in its Machine field is the draft's; a co
   set_new_task_source(None)
   t.dispose()
 }
+
+test "/new-task's card: every choice of it held and Create turning while it is being made, and again when refused" {
+  let (m, _fx, t) = rp_card_page(comma_app_state::Card::Agent(tc_ask()))
+  m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "", family: "", efforts: [], explicit: false, default: true },
+  ]))
+  t.run_for(200.0)
+  let make = msg("station_task_create")
+  let choices = [("kind", msg("station_task_new")), ("model", task_model_words(m)), ("machine", msg("station_task_cloud"))]
+  // (in the card alone: the chat's own list of Tasks has a "New task" too)
+  let held = fn(label : String) { t.get(view::Role::Button, label~, within=t.get(view::Role::Group, label="Refactor the login flow")).disabled }
+  for c in choices { debug_assert(!held(c.1), "before: " + c.0) }
+  debug_assert(!cwg_turns(t, make), "Create still")
+  let key = match m.new_task.get() { Some(d) => d.key; None => "" }
+  t.click(view::Role::Button, label=make)
+  t.run_for(200.0)
+  for c in choices { debug_assert(held(c.1), "being made: " + c.0) }
+  debug_assert(cwg_turns(t, make), "Create turns")
+  m.act(comma_app_state::AppAction::NewTaskFailed(key, "Out of credits"))
+  t.run_for(200.0)
+  for c in choices { debug_assert(!held(c.1), "refused: " + c.0) }
+  debug_assert(!cwg_turns(t, make), "refused: Create still")
+  t.dispose()
+}
+
+test "/new-task's card: while it is being made, the conversation's own files may still be taken off" {
+  let (m, fx, t) = rp_card_page(comma_app_state::Card::Agent(tc_ask()))
+  m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "", family: "", efforts: [], explicit: false, default: true },
+  ]))
+  let (a, _) = comma_app_state::Attachments::new().add([("drop-1", "notes.txt", 5L)], false)
+  more_fed(m, comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("home", a)))
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("station_task_create"))
+  t.run_for(200.0)
+  debug_assert(m.new_task.get() is Some(d) && d.stage == comma_app_state::NewTaskStage::NewTaskStarting, "being made")
+  let take = msg("ui_ai_remove_attachment", args=[("name", "notes.txt")])
+  let (x, y, w, h) = t.get(view::Role::Button, label=take).rect
+  t.move_to(x + w / 2.0, y + h / 2.0)
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=take)
+  t.run_for(100.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::RemoveAttachment("drop-1")), "taken off")
+  t.dispose()
+}

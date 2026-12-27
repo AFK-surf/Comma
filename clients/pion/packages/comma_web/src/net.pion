@@ -67,6 +67,7 @@ pub struct WebApp {
   store : Map[String, String]
   store_port : StorePort
   mesh : WebMeshState
+  wb_ws : WebWbWsState
   mut gate : Option[comma_protocol::SessionLease]
   timers : Map[Int, Int64]
   reqs : Map[Int, WebReq]
@@ -210,7 +211,7 @@ pub fn web_abilities(google : Bool) -> Array[String] {
   can
 }
 
-pub fn WebApp::new(api : String, seed : Int64, on_settings : (comma_core::Settings) -> Unit, channel~ : Option[comma_protocol::CommaChannel] = None, google~ : Option[Bool] = None, bearer~ : Bool = false, page_origin~ : String = "", store_port~ : Option[StorePort] = None, mesh_port~ : Option[WebMeshPort] = None) -> WebApp {
+pub fn WebApp::new(api : String, seed : Int64, on_settings : (comma_core::Settings) -> Unit, channel~ : Option[comma_protocol::CommaChannel] = None, google~ : Option[Bool] = None, bearer~ : Bool = false, page_origin~ : String = "", store_port~ : Option[StorePort] = None, mesh_port~ : Option[WebMeshPort] = None, wb_ws_port~ : Option[WebWbWsPort] = None) -> WebApp {
   let resolved = match channel {
     Some(c) => c
     None => channel_for_api(api)
@@ -228,6 +229,10 @@ pub fn WebApp::new(api : String, seed : Int64, on_settings : (comma_core::Settin
     Some(p) => p
     None => browser_mesh_port()
   }
+  let resolved_wb_ws = match wb_ws_port {
+    Some(p) => p
+    None => browser_wb_ws_port()
+  }
   let base_info = host_info(resolved, seed)
   let info = if bearer {
     comma_core::HostInfo::{ ..base_info, client_kind: comma_protocol::ClientKind::Electron, google: google_enabled }
@@ -242,6 +247,7 @@ pub fn WebApp::new(api : String, seed : Int64, on_settings : (comma_core::Settin
     store: Map::new(),
     store_port: resolved_store,
     mesh: WebMeshState::new(resolved_mesh),
+    wb_ws: WebWbWsState::new(resolved_wb_ws),
     gate: None,
     timers: Map::new(),
     reqs: Map::new(),
@@ -300,6 +306,9 @@ pub fn WebApp::start(self : WebApp) -> Unit {
   ui::on_message(mesh_channel, fn(j : String, b : Option[Bytes]) {
     self.on_mesh_message(j, b)
   })
+  ui::on_message(wb_ws_channel, fn(j : String, _b : Option[Bytes]) {
+    self.on_wb_ws_message(j)
+  })
   let _ = ui::on_before_frame(fn() { self.fire_due() })
 
   // Hydrate persisted non-secret entries from IndexedDB (via StorePort) before Core::start.
@@ -347,6 +356,15 @@ pub fn WebApp::start(self : WebApp) -> Unit {
 /// Delivers a `comma.mesh` bridge message into the core after filtering against active requests/carries.
 pub fn WebApp::on_mesh_message(self : WebApp, raw : String, bin : Option[Bytes]) -> Unit {
   match self.mesh.on_message(raw, bin) {
+    Some(inp) => self.input(inp)
+    None => ()
+  }
+}
+
+///|
+/// Delivers a `comma.wb_ws` bridge message into the core after filtering against active connections.
+pub fn WebApp::on_wb_ws_message(self : WebApp, raw : String) -> Unit {
+  match self.wb_ws.on_message(raw) {
     Some(inp) => self.input(inp)
     None => ()
   }
@@ -656,6 +674,14 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
     comma_core::Effect::VoiceCallSend(_, _) | comma_core::Effect::VoiceCallClose(_, _) => ()
     comma_core::Effect::LiveControlOpen(id, _, _, _, _) => self.inputs.push(comma_core::Input::LiveControlClosed(id, 0, "unsupported"))
     comma_core::Effect::LiveControlSend(_, _) | comma_core::Effect::LiveControlSendBinary(_, _) | comma_core::Effect::LiveControlClose(_) => ()
+    comma_core::Effect::WhiteboardWsOpen(id, url) => {
+      match self.wb_ws.open(id, url, self.core.config().api_base_url, self.page_origin) {
+        Some(inp) => self.inputs.push(inp)
+        None => ()
+      }
+    }
+    comma_core::Effect::WhiteboardWsSend(id, text) => self.wb_ws.send(id, text)
+    comma_core::Effect::WhiteboardWsClose(id) => self.wb_ws.close(id)
     comma_core::Effect::MeshOpen(id, key_hex, relays, policy) => {
       match self.mesh.open(id, key_hex, relays, policy) {
         Some(inp) => self.inputs.push(inp)

@@ -1,6 +1,7 @@
 import { uiClock, type CancelUiTimer } from "../../clock";
 import {
   type MouseEvent as ReactMouseEvent,
+  type ReactNode,
   useCallback,
   useEffect,
   useId,
@@ -20,6 +21,7 @@ import {
   CopyIcon,
   DownloadIcon,
   LoadingCircleIcon,
+  SquareGridCircleIcon,
 } from "../icons";
 import { copyWithFeedback } from "../toast";
 import {
@@ -48,10 +50,14 @@ export interface ChatPanelImageGroupImage {
   onContextMenu?: (event: ReactMouseEvent<HTMLElement>) => void;
   onDragStart?: (event: React.DragEvent<HTMLElement>) => void;
   onCopy?: () => Promise<boolean | void> | boolean | void;
+  /** Opens/focuses this generated image in the Task's Whiteboard (Slice 1 natural entry). */
+  onOpenWhiteboard?: () => void;
   download?: ChatPanelMediaDownloadAction;
   src: string;
   /** The image is still uploading: the card dims it under a spinner. */
   uploading?: boolean;
+  /** Optional overlay rendered inside the card frame over the image (e.g. refraction reveal). */
+  overlay?: ReactNode;
 }
 
 export interface ChatPanelImageGroupProps {
@@ -335,6 +341,7 @@ export const ChatPanelImageGroup = ({
     leftCount: 0,
   });
   const [copyState, setCopyState] = useState<"idle" | "copied" | "error">("idle");
+  const [singleCardNarrow, setSingleCardNarrow] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewInstantMotion, setPreviewInstantMotion] = useState(false);
   const [sharedFlight, setSharedFlight] = useState<SharedElementFlight | null>(null);
@@ -429,6 +436,23 @@ export const ChatPanelImageGroup = ({
     },
     [count, front, previewEntries]
   );
+
+  useEffect(() => {
+    if (count !== 1 || !images[0]?.onOpenWhiteboard) {
+      setSingleCardNarrow(false);
+      return undefined;
+    }
+    const el = cardsRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return undefined;
+    const measure = () => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 0) setSingleCardNarrow(w < 200);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [count, images]);
 
   useEffect(() => {
     setCopyState("idle");
@@ -869,6 +893,18 @@ export const ChatPanelImageGroup = ({
 
   const singleCopyAction =
     count === 1 && !images[0]?.loading ? images[0]?.onCopy : undefined;
+  const singleWhiteboardAction =
+    count === 1 && !images[0]?.loading && !images[0]?.uploading
+      ? images[0]?.onOpenWhiteboard
+      : undefined;
+  const frontWhiteboardAction =
+    stackable &&
+    !isExpanded &&
+    frontImage &&
+    !frontImage.loading &&
+    !frontImage.uploading
+      ? frontImage.onOpenWhiteboard
+      : undefined;
   const copyButtonLabel =
     copyState === "copied"
       ? "Image copied"
@@ -917,6 +953,7 @@ export const ChatPanelImageGroup = ({
         <div
           className="chat-panel-image-group-cards"
           data-expanded={isExpanded ? "true" : "false"}
+          data-narrow-card={count === 1 && singleCardNarrow ? "true" : undefined}
           data-single={count === 1 ? "true" : undefined}
           data-stackable={stackable ? "true" : undefined}
           id={cardsId}
@@ -938,7 +975,9 @@ export const ChatPanelImageGroup = ({
                   ref={(element) => {
                     cardElementsRef.current[index] = element;
                   }}
-                />
+                >
+                  {image.overlay ?? null}
+                </div>
               );
             }
             const interactive = isExpanded || slot === "0";
@@ -946,14 +985,19 @@ export const ChatPanelImageGroup = ({
             // decoded bitmaps (or compositor layers) while opacity is 0.
             const paintsImage = slot !== "hidden-right" && slot !== "hidden-left";
             const sharedHidden = !openingFlightWaiting && sharedFlight?.index === index;
-            return (
+            const showExpandedCardWhiteboard =
+              count > 1 &&
+              isExpanded &&
+              !image.uploading &&
+              Boolean(image.onOpenWhiteboard);
+            const cardButton = (
               <button
                 aria-hidden={interactive ? undefined : true}
                 className="chat-panel-image-group-card"
                 data-shared-hidden={sharedHidden ? "true" : undefined}
                 data-stack-pos={slot}
                 inert={interactive ? undefined : true}
-                key={index}
+                key={showExpandedCardWhiteboard ? undefined : index}
                 {...pressFeedback}
                 data-media-context-menu={image.onContextMenu ? "true" : undefined}
                 draggable={Boolean(image.onDragStart)}
@@ -977,6 +1021,7 @@ export const ChatPanelImageGroup = ({
                     src={image.src}
                   />
                 ) : null}
+                {paintsImage && image.overlay ? image.overlay : null}
                 {image.uploading ? (
                   <span
                     className="chat-panel-image-group-card-uploading"
@@ -990,32 +1035,107 @@ export const ChatPanelImageGroup = ({
                 ) : null}
               </button>
             );
+            if (!showExpandedCardWhiteboard) return cardButton;
+            return (
+              <div className="chat-panel-image-group-card-frame" key={index}>
+                {cardButton}
+                <button
+                  aria-label={messages.image_context_add_to_whiteboard()}
+                  className="chat-panel-whiteboard-entry"
+                  data-surface="image"
+                  data-testid="chat-media-whiteboard-entry"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    image.onOpenWhiteboard?.();
+                  }}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  title={messages.image_context_add_to_whiteboard()}
+                  type="button"
+                >
+                  <SquareGridCircleIcon className="chat-panel-whiteboard-entry-icon" />
+                  <span className="chat-panel-whiteboard-entry-label">
+                    {messages.whiteboard_edit_entry()}
+                  </span>
+                </button>
+              </div>
+            );
           })}
-          {singleCopyAction ? (
+          {singleCopyAction || singleWhiteboardAction ? (
             <div
-              className="chat-panel-image-toolbar"
+              className={cx(
+                "chat-panel-image-toolbar-cluster",
+                singleWhiteboardAction && "has-whiteboard-entry"
+              )}
               data-shared-hidden={
                 !openingFlightWaiting && sharedFlight?.index === 0 ? "true" : undefined
               }
             >
-              <button
-                aria-label={copyButtonLabel}
-                className="chat-panel-image-action"
-                {...pressFeedback}
-                onClick={() => void copyImage(singleCopyAction)}
-                title={copyButtonTitle}
-                type="button"
-              >
-                <CopyStateIcon copied={copyState === "copied"} />
-              </button>
-              <span aria-live="polite" className="sr-only">
-                {copyState === "copied"
-                  ? "Image copied."
-                  : copyState === "error"
-                    ? "Could not copy the image."
-                    : ""}
-              </span>
+              {singleCopyAction ? (
+                <div className="chat-panel-image-toolbar">
+                  <button
+                    aria-label={copyButtonLabel}
+                    className="chat-panel-image-action"
+                    {...pressFeedback}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void copyImage(singleCopyAction);
+                    }}
+                    onPointerDown={(event) => event.stopPropagation()}
+                    title={copyButtonTitle}
+                    type="button"
+                  >
+                    <CopyStateIcon copied={copyState === "copied"} />
+                  </button>
+                  <span aria-live="polite" className="sr-only">
+                    {copyState === "copied"
+                      ? "Image copied."
+                      : copyState === "error"
+                        ? "Could not copy the image."
+                        : ""}
+                  </span>
+                </div>
+              ) : null}
+              {singleWhiteboardAction ? (
+                <button
+                  aria-label={messages.image_context_add_to_whiteboard()}
+                  className="chat-panel-whiteboard-entry"
+                  data-surface="image"
+                  data-testid="chat-media-whiteboard-entry"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    singleWhiteboardAction();
+                  }}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  title={messages.image_context_add_to_whiteboard()}
+                  type="button"
+                >
+                  <SquareGridCircleIcon className="chat-panel-whiteboard-entry-icon" />
+                  <span className="chat-panel-whiteboard-entry-label">
+                    {messages.whiteboard_edit_entry()}
+                  </span>
+                </button>
+              ) : null}
             </div>
+          ) : null}
+          {frontWhiteboardAction ? (
+            <button
+              aria-label={messages.image_context_add_to_whiteboard()}
+              className="chat-panel-whiteboard-entry chat-panel-whiteboard-entry-stacked"
+              data-surface="image"
+              data-testid="chat-media-whiteboard-entry"
+              onClick={(event) => {
+                event.stopPropagation();
+                frontWhiteboardAction();
+              }}
+              onPointerDown={(event) => event.stopPropagation()}
+              title={messages.image_context_add_to_whiteboard()}
+              type="button"
+            >
+              <SquareGridCircleIcon className="chat-panel-whiteboard-entry-icon" />
+              <span className="chat-panel-whiteboard-entry-label">
+                {messages.whiteboard_edit_entry()}
+              </span>
+            </button>
           ) : null}
           {stackable && !isExpanded ? (
             <>
@@ -1055,8 +1175,30 @@ export const ChatPanelImageGroup = ({
       {previewOpen && previewImagesList.length > 0 ? (
         <ChatPanelMediaPreview
           actions={
-            activePreviewImage?.onCopy || activePreviewImage?.download ? (
+            activePreviewImage?.onOpenWhiteboard ||
+            activePreviewImage?.onCopy ||
+            activePreviewImage?.download ? (
               <>
+                {activePreviewImage.onOpenWhiteboard ? (
+                  <button
+                    aria-label={messages.image_context_add_to_whiteboard()}
+                    className="chat-panel-media-preview-whiteboard"
+                    data-testid="chat-media-preview-whiteboard"
+                    {...pressFeedback}
+                    onClick={() => {
+                      const openWb = activePreviewImage.onOpenWhiteboard;
+                      setSharedFlight(null);
+                      setPreviewInstantMotion(true);
+                      setPreviewOpen(false);
+                      openWb?.();
+                    }}
+                    title={messages.image_context_add_to_whiteboard()}
+                    type="button"
+                  >
+                    <SquareGridCircleIcon className="size-4 shrink-0" />
+                    <span>{messages.whiteboard_edit_entry()}</span>
+                  </button>
+                ) : null}
                 {activePreviewImage.onCopy ? (
                   <button
                     aria-label={copyButtonLabel}

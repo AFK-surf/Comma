@@ -59,6 +59,15 @@ export interface WhiteboardRendererOptions {
   isVideoPlaying?: () => boolean;
   /** True while the card's hover player shows its own time. */
   hidesDurationPill?: (nodeId: string) => boolean;
+  /** Returns live remote drag overrides for nodes held first by a remote peer. */
+  getRemoteCardOverrides?: () => Map<
+    string,
+    { x: number; y: number; w: number; h: number }
+  >;
+  /** Returns in-memory virtual skeleton placeholder nodes for Chat-driven AI activities. */
+  getVirtualNodes?: () => readonly WhiteboardNode[];
+  /** The card a flight from the chat is still bringing: loaded, but not drawn yet. */
+  getHiddenNodeId?: () => string | null;
   onFrameDrawn?: () => void;
   /** Makes the skeleton shader's offscreen canvas; tests pass `() => null` for the Canvas2D look. */
   createShaderCanvas?: () => HTMLCanvasElement | null;
@@ -66,6 +75,8 @@ export interface WhiteboardRendererOptions {
 
 const SELECTION_BLUE = "#0D99FF";
 const GUIDE_RED = "#FF4D4F";
+/** The selection frame of a card that just landed fades in over this long. */
+const LANDED_CHROME_FADE_MS = 140;
 const HANDLE_SIZE = 8;
 const HANDLE_RADIUS = 1.5;
 const LABEL_FONT =
@@ -175,6 +186,11 @@ export class WhiteboardRenderer {
     | undefined;
   private readonly isVideoPlaying: (() => boolean) | undefined;
   private readonly hidesDurationPill: ((nodeId: string) => boolean) | undefined;
+  private readonly getRemoteCardOverrides:
+    | (() => Map<string, { x: number; y: number; w: number; h: number }>)
+    | undefined;
+  private readonly getVirtualNodes: (() => readonly WhiteboardNode[]) | undefined;
+  private readonly getHiddenNodeId: (() => string | null) | undefined;
   private readonly onFrameDrawn: (() => void) | undefined;
   private theme: WhiteboardTheme;
   private labels: WhiteboardRendererLabels;
@@ -185,12 +201,16 @@ export class WhiteboardRenderer {
   private height = 600;
   private dpr = 1;
   private renderedFrameCount = 0;
+  private hiddenNodeId: string | null = null;
+  private landedAtMs: number | null = null;
   private readonly createShaderCanvas: (() => HTMLCanvasElement | null) | undefined;
   /** Made on the first running skeleton or reveal; freed by `dispose`. */
   private skeletonShader: WhiteboardSkeletonShader | null = null;
   private frameBgHex = "#EFEFF2";
   private frameIsDark = false;
   private frameReducedMotion: boolean | null = null;
+  /** Monotonic timestamp (ms) sampled per frame for skeleton wave/reveal flow (aligned with ChatImageGeneratingCard). */
+  private frameSkeletonNowMs = 0;
   private readonly skeletonParams: SkeletonDrawParams = {
     nodeId: "",
     nowMs: 0,
@@ -217,6 +237,9 @@ export class WhiteboardRenderer {
     this.getVideoElement = options.getVideoElement;
     this.isVideoPlaying = options.isVideoPlaying;
     this.hidesDurationPill = options.hidesDurationPill;
+    this.getRemoteCardOverrides = options.getRemoteCardOverrides;
+    this.getVirtualNodes = options.getVirtualNodes;
+    this.getHiddenNodeId = options.getHiddenNodeId;
     this.onFrameDrawn = options.onFrameDrawn;
     this.createShaderCanvas = options.createShaderCanvas;
   }
@@ -253,7 +276,7 @@ export class WhiteboardRenderer {
   ): SkeletonDrawParams {
     const p = this.skeletonParams;
     p.nodeId = node.id;
-    p.nowMs = nowMs;
+    p.nowMs = this.frameSkeletonNowMs;
     p.w = sw;
     p.h = sh;
     p.dpr = this.dpr;
@@ -383,32 +406,57 @@ export class WhiteboardRenderer {
   requestDraw(): void {
     if (this.cancelFrame !== null) return;
     if (typeof requestAnimationFrame !== "function") {
-      this.renderFrame(uiClock.now());
+      this.renderFrame(uiClock.now(), uiClock.monotonic());
       return;
     }
     // Frames read the UI clock's wall time, the same time base the springs
     // start on (`startCameraSpringTo(..., uiClock.now())`); the platform's
     // frame timestamp is monotonic and would never reach a spring's start.
+    // Skeleton wave animation samples `uiClock.monotonic()` (aligned with
+    // `ChatImageGeneratingCard`).
     this.cancelFrame = uiClock.frame(() => {
       this.cancelFrame = null;
-      this.renderFrame(uiClock.now());
-      if (this.engine.isAnimating() || this.isVideoPlaying?.()) {
+      this.renderFrame(uiClock.now(), uiClock.monotonic());
+      if (
+        this.engine.isAnimating() ||
+        this.landedAtMs !== null ||
+        this.isVideoPlaying?.()
+      ) {
         this.requestDraw();
       }
     });
+  }
+
+  /** True when the card's picture is decoded, or it has none to decode. */
+  hasNodePixels(node: WhiteboardNode): boolean {
+    if (node.pending_task) return true;
+    if (node.kind === "video" && !node.video?.poster_path) return true;
+    const cam = this.engine.getRestingCamera();
+    const tier = selectLodTier(node.w * cam.zoom, node.h * cam.zoom, this.dpr);
+    return this.lodCache.getBest(assetKeyOf(node), tier) !== null;
   }
 
   /**
    * Renders one complete frame synchronously (can also be called directly in
    * deterministic benchmarks or offscreen tests).
    */
-  renderFrame(nowMs: number): void {
+  renderFrame(nowMs: number, skeletonNowMs = uiClock.monotonic()): void {
     const ctx = this.ctx;
     if (!ctx) return;
 
+    this.frameSkeletonNowMs = skeletonNowMs;
     this.engine.tick(nowMs);
     this.renderedFrameCount += 1;
     this.onFrameDrawn?.();
+
+    const hiddenNodeId = this.getHiddenNodeId?.() ?? null;
+    if (this.hiddenNodeId !== null && hiddenNodeId === null) this.landedAtMs = nowMs;
+    this.hiddenNodeId = hiddenNodeId;
+    const landedP =
+      this.landedAtMs === null
+        ? 1
+        : Math.min(1, Math.max(0, (nowMs - this.landedAtMs) / LANDED_CHROME_FADE_MS));
+    if (landedP >= 1) this.landedAtMs = null;
 
     const cam = this.engine.getCamera();
     const canvasSettings = this.engine.getCanvasSettings();
@@ -434,7 +482,18 @@ export class WhiteboardRenderer {
 
     // 2. Visible nodes sorted by z_index (birth-peeling nodes render behind their source)
     const viewBounds = viewportWorldBounds(cam, w, h);
-    const allNodes = this.engine.getRenderNodes();
+    const rawNodes = this.engine.getRenderNodes();
+    const virtualNodes = this.getVirtualNodes?.() ?? [];
+    const combinedNodes =
+      virtualNodes.length > 0 ? [...rawNodes, ...virtualNodes] : rawNodes;
+    const remoteOverrides = this.getRemoteCardOverrides?.();
+    const allNodes =
+      remoteOverrides && remoteOverrides.size > 0
+        ? combinedNodes.map((n) => {
+            const ov = remoteOverrides.get(n.id);
+            return ov ? { ...n, x: ov.x, y: ov.y, w: ov.w, h: ov.h } : n;
+          })
+        : combinedNodes;
     const visible: WhiteboardNode[] = [];
     const nodeById = new Map<string, WhiteboardNode>();
     for (let i = 0; i < allNodes.length; i++) {
@@ -482,7 +541,10 @@ export class WhiteboardRenderer {
 
     // 4. Selection chrome (skip while cropping)
     if (!cropSession) {
+      ctx.save();
+      ctx.globalAlpha = landedP;
       this.drawSelectionChrome(ctx, allNodes, cam);
+      ctx.restore();
     }
 
     // 5. Marquee selection box
@@ -585,7 +647,9 @@ export class WhiteboardRenderer {
     const sh = node.h * cam.zoom;
 
     // Pending AI task card / error card
+    const hidden = node.id === this.hiddenNodeId;
     if (node.pending_task) {
+      if (hidden) return;
       if (birth) {
         ctx.save();
         ctx.globalAlpha *= birthAlpha;
@@ -624,6 +688,9 @@ export class WhiteboardRenderer {
         () => this.requestDraw()
       );
     }
+
+    // Its picture is asked for above, so it is there when the flight lands.
+    if (hidden) return;
 
     const videoReady = Boolean(videoEl && videoEl.readyState >= 2);
     if (reveal && !videoReady) {
@@ -978,7 +1045,7 @@ export class WhiteboardRenderer {
 
     // Hover outline on unselected node
     const hoveredId = this.engine.getHoveredId();
-    if (hoveredId && !selectedIds.has(hoveredId)) {
+    if (hoveredId && hoveredId !== this.hiddenNodeId && !selectedIds.has(hoveredId)) {
       const hovered = allNodes.find((n) => n.id === hoveredId);
       if (hovered) {
         const hsx = hovered.x * cam.zoom + cam.x;
@@ -995,6 +1062,7 @@ export class WhiteboardRenderer {
     }
 
     if (selected.length === 0) return;
+    if (selected.some((n) => n.id === this.hiddenNodeId)) return;
     if (selected.length === 1 && this.engine.getNodeBirthAnim(selected[0]!.id)) {
       return;
     }

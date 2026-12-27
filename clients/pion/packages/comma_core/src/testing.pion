@@ -380,6 +380,7 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
     Effect::LiveControlSend(id, text) => self.live_control_sends.push((id, text))
     Effect::LiveControlSendBinary(id, data) => self.live_control_binaries.push((id, data))
     Effect::LiveControlClose(id) => self.live_control_closes.push(id)
+    Effect::WhiteboardWsOpen(_, _) | Effect::WhiteboardWsSend(_, _) | Effect::WhiteboardWsClose(_) => ()
     Effect::MeshOpen(id, key, relays, policy) => self.mesh_opens.push((id, key, relays, policy))
     Effect::MeshAsk(id, req, timeout) => { self.mesh_timeouts.set(id, timeout); self.mesh_asks.push((id, req)) }
     Effect::MeshStream(id, req, _timeout) => self.mesh_streams.push((id, req))

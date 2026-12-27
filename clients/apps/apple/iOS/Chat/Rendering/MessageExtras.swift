@@ -9,6 +9,8 @@ struct MessageExtras: View {
     /// Tasks presented under this message (1–2 cards or 3+ list view).
     var taskPresentation: ChatTaskPresentation? = nil
     var store: CommaStore? = nil
+    /// The Workspace of the page the message is on.
+    var workspace: Workspace? = nil
     var people: PeopleModel? = nil
     /// Current Task summary for a referenced id, from the task list or subscribed summaries.
     var taskSummary: ((String) -> TaskSummary?)?
@@ -52,11 +54,13 @@ struct MessageExtras: View {
                     .padding(.trailing, message.isUser ? 0 : 12)
                 }
                 ForEach(message.dynamicUIs) { ui in
-                    DynamicUIChatCard(ui: ui, disabled: openDynamicUI == nil || !ui.isSupported) {
-                        openDynamicUI?(ui)
+                    if let store, let workspace {
+                        DynamicUITranscriptCard(ui: ui, store: store, workspace: workspace, width: availableWidth,
+                                                open: openDynamicUI.map { open in { open(ui) } })
+                            .frame(maxWidth: 560, alignment: .leading)
+                    } else {
+                        DynamicUIChatCard(ui: ui, disabled: true, open: {}).padding(.trailing, 42)
                     }
-                    .frame(maxWidth: 560, alignment: .leading)
-                    .padding(.trailing, message.isUser ? 0 : 42)
                 }
                 ForEach(message.miniApps) { app in
                     MiniAppChatCard(app: app) { openMiniApp?(app) }.disabled(openMiniApp == nil)

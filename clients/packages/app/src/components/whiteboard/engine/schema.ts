@@ -80,6 +80,13 @@ export interface WhiteboardPendingTask {
   error: string | null;
 }
 
+export interface WhiteboardTombstone {
+  hlc: string;
+  deleted_at_ms: number;
+}
+
+export const TOMBSTONE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
 export interface WhiteboardNode {
   id: string;
   kind: WhiteboardNodeKind;
@@ -98,6 +105,8 @@ export interface WhiteboardNode {
   lineage: WhiteboardLineage;
   pending_task: WhiteboardPendingTask | null;
   updated_at_ms: number;
+  hlc?: string | undefined;
+  field_hlcs?: Record<string, string> | undefined;
 }
 
 /** Named canvas backgrounds shared with the Pion client (`.cboard.json` `canvas.background`). */
@@ -266,6 +275,7 @@ export interface WhiteboardDocument {
   camera: WhiteboardCamera;
   canvas: WhiteboardCanvasSettings;
   nodes: WhiteboardNode[];
+  tombstones?: Record<string, WhiteboardTombstone> | undefined;
 }
 
 export interface WhiteboardSummary {
@@ -404,14 +414,47 @@ export function isValidCrop(crop: WhiteboardCrop): boolean {
   );
 }
 
+function generateInstanceEntropyTag(): string {
+  const bytes = new Uint8Array(6);
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let acc = 0;
+  for (let i = 0; i < 4; i += 1) {
+    acc = (acc * 256 + bytes[i]!) >>> 0;
+  }
+  const hi = acc.toString(36);
+  const lo = ((bytes[4]! * 256 + bytes[5]!) >>> 0).toString(36);
+  return `${hi}${lo}`.slice(0, 6).padStart(6, "0");
+}
+
+let defaultInstanceEntropy: string | null = null;
+
+/** Process/instance-level 6-char base36 random tag used to prevent cross-window ID collisions. */
+export function getWhiteboardInstanceEntropy(): string {
+  if (defaultInstanceEntropy === null) {
+    defaultInstanceEntropy = generateInstanceEntropyTag();
+  }
+  return defaultInstanceEntropy;
+}
+
 export function createWhiteboardId(
   prefix: "wb" | "n" | "wb-edit",
   timestampMs: number,
-  seq: number
+  seq: number,
+  entropy?: string
 ): string {
   const tsPart = Math.max(0, Math.floor(timestampMs)).toString(36);
   const seqPart = Math.max(0, Math.floor(seq)).toString(36).padStart(4, "0");
-  return `${prefix}_${tsPart}${seqPart}`;
+  const rawTag = entropy !== undefined ? entropy : getWhiteboardInstanceEntropy();
+  const safeTag = rawTag.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 12);
+  return safeTag
+    ? `${prefix}_${tsPart}${seqPart}_${safeTag}`
+    : `${prefix}_${tsPart}${seqPart}`;
 }
 
 export function createEmptyBoard(params: {
@@ -556,15 +599,30 @@ export function cloneNode(node: WhiteboardNode): WhiteboardNode {
     ...(node.video ? { video: { ...node.video } } : {}),
     lineage: { ...node.lineage },
     pending_task: node.pending_task ? { ...node.pending_task } : null,
+    ...(node.hlc !== undefined ? { hlc: node.hlc } : {}),
+    ...(node.field_hlcs ? { field_hlcs: { ...node.field_hlcs } } : {}),
   };
 }
 
+export function cloneTombstones(
+  tombstones: Record<string, WhiteboardTombstone> | undefined
+): Record<string, WhiteboardTombstone> | undefined {
+  if (!tombstones) return undefined;
+  const out: Record<string, WhiteboardTombstone> = {};
+  for (const [id, entry] of Object.entries(tombstones)) {
+    out[id] = { hlc: entry.hlc, deleted_at_ms: entry.deleted_at_ms };
+  }
+  return out;
+}
+
 export function cloneBoard(board: WhiteboardDocument): WhiteboardDocument {
+  const tombstones = cloneTombstones(board.tombstones);
   return {
     ...board,
     camera: { ...board.camera },
     canvas: normalizeCanvasSettings(board.canvas),
     nodes: board.nodes.map(cloneNode),
+    ...(tombstones ? { tombstones } : {}),
   };
 }
 
@@ -704,6 +762,19 @@ export function validateBoard(raw: unknown): ValidateBoardResult {
       };
     }
 
+    let field_hlcs: Record<string, string> | undefined;
+    if (
+      n.field_hlcs &&
+      typeof n.field_hlcs === "object" &&
+      !Array.isArray(n.field_hlcs)
+    ) {
+      const cleaned: Record<string, string> = {};
+      for (const [k, v] of Object.entries(n.field_hlcs as Record<string, unknown>)) {
+        if (typeof v === "string" && v.length > 0) cleaned[k] = v;
+      }
+      if (Object.keys(cleaned).length > 0) field_hlcs = cleaned;
+    }
+
     nodes.push({
       id: n.id,
       kind,
@@ -734,7 +805,32 @@ export function validateBoard(raw: unknown): ValidateBoardResult {
       lineage,
       pending_task,
       updated_at_ms: n.updated_at_ms,
+      ...(typeof n.hlc === "string" && n.hlc.length > 0 ? { hlc: n.hlc } : {}),
+      ...(field_hlcs ? { field_hlcs } : {}),
     });
+  }
+
+  let tombstones: Record<string, WhiteboardTombstone> | undefined;
+  if (
+    obj.tombstones &&
+    typeof obj.tombstones === "object" &&
+    !Array.isArray(obj.tombstones)
+  ) {
+    const cleaned: Record<string, WhiteboardTombstone> = {};
+    for (const [nodeId, rawTombstone] of Object.entries(
+      obj.tombstones as Record<string, unknown>
+    )) {
+      if (!rawTombstone || typeof rawTombstone !== "object") continue;
+      const t = rawTombstone as Record<string, unknown>;
+      if (
+        typeof t.hlc === "string" &&
+        t.hlc.length > 0 &&
+        isFiniteNumber(t.deleted_at_ms)
+      ) {
+        cleaned[nodeId] = { hlc: t.hlc, deleted_at_ms: t.deleted_at_ms };
+      }
+    }
+    if (Object.keys(cleaned).length > 0) tombstones = cleaned;
   }
 
   return {
@@ -753,21 +849,285 @@ export function validateBoard(raw: unknown): ValidateBoardResult {
       },
       canvas: normalizeCanvasSettings(obj.canvas),
       nodes,
+      ...(tombstones ? { tombstones } : {}),
     },
   };
 }
 
 /**
- * Node-level 3-way merge for ETag CAS 412 conflict resolution.
- * Preserves local edits, remote new nodes, and resolves per-node conflicts
- * by `updated_at_ms` (breaking ties in favor of `local`).
- * Always preserves `local.camera` so the user's viewport does not jump.
+ * Compares two HLC strings `"<13-digit-ms>:<4-digit-counter>:<actor_id>"`.
+ * Lexicographical order matches chronological + counter + actor tie-break order.
+ */
+export function compareHlcStrings(
+  a: string | undefined,
+  b: string | undefined
+): number {
+  const sa = a ?? "";
+  const sb = b ?? "";
+  if (sa === sb) return 0;
+  return sa < sb ? -1 : 1;
+}
+
+/** Synthesizes a comparable HLC fallback from `updated_at_ms` when legacy nodes lack `hlc`. */
+export function effectiveNodeHlc(node: WhiteboardNode): string {
+  if (node.hlc) return node.hlc;
+  const ms = Math.max(0, Math.floor(node.updated_at_ms));
+  return `${String(ms).padStart(13, "0")}:0000:legacy`;
+}
+
+/**
+ * Returns the maximum HLC across `effectiveNodeHlc(node)` and every entry in
+ * `node.field_hlcs`. Used for tombstone and 3-way deletion comparisons so a
+ * node whose field HLCs advanced (e.g., Pion asset completion) is never killed
+ * by an older tombstone or dropped as unmodified.
+ */
+export function maxNodeHlc(node: WhiteboardNode): string {
+  let max = effectiveNodeHlc(node);
+  if (node.field_hlcs) {
+    for (const fh of Object.values(node.field_hlcs)) {
+      if (compareHlcStrings(fh, max) > 0) {
+        max = fh;
+      }
+    }
+  }
+  return max;
+}
+
+/**
+ * Deterministic HLC bump used when `mergeBoards` repositions concurrently added
+ * overlapping nodes. Uses fixed actor `"merge"` so every peer computes the exact
+ * same winning coordinate HLC.
+ */
+export function bumpDeoverlapHlc(hlc: string): string {
+  const first = hlc.indexOf(":");
+  const second = first > 0 ? hlc.indexOf(":", first + 1) : -1;
+  let ms = 0;
+  let counter = 0;
+  if (first > 0 && second > first + 1) {
+    const parsedMs = Number(hlc.slice(0, first));
+    const parsedCounter = Number(hlc.slice(first + 1, second));
+    if (Number.isFinite(parsedMs) && parsedMs >= 0) ms = Math.floor(parsedMs);
+    if (Number.isFinite(parsedCounter) && parsedCounter >= 0) {
+      counter = Math.floor(parsedCounter);
+    }
+  }
+  if (counter < 9999) {
+    return `${String(ms).padStart(13, "0")}:${String(counter + 1).padStart(4, "0")}:merge`;
+  }
+  return `${String(ms + 1).padStart(13, "0")}:0000:merge`;
+}
+
+function effectiveFieldHlc(node: WhiteboardNode, field: string): string {
+  return node.field_hlcs?.[field] ?? effectiveNodeHlc(node);
+}
+
+export const MERGEABLE_NODE_FIELDS = [
+  "kind",
+  "title",
+  "x",
+  "y",
+  "w",
+  "h",
+  "natural_w",
+  "natural_h",
+  "z_index",
+  "locked",
+  "asset",
+  "crop",
+  "video",
+  "lineage",
+  "pending_task",
+] as const;
+
+export type MergeableNodeField = (typeof MERGEABLE_NODE_FIELDS)[number];
+
+export function nodeFieldEqual(
+  a: WhiteboardNode,
+  b: WhiteboardNode,
+  field: MergeableNodeField
+): boolean {
+  if (field === "crop") {
+    return (
+      a.crop.u0 === b.crop.u0 &&
+      a.crop.v0 === b.crop.v0 &&
+      a.crop.u1 === b.crop.u1 &&
+      a.crop.v1 === b.crop.v1
+    );
+  }
+  if (field === "asset") {
+    return (
+      a.asset.file_path === b.asset.file_path &&
+      a.asset.mime_type === b.asset.mime_type &&
+      (a.asset.source_conversation_id ?? null) ===
+        (b.asset.source_conversation_id ?? null) &&
+      (a.asset.source_message_id ?? null) === (b.asset.source_message_id ?? null) &&
+      (a.asset.source_attachment_index ?? null) ===
+        (b.asset.source_attachment_index ?? null)
+    );
+  }
+  if (field === "lineage") {
+    return (
+      a.lineage.parent_node_id === b.lineage.parent_node_id &&
+      a.lineage.source_task_id === b.lineage.source_task_id &&
+      a.lineage.action === b.lineage.action &&
+      a.lineage.prompt === b.lineage.prompt
+    );
+  }
+  if (field === "video") {
+    return JSON.stringify(a.video ?? null) === JSON.stringify(b.video ?? null);
+  }
+  if (field === "pending_task") {
+    return (
+      JSON.stringify(a.pending_task ?? null) === JSON.stringify(b.pending_task ?? null)
+    );
+  }
+  return a[field] === b[field];
+}
+
+/** Deep-copies a single mergeable field from `src` onto `dst`. */
+export function copyNodeField(
+  dst: WhiteboardNode,
+  src: WhiteboardNode,
+  field: MergeableNodeField
+): void {
+  if (field === "crop") {
+    dst.crop = { ...src.crop };
+  } else if (field === "asset") {
+    dst.asset = { ...src.asset };
+  } else if (field === "lineage") {
+    dst.lineage = { ...src.lineage };
+  } else if (field === "video") {
+    if (src.video) dst.video = { ...src.video };
+    else delete dst.video;
+  } else if (field === "pending_task") {
+    dst.pending_task = src.pending_task ? { ...src.pending_task } : null;
+  } else {
+    (dst as unknown as Record<string, unknown>)[field] = src[field];
+  }
+}
+
+/**
+ * Stamps `hlc` onto `after` and its changed `field_hlcs` entries.
+ * For existing nodes lacking prior `field_hlcs` (legacy nodes), seeds unchanged
+ * mergeable fields with `effectiveNodeHlc(before)` so raising `after.hlc` never
+ * causes unchanged fields to overwrite a peer's concurrent edits during 3-way merge.
+ */
+export function stampNodeMutation(
+  before: WhiteboardNode | null,
+  after: WhiteboardNode,
+  hlc: string
+): WhiteboardNode {
+  const nextFieldHlcs: Record<string, string> = {};
+  if (!before) {
+    for (const field of MERGEABLE_NODE_FIELDS) {
+      nextFieldHlcs[field] = hlc;
+    }
+    return {
+      ...after,
+      hlc,
+      field_hlcs: nextFieldHlcs,
+    };
+  }
+
+  const prevNodeHlc = effectiveNodeHlc(before);
+  let anyChanged = false;
+  for (const field of MERGEABLE_NODE_FIELDS) {
+    const prevFieldHlc = before.field_hlcs?.[field] ?? prevNodeHlc;
+    if (!nodeFieldEqual(before, after, field)) {
+      nextFieldHlcs[field] = hlc;
+      anyChanged = true;
+    } else {
+      nextFieldHlcs[field] = prevFieldHlc;
+    }
+  }
+
+  if (!anyChanged) {
+    return after;
+  }
+
+  return {
+    ...after,
+    hlc,
+    field_hlcs: nextFieldHlcs,
+  };
+}
+
+function mergeNodeFields(
+  local: WhiteboardNode,
+  remote: WhiteboardNode
+): WhiteboardNode {
+  const hasAnyHlc = Boolean(
+    local.hlc || local.field_hlcs || remote.hlc || remote.field_hlcs
+  );
+  if (!hasAnyHlc) {
+    return remote.updated_at_ms > local.updated_at_ms
+      ? cloneNode(remote)
+      : cloneNode(local);
+  }
+  const base =
+    compareHlcStrings(effectiveNodeHlc(remote), effectiveNodeHlc(local)) > 0
+      ? cloneNode(remote)
+      : cloneNode(local);
+  const mergedFieldHlcs: Record<string, string> = {
+    ...remote.field_hlcs,
+    ...local.field_hlcs,
+  };
+
+  for (const field of MERGEABLE_NODE_FIELDS) {
+    const lHlc = effectiveFieldHlc(local, field);
+    const rHlc = effectiveFieldHlc(remote, field);
+    const cmp = compareHlcStrings(rHlc, lHlc);
+    if (cmp > 0) {
+      copyNodeField(base, remote, field);
+      mergedFieldHlcs[field] = rHlc;
+    } else {
+      copyNodeField(base, local, field);
+      mergedFieldHlcs[field] = lHlc;
+    }
+  }
+
+  base.updated_at_ms = Math.max(local.updated_at_ms, remote.updated_at_ms);
+  const topHlc =
+    compareHlcStrings(effectiveNodeHlc(remote), effectiveNodeHlc(local)) > 0
+      ? effectiveNodeHlc(remote)
+      : effectiveNodeHlc(local);
+  base.hlc = topHlc;
+  if (Object.keys(mergedFieldHlcs).length > 0) {
+    base.field_hlcs = mergedFieldHlcs;
+  }
+  return base;
+}
+
+/**
+ * Node- and field-level 3-way merge for ETag CAS 412 conflict resolution.
+ * Supports HLC field-level LWW and 7-day tombstones (preventing zombie resurrection
+ * when `node_hlc <= tombstone.hlc`). Always preserves `local.camera`.
  */
 export function mergeBoards(
   base: WhiteboardDocument | null,
   local: WhiteboardDocument,
-  remote: WhiteboardDocument
+  remote: WhiteboardDocument,
+  nowMs?: number
 ): WhiteboardDocument {
+  const referenceNowMs =
+    nowMs ??
+    Math.max(local.updated_at_ms, remote.updated_at_ms, base?.updated_at_ms ?? 0);
+
+  // Merge & prune 7-day tombstones from both sides (newest HLC wins per nodeId).
+  const mergedTombstones: Record<string, WhiteboardTombstone> = {};
+  const ingestTombstones = (src: Record<string, WhiteboardTombstone> | undefined) => {
+    if (!src) return;
+    for (const [id, entry] of Object.entries(src)) {
+      if (referenceNowMs - entry.deleted_at_ms > TOMBSTONE_TTL_MS) continue;
+      const existing = mergedTombstones[id];
+      if (!existing || compareHlcStrings(entry.hlc, existing.hlc) > 0) {
+        mergedTombstones[id] = { hlc: entry.hlc, deleted_at_ms: entry.deleted_at_ms };
+      }
+    }
+  };
+  ingestTombstones(local.tombstones);
+  ingestTombstones(remote.tombstones);
+
   const baseMap = new Map<string, WhiteboardNode>();
   if (base) {
     for (const node of base.nodes) baseMap.set(node.id, node);
@@ -784,38 +1144,101 @@ export function mergeBoards(
     const b = baseMap.get(id);
     const l = localMap.get(id);
     const r = remoteMap.get(id);
+    const tomb = mergedTombstones[id];
+
+    const isKilledByTombstone = (node: WhiteboardNode): boolean =>
+      tomb !== undefined && compareHlcStrings(maxNodeHlc(node), tomb.hlc) <= 0;
 
     if (l && r) {
-      // Both sides have the node: pick the newer timestamp; tie favors local.
-      if (r.updated_at_ms > l.updated_at_ms) {
-        mergedNodes.push(cloneNode(r));
-      } else {
-        mergedNodes.push(cloneNode(l));
+      const merged = mergeNodeFields(l, r);
+      if (!isKilledByTombstone(merged)) {
+        mergedNodes.push(merged);
       }
     } else if (l && !r) {
-      // Present locally, absent remotely.
+      if (isKilledByTombstone(l)) continue;
       if (!b) {
-        // Added locally since base.
         mergedNodes.push(cloneNode(l));
-      } else if (l.updated_at_ms > b.updated_at_ms) {
-        // Modified locally while deleted remotely -> preserve local edit.
+      } else if (
+        compareHlcStrings(maxNodeHlc(l), maxNodeHlc(b)) > 0 ||
+        l.updated_at_ms > b.updated_at_ms
+      ) {
         mergedNodes.push(cloneNode(l));
       }
-      // Else deleted remotely and untouched locally -> drop.
     } else if (!l && r) {
-      // Present remotely, absent locally.
+      if (isKilledByTombstone(r)) continue;
       if (!b) {
-        // Added remotely since base.
         mergedNodes.push(cloneNode(r));
-      } else if (r.updated_at_ms > b.updated_at_ms) {
-        // Modified remotely while deleted locally -> preserve remote edit.
+      } else if (
+        compareHlcStrings(maxNodeHlc(r), maxNodeHlc(b)) > 0 ||
+        r.updated_at_ms > b.updated_at_ms
+      ) {
         mergedNodes.push(cloneNode(r));
       }
-      // Else deleted locally and untouched remotely -> drop.
+    }
+  }
+
+  // Deterministic de-overlap for concurrently added nodes (e.g. two peers
+  // deriving from the same source card at identical coordinates like (432, 0)).
+  // Only runs when both sides independently added at least one new node not in base,
+  // preserving intentional overlaps made by a single peer or already in base.
+  const localOnlyNew: WhiteboardNode[] = [];
+  const remoteOnlyNew: WhiteboardNode[] = [];
+  for (const node of mergedNodes) {
+    if (baseMap.has(node.id)) continue;
+    const inLocal = localMap.has(node.id);
+    const inRemote = remoteMap.has(node.id);
+    if (inLocal && !inRemote) localOnlyNew.push(node);
+    else if (!inLocal && inRemote) remoteOnlyNew.push(node);
+  }
+  if (localOnlyNew.length > 0 && remoteOnlyNew.length > 0) {
+    const concurrentNew = [...localOnlyNew, ...remoteOnlyNew].toSorted(
+      (a, b) =>
+        a.updated_at_ms - b.updated_at_ms || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+    );
+    const concurrentNewIds = new Set(concurrentNew.map((n) => n.id));
+    const placed: WhiteboardNode[] = mergedNodes.filter(
+      (n) => !concurrentNewIds.has(n.id)
+    );
+    for (const node of concurrentNew) {
+      if (placed.some((other) => rectsOverlap(node, other, 0))) {
+        const parentId = node.lineage.parent_node_id;
+        const parent = parentId ? placed.find((p) => p.id === parentId) : undefined;
+        const pos = parent
+          ? placeDerivedNode(parent, node.w, node.h, placed)
+          : placeStandaloneNode(node.w, node.h, placed);
+        if (pos.x !== node.x || pos.y !== node.y) {
+          node.x = pos.x;
+          node.y = pos.y;
+          let baseHlc = maxNodeHlc(node);
+          const xHlc = effectiveFieldHlc(node, "x");
+          const yHlc = effectiveFieldHlc(node, "y");
+          if (compareHlcStrings(xHlc, baseHlc) > 0) baseHlc = xHlc;
+          if (compareHlcStrings(yHlc, baseHlc) > 0) baseHlc = yHlc;
+          const bumpedHlc = bumpDeoverlapHlc(baseHlc);
+          node.field_hlcs = {
+            ...node.field_hlcs,
+            x: bumpedHlc,
+            y: bumpedHlc,
+          };
+          const bumpedMs = Number(bumpedHlc.slice(0, bumpedHlc.indexOf(":")));
+          node.updated_at_ms = Math.max(
+            node.updated_at_ms + 1,
+            Number.isFinite(bumpedMs) ? bumpedMs : 0
+          );
+        }
+      }
+      placed.push(node);
     }
   }
 
   mergedNodes.sort((a, b) => a.z_index - b.z_index || a.id.localeCompare(b.id));
+
+  const pickNewerTitle = (): string => {
+    if (remote.updated_at_ms !== local.updated_at_ms) {
+      return remote.updated_at_ms > local.updated_at_ms ? remote.title : local.title;
+    }
+    return remote.title > local.title ? remote.title : local.title;
+  };
 
   let title = local.title;
   if (base) {
@@ -824,16 +1247,15 @@ export function mergeBoards(
     if (!localTitleChanged && remoteTitleChanged) {
       title = remote.title;
     } else if (localTitleChanged && remoteTitleChanged) {
-      title = remote.updated_at_ms > local.updated_at_ms ? remote.title : local.title;
+      title = pickNewerTitle();
     }
-  } else if (remote.updated_at_ms > local.updated_at_ms) {
-    title = remote.title;
+  } else {
+    title = pickNewerTitle();
   }
 
   const localCanvas = normalizeCanvasSettings(local.canvas);
   const remoteCanvas = normalizeCanvasSettings(remote.canvas);
   const baseCanvas = base ? normalizeCanvasSettings(base.canvas) : null;
-  const remoteNewer = remote.updated_at_ms > local.updated_at_ms;
   const pickCanvasField = <K extends keyof WhiteboardCanvasSettings>(
     key: K
   ): WhiteboardCanvasSettings[K] => {
@@ -844,7 +1266,14 @@ export function mergeBoards(
       if (!localChanged && remoteChanged) return remoteCanvas[key];
       if (localChanged && !remoteChanged) return localCanvas[key];
     }
-    return remoteNewer ? remoteCanvas[key] : localCanvas[key];
+    if (remote.updated_at_ms !== local.updated_at_ms) {
+      return remote.updated_at_ms > local.updated_at_ms
+        ? remoteCanvas[key]
+        : localCanvas[key];
+    }
+    return String(remoteCanvas[key]) > String(localCanvas[key])
+      ? remoteCanvas[key]
+      : localCanvas[key];
   };
   const canvas: WhiteboardCanvasSettings = {
     background: pickCanvasField("background"),
@@ -860,7 +1289,10 @@ export function mergeBoards(
     updated_at_ms: Math.max(local.updated_at_ms, remote.updated_at_ms),
     camera: { ...local.camera },
     canvas,
-    nodes: mergedNodes.slice(0, MAX_BOARD_NODES),
+    nodes: mergedNodes,
+    ...(Object.keys(mergedTombstones).length > 0
+      ? { tombstones: mergedTombstones }
+      : {}),
   };
 }
 

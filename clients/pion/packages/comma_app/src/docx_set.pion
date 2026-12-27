@@ -67,6 +67,9 @@ let docx_chunk : Int = 1024
 
 let docx_chunk_pieces : Int = 512
 
+// (as far down as anything goes)
+let docx_endless : Double = 1.0e18
+
 // (how many bytes a line holds at most: more than any screen shows of one, whatever the size of its words)
 let docx_line_most : Int = 8192
 
@@ -87,6 +90,16 @@ struct WordMeter {
   mut worked : Int
   // What is left to do of the page being set, the next last.
   mut work : Array[() -> Unit]
+  // The time, and when what is being done is to stop for the frame to be drawn, however little of it is done.
+  clock : () -> Double
+  mut until : Double
+  // How far down its page anything is wanted.
+  mut enough : Double
+}
+
+// (whether the frame's time is up: what a letter costs is not known before, one no font at hand has a hundred times another)
+fn WordMeter::late(self : WordMeter) -> Bool {
+  (self.clock)() >= self.until
 }
 
 // (`f` done next, before all that was asked for earlier: of two things one after the other the second is asked for first)
@@ -94,7 +107,7 @@ fn WordMeter::then(self : WordMeter, f : () -> Unit) -> Unit {
   self.work.push(f)
 }
 
-// (what is asked for done until about `most` work is, or there is none)
+// (what is asked for done until about `most` work is, the time is up, or there is none; one piece of it at least)
 fn WordMeter::works(self : WordMeter, most : Int) -> Unit {
   let from = self.worked
   while self.worked - from < most {
@@ -104,6 +117,9 @@ fn WordMeter::works(self : WordMeter, most : Int) -> Unit {
         f()
       }
       None => break
+    }
+    if self.late() {
+      break
     }
   }
 }
@@ -323,6 +339,11 @@ fn WordMeter::words(self : WordMeter, r : WordRun) -> Array[SetWord] {
           if at < breaks.length() && breaks[at] > 0 && at > 0 {
             cut(k)
             ends()
+            // (the rest after a frame)
+            if self.late() {
+              stop = at
+              break
+            }
           }
           if docx_blank(c) != blank {
             cut(k)
@@ -386,10 +407,12 @@ struct SetFlow {
   out : Array[SetItem]
   asides : Array[SetAside]
   cuts : Array[Double]
+  // How far down it anything is wanted.
+  mut enough : Double
 }
 
 fn WordMeter::flow(self : WordMeter, x : Double, w : Double, y : Double) -> SetFlow {
-  SetFlow::{ meter: self, x, w: most_of(w, 0.0), y, under: 0.0, out: [], asides: [], cuts: [] }
+  SetFlow::{ meter: self, x, w: most_of(w, 0.0), y, under: 0.0, out: [], asides: [], cuts: [], enough: docx_endless }
 }
 
 fn SetFlow::put(self : SetFlow, x : Double, y : Double, w : Double, h : Double, what : SetWhat, para~ : Int = -1) -> Unit {
@@ -962,6 +985,9 @@ struct TableSet {
   xs : Array[Double]
   ys : Array[Double]
   open : Array[CellSet]
+  // How many of its rows are laid, and how far down they are wanted: the first that begins past that is the last.
+  mut rows : Int
+  mut enough : Double
 }
 
 fn TableSet::shares(self : TableSet) -> Bool {
@@ -985,7 +1011,7 @@ fn TableSet::new(meter : WordMeter, t : WordTable) -> TableSet {
       said[i] = WordWide::WidePx(w)
     }
   }
-  TableSet::{ meter, t, n, low, high, said, spans: [], over: [], beside: [], beside_from: Array::make(n + 1, 0), inner: [], taken: 0, x: 0.0, y: 0.0, w: 0.0, xs: [], ys: [], open: [] }
+  TableSet::{ meter, t, n, low, high, said, spans: [], over: [], beside: [], beside_from: Array::make(n + 1, 0), inner: [], taken: 0, x: 0.0, y: 0.0, w: 0.0, xs: [], ys: [], open: [], rows: t.rows.length(), enough: docx_endless }
 }
 
 // (the lines row `r`'s cells share with those round them: the thicker of two that meet; of two alike the one over or before)
@@ -1268,6 +1294,9 @@ fn TableSet::rules_over(self : TableSet, into : SetFlow, r : Int) -> Unit {
 fn TableSet::lays(self : TableSet, into : SetFlow, done : () -> Unit) -> Unit {
   let m = self.meter
   m.each(0, self.t.rows.length(), fn(r : Int) {
+    if r >= self.rows {
+      return
+    }
     let row = self.t.rows[r]
     let gap = if self.shares() { 0.0 } else { self.t.gap }
     m.each(0, row.cells.length(), fn(k : Int) {
@@ -1283,8 +1312,11 @@ fn TableSet::lays(self : TableSet, into : SetFlow, done : () -> Unit) -> Unit {
 
 // (row `r`, its cells set, as tall as they need: those that end in it put where they stand, then its lines)
 fn TableSet::row_ends(self : TableSet, into : SetFlow, r : Int, gap : Double) -> Unit {
-  let rows = self.t.rows.length()
   let top = self.ys[r]
+  if top > self.enough {
+    self.rows = r + 1
+  }
+  let rows = self.rows
   let mut tall = self.t.rows[r].tall
   // (a cell over several rows makes the last of them as tall as it needs)
   let left : Array[CellSet] = []
@@ -1345,7 +1377,7 @@ fn TableSet::row_ends(self : TableSet, into : SetFlow, r : Int, gap : Double) ->
 fn TableSet::foot(self : TableSet) -> Double {
   let mut half = 0.0
   if self.shares() {
-    for e in self.over[self.over.length() - 1] {
+    for e in self.over[self.rows] {
       half = most_of(half, edge_px(e.w) / 2.0)
     }
   }
@@ -1383,6 +1415,7 @@ fn SetFlow::table(self : SetFlow, s : TableSet, done : () -> Unit) -> Unit {
   let free = at.1 - at.0 - w
   let x = at.0 + (match t.align { WordAlign::AlignMiddle => most_of(free / 2.0, 0.0); WordAlign::AlignRight => most_of(free, 0.0); _ => t.left })
   s.stands(x, self.y, w)
+  s.enough = self.enough
   let from = self.out.length()
   s.lays(self, fn() {
     if t.rows.length() > 0 {
@@ -1613,6 +1646,7 @@ fn PageSet::flow(self : PageSet, f : WordFlow) -> Unit {
     return
   }
   let now = self.meter.flow(self.left(), self.wide(), self.y)
+  now.enough = self.meter.enough
   self.meter.each(0, f.blocks.length(), fn(i : Int) {
     // (shown as each is set)
     now.block(f.blocks[i], None, fn() {

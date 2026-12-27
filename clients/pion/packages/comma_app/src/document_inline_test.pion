@@ -1,0 +1,346 @@
+// Code in a line of the document's page (document_inline.pion): how big it is on each page, the room round it, that a
+// line breaks in it, the ground it has, and that a line is measured, written in and marked over as it is drawn.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "text"
+import "ui"
+import "utf16"
+import "view"
+
+fn dit_node(md : String) -> comma_app_state::PmNode {
+  comma_app_state::document_page(md).1.kids[0]
+}
+
+// (as the page is read)
+fn dit_read(md : String, marks~ : Array[ui::WordsSet] = []) -> Array[text::Run] {
+  let n = comma_app_state::document_page(md, read=true).1.kids[0]
+  line_runs(n, line_sets(n, read=true), marks, size=15.0, line=24.0, read=true)
+}
+
+fn dit_drawn(runs : Array[text::Run]) -> Array[text::Run] {
+  let out : Array[text::Run] = []
+  for r in runs { if r.drawing is Some(d) && d.paths.length() > 0 { out.push(r) } }
+  out
+}
+
+fn dit_runs(md : String, marks~ : Array[ui::WordsSet] = [], read~ : Bool = false, parted~ : Bool = false) -> Array[text::Run] {
+  let n = dit_node(md)
+  line_runs(n, line_sets(n, read~), marks, size=15.0, line=24.0, read~, parted~)
+}
+
+fn dit_run(runs : Array[text::Run], words : String) -> text::Run {
+  for r in runs { if r.text == words { return r } }
+  let b = StringBuilder::new()
+  for r in runs { b.write_string("[\{r.text}]") }
+  abort("no piece \{words} in \{b.to_string()}")
+}
+
+fn dit_said(runs : Array[text::Run]) -> String {
+  let b = StringBuilder::new()
+  for r in runs { b.write_string(r.text) }
+  b.to_string()
+}
+
+fn dit_near(a : Double, b : Double) -> Bool {
+  (a - b).abs() < 0.01
+}
+
+// (a ground in points, on words of `size`: its room, height, corner, edge)
+fn dit_box(r : text::Run, size : Double, room : Double, high : Double, corner : Double, edge : Double, breaks : text::GroundBreak) -> Bool {
+  match r.ground {
+    Some(g) => dit_near(g.room * size, room) && dit_near(g.height * size, high) && dit_near(g.corner * size, corner) && g.after == 0.0 && g.edge_w == edge && g.has_edge() == (edge > 0.0) && (edge == 0.0 || g.edge_color == comma_ui::colors().border_primary) && g.breaks == breaks && g.align == text::GroundAlign::LineBox && g.wrap
+    None => false
+  }
+}
+
+fn dit_mark(from : Int, to : Int) -> ui::WordsSet {
+  ui::WordsSet::{ from, to, weight: 0, style: ui::words_set_underline, color: 0L, ground: comma_ui::alpha(comma_ui::colors().bg_brand_solid, 0.14), strike: false, leads: false }
+}
+
+test "N1 document inline: code is 0.9 of its line where the page is written in, 0.92 where it is read; what is kept as written 0.9" {
+  let c = comma_ui::colors()
+  let code = dit_run(dit_runs("Run `make` now\n"), "make")
+  debug_assert(code.scale == 0.9 && code.mono && code.color == c.markdown_text_inline_code && code.bg == c.markdown_bg_inline_code, "written in")
+  debug_assert(dit_run(dit_runs("Run `make` now\n", read=true), "make").scale == 0.92, "read")
+  let kept = dit_run(dit_runs("Press <kbd>K</kbd> now\n"), "<kbd>K</kbd>")
+  debug_assert(kept.scale == 0.9 && kept.mono && kept.bg == c.bg_secondary && kept.color != c.markdown_text_inline_code, "kept")
+  debug_assert(!line_boxed(dit_node("a **b** [c](https://example.com) ~~d~~\n")) && !line_boxed(dit_node("```\nlet a = 1\n```\n")), "a line with none is in no pieces")
+}
+
+test "N1 document inline: a ground is as high as its face, code's with an edge outside its room, cut straight where its line breaks but whole on each where the page is read" {
+  // (Geist Mono at 13.5 reaches 14 over and 4 under; at 13.8 too)
+  let code = dit_run(dit_runs("Run `make` now\n"), "make")
+  debug_assert(dit_box(code, 13.5, 4.5, 19.0, 4.0, 0.5, text::GroundBreak::Slice), "written in")
+  debug_assert(dit_box(dit_run(dit_runs("Run `make` now\n", read=true), "make"), 13.8, 4.5, 19.0, 4.0, 0.5, text::GroundBreak::Clone), "read")
+  debug_assert(dit_box(dit_run(dit_runs("Press <kbd>K</kbd> now\n"), "<kbd>K</kbd>"), 13.5, 4.0, 18.0, 4.0, 0.0, text::GroundBreak::Slice), "kept: no edge")
+  // (Inter at 15 reaches 15 over and 4 under)
+  debug_assert(line_boxed(dit_node("a <mark data-color=\"yellow\">b</mark>\n")) && dit_box(dit_run(dit_runs("a <mark data-color=\"yellow\">b</mark>\n"), "b"), 15.0, 2.0, 19.0, 2.0, 0.0, text::GroundBreak::Slice), "a ground of the document's")
+}
+
+test "N1 document inline: code in a link has the link's ink where the page is read, its own where it is written in" {
+  let c = comma_ui::colors()
+  debug_assert(dit_run(dit_runs("[`make`](https://example.com)\n", read=true), "make").color == c.markdown_text_link, "read")
+  debug_assert(dit_run(dit_runs("[`make`](https://example.com)\n"), "make").color == c.markdown_text_inline_code, "written in")
+}
+
+test "N1 document inline: words on a ground beside code are one ground, whatever their looks, in the text's ink" {
+  let c = comma_ui::colors()
+  let runs = dit_runs("`a` <mark data-color=\"yellow\">hold **it**</mark> b\n")
+  let (hold, it) = (dit_run(runs, "hold "), dit_run(runs, "it"))
+  debug_assert(hold.bg == document_wash("yellow") && hold.bg == it.bg && hold.ground is Some(_) && hold.ground == it.ground && hold.link != "" && hold.link == it.link, "joined")
+  debug_assert(hold.color == c.markdown_text_primary && it.color == hold.color && it.weight == comma_tokens::weight_bold && !hold.underline, "their ink")
+  debug_assert(dit_run(runs, " b").bg == 0L && dit_run(runs, " b").ground is None && dit_run(runs, " b").link == "", "none of what is beside it")
+}
+
+test "N1 document inline: where the page is written in, a ground ends where another mark of its words does" {
+  let md = "`a` <mark data-color=\"yellow\">hold **it** ~~now~~</mark> b\n"
+  let links = fn(parted : Bool) -> Array[String] {
+    let out : Array[String] = []
+    for r in dit_runs(md, parted~) { if r.ground is Some(_) && !r.mono && !out.contains(r.link) { out.push(r.link) } }
+    out
+  }
+  debug_assert(links(true).length() == 4 && links(false).length() == 1, "hold, it, the space, now: \{links(true).length()} \{links(false).length()}")
+  // (each with room at both its sides: two points more by either edge)
+  let wide = fn(md : String) -> Double {
+    let (e, t) = de_tree("n1-parted", md)
+    let w = dit_x(e, 0, 10)
+    t.dispose()
+    w
+  }
+  let more = wide("<mark data-color=\"yellow\">hold **it** on</mark> b\n") - wide("<mark data-color=\"yellow\">hold it on</mark> b\n")
+  let bold = wide("hold **it** on b\n") - wide("hold it on b\n")
+  debug_assert((more - bold - 8.0).abs() < 0.6, "two edges within: \{more} \{bold}")
+}
+
+test "N1 document inline: a passage asked about beside code is one piece, as high as the line, and the line breaks in it" {
+  let runs = dit_runs("`a` hold it 底色\n", marks=[dit_mark(2, 12)])
+  let said = StringBuilder::new()
+  for r in runs { said.write_string("[\{r.text}]") }
+  debug_assert(said.to_string() == "[a][ ][hold it 底色]", said.to_string())
+  debug_assert(runs[2].bg != 0L && runs[2].underline && runs[2].link == "" && dit_box(runs[2], 15.0, 0.0, 24.0, 0.0, 0.0, text::GroundBreak::Slice), "marked")
+}
+
+test "N1 document inline: the pieces are the line's words, end to end, over an emoji, a line break and a link" {
+  for md in ["🚀 中文 `代码` **粗**`x`\n", "one `a`\\\ntwo <mark data-color=\"red\">c</mark>\n", "`a`\n", "[l](https://example.com) `b` ~~s~~\n"] {
+    let n = dit_node(md)
+    debug_assert(dit_said(dit_runs(md)) == canvas_words(n), "\{md}: \{dit_said(dit_runs(md))}")
+    debug_assert(dit_said(dit_runs(md, marks=[dit_mark(2, 4), dit_mark(3, 6)])) == canvas_words(n), "marked over: \{md}")
+  }
+  let runs = dit_runs("**a** `b` *c* ~~d~~ [e](https://example.com)\n")
+  debug_assert(dit_run(runs, "a").weight == comma_tokens::weight_bold && dit_run(runs, "c").italic && dit_run(runs, "d").strike && dit_run(runs, "e").underline && dit_run(runs, "e").color == comma_ui::colors().markdown_text_link, "each in its look")
+}
+
+test "N1 document inline: a passage asked about cuts plain words where it begins and ends, and code whole, over code's own ground" {
+  let c = comma_ui::colors()
+  // "Run make now": 4..8 is code
+  let runs = dit_runs("Run `make` now\n", marks=[dit_mark(2, 6)])
+  debug_assert(runs.length() == 4 && runs[0].text == "Ru" && runs[1].text == "n " && runs[2].text == "make" && runs[3].text == " now", "cut where it begins")
+  let brand = comma_ui::alpha(c.bg_brand_solid, 0.14)
+  debug_assert(runs[0].bg == 0L && runs[1].bg == brand && runs[1].underline && runs[3].bg == 0L && !runs[3].underline, "only what is marked")
+  debug_assert(runs[2].underline && runs[2].bg == painted_over(brand, c.markdown_bg_inline_code) && runs[2].bg != brand && runs[2].bg != c.markdown_bg_inline_code, "over code's ground")
+  debug_assert(runs[2].scale == 0.9 && runs[2].ground == dit_run(dit_runs("Run `make` now\n"), "make").ground, "code's room as it was: no letter moves")
+}
+
+test "N1 document inline: a ground over another is what a browser paints" {
+  debug_assert(painted_over(0x000000FFL, 0xFFFFFFFFL) == 0x000000FFL && painted_over(0x00000000L, 0x123456FFL) == 0x123456FFL && painted_over(0x11223344L, 0L) == 0x11223344L, "whole, none, alone")
+  debug_assert(painted_over(0x00000080L, 0xFFFFFFFFL) == 0x7F7F7FFFL, "half")
+}
+
+// (where letter `off` of line `at` is, from the line's own left)
+fn dit_x(e : DocEditing, at : Int, off : Int) -> Double {
+  match e.place_rect(ui::DocPos::new(de_line(e, at).key, off)) { Some(r) => r.0 - de_rect(e, at).0; None => abort("no place \{off} in line \{at}") }
+}
+
+test "N1 document inline: on the page, code is smaller and has its room, the words before it where they were" {
+  let (e, t) = de_tree("n1-room", "Run `mmmmmmmmmm` now\n\nRun mmmmmmmmmm now\n")
+  debug_assert(dit_near(dit_x(e, 0, 4), dit_x(e, 1, 4)), "before it: \{dit_x(e, 0, 4)} \{dit_x(e, 1, 4)}")
+  let one = (dit_x(e, 0, 13) - dit_x(e, 0, 5)) / 8.0
+  debug_assert(one > 13.5 * 0.5 && one < 13.5 * 0.7, "a letter at 13.5: \{one}")
+  let room = dit_x(e, 0, 14) - dit_x(e, 0, 4) - 10.0 * one
+  debug_assert((room - 9.0).abs() < 0.3, "4 and the edge at either side: \{room}")
+  t.dispose()
+}
+
+test "N1 document inline: a line breaks within code, as in words with none" {
+  let long = "one two three four five six seven eight nine ten eleven twelve"
+  for md in ["A few words `\{long}`\n", "A few words <mark data-color=\"yellow\">\{long}</mark>\n"] {
+    let (e, t) = de_tree("n1-breaks", md, wide=400.0)
+    let y = fn(off : Int) -> Double { match e.place_rect(ui::DocPos::new(de_line(e, 0).key, off)) { Some(r) => r.1; None => abort("no place") } }
+    let start = utf16::len(de_words(e, 0)) - long.length()
+    debug_assert((y(start + 1) - y(0)).abs() < 6.0 && y(utf16::len(de_words(e, 0))) > y(0) + 12.0, "begun on the first line, ended under it: \{y(0)} \{y(start + 1)}")
+    t.dispose()
+  }
+}
+
+test "N1 document inline: words beside code are spaced as in a line with none; a heading's are set closer by its level, a cell's are not" {
+  let (e, t) = de_tree("n1-spaced", "# Everything about the launch `x`\n\n# Everything about the launch x\n\n## Everything about the launch x\n\nEverything about the launch x\n\n| Everything about `x` | Everything about x |\n| --- | --- |\n| a | b |\n")
+  debug_assert(dit_near(dit_x(e, 0, 28), dit_x(e, 1, 28)), "a heading: \{dit_x(e, 0, 28)} \{dit_x(e, 1, 28)}")
+  debug_assert(dit_near(dit_x(e, 4, 17), dit_x(e, 5, 17)), "a cell: \{dit_x(e, 4, 17)} \{dit_x(e, 5, 17)}")
+  // (as wide as words of its size and weight are at the tracking its level has)
+  for at, role in [comma_tokens::type_scale_display_xs, comma_tokens::type_scale_text_xl] {
+    let want = ui::host_words_measure("Everything about the launch x", comma_ui::words_in(role, weight=comma_tokens::weight_semibold), 1.0e6, 1.0).0
+    debug_assert((dit_x(e, at + 1, 29) - want).abs() < 0.6, "level \{at + 1}: \{dit_x(e, at + 1, 29)} of \{want}")
+  }
+  t.dispose()
+}
+
+test "N1 document inline: marking a passage beside code moves no word" {
+  // (measured as a page is drawn)
+  let (_, t) = de_tree("n1-moves", "Here\n")
+  let words = "`x` few words one two three four five six seven eight nine ten eleven twelve\n"
+  let n = dit_node(words)
+  let end = utf16::len(canvas_words(n))
+  let high = fn(marks : Array[ui::WordsSet]) -> (Double, Double) {
+    ui::host_runs_measure(line_runs(n, line_sets(n), marks, size=15.0, line=24.0, read=false), comma_ui::words_in(comma_tokens::type_scale_text_md, wrap=true), view::runs_plain, 330.0, 1.0)
+  }
+  let (w, h) = high([])
+  for from in [2, 6, 12] {
+    let (mw, mh) = high([dit_mark(from, end - 7)])
+    debug_assert(h > 40.0 && mh == h && (mw - w).abs() < 0.6, "from \{from}: \{mw}x\{mh} of \{w}x\{h}")
+  }
+  t.dispose()
+}
+
+test "N1 document inline: letters typed in code stay in it, the caret after what was typed" {
+  let (e, t) = de_tree("n1-type", "Run `make` now\n")
+  de_tap(e, t, 0, 6)
+  let before = dit_x(e, 0, 8)
+  t.type_text("XY")
+  t.run_for(200.0)
+  debug_assert(e.markdown() == "Run `maXYke` now\n", e.markdown())
+  debug_assert(dit_x(e, 0, 10) > before + 13.5 && dit_run(line_runs(de_line(e, 0).node, line_sets(de_line(e, 0).node), [], size=15.0, line=24.0, read=false), "maXYke").scale == 0.9, "one piece")
+  t.key(ui::key_code_backspace)
+  t.run_for(200.0)
+  debug_assert(e.markdown() == "Run `maXke` now\n", e.markdown())
+  t.dispose()
+}
+
+test "N1 document inline: a table's cell has room for its code and the room round it, on one line" {
+  let (e, t) = de_tree("n1-cell", "| A | B |\n| --- | :-: |\n| x | see `make staging` first |\n")
+  debug_assert(de_words(e, 3) == "see make staging first", de_words(e, 3))
+  let (_, _, w, h) = de_rect(e, 3)
+  debug_assert(h < comma_tokens::type_small.line * 1.5, "one line: \{h}")
+  debug_assert(dit_x(e, 3, 22) <= w + 0.6 && dit_x(e, 3, 22) > w - 1.6, "as wide as its words: \{dit_x(e, 3, 22)} of \{w}")
+  t.dispose()
+}
+
+test "N1 document inline: a version compared keeps the room of code that has no ground there" {
+  let c = comma_ui::colors()
+  let (e, t) = dct_page("# Plan\n\nOld `close`.\n", "# Plan\n\n> `on` here\n")
+  let runs = fn(at : Int) { let n = de_line(e, at).node; line_runs(n, line_sets(n), [], size=15.0, line=24.0, read=false) }
+  let gone = dit_run(runs(1), "close")
+  debug_assert(gone.strike && gone.bg == c.markdown_bg_inline_code && gone.scale == 0.9, "a paragraph's code on its own ground")
+  let on = dit_run(runs(2), "on")
+  debug_assert(on.underline && on.bg == 0L && dit_box(on, 13.5, 4.5, 19.0, 4.0, 0.5, text::GroundBreak::Slice), "a quote's: none seen, its edge and room there")
+  debug_assert(!e.read_page() && e.reading, "drawn as the page written in")
+  t.dispose()
+}
+
+test "N1 document inline: words a comparison puts on a ground have no room of their own there: no letter moves" {
+  let n = dit_node("hold `a`\n")
+  let wash = comma_ui::alpha(comma_ui::colors().bg_brand_solid, 0.14)
+  let set = ui::WordsSet::{ from: 0, to: 5, weight: 0, style: 0, color: 0L, ground: wash, strike: false, leads: false }
+  let runs = line_runs(n, [set], [], size=15.0, line=24.0, read=false)
+  debug_assert(runs[0].text == "hold " && runs[0].bg == wash && dit_box(runs[0], 15.0, 0.0, 19.0, 2.0, 0.0, text::GroundBreak::Slice), "on it, with none")
+}
+
+test "N1 document inline: a mark that begins or ends within an emoji has all of it, no letter lost" {
+  // ("Run `a` ok 👧 now": the emoji at 9 and 10)
+  let md = "Run `a` ok 👧 now\n"
+  for m in [(10, 13, "👧 n"), (6, 10, "ok 👧")] {
+    let runs = dit_runs(md, marks=[dit_mark(m.0, m.1)])
+    debug_assert(dit_said(runs) == canvas_words(dit_node(md)), "end to end: \{dit_said(runs)}")
+    let marked = StringBuilder::new()
+    for r in runs { if r.bg != 0L && !r.mono { marked.write_string(r.text) } }
+    debug_assert(marked.to_string() == m.2, "marked: \{marked.to_string()} of \{m.2}")
+  }
+}
+
+test "D1 HTML kept on the page read has the size, ink, ground and edge code in its lines has" {
+  let code = dit_run(dit_read("Run `make`\n"), "make")
+  let kept = kept_code_run("make", 15.0)
+  debug_assert(kept.ground == code.ground && kept.ground is Some(_) && kept.scale == code.scale && kept.color == code.color && kept.bg == code.bg && kept.mono && code.mono, "as code")
+}
+
+test "D2 an equation in words is drawn where the page is read, `$$` round it with its room, and is its source where it is written in" {
+  let read = dit_read("Take $x^2$ and $$x^2$$ on\n")
+  let drawn = dit_drawn(read)
+  debug_assert(drawn.length() == 2 && drawn[0].text == "$x^2$" && drawn[1].text == "$x^2$", "both, their source what is copied")
+  let high = fn(r : text::Run) -> Double { match r.drawing { Some(d) => d.height * 15.0; None => 0.0 } }
+  debug_assert(high(drawn[0]) < 26.0 && high(drawn[1]) > high(drawn[0]) + 20.0, "`$$`'s room over and under: \{high(drawn[0])} \{high(drawn[1])}")
+  for r in drawn { debug_assert(r.bg == 0L && r.ground is None && !r.mono && r.scale == 1.0 && r.color == 0L, "on no ground, in the words' ink") }
+  let edited = dit_runs("Take $x^2$ on\n")
+  let kept = dit_run(edited, "$x^2$")
+  debug_assert(kept.drawing is None && kept.mono && kept.scale == 0.9 && kept.bg == comma_ui::colors().bg_secondary, "its source")
+}
+
+test "D2 a line with equations is its words end to end, cut on several lines, coloured, or no TeX" {
+  let sum = "a_0 + a_1 x + a_2 x^2 + a_3 x^3 + a_4 x^4 + a_5 x^5 + a_6 x^6 + a_7 x^7 + a_8 x^8 + a_9 x^9 + b_1 y + b_2 y^2 + b_3 y^3"
+  for md in ["$x$\n", "令 $x$中 **b $y$** `c`\n", "A $\{sum}$ b\n", "$a + \\textcolor{#0000ff}{b}$\n", "bad $\\frac{a$ here\n", "$\\ce{H2O}$\n", "🚀 $x$$$y$$ z\n"] {
+    let n = comma_app_state::document_page(md, read=true).1.kids[0]
+    debug_assert(dit_said(dit_read(md)) == canvas_words(n), "\{md}: \{dit_said(dit_read(md))}")
+    debug_assert(dit_said(dit_read(md, marks=[dit_mark(1, 3)])) == canvas_words(n), "marked: \{md}")
+  }
+  debug_assert(dit_drawn(dit_read("A $\{sum}$ b\n")).length() > 1, "the long one in pieces")
+  let bad = dit_read("bad $\\frac{a$ here\n")
+  debug_assert(dit_drawn(bad).length() == 0 && dit_run(bad, "\\frac{a").color == 0xCC0000FFL, "no TeX: as written, in KaTeX's red")
+  debug_assert(dit_run(dit_read("$\\ce{H2O}$\n"), "\\ce{H2O}").color == 0L, "one not drawn: in the words' ink")
+}
+
+test "D2 an equation has the ink round it and none of its lines, on a highlight's ground and marked as asked about" {
+  let c = comma_ui::colors()
+  let one = fn(md : String, marks : Array[ui::WordsSet]) -> text::Run { let d = dit_drawn(dit_read(md, marks~)); debug_assert(d.length() == 1, md); d[0] }
+  let linked = one("[to $x$](https://example.com)\n", [])
+  debug_assert(linked.color == c.markdown_text_link && !linked.underline, "a link's ink, no line under it")
+  debug_assert(!one("~~no $x$~~\n", []).strike, "none through it")
+  debug_assert(one("==on $x$==\n", []).bg == document_wash("yellow"), "a highlight's")
+  let marked = one("Take $x$ on\n", [dit_mark(0, 6)])
+  debug_assert(marked.bg != 0L && marked.ground is Some(_) && !marked.underline && marked.drawing == one("Take $x$ on\n", []).drawing, "marked whole, no letter moved")
+}
+
+test "D2 on the page read, equations are drawn in a line, a heading and a cell, not where it is written in" {
+  let shapes = fn(md : String, read : Bool) -> Int {
+    let page : signals::Ref[Option[DocEditing]] = signals::ref_new(None)
+    let t = dpt_page(620.0, fn(p : view::View, l : comma_ui::Layer) {
+      if read { page.v = Some(document_reader_node(p, "a.md", md, open_link=fn(_h : String) { () })) } else { document_writer_node(p, l, "a.md", md, doc_editing_open("d2-shapes", md, "v1"), open_link=fn(_h : String) { () }) }
+    })
+    t.run_for(300.0)
+    let n = t.drawn_shapes().length()
+    t.dispose()
+    if !read { doc_editing_close("d2-shapes") }
+    n
+  }
+  let none = shapes("# Top\n\nTake x on\n\n| A | B |\n| --- | --- |\n| x | y |\n", true)
+  for md in ["# Top\n\nTake $x$ on\n\n| A | B |\n| --- | --- |\n| x | y |\n", "# Top $x$\n\nTake x on\n\n| A | B |\n| --- | --- |\n| x | y |\n", "# Top\n\nTake x on\n\n| A | B |\n| --- | --- |\n| $x$ | y |\n"] {
+    debug_assert(shapes(md, true) == none + 1, "\{md}: \{shapes(md, true)} of \{none}")
+    debug_assert(shapes(md, false) == shapes(md.replace("$x$", "x"), false), "its source: \{md}")
+  }
+}
+
+test "N1 document inline: a table's cell is measured as its page draws it, and a line of the page read is drawn as read" {
+  let md = "| A |\n| --- |\n| `a` <mark data-color=\"yellow\">hold **it**</mark> |\n\nRun `make`\n\n- [x] `done` $x$\n"
+  let grounds = fn(runs : Array[text::Run]) -> Int {
+    let out : Array[String] = []
+    for r in runs { if r.ground is Some(_) && !r.mono && !out.contains(r.link) { out.push(r.link) } }
+    out.length()
+  }
+  let (e, t) = de_tree("n1-measured", md)
+  let cell = line_measured(e, de_line(e, 1).node)
+  debug_assert(grounds(cell) == 2 && dit_run(cell, "a").scale == 0.9, "written in: a ground ends with each mark's")
+  t.dispose()
+  doc_editing_close("n1-measured")
+  let page : signals::Ref[Option[DocEditing]] = signals::ref_new(None)
+  let t = dpt_page(620.0, fn(p : view::View, _l : comma_ui::Layer) { page.v = Some(document_reader_node(p, "a.md", md, open_link=fn(_h : String) { () })) })
+  let r = match page.v { Some(r) => r; None => abort("no page") }
+  let cell = line_measured(r, de_line(r, 1).node)
+  debug_assert(grounds(cell) == 1 && dit_run(cell, "a").scale == 0.92, "read: one ground")
+  let line = dit_run(line_pieces(r, de_line(r, 2), comma_tokens::type_scale_text_md, false), "make")
+  debug_assert(line.scale == 0.92 && line.ground is Some(g) && g.breaks == text::GroundBreak::Clone, "a line of it")
+  let done = line_pieces(r, de_line(r, 3), comma_tokens::type_scale_text_md, true)
+  debug_assert(dit_run(done, "done").strike && dit_drawn(done)[0].color == comma_ui::colors().text_tertiary && !dit_drawn(done)[0].strike, "a ticked task's: struck, its equation quieter alone")
+  t.dispose()
+}

@@ -1,0 +1,32 @@
+// Protocol codec tests for multi-layer `POST .../image-ops` (`split_layers`).
+
+import "json"
+
+test "R2 P1-9: decode_whiteboard_image_op_reply decodes multi-layer layers array and defaults empty when absent" {
+  // Legacy single-layer reply without `layers`.
+  let single = match json::parse("{\"file_path\":\"/uploads/aaaaaaaaaaaaaaaaaaaaaa-out.png\",\"mime_type\":\"image/png\",\"name\":\"out.png\",\"size\":1024,\"action\":\"remove_bg\",\"source_node_id\":\"n1\",\"task_conversation_id\":\"t1\"}") {
+    Ok(v) => v
+    Err(_) => { debug_assert(false, "valid json"); json::Json::Null }
+  }
+  match decode_whiteboard_image_op_reply(single) {
+    Ok(rep) => {
+      debug_assert(rep.file_path == "/uploads/aaaaaaaaaaaaaaaaaaaaaa-out.png", "single file_path")
+      debug_assert(rep.layers.length() == 0, "absent layers defaults to empty")
+    }
+    Err(e) => debug_assert(false, "decode single failed: \{e}")
+  }
+
+  // True multi-layer `split_layers` reply.
+  let multi = match json::parse("{\"file_path\":\"/uploads/aaaaaaaaaaaaaaaaaaaaaa-fg.png\",\"mime_type\":\"image/png\",\"name\":\"fg.png\",\"size\":2048,\"action\":\"split_layers\",\"source_node_id\":\"n1\",\"task_conversation_id\":\"t1\",\"layers\":[{\"file_path\":\"/uploads/aaaaaaaaaaaaaaaaaaaaaa-fg.png\",\"mime_type\":\"image/png\",\"name\":\"foreground.png\",\"size\":2048},{\"file_path\":\"/uploads/bbbbbbbbbbbbbbbbbbbbbb-bg.png\",\"mime_type\":\"image/png\",\"name\":\"background.png\",\"size\":4096}]}") {
+    Ok(v) => v
+    Err(_) => { debug_assert(false, "valid multi json"); json::Json::Null }
+  }
+  match decode_whiteboard_image_op_reply(multi) {
+    Ok(rep) => {
+      debug_assert(rep.layers.length() == 2, "decoded 2 layers")
+      debug_assert(rep.layers[0].file_path == "/uploads/aaaaaaaaaaaaaaaaaaaaaa-fg.png" && rep.layers[0].name == "foreground.png", "layer 0")
+      debug_assert(rep.layers[1].file_path == "/uploads/bbbbbbbbbbbbbbbbbbbbbb-bg.png" && rep.layers[1].size == 4096L, "layer 1")
+    }
+    Err(e) => debug_assert(false, "decode multi failed: \{e}")
+  }
+}

@@ -211,4 +211,21 @@ defmodule SalixAgent.ToolCallProvenanceTest do
       refute guidance =~ "call {tool, params, source_message_id}"
     end
   end
+
+  test "min_tier in trusted_origin does not split source_key coalescing" do
+    base = %{
+      "provider" => "internal",
+      "agent_group_id" => "group",
+      "conversation_kind" => "agent_task",
+      "conversation_id" => "cnv1_preset_2h",
+      "participant_id" => "prt1_worker",
+      "source_actor_type" => "agent",
+      "source_participant_id" => "prt1_router"
+    }
+
+    first = Map.merge(base, %{"source_message_id" => "src_1", "min_tier" => "high"})
+    latest = Map.put(base, "source_message_id", "src_2")
+
+    assert {:source, ^latest, "src_2"} = ToolCallProvenance.activation_acting([first, latest])
+  end
 end

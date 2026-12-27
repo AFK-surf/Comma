@@ -239,6 +239,16 @@ defmodule SalixIM.ConversationPGStoreTest do
     assert {:error, :not_found} =
              ConversationPGStore.message_by_request_identity(scope, input["request_identity"])
 
+    assert {:ok, []} =
+             ConversationPGStore.messages_by_request_identities(scope, [input["request_identity"]])
+
+    assert {:error, :delivery_state_unknown} =
+             ConversationPGStore.messages_by_request_identities(
+               scope,
+               [input["request_identity"]],
+               strict: true
+             )
+
     assert %{rows: [[payload]]} =
              Repo.query!(
                "SELECT payload FROM salix_conversation_messages WHERE group_id = $1 AND conversation_id = $2",
@@ -344,6 +354,20 @@ defmodule SalixIM.ConversationPGStoreTest do
              ConversationPGStore.append(scope, 1, input)
   end
 
+  @tag :receipt_r1
+  test "strict lookup rejects an empty fingerprint", %{scope: scope} do
+    create!(scope)
+    input = Map.put(message("empty", "original"), "request_fingerprint", "")
+    assert {:ok, :inserted, _, _, 2} = ConversationPGStore.append(scope, 1, input)
+
+    assert {:error, :delivery_state_unknown} =
+             ConversationPGStore.messages_by_request_identities(
+               scope,
+               [input["request_identity"]],
+               strict: true
+             )
+  end
+
   test "a tombstone hides its old payload and a retry cannot create a replacement", %{
     scope: scope
   } do
@@ -362,6 +386,16 @@ defmodule SalixIM.ConversationPGStoreTest do
 
     assert {:error, :not_found} =
              ConversationPGStore.message_by_request_identity(scope, input["request_identity"])
+
+    assert {:ok, []} =
+             ConversationPGStore.messages_by_request_identities(scope, [input["request_identity"]])
+
+    assert {:error, :delivery_state_unknown} =
+             ConversationPGStore.messages_by_request_identities(
+               scope,
+               [input["request_identity"]],
+               strict: true
+             )
 
     assert {:ok, :exists, _, %{"tombstone" => true}, 2} =
              ConversationPGStore.append(scope, 2, input)

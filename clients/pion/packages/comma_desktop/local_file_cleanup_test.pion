@@ -211,20 +211,16 @@ test "local files: an object whose record path cannot be told apart from nothing
   debug_assert(n2 == 0 && ls_fs_exists(store.root + "/objects/" + id2), "an orphan of unknown age kept")
 }
 
-test "local files: a directory that does not list removes nothing and does not end its pass" {
-  // (POSIX: Windows has no mode bits that shut a directory or a file to its owner)
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
+test "local files: a directory that does not list removes nothing and does not end its pass" (w : World) {
   let dir = lfc_dir()
   let store = LocalFileSnapshotStore::new(dir)
   let _ = lfc_snap(store, dir, "a.txt", 1000L)
   let id = "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"
   let _ = native_write_private(store.root + "/objects/" + id, "x".to_bytes())
   let objects = store.root + "/objects"
-  debug_assert(unsafe { comma_browser_chmod_path(objects.as_cstr(), 0) } == 0, "chmod")
+  debug_assert(px_shut(w, objects), "shut")
   let (n, done) = store.cleanup_startup(10000000L, fn(_p : String) { 1L })
-  let _ = unsafe { comma_browser_chmod_path(objects.as_cstr(), 448) }
+  px_open(w, objects)
   debug_assert(n == 0 && !done, "nothing removed, not done: " + n.to_string() + " " + done.to_string())
   // (read again a minute on, snapshot-store.ts `LOCAL_FILE_STARTUP_CLEANUP_RETRY_MS`, the orphan then taken)
   let (n2, done2) = store.cleanup_startup(10000000L + LOCAL_FILE_STARTUP_RETRY_MS, fn(_p : String) { 1L })

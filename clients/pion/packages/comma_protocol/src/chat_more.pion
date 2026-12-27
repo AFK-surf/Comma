@@ -35,6 +35,8 @@ pub enum FileSource {
   RecipientAvatar(String, String, String)
   // group, task, user, revision
   CollaborationAvatar(String, String, String, String)
+  // whiteboard requester avatar: group, board, user, avatar_id (`/v1/comma/whiteboards/:g/:b/avatars/:u/:a`)
+  WhiteboardAvatar(String, String, String, String)
   // workspace, colleague, revision
   ColleagueAvatar(String, String, String)
   // a request target's owner, read through the target's grant the account holds: grant, revision, the workspace the
@@ -212,7 +214,9 @@ pub fn file_source_path(src : FileSource, member : Bool) -> Option[String] {
           }
         None => ()
       }
-      if is_group_image_preview_path(p) {
+      if member && task != "" && is_group_upload_path(p) {
+        Some(collab_whiteboard_upload_path(g, task, p.slice(9, p.length())))
+      } else if is_group_image_preview_path(p) {
         Some(group_path(g) + "/files?path=" + enc(p))
       } else if is_group_upload_path(p) {
         Some(group_path(g) + "/uploads/" + enc(p.slice(9, p.length())))
@@ -237,6 +241,12 @@ pub fn file_source_path(src : FileSource, member : Bool) -> Option[String] {
     FileSource::CollaborationAvatar(g, t, u, r) =>
       if id_ok(g) && id_ok(t) && id_ok(u) && id_ok(r) {
         Some(collaboration_task_path(g, t) + "/members/" + enc(u) + "/avatar/" + enc(r))
+      } else {
+        None
+      }
+    FileSource::WhiteboardAvatar(g, b, u, a) =>
+      if id_ok(g) && id_ok(b) && id_ok(u) && id_ok(a) {
+        Some("/v1/comma/whiteboards/" + enc(g) + "/" + enc(b) + "/avatars/" + enc(u) + "/" + enc(a))
       } else {
         None
       }
@@ -281,6 +291,7 @@ pub fn file_source_key(src : FileSource) -> String {
     FileSource::SenderAvatar(w, q, r) => "sender-avatar\u{0}" + w + "\u{0}" + q + "\u{0}" + r
     FileSource::RecipientAvatar(q, r, w) => "recipient-avatar\u{0}" + q + "\u{0}" + r + "\u{0}" + w
     FileSource::CollaborationAvatar(g, t, u, r) => "collaboration-avatar\u{0}" + g + "\u{0}" + t + "\u{0}" + u + "\u{0}" + r
+    FileSource::WhiteboardAvatar(g, b, u, a) => "whiteboard-avatar\u{0}" + g + "\u{0}" + b + "\u{0}" + u + "\u{0}" + a
     FileSource::ColleagueAvatar(w, c, r) => "colleague-avatar\u{0}" + w + "\u{0}" + c + "\u{0}" + r
     FileSource::TargetAvatar(g, r, w) => "target-avatar\u{0}" + g + "\u{0}" + r + "\u{0}" + w
     FileSource::GrantAvatar(w, g, r) => "grant-avatar\u{0}" + w + "\u{0}" + g + "\u{0}" + r

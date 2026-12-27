@@ -183,7 +183,7 @@ fn column_parts(port : view::View, e : DocEditing, r : comma_app_state::PageRow,
     let alike = (Array::make(cols, 1.0 / cols.to_double()), table_column_least * cols.to_double() + 2.0 * comma_tokens::border_width_0_5)
     return fn() { alike }
   }
-  let told = port.memo(fn() { column_words(r, cols) })
+  let told = port.memo(fn() { column_words(e, r, cols) })
   let room = fn() { match port.laid_size_told() { Some((w, _)) => w - 2.0 * comma_tokens::border_width_0_5; None => -1.0 } }
   let tracks = port.tracks(fn() { told().0 }, room, fn(extents : Array[Array[view::TrackExtent]], room : Double) { table_widths(extents, told().1, fn(_c : Int) { 2.0 * comma_tokens::space_xl }, room) })
   port.memo(fn() {
@@ -197,7 +197,7 @@ fn column_parts(port : view::View, e : DocEditing, r : comma_app_state::PageRow,
 }
 
 // (what each cell says, to be measured, and what its column keeps to)
-fn column_words(r : comma_app_state::PageRow, cols : Int) -> (Array[Array[view::TrackCell]], Array[(Bool, Bool, Double)]) {
+fn column_words(e : DocEditing, r : comma_app_state::PageRow, cols : Int) -> (Array[Array[view::TrackCell]], Array[(Bool, Bool, Double)]) {
   let said : Array[Array[view::TrackCell]] = []
   let units : Array[(Int, Int)] = Array::make(cols, (0, 0))
   for rw, cells in r.cells {
@@ -206,7 +206,7 @@ fn column_words(r : comma_app_state::PageRow, cols : Int) -> (Array[Array[view::
       let runs : Array[text::Run] = []
       if c < cells.length() {
         for i in cells[c].from..<cells[c].to {
-          runs.extend(line_runs(r.lines[i].node))
+          runs.extend(line_measured(e, r.lines[i].node))
         }
       }
       let long = text_units(runs)

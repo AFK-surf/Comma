@@ -1,0 +1,340 @@
+// A chat picture flying onto its Task's whiteboard: its card leaves the chat where it is drawn and becomes the board's.
+//
+// The way itself is the app's (comma_app_state board_flight.pion); here it is drawn, over the whole window, for its two
+// ends are clipped by their own cards. Where it goes is asked anew each frame of what the board draws by (its canvas's
+// place in the window, its camera as that settles, the card's own box), so a sidebar still sliding in, a camera on its
+// spring, a pan or a resize under way all end on the very pixels the board draws the card at, and the two change places in one frame.
+//
+// Nothing is laid out on the way: each part is laid out once, at the source's size, and then only drawn elsewhere
+// (`ground_drawn` cuts the frame, `drawn_off` and one `scale` place the picture in it, so it is never stretched even
+// where a cropped 3:4 card opens into the whole picture). Once over, nothing of it is left.
+
+import "comma_app_state"
+import "comma_board"
+import "comma_tokens"
+import "comma_ui"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+// (how long it goes, and how long it is only lifted first where the sidebar comes in: the chat narrows in that frame)
+let flight_ms : Double = comma_tokens::ms_image_filmstrip
+let flight_hold_ms : Double = comma_tokens::ms_press_travel
+
+// (how long it goes on to its card where that came into the document only after it set off)
+let flight_steer_ms : Double = comma_tokens::ms_spatial_move
+
+// (how long it waits over the board for a card that is not in the document yet, before it fades: no token for a patience)
+let flight_wait_ms : Double = 600.0
+
+// (its bow upward: a share of how far it goes, at most `space_3xl`)
+let flight_bow : Double = 0.08
+
+///|
+/// One window's flights: whose app, and the canvases of the whiteboards shown in it, by board.
+pub struct BoardFlights {
+  model : comma_app_state::AppModel
+  canvases : Map[String, view::View]
+}
+
+///|
+pub fn BoardFlights::new(model : comma_app_state::AppModel) -> BoardFlights {
+  BoardFlights::{ model, canvases: Map::new() }
+}
+
+// (what a window's parts find it by; none where nothing draws a flight: there a picture is on its board at once)
+let board_flights : ui::Context[Option[BoardFlights]] = ui::Context::new(fn() { None })
+
+// Board `board_id`'s canvas, for as long as it lives.
+fn BoardFlights::canvas_shown(self : BoardFlights, board_id : String, canvas : view::View) -> Unit {
+  self.canvases.set(board_id, canvas)
+  let _ = canvas.owns(fn() {
+    match self.canvases.get(board_id) {
+      Some(c) if physical_equal(c, canvas) => { let _ = self.canvases.remove(board_id) }
+      _ => ()
+    }
+  })
+}
+
+///|
+/// Where `card` is drawn now, showing the picture of media key `picture` (its own size `size`, (0, 0) unknown) with corners of `corner`: what
+/// `open_or_focus_media_in_board` is told, before it changes the layout. None where nothing is to fly: motion reduced,
+/// no flight drawn in this window, the card let go of or of no size.
+fn flight_source(flights : Option[BoardFlights], card : Option[view::View], picture : String, size : (Double, Double), corner : Double) -> Option[comma_app_state::FlightSource] {
+  if flights is None || signals::untracked(fn() { ui::reduced_motion() }) {
+    return None
+  }
+  match card {
+    Some(c) if c.alive() => {
+      let (x, y, w, h) = c.rect()
+      if w < 1.0 || h < 1.0 {
+        return None
+      }
+      Some(comma_app_state::FlightSource::{ x, y, w, h, corner, picture, picture_w: size.0, picture_h: size.1 })
+    }
+    _ => None
+  }
+}
+
+#derive(Eq)
+struct FlightBox {
+  x : Double
+  y : Double
+  w : Double
+  h : Double
+}
+
+fn FlightBox::toward(self : FlightBox, to : FlightBox, p : Double) -> FlightBox {
+  if p >= 1.0 {
+    return to
+  }
+  FlightBox::{ x: motion::mix(self.x, to.x, p), y: motion::mix(self.y, to.y, p), w: motion::mix(self.w, to.w, p), h: motion::mix(self.h, to.h, p) }
+}
+
+// The box of proportions `ratio` (across to down) that just covers this one, about its middle.
+fn FlightBox::covered(self : FlightBox, ratio : Double) -> FlightBox {
+  let w = if self.h * ratio > self.w { self.h * ratio } else { self.w }
+  let h = w / ratio
+  FlightBox::{ x: self.x + (self.w - w) * 0.5, y: self.y + (self.h - h) * 0.5, w, h }
+}
+
+// How it is drawn at a moment: the card, the whole picture under it (cut to the card), how round, how much of its own
+// shadow it has and how much of the lift the board gives its cards.
+struct FlightPose {
+  card : FlightBox
+  picture : FlightBox
+  corner : Double
+  shadow : Double
+  lift : Double
+}
+
+// The card and the whole picture where the board draws them, its camera settled (points of the window); None while it does not.
+fn BoardFlights::landing(self : BoardFlights, f : comma_app_state::BoardFlight, ratio : Double) -> Option[(FlightBox, FlightBox)] {
+  if f.node_id == "" {
+    return None
+  }
+  let canvas = match self.canvases.get(f.board_id) {
+    Some(c) if c.alive() => c
+    _ => return None
+  }
+  let slot = match self.model.more.whiteboard.slots.get(f.board_id) {
+    Some(s) => s
+    None => return None
+  }
+  let _ = slot.paint_rev.get()
+  let (cx, cy, cw, ch) = canvas.rect()
+  if cw <= 0.0 || ch <= 0.0 {
+    return None
+  }
+  let eng = slot.engine
+  match eng.find_node(f.node_id) {
+    Some(n) => {
+      let r = eng.effective_rect(n)
+      // (a camera on its spring to a card far off: at where that ends, never first out of the window after the card)
+      let cam = eng.settled_camera()
+      let card = FlightBox::{ x: cx + r.x * cam.zoom + cam.x, y: cy + r.y * cam.zoom + cam.y, w: r.w * cam.zoom, h: r.h * cam.zoom }
+      let crop = if n.is_video() { comma_board::BoardCrop::full() } else { eng.effective_crop(n) }
+      let (ix, iy, iw, ih) = comma_board::image_in_rect(crop, card.w, card.h)
+      Some((card, FlightBox::{ x: card.x + ix, y: card.y + iy, w: iw, h: ih }.covered(ratio)))
+    }
+    None => None
+  }
+}
+
+// Where it waits for its card: over the middle of the board, about as big as a card new there. The board's place is its
+// canvas's, or, not laid out yet, the one the sidebar comes in to.
+fn BoardFlights::waiting(self : BoardFlights, f : comma_app_state::BoardFlight, ratio : Double) -> FlightBox {
+  let laid = match self.canvases.get(f.board_id) {
+    Some(c) if c.alive() => c.rect()
+    _ => (0.0, 0.0, 0.0, 0.0)
+  }
+  let (cx, cy, cw, ch) = if laid.2 > 0.0 && laid.3 > 0.0 {
+    laid
+  } else {
+    let (ww, wh) = self.model.window.get()
+    let side = self.model.clamped_sidebar_width()
+    (ww - comma_tokens::space_xs - side, 0.0, side, wh)
+  }
+  let most = if cw * 0.8 < comma_board::media_card_side { cw * 0.8 } else { comma_board::media_card_side }
+  let (w, h) = if ratio >= 1.0 { (most, most / ratio) } else { (most * ratio, most) }
+  FlightBox::{ x: cx + (cw - w) * 0.5, y: cy + (ch - h) * 0.5, w, h }
+}
+
+fn unit_of(v : Double) -> Double {
+  if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+///|
+/// The flights of the window `root` (AppModel's `flight`), over its two cards and under what floats over them.
+pub fn board_flight_node(root : view::View, flights : BoardFlights) -> Unit {
+  let m = flights.model
+  let under_way = fn() { m.more.whiteboard.flight.get() }
+  // (nowhere to go any more: the sidebar closed, another conversation, another tab, its card taken off the board)
+  root.reacts(fn() { match under_way() { Some(f) => m.board_flight_has_way(f); None => true } }, fn(on : Bool) {
+    if !on {
+      m.end_board_flight()
+    }
+  })
+  let _ = root.box(fn(sky : view::View) -> Unit {
+    let _ = sky.over(view::Live::Is(true)).points(view::Live::Is(false))
+    sky.switch_by(fn() { match under_way() { Some(f) => f.seq; None => 0 } }, fn(v : view::View, seq : Int) -> Unit {
+      match m.board_flight_now() {
+        Some(f) if f.seq == seq => flight_card_node(v, flights, f)
+        _ => ()
+      }
+    })
+  })
+}
+
+fn flight_card_node(v : view::View, flights : BoardFlights, f0 : comma_app_state::BoardFlight) -> Unit {
+  let m = flights.model
+  let seq = f0.seq
+  let src = f0.source
+  let from = FlightBox::{ x: src.x, y: src.y, w: src.w, h: src.h }
+  let ratio = if src.picture_w > 0.0 && src.picture_h > 0.0 { src.picture_w / src.picture_h } else { src.w / src.h }
+  let from_picture = from.covered(ratio)
+  let now = fn() -> comma_app_state::BoardFlight {
+    match m.more.whiteboard.flight.get() {
+      Some(f) if f.seq == seq => f
+      _ => f0
+    }
+  }
+
+  // How far it is lifted, how far it has gone, how far it has turned from where it waits to its card, how much it shows.
+  let lift = comma_ui::Eased::new(0.0)
+  let travel = comma_ui::Eased::new(0.0)
+  let steer = comma_ui::Eased::new(if f0.node_id != "" { 1.0 } else { 0.0 })
+  let shows = comma_ui::Eased::new(1.0)
+  let hold = if f0.sidebar_was_open { 0.0 } else { flight_hold_ms }
+  signals::untracked(fn() {
+    lift.go(v, 1.0, comma_tokens::ms_feedback_in, comma_tokens::ease_surface_smooth_out)
+    travel.go(v, 1.0, flight_ms, comma_tokens::ease_surface_smooth_out, delay=hold)
+  })
+
+  // It lands once it has both gone all the way and turned to its card; one whose card does not come fades.
+  let gone_all_way : signals::Ref[Bool] = signals::ref_new(false)
+  let turned : signals::Ref[Bool] = signals::ref_new(f0.node_id != "")
+  let give_up : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let land = fn() {
+    if gone_all_way.v && turned.v {
+      m.end_board_flight(seq~)
+    }
+  }
+  let _ = ui::after(v, hold + flight_ms, fn() {
+    gone_all_way.v = true
+    land()
+    if signals::untracked(now).node_id == "" {
+      give_up.v = ui::after(v, flight_wait_ms, fn() {
+        shows.go(v, 0.0, comma_tokens::ms_feedback_out, comma_tokens::ease_surface_smooth_out)
+        let _ = ui::after(v, comma_tokens::ms_feedback_out, fn() { m.end_board_flight(seq~) })
+      })
+    }
+  })
+  if !turned.v {
+    v.reacts(fn() { now().node_id != "" }, fn(here : Bool) {
+      if here {
+        (give_up.v)()
+        steer.go(v, 1.0, flight_steer_ms, comma_tokens::ease_surface_smooth_out)
+        let _ = ui::after(v, flight_steer_ms, fn() {
+          turned.v = true
+          land()
+        })
+      }
+    }, at_start=false)
+  }
+
+  let pose = fn() -> FlightPose {
+    let f = now()
+    let gone = travel.shown(v)
+    let turn = steer.shown(v)
+    let waits = fn() { let b = flights.waiting(f, ratio); (b, b) }
+    let (card_to, picture_to) = match flights.landing(f, ratio) {
+      Some(there) if turn >= 1.0 => there
+      Some((c, p)) => {
+        let (wc, wp) = waits()
+        (wc.toward(c, turn), wp.toward(p, turn))
+      }
+      None => waits()
+    }
+    let card = from.toward(card_to, gone)
+    let picture = from_picture.toward(picture_to, gone)
+    let (dx, dy) = (card_to.x - from.x, card_to.y - from.y)
+    let bow = flight_bow * (dx * dx + dy * dy).sqrt()
+    let up = (if bow < comma_tokens::space_3xl { bow } else { comma_tokens::space_3xl }) * 4.0 * gone * (1.0 - gone)
+    // (there: gone all the way and turned to its card; the board's own lift takes its shadow's place on the last of it)
+    let there = gone * turn
+    FlightPose::{
+      card: FlightBox::{ ..card, y: card.y - up },
+      picture: FlightBox::{ ..picture, y: picture.y - up },
+      corner: src.corner * (1.0 - there),
+      shadow: lift.shown(v) * unit_of(2.0 * (1.0 - there)),
+      lift: unit_of((there - 0.6) / 0.4),
+    }
+  }
+  // (the card's shape, as a box laid out once at the source's size draws it)
+  let shape = fn() {
+    let p = pose()
+    view::GroundShape::{ dx: p.card.x, dy: p.card.y, dw: p.card.w - from.w, dh: p.card.h - from.h, corners: Some((p.corner, p.corner, p.corner, p.corner)) }
+  }
+  let boxed = fn(n : view::View) -> Unit {
+    let _ = n
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+    .points(view::Live::Is(false))
+    .width(view::Live::Is(Some(from.w)))
+    .height(view::Live::Is(Some(from.h)))
+    .ground_drawn(view::Live::By(shape))
+  }
+
+  let _ = v
+  .over(view::Live::Is(true))
+  .points(view::Live::Is(false))
+  .alpha(view::Live::By(fn() { shows.shown(v) }))
+  .says(view::Live::Is(Some(view::said(view::Role::Group, label="whiteboard-flight"))))
+  let _ = v.box(fn(s : view::View) -> Unit {
+    boxed(s)
+    comma_ui::face(s, fn() { src.corner }, fn() { 0L }, shadow=fn() {
+      let k = pose().shadow
+      let out : Array[comma_tokens::ShadowLayer] = []
+      for l in comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) {
+        out.push(comma_tokens::ShadowLayer::{ ..l, color: comma_ui::alpha(l.color, k) })
+      }
+      out
+    })
+  })
+  let _ = v.box(fn(s : view::View) -> Unit {
+    let _ = s.over(view::Live::Is(true)).points(view::Live::Is(false)).rects(view::Live::By(fn() {
+      let p = pose()
+      let out : Array[paint::Rect] = []
+      if p.lift > 0.0 {
+        let ground = match m.more.whiteboard.slots.get(f0.board_id) {
+          Some(slot) => wb_canvas_bg(slot.engine)
+          None => comma_ui::colors().main_panel_bg
+        }
+        wb_push_card_lift(out, p.card.x, p.card.y, p.card.w, p.card.h, p.corner, comma_board::is_light_color(ground), p.lift)
+      }
+      out
+    }))
+  })
+  let _ = v.box(fn(c : view::View) -> Unit {
+    boxed(c)
+    // (no picture of a video's to draw: the ground a picture not here has in the chat, never black)
+    let _ = c.clips(view::Live::Is(true)).ground(view::Live::By(fn() { if src.picture == "" { comma_ui::colors().bg_quaternary } else { 0L } }))
+    if src.picture != "" {
+      let _ = c.box(fn(p : view::View) -> Unit {
+        let _ = p
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+        .points(view::Live::Is(false))
+        .width(view::Live::Is(Some(from_picture.w)))
+        .height(view::Live::Is(Some(from_picture.h)))
+        .drawn_off(view::Live::By(fn() { let b = pose().picture; (b.x, b.y) }), exact=true)
+        .scale(view::Live::By(fn() { pose().picture.w / from_picture.w }), about=view::Pivot::At(0.0, 0.0), moves_besides=false)
+        .image(view::Live::Is(Some((mem_key(src.picture), "", 0))))
+        // (one decode for all of the way: the one it lands with)
+        .image_for(view::Live::Is(if ratio >= 1.0 { (comma_board::media_card_side, comma_board::media_card_side / ratio) } else { (comma_board::media_card_side * ratio, comma_board::media_card_side) }))
+        .image_fades(view::Live::Is(false))
+      })
+    }
+  })
+}

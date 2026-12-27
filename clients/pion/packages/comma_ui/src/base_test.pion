@@ -34,12 +34,12 @@ fn rect_of(t : ui::Tester, role : view::Role, label : String) -> (Double, Double
 }
 
 test "button: presses by pointer and keyboard, its sizes, never while disabled" {
-  let pressed = ui::ref_new(0)
+  let pressed : Array[String] = []
   let off = signals::signal(false)
   let t = case(fn(p : view::View) {
-    let _ = button_node(p, fn() { "Send" }, fn() { pressed.v = pressed.v + 1 }, size=Size::Normal)
-    let _ = button_node(p, fn() { "Small" }, fn() { () }, size=Size::Small, hierarchy=Hierarchy::SecondaryGray)
-    let _ = button_node(p, fn() { "Off" }, fn() { pressed.v = pressed.v + 100 }, disabled=fn() { off.get() })
+    let _ = button_node(p, fn() { "Send" }, fn() { pressed.push("Send") }, size=Size::Normal)
+    let _ = button_node(p, fn() { "Small" }, fn() { pressed.push("Small") }, size=Size::Small, hierarchy=Hierarchy::SecondaryGray)
+    let _ = button_node(p, fn() { "Off" }, fn() { pressed.push("Off") }, disabled=fn() { off.get() })
   })
   let (x, y, w, h) = rect_of(t, view::Role::Button, "Send")
   debug_assert((h - 32.0).abs() < 0.01, "normal is 32 high (h-8): \{h}")
@@ -47,17 +47,18 @@ test "button: presses by pointer and keyboard, its sizes, never while disabled" 
   debug_assert((hs - 24.0).abs() < 0.01, "small is 24 high (h-6): \{hs}")
   t.tap(x + w / 2.0, y + h / 2.0)
   t.run_shown(500.0)
-  debug_assert(pressed.v == 1, "a tap presses it")
+  debug_assert(pressed == ["Send"], "a tap presses Send")
   t.tab()
+  debug_assert(t.get(view::Role::Button, label="Small").focused, "Tab continues from the button just pressed")
   t.key(ui::key_enter)
   t.run_shown(500.0)
-  debug_assert(pressed.v == 2, "Tab then Enter presses it")
+  debug_assert(pressed == ["Send", "Small"], "Enter presses Small")
   off.set(true)
   t.run_shown(500.0)
   let (ox, oy, ow, oh) = rect_of(t, view::Role::Button, "Off")
   t.tap(ox + ow / 2.0, oy + oh / 2.0)
   t.run_shown(500.0)
-  debug_assert(pressed.v == 2, "a disabled button takes no press")
+  debug_assert(pressed == ["Send", "Small"], "a disabled button takes no press")
   debug_assert(t.get(view::Role::Button, label="Off").disabled, "and says it is disabled")
   t.dispose()
 }

@@ -34,17 +34,72 @@ fn px_sep() -> String {
   if desktop_os() == DesktopOs::Windows { "\\" } else { "/" }
 }
 
+// (the name a script `px_program` wrote at `path` is run by)
+fn px_named(path : String) -> String {
+  if desktop_os() == DesktopOs::Windows { path.replace("/", "\\") + ".cmd" } else { path }
+}
+
+extern "C" fn comma_test_drop_backup_rights() -> Int
+
+fn px_icacls(w : World, path : String, how : String, whom : String) -> Bool {
+  // (the system's own, whole: PATH may name another first. Not `ui::env`: with no window up it knows no variable)
+  proc_exec_capture(w, [env_get(w, "SystemRoot").unwrap_or("C:\\Windows") + "\\System32\\icacls.exe", path.replace("/", "\\"), how, whom]) is Ok(_)
+}
+
+// (`path` shut to this account until `px_open`: not read, listed or written; with `write`, a directory still listed, but
+// nothing in it made, renamed or removed. POSIX by its mode; Windows has none that does it: by a refusal in its access
+// list and in that of each thing in it (not deeper), since a file is read or removed there by its own list too, and a
+// private one takes none on from its directory. False where it could not be set, and then open as it was; root is stopped
+// by no mode)
+fn px_shut(w : World, path : String, write~ : Bool = false) -> Bool {
+  if path == "" { return false }
+  if desktop_os() != DesktopOs::Windows {
+    return fs_chmod(w, path, if write { 365 } else { 0 })
+  }
+  if unsafe { comma_test_drop_backup_rights() } != 0 {
+    return false
+  }
+  if ls_fs_list_dir(path).length() > 0 && !px_icacls(w, path + "/*", "/deny", if write { "*S-1-1-0:(DE)" } else { "*S-1-1-0:(F)" }) {
+    px_open(w, path)
+    return false
+  }
+  if px_icacls(w, path, "/deny", if write { "*S-1-1-0:(WD,AD,DC)" } else { "*S-1-1-0:(F)" }) { return true }
+  px_open(w, path)
+  false
+}
+
+fn px_open(w : World, path : String) -> Unit {
+  if desktop_os() != DesktopOs::Windows {
+    let _ = fs_chmod(w, path, 448)
+  } else if ls_fs_kind(path) != "none" {
+    let _ = px_icacls(w, path, "/remove:d", "*S-1-1-0")
+    if ls_fs_list_dir(path).length() > 0 {
+      let _ = px_icacls(w, path + "/*", "/remove:d", "*S-1-1-0")
+    }
+  }
+}
+
+// (Git for Windows' `sh`, whole: a program may be started with a PATH of its own that does not have it)
+fn px_sh(w : World) -> String {
+  match proc_exec_capture(w, ["where.exe", "sh"]) {
+    Ok(o) => o.split("\n")[0].trim().to_string()
+    Err(_) => abort("no sh on PATH")
+  }
+}
+
 // (a shell script at `path` that runs as a program, and the name to run it by. Windows starts no `#!` file: the name is
 // `<path>.cmd` beside it, which gives it to `sh` (Git for Windows', on PATH in CI). Whole, since `proc_exec_capture` adds
 // no ending but `.exe`; with `\`, as cmd.exe takes it)
 fn px_program(w : World, path : String, script : String) -> String {
-  debug_assert(fs_write(w, path, script) is Ok(_), "written: " + path)
+  // (Windows has a `find` and a `sort` of its own, which PATH may name before Git's)
+  let text = if desktop_os() == DesktopOs::Windows { script.replace("#!/bin/sh\n", "#!/bin/sh\nPATH=\"/usr/bin:$PATH\"\n") } else { script }
+  debug_assert(fs_write(w, path, text) is Ok(_), "written: " + path)
   if desktop_os() == DesktopOs::Windows {
-    debug_assert(fs_write(w, path + ".cmd", "@sh \"%~dpn0\" %*\r\n") is Ok(_), "written: " + path + ".cmd")
-    return path.replace("/", "\\") + ".cmd"
+    debug_assert(fs_write(w, path + ".cmd", "@\"" + px_sh(w) + "\" \"%~dpn0\" %*\r\n") is Ok(_), "written: " + path + ".cmd")
+  } else {
+    debug_assert(fs_chmod(w, path, 493), "made to run: " + path)
   }
-  debug_assert(fs_chmod(w, path, 493), "made to run: " + path)
-  path
+  px_named(path)
 }
 
 test "test tools: a script written as a program runs by its name, with its arguments, output and exit code" (w : World) {
@@ -55,4 +110,22 @@ test "test tools: a script written as a program runs by its name, with its argum
   debug_assert(proc_exec_capture(w, [bin, "fail", ""]) is Err(_), "its exit code")
   px_done(w, dir)
   debug_assert(!fs_exists(w, dir), "put away")
+}
+
+test "test tools: a directory shut to this account is not listed, or lists and loses nothing, and is open again after" (w : World) {
+  let dir = px_dir(w, "shut")
+  debug_assert(fs_write(w, dir + "/a", "a") is Ok(_), "a file in it")
+  debug_assert(px_shut(w, dir, write=true), "shut to writes")
+  // (as root a mode stops nothing: then there is nothing to show)
+  let root = desktop_os() != DesktopOs::Windows && fs_write(w, dir + "/b", "b") is Ok(_)
+  debug_assert(root || fs_write(w, dir + "/b", "b") is Err(_), "nothing made in it")
+  debug_assert(root || (fs_read(w, dir + "/a") == Ok("a") && ls_fs_list_dir(dir) == ["a"]), "listed, and read")
+  debug_assert(root || (!ls_fs_remove(dir + "/a") && ls_fs_exists(dir + "/a")), "not removed")
+  px_open(w, dir)
+  debug_assert(px_shut(w, dir), "shut")
+  debug_assert(root || fs_read(w, dir + "/a") is Err(_), "not read")
+  debug_assert(root || (ls_fs_list_dir_whole(dir) is None && ls_fs_kind(dir + "/a") == "unknown"), "not listed, nor told of what is in it")
+  px_open(w, dir)
+  debug_assert(fs_read(w, dir + "/a") == Ok("a") && fs_write(w, dir + "/c", "c") is Ok(_) && ls_fs_remove(dir + "/a"), "open again")
+  px_done(w, dir)
 }

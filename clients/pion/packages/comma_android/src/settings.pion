@@ -207,8 +207,9 @@ fn language_row(col : view::View, phone : Phone, icon? : invar_icons::Icon) -> U
 ///| The person's own picture, or their initials.
 fn own_avatar(parent : view::View, m : comma_app_state::AppModel, size~ : mobile_ui::AvatarSize = mobile_ui::AvatarSize::M) -> Unit {
   let name = fn() { comma_app::profile_shown_name(m) }
+  let picture = comma_app::own_face_picture(parent, m)
   let _ = mobile_ui::Avatar(parent, size~, content=fn() {
-    match comma_app::own_avatar_src(m) {
+    match picture() {
       Some(src) => mobile_ui::AvatarContent::Image(src)
       None => mobile_ui::AvatarContent::Initials(mobile_ui::avatar_initials(name()))
     }

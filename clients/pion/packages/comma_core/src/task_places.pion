@@ -2285,7 +2285,7 @@ fn Core::begin_station_write(self : Core, at : StationTaskAt, field : StationFie
 /// `seq` was the newest, whether one newer than any taken is still under way, and whether its station's taking it says
 /// what stands (`won`: no newer write taken and no newer revision read before: the index keeps `fields` of it); None: it
 /// is not under way. A refusal can say what the field is too (`said`, `fields`): kept where the list still shows what these
-/// writes had it show.
+/// writes had it show, until an older write's station takes it (`stations/tasks.ts` `setStatus`: its answer is kept over it).
 fn Core::settle_station_write(self : Core, at : StationTaskAt, field : StationField, seq : Int, took : Bool, said : Option[Array[String]], fields : Array[(String, json::Json)]) -> Option[(Bool, Bool, Bool)] {
   let writes = self.task_edits.station_writes
   let key = station_write_key(at, field)
@@ -2312,7 +2312,7 @@ fn Core::settle_station_write(self : Core, at : StationTaskAt, field : StationFi
   match said {
     Some(v) if seq > w.kept_at => {
       w.kept = v
-      w.kept_at = seq
+      if took { w.kept_at = seq }
     }
     _ => ()
   }

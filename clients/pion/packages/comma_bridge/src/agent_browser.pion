@@ -179,6 +179,13 @@ fn Bridge::agent_browser_from_core(self : Bridge) -> Unit {
         self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::LeaveConversation))
       }
   }
+  let (gone_seq, gone_key) = core.gone_browser_view()
+  if gone_seq != self.agent_browser_gone_seq {
+    self.agent_browser_gone_seq = gone_seq
+    if gone_key != "" {
+      self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::CloseBindingByKey(gone_key)))
+    }
+  }
   let cur2 = signals::untracked(fn() { self.model.agent_browser.get() })
   match core.browser_view() {
     Some(v) => {

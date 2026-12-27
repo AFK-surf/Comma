@@ -29,6 +29,7 @@ struct ChatTranscriptView: View {
     /// How far a leftward drag has moved the rows to show where messages came from (`SourceReveal`).
     @State private var sourceTravel: CGFloat = 0
     @State private var scroll = TranscriptScroll()
+    @State private var growth = TranscriptGrowth()
     /// Advances on each release that loads earlier messages; it plays the release haptic.
     @State private var pullLoads = 0
     /// Advances on each tap of the jump to the latest message.
@@ -334,7 +335,13 @@ struct ChatTranscriptView: View {
                 // The read ended, with a page or without one.
                 if old.loading, !new.loading { scroll.earlierFrom = nil }
             }
-            .onAppear { window.pin(rows) }
+            .onAppear {
+                window.pin(rows)
+                growth.before = cardGrows
+            }
+            .onDisappear { growth.before = nil }
+            .environment(\.transcriptGrowth, growth)
+            .coordinateSpace(.named(TranscriptGrowth.space))
             .sensoryFeedback(.impact(weight: .medium), trigger: pullLoads)
             .progressiveTopEdge()
             .defaultScrollAnchor(.bottom)
@@ -402,6 +409,27 @@ struct ChatTranscriptView: View {
         guard let before = scroll.place, change() else { return }
         scroll.held = before
         releaseHold(before)
+    }
+
+    /// A card is about to grow from its summary. Not under the reader's finger; and above what they read, their place
+    /// holds instead of the card growing into it. One card at a time away from the end: a hold counts every change in
+    /// height as made above the reader, so another card's growth would move them.
+    private func cardGrows(top: @MainActor () -> CGFloat) async -> Bool {
+        while !Task.isCancelled, scroll.readerScrolling || !followTail && (scroll.cardGrowing || scroll.held != nil) {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        guard !Task.isCancelled, !followTail, let place = scroll.place else { return true }
+        let above = top() < place.inset
+        scroll.cardGrowing = true
+        if above { scroll.held = place }
+        Task {
+            // Let go as soon as this card has grown: a reply that streams in below must not move the reader.
+            for _ in 0..<8 where scroll.place?.height == place.height { try? await Task.sleep(for: .milliseconds(50)) }
+            try? await Task.sleep(for: .milliseconds(100))
+            if above, scroll.held == place { scroll.held = nil; scroll.mark = nil }
+            scroll.cardGrowing = false
+        }
+        return !above
     }
 
     /// Lets the hold go once the rows laid out straight away have settled.
@@ -579,6 +607,8 @@ struct ChatTranscriptView: View {
         @ObservationIgnored var readerScrolling = false
         /// Where the reader is held while rows join or leave the window above them; nil once they scroll.
         @ObservationIgnored var held: ContentPlace?
+        /// A generated UI is growing from its summary to its card.
+        @ObservationIgnored var cardGrowing = false
         /// The scroll offset and content height as last laid out, and as they were before the content last grew.
         @ObservationIgnored var place: ContentPlace?
         @ObservationIgnored var beforeGrowth: ContentPlace?

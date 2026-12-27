@@ -62,9 +62,11 @@ function mergeMessages(
 export function CollabGuestApp({
   client,
   inviteToken,
+  whiteboardEnabled,
 }: {
   client: CollabGuestClient;
   inviteToken: string;
+  whiteboardEnabled?: boolean | undefined;
 }) {
   const messages = useCommaMessages();
   const [state, setState] = useState<ViewState>({ kind: "loading" });
@@ -523,6 +525,7 @@ export function CollabGuestApp({
                 taskData={state.taskData}
                 uploadError={uploadError}
                 uploading={uploading}
+                whiteboardEnabled={whiteboardEnabled}
               />
             )}
           </main>

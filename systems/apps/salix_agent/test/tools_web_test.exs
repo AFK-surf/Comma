@@ -32,31 +32,221 @@ defmodule SalixAgent.ToolsWebTest do
 
       urls = req["urls"] || []
 
-      if Enum.any?(urls, &String.contains?(&1, "fail")) do
-        send_resp(conn, 404, "no such page")
-      else
-        results =
-          Enum.map(urls, fn u ->
-            %{
-              "title" => "  Title #{u}  ",
-              "url" => u,
-              "author" => "",
-              "publishedDate" => "2026-01-01",
-              "text" => "text for #{u}",
-              "highlights" => []
-            }
-          end)
+      cond do
+        Enum.any?(urls, &String.contains?(&1, "exa-402")) ->
+          send_resp(conn, 402, "credits exhausted")
 
-        resp = %{
-          "requestId" => "req-1",
-          "results" => results,
-          "costDollars" => %{"total" => 0.001}
-        }
+        Enum.any?(urls, &String.contains?(&1, "exa-429")) ->
+          send_resp(conn, 429, "rate limited")
 
-        conn
-        |> put_resp_content_type("application/json")
-        |> send_resp(200, Jason.encode!(resp))
+        Enum.any?(urls, &String.contains?(&1, "exa-500")) ->
+          send_resp(conn, 500, "upstream error")
+
+        Enum.any?(urls, &String.contains?(&1, "fail")) ->
+          send_resp(conn, 404, "no such page")
+
+        true ->
+          results =
+            Enum.map(urls, fn u ->
+              %{
+                "title" => "  Title #{u}  ",
+                "url" => u,
+                "author" => "",
+                "publishedDate" => "2026-01-01",
+                "text" => "text for #{u}",
+                "highlights" => []
+              }
+            end)
+
+          resp = %{
+            "requestId" => "req-1",
+            "results" => results,
+            "costDollars" => %{"total" => 0.001}
+          }
+
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(200, Jason.encode!(resp))
       end
+    end
+
+    def call(%{method: "GET", request_path: "/exa-402-html"} = conn, _opts) do
+      Agent.update(__MODULE__, &[%{direct_get: conn.request_path} | &1])
+
+      html = """
+      <!doctype html>
+      <html>
+        <head>
+          <title>  Release &amp; Status  </title>
+          <style>.hidden { display: none; }</style>
+        </head>
+        <body>
+          <script>window.__secret = "skip-me";</script>
+          <h1>Service Healthy</h1>
+          <p>All &lt;core&gt; endpoints are up.</p>
+          <!-- hidden comment -->
+        </body>
+      </html>
+      """
+
+      conn
+      |> put_resp_content_type("text/html; charset=utf-8")
+      |> send_resp(200, html)
+    end
+
+    def call(%{method: "GET", request_path: "/exa-402-long"} = conn, _opts) do
+      Agent.update(__MODULE__, &[%{direct_get: conn.request_path} | &1])
+
+      body =
+        "<html><head><title>Long</title></head><body>" <>
+          String.duplicate("a", 800) <> "</body></html>"
+
+      conn
+      |> put_resp_content_type("text/html")
+      |> send_resp(200, body)
+    end
+
+    def call(%{method: "GET", request_path: "/exa-402-down"} = conn, _opts) do
+      Agent.update(__MODULE__, &[%{direct_get: conn.request_path} | &1])
+      send_resp(conn, 503, "origin unavailable")
+    end
+
+    def call(%{method: "GET", request_path: "/exa-402-unclosed-only"} = conn, _opts) do
+      Agent.update(__MODULE__, &[%{direct_get: conn.request_path} | &1])
+
+      conn
+      |> put_resp_content_type("text/html")
+      |> send_resp(200, "<html><body><script>var secret_only = 1; // truncated")
+    end
+
+    def call(%{method: "GET", request_path: "/exa-402-unclosed-tail"} = conn, _opts) do
+      Agent.update(__MODULE__, &[%{direct_get: conn.request_path} | &1])
+
+      html =
+        "<html><head><title>Safe &amp;lt;Title&amp;gt;</title></head>" <>
+          "<body><p>Visible &amp;lt;ok&amp;gt;</p><script>secret_js_leak();"
+
+      conn
+      |> put_resp_content_type("text/html")
+      |> send_resp(200, html)
+    end
+
+    def call(%{method: "GET", request_path: "/exa-402-utf8-trunc"} = conn, _opts) do
+      Agent.update(__MODULE__, &[%{direct_get: conn.request_path} | &1])
+      # 131_071 ASCII bytes + 3-byte UTF-8 char ("中") so 131_072 byte cap splits mid-codepoint.
+      body = "prefix " <> String.duplicate("a", 131_064) <> "中"
+
+      conn
+      |> put_resp_content_type("text/plain; charset=utf-8")
+      |> send_resp(200, body)
+    end
+
+    def call(%{method: "GET", request_path: "/exa-402-bad-utf8-mid"} = conn, _opts) do
+      Agent.update(__MODULE__, &[%{direct_get: conn.request_path} | &1])
+      body = "hello " <> <<0xFF, 0xFE>> <> " world"
+
+      conn
+      |> put_resp_content_type("text/plain")
+      |> send_resp(200, body)
+    end
+
+    def call(%{method: "GET", request_path: "/exa-402-gzip"} = conn, _opts) do
+      Agent.update(__MODULE__, &[%{direct_get: conn.request_path} | &1])
+
+      conn
+      |> put_resp_header("content-encoding", "gzip")
+      |> put_resp_content_type("text/html")
+      |> send_resp(200, "<html><body>compressed</body></html>")
+    end
+
+    def call(%{method: "GET", request_path: "/exa-402-upper-html"} = conn, _opts) do
+      Agent.update(__MODULE__, &[%{direct_get: conn.request_path} | &1])
+      # Intentionally omit Content-Type header to test case-insensitive <HTML> sniffing.
+      conn
+      |> delete_resp_header("content-type")
+      |> send_resp(
+        200,
+        "<HTML><HEAD><TITLE>Upper Title</TITLE></HEAD><BODY><p>Upper Body</p></BODY></HTML>"
+      )
+    end
+
+    def call(%{method: "GET", request_path: "/exa-402-unclosed-fake-title"} = conn, _opts) do
+      Agent.update(__MODULE__, &[%{direct_get: conn.request_path} | &1])
+
+      conn
+      |> put_resp_content_type("text/html")
+      |> send_resp(200, "<script>const tpl = \"<title>Demo</title>\"")
+    end
+
+    def call(%{method: "GET", request_path: "/exa-402-mismatched-close"} = conn, _opts) do
+      Agent.update(__MODULE__, &[%{direct_get: conn.request_path} | &1])
+
+      html =
+        "<script>const x = \"</style>\"; const secret = \"LEAK\";</script><p>Real body</p>"
+
+      conn
+      |> put_resp_content_type("text/html")
+      |> send_resp(200, html)
+    end
+
+    def call(%{method: "GET", request_path: "/exa-402-bad-utf8-trunc"} = conn, _opts) do
+      Agent.update(__MODULE__, &[%{direct_get: conn.request_path} | &1])
+      # Truncated at 131_072 bytes with an invalid 0xFF byte followed by ASCII 'a' at the tail.
+      body = String.duplicate("a", 131_070) <> <<0xFF, ?a>> <> "tail"
+
+      conn
+      |> put_resp_content_type("text/plain")
+      |> send_resp(200, body)
+    end
+
+    def call(%{method: "GET", request_path: "/exa-402-budget-1"} = conn, _opts) do
+      Agent.update(__MODULE__, &[%{direct_get: conn.request_path} | &1])
+
+      conn
+      |> put_resp_content_type("text/plain")
+      |> send_resp(200, "first page ok")
+    end
+
+    def call(%{method: "GET", request_path: "/exa-402-budget-2"} = conn, _opts) do
+      Agent.update(__MODULE__, &[%{direct_get: conn.request_path} | &1])
+      SystemsClock.advance(20_000)
+
+      conn
+      |> put_resp_content_type("text/plain")
+      |> send_resp(200, "timed out second page")
+    end
+
+    def call(%{method: "GET", request_path: "/exa-402-budget-3"} = conn, _opts) do
+      Agent.update(__MODULE__, &[%{direct_get: conn.request_path} | &1])
+
+      conn
+      |> put_resp_content_type("text/plain")
+      |> send_resp(200, "should not be fetched")
+    end
+
+    def call(%{method: "GET", request_path: "/exa-402-budget-slow"} = conn, _opts) do
+      Agent.update(__MODULE__, &[%{direct_get: conn.request_path} | &1])
+      SystemsClock.advance(5_001)
+
+      conn
+      |> put_resp_content_type("text/plain")
+      |> send_resp(200, "exceeded per-url timeout")
+    end
+
+    def call(%{method: "GET", request_path: "/exa-429-html"} = conn, _opts) do
+      Agent.update(__MODULE__, &[%{direct_get: conn.request_path} | &1])
+
+      conn
+      |> put_resp_content_type("text/html")
+      |> send_resp(200, "<html><body>nope</body></html>")
+    end
+
+    def call(%{method: "GET", request_path: "/exa-500-html"} = conn, _opts) do
+      Agent.update(__MODULE__, &[%{direct_get: conn.request_path} | &1])
+
+      conn
+      |> put_resp_content_type("text/html")
+      |> send_resp(200, "<html><body>nope</body></html>")
     end
 
     def call(conn, _opts), do: send_resp(conn, 404, "not found")
@@ -186,7 +376,7 @@ defmodule SalixAgent.ToolsWebTest do
         restore_env(:exa_api_key, prev_key)
       end)
 
-      :ok
+      {:ok, port: port}
     end
 
     test "fetches contents for comma-separated urls and formats the Go payload shape", %{ctx: ctx} do
@@ -211,6 +401,188 @@ defmodule SalixAgent.ToolsWebTest do
       assert %{body: body, api_key: "test-key"} = MockExa.last_request()
       assert body["urls"] == ["http://x/a", "http://x/b"]
       assert body["text"] == %{"maxCharacters" => 10_000}
+    end
+
+    test "falls back to SSRF-safe direct GET on Exa 402 for both contents/2 and web.read_pages, respecting max_characters",
+         %{ctx: ctx, port: port} do
+      prev_allow = SystemsRuntime.get_env(:salix_agent, :http_request_allow_private_hosts)
+      SystemsRuntime.put_env(:salix_agent, :http_request_allow_private_hosts, true)
+
+      on_exit(fn ->
+        restore_env(:http_request_allow_private_hosts, prev_allow)
+      end)
+
+      html_url = "http://127.0.0.1:#{port}/exa-402-html"
+      long_url = "http://127.0.0.1:#{port}/exa-402-long"
+
+      assert {:ok, [item]} = Web.contents([html_url], max_characters: 500)
+      assert item["url"] == html_url
+      assert item["title"] == "Release & Status"
+      assert item["text"] =~ "Service Healthy"
+      assert item["text"] =~ "All <core> endpoints are up."
+      refute item["text"] =~ "skip-me"
+      refute item["text"] =~ "hidden comment"
+
+      assert {:ok, [long_item]} = Web.contents([long_url], max_characters: 200)
+      assert String.length(long_item["text"]) <= 200
+
+      decoded = Web.exa_contents(%{"urls" => [html_url]}, ctx) |> Jason.decode!()
+      assert decoded["count"] == 1
+      assert [r] = decoded["results"]
+      assert r["url"] == html_url
+      assert r["title"] == "Release & Status"
+      assert r["text"] =~ "Service Healthy"
+    end
+
+    test "does not fall back on Exa 429 or 500", %{ctx: ctx, port: port} do
+      prev_allow = SystemsRuntime.get_env(:salix_agent, :http_request_allow_private_hosts)
+      SystemsRuntime.put_env(:salix_agent, :http_request_allow_private_hosts, true)
+
+      on_exit(fn ->
+        restore_env(:http_request_allow_private_hosts, prev_allow)
+      end)
+
+      url_429 = "http://127.0.0.1:#{port}/exa-429-html"
+      url_500 = "http://127.0.0.1:#{port}/exa-500-html"
+
+      assert {:error, {:http, 429}} = Web.contents([url_429])
+      assert {:error, {:http, 500}} = Web.contents([url_500])
+
+      assert_raise RuntimeError, ~r/http 429/, fn ->
+        Web.exa_contents(%{"urls" => [url_429]}, ctx)
+      end
+
+      assert_raise RuntimeError, ~r/http 500/, fn ->
+        Web.exa_contents(%{"urls" => [url_500]}, ctx)
+      end
+
+      refute Enum.any?(MockExa.requests(), &Map.has_key?(&1, :direct_get))
+    end
+
+    test "rejects private or invalid URLs during Exa 402 fallback (SSRF protection)", %{
+      ctx: ctx,
+      port: port
+    } do
+      prev_allow = SystemsRuntime.get_env(:salix_agent, :http_request_allow_private_hosts)
+      SystemsRuntime.put_env(:salix_agent, :http_request_allow_private_hosts, false)
+
+      on_exit(fn ->
+        restore_env(:http_request_allow_private_hosts, prev_allow)
+      end)
+
+      private_url = "http://127.0.0.1:#{port}/exa-402-html"
+
+      assert {:error, :invalid} = Web.contents([private_url, "file:///etc/passwd"])
+
+      assert_raise RuntimeError, ~r/http 402/, fn ->
+        Web.exa_contents(%{"urls" => [private_url, "http://169.254.169.254/exa-402"]}, ctx)
+      end
+
+      assert {:error, {:blocked_address, _, _}} =
+               SalixAgent.Tools.HttpRequest.public_get(private_url)
+
+      assert {:error, :invalid_url} =
+               SalixAgent.Tools.HttpRequest.public_get("file:///etc/passwd")
+
+      refute Enum.any?(MockExa.requests(), &Map.has_key?(&1, :direct_get))
+    end
+
+    test "preserves original 402 error when direct fallback fails", %{ctx: ctx, port: port} do
+      prev_allow = SystemsRuntime.get_env(:salix_agent, :http_request_allow_private_hosts)
+      SystemsRuntime.put_env(:salix_agent, :http_request_allow_private_hosts, true)
+
+      on_exit(fn ->
+        restore_env(:http_request_allow_private_hosts, prev_allow)
+      end)
+
+      down_url = "http://127.0.0.1:#{port}/exa-402-down"
+
+      assert {:error, {:http, 402}} = Web.contents([down_url])
+      assert Enum.count(MockExa.requests(), &(&1 == %{direct_get: "/exa-402-down"})) == 1
+
+      assert_raise RuntimeError, ~r/http 402/, fn ->
+        Web.exa_contents(%{"urls" => [down_url]}, ctx)
+      end
+
+      assert Enum.count(MockExa.requests(), &(&1 == %{direct_get: "/exa-402-down"})) == 2
+    end
+
+    test "drops unclosed script/style/comment blocks, single-pass decodes entities, trims truncated UTF-8 tail, skips gzip/invalid UTF-8, sniffs uppercase HTML, preserves mixed order, and honors total clock budget",
+         %{ctx: ctx, port: port} do
+      prev_allow = SystemsRuntime.get_env(:salix_agent, :http_request_allow_private_hosts)
+      SystemsRuntime.put_env(:salix_agent, :http_request_allow_private_hosts, true)
+
+      on_exit(fn ->
+        restore_env(:http_request_allow_private_hosts, prev_allow)
+      end)
+
+      # 1. Unclosed <script> only (including fake <title> inside script) -> skipped, preserves 402;
+      #    mismatched </style> inside <script> does not prematurely close script stripping.
+      unclosed_only = "http://127.0.0.1:#{port}/exa-402-unclosed-only"
+      unclosed_fake_title = "http://127.0.0.1:#{port}/exa-402-unclosed-fake-title"
+      mismatched_close = "http://127.0.0.1:#{port}/exa-402-mismatched-close"
+      assert {:error, {:http, 402}} = Web.contents([unclosed_only])
+      assert {:error, {:http, 402}} = Web.contents([unclosed_fake_title])
+      assert {:ok, [mismatched_item]} = Web.contents([mismatched_close])
+      assert mismatched_item["text"] == "Real body"
+      refute mismatched_item["text"] =~ "LEAK"
+
+      # 2. Visible text + unclosed <script> + single-pass entity decoding (&amp;lt; -> &lt;).
+      unclosed_tail = "http://127.0.0.1:#{port}/exa-402-unclosed-tail"
+      assert {:ok, [tail_item]} = Web.contents([unclosed_tail])
+      assert tail_item["title"] == "Safe &lt;Title&gt;"
+      assert tail_item["text"] =~ "Visible &lt;ok&gt;"
+      refute tail_item["text"] =~ "secret_js_leak"
+
+      # 3. Truncated mid-UTF-8 codepoint at 131_072 bytes keeps valid prefix;
+      #    mid-body or truncated-tail invalid UTF-8 (<<0xFF, ?a>>) is skipped.
+      utf8_trunc = "http://127.0.0.1:#{port}/exa-402-utf8-trunc"
+      bad_utf8 = "http://127.0.0.1:#{port}/exa-402-bad-utf8-mid"
+      bad_utf8_trunc = "http://127.0.0.1:#{port}/exa-402-bad-utf8-trunc"
+      assert {:ok, [trunc_item]} = Web.contents([utf8_trunc, bad_utf8], max_characters: 200)
+      assert trunc_item["url"] == utf8_trunc
+      assert String.starts_with?(trunc_item["text"], "prefix aaaaa")
+      assert {:error, {:http, 402}} = Web.contents([bad_utf8_trunc])
+
+      # 4. Non-identity content-encoding (gzip) is skipped; uppercase <HTML> without Content-Type is parsed as HTML.
+      gzip_url = "http://127.0.0.1:#{port}/exa-402-gzip"
+      upper_url = "http://127.0.0.1:#{port}/exa-402-upper-html"
+      assert {:error, {:http, 402}} = Web.contents([gzip_url])
+      assert {:ok, [upper_item]} = Web.contents([upper_url])
+      assert upper_item["title"] == "Upper Title"
+      assert upper_item["text"] =~ "Upper Body"
+      refute upper_item["text"] =~ "<BODY>"
+
+      # 5. Mixed success + failure preserves input order.
+      html_url = "http://127.0.0.1:#{port}/exa-402-html"
+      down_url = "http://127.0.0.1:#{port}/exa-402-down"
+
+      decoded =
+        Web.exa_contents(%{"urls" => [html_url, down_url, upper_url]}, ctx) |> Jason.decode!()
+
+      assert Enum.map(decoded["results"], & &1["url"]) == [html_url, upper_url]
+
+      # 6. Total SystemsClock budget rejects timed-out pages, stops before subsequent URLs,
+      #    keeps only on-time pages, and preserves 402 when a single page exceeds per-URL timeout.
+      SystemsClock.manual()
+      on_exit(fn -> SystemsClock.reset() end)
+
+      b1 = "http://127.0.0.1:#{port}/exa-402-budget-1"
+      b2 = "http://127.0.0.1:#{port}/exa-402-budget-2"
+      b3 = "http://127.0.0.1:#{port}/exa-402-budget-3"
+      slow = "http://127.0.0.1:#{port}/exa-402-budget-slow"
+
+      assert {:error, :timeout} =
+               SalixAgent.Tools.HttpRequest.public_get(b3,
+                 deadline_ms: SystemsClock.monotonic_time(:millisecond)
+               )
+
+      assert {:ok, [b1_item]} = Web.contents([b1, b2, b3], max_urls: 3)
+      assert b1_item["url"] == b1
+      assert b1_item["text"] == "first page ok"
+      refute Enum.any?(MockExa.requests(), &(&1 == %{direct_get: "/exa-402-budget-3"}))
+
+      assert {:error, {:http, 402}} = Web.contents([slow], max_urls: 1)
     end
   end
 

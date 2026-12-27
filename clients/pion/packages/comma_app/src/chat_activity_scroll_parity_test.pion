@@ -130,6 +130,38 @@ test "Chat Scroll: near its top a Home chat with older history asks for the page
   cas_done(t)
 }
 
+test "Older history: a cursor belongs to one visit to the top of one conversation" {
+  let m = comma_app_state::AppModel::new(tasks=[], chat=cas_messages(50))
+  let fx = cas_effects(m)
+  let asked = fn() { rtg_asked(fx, comma_app_state::MoreCmd::LoadOlder("home")) }
+  m.home_conversation_said("r1")
+  rtg_older(m, "home", true, from="151")
+  let (t, made) = cas_tester(m)
+  let sc = made[made.length() - 1]
+  let scroll_to = fn(y : Double) { sc.put(y); t.run_shown(80.0) }
+  scroll_to(240.0)
+  debug_assert(asked() == 1, "240 px is inside the threshold")
+  rtg_older(m, "home", false, from="151")
+  t.run_shown(32.0)
+  rtg_older(m, "home", true, from="151")
+  scroll_to(0.0)
+  scroll_to(240.0)
+  debug_assert(asked() == 1, "moving inside the threshold does not retry")
+  scroll_to(241.0)
+  scroll_to(240.0)
+  debug_assert(asked() == 2, "returning from 241 px retries once")
+  rtg_older(m, "home", true, from="140")
+  t.run_shown(32.0)
+  debug_assert(asked() == 3, "a new cursor alone is enough, even without a frame showing loading")
+  m.home_conversation_said("r2")
+  t.run_shown(32.0)
+  debug_assert(asked() == 4, "another Home conversation with the same cursor can ask")
+  m.home_conversation_said("r1")
+  t.run_shown(32.0)
+  debug_assert(asked() == 5, "reopening the first conversation can ask again")
+  cas_done(t)
+}
+
 test "Chat Scroll: a sent message's turn is held at the thread's top inset as its reply grows past the window; a width change keeps what is read" {
   let base = cas_messages(30)
   let m = comma_app_state::AppModel::new(tasks=[], chat=base)

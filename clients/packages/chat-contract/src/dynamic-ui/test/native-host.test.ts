@@ -147,16 +147,18 @@ describe("Android Dynamic UI host page", () => {
 
 describe("runtime messages a phone app receives", () => {
   it("passes the app's message types and drops the rest", () => {
-    for (const type of ["request", "open-link", "save", "card-state", "error", "ready"])
-      expect(nativeWire({ type, value: 1 })).toBe(JSON.stringify({ type, value: 1 }));
-    for (const message of [
-      { type: "height", value: 100 },
-      { type: "init" },
-      { value: 1 },
-      null,
+    for (const type of [
+      "request",
+      "open-link",
+      "save",
+      "card-state",
+      "error",
       "ready",
-      7,
+      "height",
+      "settled",
     ])
+      expect(nativeWire({ type, value: 1 })).toBe(JSON.stringify({ type, value: 1 }));
+    for (const message of [{ type: "init" }, { value: 1 }, null, "ready", 7])
       expect(nativeWire(message)).toBeUndefined();
   });
 

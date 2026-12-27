@@ -20,6 +20,17 @@ pub let board_min_zoom : Double = 0.02
 pub let board_max_zoom : Double = 64.0
 
 ///|
+/// Tombstones live for 7 days in `.cboard.json` to prevent zombie resurrection during offline/concurrent merges.
+pub let board_tombstone_ttl_ms : Int64 = 604800000L
+
+///|
+#derive(Eq)
+pub struct BoardTombstone {
+  pub hlc : String
+  pub deleted_at_ms : Int64
+}
+
+///|
 #derive(Eq)
 pub struct BoardCamera {
   pub x : Double
@@ -216,6 +227,8 @@ pub struct BoardNode {
   pub lineage : BoardLineage
   pub pending_task : Option[PendingTask]
   pub updated_at_ms : Int64
+  pub hlc : String
+  pub field_hlcs : Array[(String, String)]
 }
 
 ///|
@@ -255,6 +268,8 @@ pub fn BoardNode::new_image(
     lineage: BoardLineage::empty(),
     pending_task: None,
     updated_at_ms,
+    hlc: "",
+    field_hlcs: [],
   }
 }
 
@@ -291,6 +306,8 @@ pub fn BoardNode::new_video(
     lineage: BoardLineage::empty(),
     pending_task: None,
     updated_at_ms,
+    hlc: "",
+    field_hlcs: [],
   }
 }
 
@@ -534,6 +551,7 @@ pub struct BoardDoc {
   pub camera : BoardCamera
   pub canvas : BoardCanvas
   pub nodes : Array[BoardNode]
+  pub tombstones : Array[(String, BoardTombstone)]
 }
 
 ///|
@@ -548,6 +566,7 @@ pub fn BoardDoc::new(id : String, title : String, conversation_id : String, now_
     camera: BoardCamera::default(),
     canvas: BoardCanvas::default(),
     nodes: [],
+    tombstones: [],
   }
 }
 
@@ -788,6 +807,16 @@ pub fn encode_node_json(n : BoardNode) -> json::Json {
       ))
     None => ()
   }
+  if n.hlc != "" {
+    fields.push(("hlc", json::Json::Str(n.hlc)))
+  }
+  if n.field_hlcs.length() > 0 {
+    let fh : Array[(String, json::Json)] = []
+    for kv in n.field_hlcs {
+      fh.push((kv.0, json::Json::Str(kv.1)))
+    }
+    fields.push(("field_hlcs", json::Json::obj(fh)))
+  }
   json::Json::obj(fields)
 }
 
@@ -797,7 +826,7 @@ pub fn encode_board_json(doc : BoardDoc) -> json::Json {
   for n in doc.nodes {
     nodes.push(encode_node_json(n))
   }
-  json::Json::obj([
+  let top : Array[(String, json::Json)] = [
     ("schema_version", json::Json::Int(doc.schema_version.to_int64())),
     ("id", json::Json::Str(doc.id)),
     ("title", json::Json::Str(doc.title)),
@@ -814,7 +843,18 @@ pub fn encode_board_json(doc : BoardDoc) -> json::Json {
       ("show_grid", json::Json::Bool(doc.canvas.show_grid)),
     ])),
     ("nodes", json::Json::Array(nodes)),
-  ])
+  ]
+  if doc.tombstones.length() > 0 {
+    let ts : Array[(String, json::Json)] = []
+    for kv in doc.tombstones {
+      ts.push((kv.0, json::Json::obj([
+        ("hlc", json::Json::Str(kv.1.hlc)),
+        ("deleted_at_ms", json::Json::Int(kv.1.deleted_at_ms)),
+      ])))
+    }
+    top.push(("tombstones", json::Json::obj(ts)))
+  }
+  json::Json::obj(top)
 }
 
 ///|
@@ -977,6 +1017,19 @@ pub fn decode_node_json(v : json::Json) -> Result[BoardNode, String] {
       }
     None => None
   }
+  let field_hlcs : Array[(String, String)] = []
+  match v.get("field_hlcs") {
+    Some(json::Json::Object(o)) => {
+      for kv in o.entries() {
+        match kv.1 {
+          json::Json::Str(s) if s != "" => field_hlcs.push((kv.0, s))
+          _ => ()
+        }
+      }
+      sort_str_pairs(field_hlcs)
+    }
+    _ => ()
+  }
   Ok(BoardNode::{
     id,
     kind: j_str(v, "kind", "image"),
@@ -995,6 +1048,8 @@ pub fn decode_node_json(v : json::Json) -> Result[BoardNode, String] {
     lineage,
     pending_task,
     updated_at_ms: j_i64(v, "updated_at_ms", 0L),
+    hlc: j_str(v, "hlc", ""),
+    field_hlcs,
   })
 }
 
@@ -1053,6 +1108,22 @@ pub fn decode_board_json(v : json::Json) -> Result[BoardDoc, String] {
     None | Some(json::Json::Null) => ()
     _ => return Err("nodes must be an array")
   }
+  let tombstones : Array[(String, BoardTombstone)] = []
+  match v.get("tombstones") {
+    Some(json::Json::Object(o)) => {
+      for kv in o.entries() {
+        let thlc = j_str(kv.1, "hlc", "")
+        if kv.0 != "" && thlc != "" {
+          tombstones.push((kv.0, BoardTombstone::{
+            hlc: thlc,
+            deleted_at_ms: j_i64(kv.1, "deleted_at_ms", 0L),
+          }))
+        }
+      }
+      sort_tombstones(tombstones)
+    }
+    _ => ()
+  }
   Ok(BoardDoc::{
     schema_version,
     id,
@@ -1063,6 +1134,7 @@ pub fn decode_board_json(v : json::Json) -> Result[BoardDoc, String] {
     camera,
     canvas,
     nodes,
+    tombstones,
   })
 }
 
@@ -1097,15 +1169,276 @@ pub fn decode_board_summary(v : json::Json) -> Option[BoardSummary] {
 
 // --- ETag CAS Node-Level 3-Way Merge ---------------------------------------------------------------------------------
 
+fn hlc_pad_i64(v : Int64, width : Int) -> String {
+  let clamped = if v < 0L { 0L } else { v }
+  let raw = clamped.to_string()
+  if raw.length() >= width {
+    return raw
+  }
+  let sb = StringBuilder::new()
+  for _ in 0..<(width - raw.length()) {
+    sb.write_char('0')
+  }
+  sb.write_string(raw)
+  sb.to_string()
+}
+
 ///|
-/// Per-node 3-way merge for 412 revision conflict resolution:
-/// - Nodes present in both `local` and `remote`: keep the one with newer `updated_at_ms` (tie prefers `local`).
-/// - Nodes added locally (absent in `base` and `remote`): preserved.
-/// - Nodes added remotely (absent in `base` and `local`): preserved.
-/// - Nodes deleted locally (present in `base`, absent in `local`, unchanged in `remote`): deleted.
-/// - Nodes deleted remotely (present in `base`, absent in `remote`, unchanged in `local`): deleted.
-/// - Delete vs edit conflict: edit wins if its `updated_at_ms` > base's `updated_at_ms`.
-pub fn merge_boards(base : BoardDoc, local : BoardDoc, remote : BoardDoc) -> BoardDoc {
+/// Formats an HLC timestamp `"<13-digit-ms>:<4-digit-counter>:<actor_id>"` (strictly lexicographically ordered).
+/// Never emits an empty actor_id (defaults to `"legacy"` to stay aligned with Web/server `parse_hlc`).
+pub fn format_hlc(ms : Int64, counter : Int, actor_id : String) -> String {
+  let c = if counter < 0 { 0 } else if counter > 9999 { 9999 } else { counter }
+  let safe_actor = if actor_id != "" { actor_id } else { "legacy" }
+  hlc_pad_i64(ms, 13) + ":" + hlc_pad_i64(c.to_int64(), 4) + ":" + safe_actor
+}
+
+///|
+/// Deterministic HLC bump for concurrent-creation de-overlap (`merge_boards_at`), byte-aligned with Web `bumpDeoverlapHlc`.
+pub fn bump_deoverlap_hlc(hlc : String) -> String {
+  match parse_hlc_prefix(hlc) {
+    Some((ms, counter)) =>
+      if counter < 9999 {
+        format_hlc(ms, counter + 1, "merge")
+      } else {
+        format_hlc(ms + 1L, 0, "merge")
+      }
+    None => format_hlc(1L, 0, "merge")
+  }
+}
+
+///|
+/// Lexicographical comparison for HLC strings (`<0`, `0`, `>0`). Empty string sorts before any valid HLC.
+pub fn str_cmp(a : String, b : String) -> Int {
+  let la = a.length()
+  let lb = b.length()
+  let n = if la < lb { la } else { lb }
+  for i in 0..<n {
+    let ca = a.code_unit_at(i)
+    let cb = b.code_unit_at(i)
+    if ca < cb { return -1 }
+    if ca > cb { return 1 }
+  }
+  if la < lb { -1 } else if la > lb { 1 } else { 0 }
+}
+
+fn sort_str_pairs(arr : Array[(String, String)]) -> Unit {
+  let n = arr.length()
+  for i in 1..<n {
+    let key = arr[i]
+    let mut j = i - 1
+    while j >= 0 && str_cmp(arr[j].0, key.0) > 0 {
+      arr[j + 1] = arr[j]
+      j -= 1
+    }
+    arr[j + 1] = key
+  }
+}
+
+fn sort_tombstones(arr : Array[(String, BoardTombstone)]) -> Unit {
+  let n = arr.length()
+  for i in 1..<n {
+    let key = arr[i]
+    let mut j = i - 1
+    while j >= 0 && str_cmp(arr[j].0, key.0) > 0 {
+      arr[j + 1] = arr[j]
+      j -= 1
+    }
+    arr[j + 1] = key
+  }
+}
+
+pub fn compare_hlc(a : String, b : String) -> Int {
+  if a == b {
+    0
+  } else if a == "" {
+    -1
+  } else if b == "" {
+    1
+  } else {
+    str_cmp(a, b)
+  }
+}
+
+///|
+pub fn node_field_hlc(n : BoardNode, field : String) -> String {
+  for kv in n.field_hlcs {
+    if kv.0 == field {
+      return kv.1
+    }
+  }
+  if n.hlc != "" {
+    n.hlc
+  } else if n.updated_at_ms > 0L {
+    format_hlc(n.updated_at_ms, 0, "legacy")
+  } else {
+    ""
+  }
+}
+
+///|
+pub fn node_effective_hlc(n : BoardNode) -> String {
+  let mut best = if n.hlc != "" { n.hlc } else if n.updated_at_ms > 0L { format_hlc(n.updated_at_ms, 0, "legacy") } else { "" }
+  for kv in n.field_hlcs {
+    if compare_hlc(kv.1, best) > 0 {
+      best = kv.1
+    }
+  }
+  best
+}
+
+///|
+/// Maximum HLC across `node_effective_hlc(n)` and every entry in `n.field_hlcs`.
+pub fn node_max_hlc(n : BoardNode) -> String {
+  let mut best = node_effective_hlc(n)
+  for kv in n.field_hlcs {
+    if compare_hlc(kv.1, best) > 0 {
+      best = kv.1
+    }
+  }
+  best
+}
+
+fn merge_field_hlc_maps(l : Array[(String, String)], r : Array[(String, String)], l_def : String, r_def : String) -> Array[(String, String)] {
+  let m : Map[String, String] = Map::new()
+  for kv in r {
+    m.set(kv.0, kv.1)
+  }
+  for kv in l {
+    match m.get(kv.0) {
+      Some(rv) => if compare_hlc(kv.1, rv) >= 0 { m.set(kv.0, kv.1) }
+      None => if compare_hlc(kv.1, r_def) >= 0 { m.set(kv.0, kv.1) } else if r_def != "" { m.set(kv.0, r_def) } else { m.set(kv.0, kv.1) }
+    }
+  }
+  for kv in r {
+    let mut in_l = false
+    for lkv in l { if lkv.0 == kv.0 { in_l = true; break } }
+    if !in_l && l_def != "" && compare_hlc(l_def, kv.1) > 0 {
+      m.set(kv.0, l_def)
+    }
+  }
+  let out : Array[(String, String)] = []
+  for k in m.keys() {
+    match m.get(k) {
+      Some(v) if v != "" => out.push((k, v))
+      _ => ()
+    }
+  }
+  sort_str_pairs(out)
+  out
+}
+
+///|
+/// Stamps field-level HLC entries on `after` for every field that changed relative to `before`
+/// (preserving the node's baseline `hlc` so untouched fields never outrank a peer's newer edits).
+pub fn stamp_node_field_hlcs(before : Option[BoardNode], after : BoardNode, hlc : String) -> BoardNode {
+  if hlc == "" {
+    return after
+  }
+  match before {
+    None => {
+      let node_hlc = if after.hlc != "" && compare_hlc(after.hlc, hlc) > 0 { after.hlc } else { hlc }
+      BoardNode::{ ..after, hlc: node_hlc }
+    }
+    Some(bn) => {
+      let base_hlc = if bn.hlc != "" {
+        bn.hlc
+      } else if bn.updated_at_ms > 0L {
+        format_hlc(bn.updated_at_ms, 0, "legacy")
+      } else {
+        format_hlc(0L, 0, "legacy")
+      }
+      let m : Map[String, String] = Map::new()
+      for kv in bn.field_hlcs {
+        if kv.1 != "" { m.set(kv.0, kv.1) }
+      }
+      for kv in after.field_hlcs {
+        if kv.1 != "" {
+          match m.get(kv.0) {
+            Some(prev) => if compare_hlc(kv.1, prev) > 0 { m.set(kv.0, kv.1) }
+            None => m.set(kv.0, kv.1)
+          }
+        }
+      }
+      if after.kind != bn.kind { m.set("kind", hlc) }
+      if after.title != bn.title { m.set("title", hlc) }
+      if after.x != bn.x { m.set("x", hlc) }
+      if after.y != bn.y { m.set("y", hlc) }
+      if after.w != bn.w { m.set("w", hlc) }
+      if after.h != bn.h { m.set("h", hlc) }
+      if after.natural_w != bn.natural_w { m.set("natural_w", hlc) }
+      if after.natural_h != bn.natural_h { m.set("natural_h", hlc) }
+      if after.z_index != bn.z_index { m.set("z_index", hlc) }
+      if after.locked != bn.locked { m.set("locked", hlc) }
+      if after.asset != bn.asset { m.set("asset", hlc) }
+      if after.crop != bn.crop { m.set("crop", hlc) }
+      if after.video != bn.video { m.set("video", hlc) }
+      if after.lineage != bn.lineage { m.set("lineage", hlc) }
+      if after.pending_task != bn.pending_task { m.set("pending_task", hlc) }
+      let out : Array[(String, String)] = []
+      for k in m.keys() {
+        match m.get(k) {
+          Some(v) if v != "" => out.push((k, v))
+          _ => ()
+        }
+      }
+      sort_str_pairs(out)
+      BoardNode::{ ..after, hlc: base_hlc, field_hlcs: out }
+    }
+  }
+}
+
+fn merge_two_nodes(ln : BoardNode, rn : BoardNode) -> BoardNode {
+  let has_hlc = ln.hlc != "" || rn.hlc != "" || ln.field_hlcs.length() > 0 || rn.field_hlcs.length() > 0
+  if !has_hlc {
+    return if ln.updated_at_ms >= rn.updated_at_ms { ln } else { rn }
+  }
+  let pick_local = fn(field : String) -> Bool {
+    compare_hlc(node_field_hlc(ln, field), node_field_hlc(rn, field)) >= 0
+  }
+  let ln_base = if ln.hlc != "" { ln.hlc } else if ln.updated_at_ms > 0L { format_hlc(ln.updated_at_ms, 0, "legacy") } else { "" }
+  let rn_base = if rn.hlc != "" { rn.hlc } else if rn.updated_at_ms > 0L { format_hlc(rn.updated_at_ms, 0, "legacy") } else { "" }
+  let merged_hlc = if compare_hlc(ln_base, rn_base) >= 0 { ln_base } else { rn_base }
+  let merged_fh = merge_field_hlc_maps(ln.field_hlcs, rn.field_hlcs, ln_base, rn_base)
+  BoardNode::{
+    id: ln.id,
+    kind: if pick_local("kind") { ln.kind } else { rn.kind },
+    title: if pick_local("title") { ln.title } else { rn.title },
+    x: if pick_local("x") { ln.x } else { rn.x },
+    y: if pick_local("y") { ln.y } else { rn.y },
+    w: if pick_local("w") { ln.w } else { rn.w },
+    h: if pick_local("h") { ln.h } else { rn.h },
+    natural_w: if pick_local("natural_w") { ln.natural_w } else { rn.natural_w },
+    natural_h: if pick_local("natural_h") { ln.natural_h } else { rn.natural_h },
+    z_index: if pick_local("z_index") { ln.z_index } else { rn.z_index },
+    locked: if pick_local("locked") { ln.locked } else { rn.locked },
+    asset: if pick_local("asset") { ln.asset } else { rn.asset },
+    crop: if pick_local("crop") { ln.crop } else { rn.crop },
+    video: if pick_local("video") { ln.video } else { rn.video },
+    lineage: if pick_local("lineage") { ln.lineage } else { rn.lineage },
+    pending_task: if pick_local("pending_task") { ln.pending_task } else { rn.pending_task },
+    updated_at_ms: if ln.updated_at_ms >= rn.updated_at_ms { ln.updated_at_ms } else { rn.updated_at_ms },
+    hlc: merged_hlc,
+    field_hlcs: merged_fh,
+  }
+}
+
+///|
+/// Per-node & field-level HLC 3-way merge with 7-day tombstone anti-resurrection (`now_ms` used for TTL pruning).
+pub fn merge_boards_at(base : BoardDoc, local : BoardDoc, remote : BoardDoc, now_ms : Int64) -> BoardDoc {
+  // Merge tombstones from local & remote, pruning entries older than 7 days when `now_ms > 0`.
+  let tomb_map : Map[String, BoardTombstone] = Map::new()
+  let add_tomb = fn(id : String, t : BoardTombstone) {
+    if now_ms > 0L && t.deleted_at_ms > 0L && now_ms - t.deleted_at_ms > board_tombstone_ttl_ms {
+      return
+    }
+    match tomb_map.get(id) {
+      Some(prev) => if compare_hlc(t.hlc, prev.hlc) > 0 { tomb_map.set(id, t) }
+      None => tomb_map.set(id, t)
+    }
+  }
+  for kv in local.tombstones { add_tomb(kv.0, kv.1) }
+  for kv in remote.tombstones { add_tomb(kv.0, kv.1) }
+
   let base_map : Map[String, BoardNode] = Map::new()
   for n in base.nodes {
     base_map.set(n.id, n)
@@ -1132,42 +1465,178 @@ pub fn merge_boards(base : BoardDoc, local : BoardDoc, remote : BoardDoc) -> Boa
       order.push(n.id)
     }
   }
+  let is_tombstoned = fn(n : BoardNode) -> Bool {
+    match tomb_map.get(n.id) {
+      Some(tb) => compare_hlc(node_max_hlc(n), tb.hlc) <= 0
+      None => false
+    }
+  }
   let merged : Array[BoardNode] = []
   for id in order {
-    if merged.length() >= board_max_nodes {
-      break
-    }
     let b = base_map.get(id)
     let l = local_map.get(id)
     let r = remote_map.get(id)
     match (b, l, r) {
       (_, Some(ln), Some(rn)) => {
-        if ln.updated_at_ms >= rn.updated_at_ms {
-          merged.push(ln)
-        } else {
-          merged.push(rn)
+        let m = merge_two_nodes(ln, rn)
+        if !is_tombstoned(m) {
+          merged.push(m)
         }
       }
-      (None, Some(ln), None) => merged.push(ln)
-      (None, None, Some(rn)) => merged.push(rn)
+      (None, Some(ln), None) => if !is_tombstoned(ln) { merged.push(ln) }
+      (None, None, Some(rn)) => if !is_tombstoned(rn) { merged.push(rn) }
       (Some(bn), Some(ln), None) => {
-        // Remote deleted; keep local only if locally edited after base.
-        if ln.updated_at_ms > bn.updated_at_ms {
+        if !is_tombstoned(ln) && (ln.updated_at_ms > bn.updated_at_ms || compare_hlc(node_max_hlc(ln), node_max_hlc(bn)) > 0) {
           merged.push(ln)
         }
       }
       (Some(bn), None, Some(rn)) => {
-        // Local deleted; keep remote only if remotely edited after base.
-        if rn.updated_at_ms > bn.updated_at_ms {
+        if !is_tombstoned(rn) && (rn.updated_at_ms > bn.updated_at_ms || compare_hlc(node_max_hlc(rn), node_max_hlc(bn)) > 0) {
           merged.push(rn)
         }
       }
       _ => ()
     }
   }
-  let title = if local.title != base.title { local.title } else { remote.title }
-  // Canvas settings merge field by field against `base`: a field changed on one side only takes that side; changed on
-  // both to different values, the side with the newer `updated_at_ms` wins (a tie keeps local).
+  // P1-2: Deterministic de-overlapping for concurrently created nodes (`!base`) from both peers.
+  // Sorted strictly by `(updated_at_ms, id)` so both peers converge to identical zero-overlap coordinates.
+  let mut local_only_new = 0
+  let mut remote_only_new = 0
+  for n in merged {
+    if !base_map.contains(n.id) {
+      let in_l = local_map.contains(n.id)
+      let in_r = remote_map.contains(n.id)
+      if in_l && !in_r { local_only_new += 1 }
+      if in_r && !in_l { remote_only_new += 1 }
+    }
+  }
+  if local_only_new > 0 && remote_only_new > 0 {
+    let placed : Array[BoardNode] = []
+    let concurrent_new : Array[BoardNode] = []
+    for n in merged {
+      if base_map.contains(n.id) {
+        placed.push(n)
+      } else {
+        concurrent_new.push(n)
+      }
+    }
+    // Insertion sort by `(updated_at_ms, id)` ascending.
+    let cn_len = concurrent_new.length()
+    for i in 1..<cn_len {
+      let key = concurrent_new[i]
+      let mut j = i - 1
+      while j >= 0 && (
+        concurrent_new[j].updated_at_ms > key.updated_at_ms ||
+        (concurrent_new[j].updated_at_ms == key.updated_at_ms && str_cmp(concurrent_new[j].id, key.id) > 0)
+      ) {
+        concurrent_new[j + 1] = concurrent_new[j]
+        j -= 1
+      }
+      concurrent_new[j + 1] = key
+    }
+    let relocated : Map[String, (Double, Double)] = Map::new()
+    for n in concurrent_new {
+      let mut overlaps = false
+      for p in placed {
+        if rects_overlap(n.x, n.y, n.w, n.h, p.x, p.y, p.w, p.h, 8.0) {
+          overlaps = true
+          break
+        }
+      }
+      if overlaps {
+        let mut parent_opt : Option[BoardNode] = None
+        match n.lineage.parent_node_id {
+          Some(pid) if pid != "" => {
+            for p in placed {
+              if p.id == pid {
+                parent_opt = Some(p)
+                break
+              }
+            }
+          }
+          _ => ()
+        }
+        let (nx, ny) = match parent_opt {
+          Some(src) => place_derived_node(src, n.w, n.h, placed)
+          None => place_standalone_node(n.w, n.h, placed)
+        }
+        let moved = BoardNode::{ ..n, x: nx, y: ny }
+        relocated.set(n.id, (nx, ny))
+        placed.push(moved)
+      } else {
+        placed.push(n)
+      }
+    }
+    if relocated.length() > 0 {
+      for i in 0..<merged.length() {
+        match relocated.get(merged[i].id) {
+          Some((nx, ny)) => {
+            let n = merged[i]
+            let mut base_pos_hlc = node_max_hlc(n)
+            let hx = node_field_hlc(n, "x")
+            if compare_hlc(hx, base_pos_hlc) > 0 { base_pos_hlc = hx }
+            let hy = node_field_hlc(n, "y")
+            if compare_hlc(hy, base_pos_hlc) > 0 { base_pos_hlc = hy }
+            let bumped = bump_deoverlap_hlc(base_pos_hlc)
+            let next_fh_map : Map[String, String] = Map::new()
+            for kv in n.field_hlcs {
+              if kv.1 != "" { next_fh_map.set(kv.0, kv.1) }
+            }
+            next_fh_map.set("x", bumped)
+            next_fh_map.set("y", bumped)
+            let next_fh : Array[(String, String)] = []
+            for k in next_fh_map.keys() {
+              match next_fh_map.get(k) {
+                Some(v) if v != "" => next_fh.push((k, v))
+                _ => ()
+              }
+            }
+            sort_str_pairs(next_fh)
+            let bumped_ms = match parse_hlc_prefix(bumped) {
+              Some((ms, _)) => ms
+              None => n.updated_at_ms
+            }
+            let next_updated = if bumped_ms > n.updated_at_ms { bumped_ms } else { n.updated_at_ms }
+            let next_hlc = if n.hlc != "" {
+              n.hlc
+            } else if n.updated_at_ms > 0L {
+              format_hlc(n.updated_at_ms, 0, "legacy")
+            } else {
+              format_hlc(0L, 0, "legacy")
+            }
+            merged[i] = BoardNode::{
+              ..n,
+              x: nx,
+              y: ny,
+              hlc: next_hlc,
+              field_hlcs: next_fh,
+              updated_at_ms: next_updated,
+            }
+          }
+          None => ()
+        }
+      }
+    }
+  }
+  let merged_tombs : Array[(String, BoardTombstone)] = []
+  for k in tomb_map.keys() {
+    match tomb_map.get(k) {
+      Some(tb) => merged_tombs.push((k, tb))
+      None => ()
+    }
+  }
+  sort_tombstones(merged_tombs)
+  let title = if local.title == base.title {
+    remote.title
+  } else if remote.title == base.title {
+    local.title
+  } else if local.updated_at_ms != remote.updated_at_ms {
+    if local.updated_at_ms > remote.updated_at_ms { local.title } else { remote.title }
+  } else if str_cmp(local.title, remote.title) >= 0 {
+    local.title
+  } else {
+    remote.title
+  }
   let local_newer = local.updated_at_ms >= remote.updated_at_ms
   let background = if local.canvas.background == base.canvas.background {
     remote.canvas.background
@@ -1195,7 +1664,14 @@ pub fn merge_boards(base : BoardDoc, local : BoardDoc, remote : BoardDoc) -> Boa
     camera: local.camera,
     canvas,
     nodes: merged,
+    tombstones: merged_tombs,
   }
+}
+
+///|
+pub fn merge_boards(base : BoardDoc, local : BoardDoc, remote : BoardDoc) -> BoardDoc {
+  let now_ms = if local.updated_at_ms > remote.updated_at_ms { local.updated_at_ms } else { remote.updated_at_ms }
+  merge_boards_at(base, local, remote, now_ms)
 }
 
 // --- Non-overlapping Smart Placement (100% isomorphic with Electron #9001) -------------------------------------------

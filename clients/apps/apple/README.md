@@ -31,6 +31,10 @@ Settings › My devices views a station's simulators and devices over the mesh (
 
 Video uses Core range reads (≤ 1 MiB per request, 3 per chat); sources without ranges keep the 10 MB whole-file limit. Decodes cap at 640 / 2,048 px with 24 / 48 MiB caches; reads stop after 30 s. Share as Image refuses selections over 600 visible characters and needs only add-only Photos access (`NSPhotoLibraryAddUsageDescription`).
 
+## Dynamic UI
+
+The transcript shows a declarative widget as a picture that one hidden runtime draws (`DynamicUIPictures`): one card at a time, 64 MB in memory, 1,200 pt tall at most. A widget with its own script shows its summary. A tap opens the widget in its sheet with its own runtime.
+
 ## Mini Apps
 
 Requires iOS 18.4 (WebKit delegate that refuses file pickers). Nonpersistent WKWebView, sandboxed opaque-origin iframe; CSP blocks network, forms, and nested frames; navigation, popups, pickers, capture, and motion are denied. The bridge lives only in the main frame's named content world and binds to the host-opened Core session; app messages cannot select a session, method, grant, or confirmation. Links and Task proposals need native confirmation; draft text never sends. The member approves cloud access before the bundle runs (not a complete App Store data-consent claim). One container at a time; 10 s startup; 8 concurrent calls; 48 KiB chunks; 2,000 files / 25 MiB. Link tokens never reach the frame.

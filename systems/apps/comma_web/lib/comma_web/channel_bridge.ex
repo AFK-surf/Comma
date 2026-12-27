@@ -403,6 +403,8 @@ defmodule CommaWeb.ChannelBridge do
     {session_retention, trusted_origin} =
       payload |> extract_trusted_origin() |> Map.pop("session_retention")
 
+    {min_tier, trusted_origin} = Map.pop(trusted_origin, "min_tier")
+
     external_target = extract_external_reply_target(trusted_origin, payload, source_message_id)
     channel_name = (external_target && external_target["provider"]) || "cft"
     text = extract_text(payload)
@@ -441,6 +443,7 @@ defmodule CommaWeb.ChannelBridge do
         "trusted_attachment_refs" => trusted_attachments
       }
       |> put_worker_retention(identity.role, session_retention, trusted_attachments, attachments)
+      |> put_worker_min_tier(identity.role, min_tier)
       |> put_present("platform", present_string(payload[:platform] || payload["platform"]))
       |> put_present("source_role", source_role(payload))
       |> put_present("reply_target", external_target)
@@ -483,6 +486,11 @@ defmodule CommaWeb.ChannelBridge do
 
   defp put_worker_retention(metadata, _role, _retention, _trusted_attachments, _attachments),
     do: metadata
+
+  defp put_worker_min_tier(metadata, "worker", tier) when tier in ["low", "medium", "high"],
+    do: Map.put(metadata, "min_tier", tier)
+
+  defp put_worker_min_tier(metadata, _role, _tier), do: metadata
 
   defp cmft_workspace_decisions(project_ctx, group_id, %{role: role, agent_id: agent_id} = id)
        when role in ["router", "worker"] do

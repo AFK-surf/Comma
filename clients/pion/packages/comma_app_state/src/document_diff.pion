@@ -204,7 +204,7 @@ fn Differ::line(self : Differ, nodes : Array[MdNode], marks : EdMarks, path : In
         }
       MdNode::MdColored(ground, name, kids) => within((if ground { "ground" } else { "color" }) + name, kids, if ground { EdMarks::{ ..marks, ground: name } } else { EdMarks::{ ..marks, color: name } }, "")
       MdNode::MdCode(code) => one("code" + code, words(code, true))
-      MdNode::MdMath(tex) => one("math" + tex, words(tex.replace("\n", " "), true))
+      MdNode::MdMath(tex, _) => one("math" + tex, words(tex.replace("\n", " "), true))
       // (a picture is its words: the page's own rules load none from an address)
       MdNode::MdImage(src, alt, title) => one("img" + quoted_part(src) + quoted_part(alt) + title, words(alt, false))
       MdNode::MdNote(id) => one("note" + id, words("[" + id + "]", false))

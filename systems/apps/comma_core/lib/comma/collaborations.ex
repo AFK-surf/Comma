@@ -1352,7 +1352,10 @@ defmodule Comma.Collaborations do
     if SystemsRuntime.Proc.whereis(SalixWeb.PubSub) != nil do
       Phoenix.PubSub.broadcast(
         SalixWeb.PubSub,
-        Comma.Whiteboards.revocation_topic(row.group_id, row.conversation_id),
+        Comma.Whiteboards.revocation_topic(
+          row.group_id,
+          Comma.Whiteboards.canonical_task_board_id(row.conversation_id)
+        ),
         {:collaboration_revoked,
          %{user_id: row.user_id || "guest:" <> row.id, collaborator_id: row.id}}
       )

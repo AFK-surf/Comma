@@ -218,7 +218,7 @@ fn frames(t : ui::Tester) -> Unit {
   }
 }
 
-fn lane_rig(files : Map[String, Int64], written : Array[String], answer_cloud_bot~ : Bool = true, mono_ms~ : () -> Int64 = more_mono_ms) -> (comma_bridge::DemoApp, comma_bridge::Bridge, AudioHost, MoreHost, Array[String], ui::Tester) {
+fn lane_rig(files : Map[String, Int64], written : Array[String], answer_cloud_bot~ : Bool = true, mono_ms~ : () -> Int64 = more_mono_ms, dir~ : String = "/data/recordings") -> (comma_bridge::DemoApp, comma_bridge::Bridge, AudioHost, MoreHost, Array[String], ui::Tester) {
   // (the window first: the workers made after it answer on its frames)
   let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
   let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
@@ -267,7 +267,7 @@ fn lane_rig(files : Map[String, Int64], written : Array[String], answer_cloud_bo
       _ => ()
     }
   })
-  let audio = AudioHost::new(bridge, worker, "/data/recordings", util_worker=util)
+  let audio = AudioHost::new(bridge, worker, dir, util_worker=util)
   let mh = MoreHost::new(bridge, audio~, reveal=fn(_p : String) { true }, mono_ms~)
   // Wire production reducer -> Effect::More -> MoreHost::effect path (matches main.pion:227).
   bridge.on_shell(fn(e : comma_app_state::Effect) {
@@ -325,13 +325,13 @@ fn lane_count(app : comma_bridge::DemoApp, method : String, prefix : String) -> 
 }
 
 // Recorded, stopped, kept: the card waits on the meeting's Task.
-fn lane_record(app : comma_bridge::DemoApp, b : comma_bridge::Bridge, audio : AudioHost, mh : MoreHost, path : String, t : ui::Tester) -> String {
+fn lane_record(app : comma_bridge::DemoApp, b : comma_bridge::Bridge, audio : AudioHost, mh : MoreHost, path : String, t : ui::Tester, task~ : String = "t_meet") -> String {
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(1000L))))
   audio.heard(AudioEv::Started(16000, 1))
   let occ = b.ports.core.meeting_occurrence(mh.meeting_key)
   debug_assert(occ != "", "the meeting's Task entered in the lane")
-  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0)), "entered")
-  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "recording", 1)), "told it records")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0).replace("t_meet", task)), "entered")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "recording", 1).replace("t_meet", task)), "told it records")
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(61000L))))
   audio.heard(AudioEv::Saved(path, 60000L, ImmArray::new()))
   mh.tick()
@@ -2383,7 +2383,7 @@ test "system audio grant (#8067): a tap that drops under a grant is no missing g
   t.dispose()
 }
 
-test "w4 P-426: synced meeting sends task_id to Uploaded while keeping local path for Show in Folder; falls back when task is empty" {
+test "w4 P-426: synced meeting keeps its task and local path, a missing finalize task remains retryable" {
   // 1. Real desktop finalize receipt with task_id="t-synced-426" (synced -> meeting_pending_syncs is empty)
   let wav = "/data/recordings/rec-synced-426.wav"
   let files : Map[String, Int64] = Map::new()
@@ -2391,7 +2391,7 @@ test "w4 P-426: synced meeting sends task_id to Uploaded while keeping local pat
   let written : Array[String] = []
   let (app, b, audio, mh, _, t) = lane_rig(files, written)
   comma_app::set_locale(comma_i18n::Locale::En)
-  let occ = lane_record(app, b, audio, mh, wav, t)
+  let occ = lane_record(app, b, audio, mh, wav, t, task="t-synced-426")
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_426\",\"part_size\":8388608}"), "upload begun")
   debug_assert(app.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_426/parts/1", 200, "{\"etag\":\"e426\"}"), "part uploaded")
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads/up_426/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-rec-synced-426.wav\",\"name\":\"rec-synced-426.wav\",\"size\":640044}"), "upload completed")
@@ -2416,7 +2416,7 @@ test "w4 P-426: synced meeting sends task_id to Uploaded while keeping local pat
   ui_t.dispose()
   t.dispose()
 
-  // 2. Empty task_id receipt and None task both fall back to meeting_local_path and omit jump button
+  // 2. A local reference has a fallback. An unverified finalize is never a successful upload.
   let wav_fb = "/data/recordings/rec-fallback-426.wav"
   debug_assert(saved_upload_ref(None, wav_fb) == wav_fb, "None task falls back to local_path")
   debug_assert(saved_upload_ref(Some(("g_demo", "", "ws_demo")), wav_fb) == wav_fb, "empty tid falls back to local_path")
@@ -2439,7 +2439,10 @@ test "w4 P-426: synced meeting sends task_id to Uploaded while keeping local pat
   mh2.sync_lane()
   let ui_t2 = ui::Tester::tree(fn(root : view::View) { comma_bridge::render_app(root, b2) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
   ui_t2.run_shown(300.0)
-  debug_assert(recorder(b2) == comma_app_state::MeetingRecorder::Saved(wav_fb), "empty task_id falls back to meeting_local_path")
+  debug_assert(recorder(b2) is comma_app_state::MeetingRecorder::UploadFailed(_, _) && b2.model.more.meeting_local_path.get() == wav_fb, "the local file remains available for retry")
+  let pending = b2.model.more.meeting_pending_syncs.get()
+  debug_assert(pending.length() == 1 && pending[0].id == occ2 && pending[0].task_id == "" && pending[0].local_path == wav_fb, "Settings keeps the file, not the pre-finalize link")
+  debug_assert(ui_t2.query(view::Role::Button, label=comma_app::msg("common_retry")) is Some(_), "the failed upload offers Retry")
   debug_assert(ui_t2.query(view::Role::Button, label=comma_app::msg("recording_check_summary")) is None, "fallback omits Check the summary")
   debug_assert(ui_t2.query(view::Role::Button, label=comma_app::msg("recording_view_meeting")) is None, "fallback omits View meeting")
   debug_assert(ui_t2.query(view::Role::Button, label=comma_app::msg("settings_meeting_recovery_open_folder")) is Some(_), "fallback keeps Open folder")
@@ -2453,7 +2456,7 @@ test "w4 P-426: synced meeting sends task_id to Uploaded while keeping local pat
   let written3 : Array[String] = []
   let (app3, b3, audio3, mh3, _, t3) = lane_rig(files3, written3)
   b3.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingHideRecorder", "true"))))
-  let occ3 = lane_record(app3, b3, audio3, mh3, wav_hd, t3)
+  let occ3 = lane_record(app3, b3, audio3, mh3, wav_hd, t3, task="t-hidden-426")
   debug_assert(app3.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_426hd\",\"part_size\":8388608}"), "hd upload begun")
   debug_assert(app3.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_426hd/parts/1", 200, "{\"etag\":\"e426hd\"}"), "hd part uploaded")
   debug_assert(app3.host.respond("POST", "/v1/comma/groups/g_demo/uploads/up_426hd/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-rec-hidden-426.wav\",\"name\":\"rec-hidden-426.wav\",\"size\":640044}"), "hd upload completed")
@@ -2538,7 +2541,7 @@ test "MoreHost: another account taken up directly while a meeting records or is 
     mh.sync_lane()
     debug_assert(signals::untracked(fn() { r.b.model.user_id.get() }) == "u_2", "the other account")
     debug_assert(mh.host_epoch > epoch, "what its files and probes still answer reaches no one")
-    debug_assert(r.audio.ctl.load() == 3, "its capture told to end and leave no file, stopped=\{stopped}")
+    debug_assert(r.audio.ctl.load() == (if stopped { 2 } else { 3 }), "an accepted stop keeps the file, active capture cancels, stopped=\{stopped}")
     debug_assert(recorder(r.b) == comma_app_state::MeetingRecorder::NotRecording && mh_block(r.b) == comma_app::BlockShows::BlockNone && !mh.meeting && mh.saving == MeetingSave::NotSaving, "nothing of it left, stopped=\{stopped}")
     t.dispose()
   }

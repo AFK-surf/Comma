@@ -822,20 +822,19 @@ fn home_link_menu(layer : comma_ui::Layer, anchor : view::View, m : comma_app_st
 }
 
 // (Reactive link context menu: reads current URL on open and on each menu item click, covering both URL updates and `"" -> url`)
-fn home_link_menu_live(layer : comma_ui::Layer, anchor : view::View, m : comma_app_state::AppModel, url_fn : () -> String, allow~ : () -> Bool = fn() { true }, in_comma~ : (String) -> Unit) -> Unit {
+fn home_link_menu_live(layer : comma_ui::Layer, anchor : view::View, m : comma_app_state::AppModel, url_fn : () -> String, keys? : view::View, allow~ : () -> Bool = fn() { true }, in_comma~ : (String) -> Unit) -> Unit {
   let cm = comma_ui::ContextMenu::new()
   let _ = anchor.on_menu(fn(ev : view::Menu) {
-    if signals::untracked(url_fn) != "" && allow() {
-      cm.open_at(ev.x, ev.y)
+    if signals::untracked(url_fn) == "" {
+      return
     }
-  })
-  let _ = anchor.on_key(fn(k : view::Key) -> Bool {
-    if ((k.code == ui::key_code_f10 && k.mods == ui::mod_shift_key) || (k.code == ui::key_code_context_menu && k.mods == 0)) && signals::untracked(url_fn) != "" && allow() {
-      let (_, h) = anchor.laid_size()
-      cm.open_at(0.0, h)
-      true
-    } else {
-      false
+    // Invar routes menu keys from the focus. The pointer may be over a different control.
+    if ev.by == view::MenuBy::Keys {
+      if keys.unwrap_or(anchor).has_focus_within() {
+        cm.open_at(0.0, anchor.laid_size().1)
+      }
+    } else if allow() {
+      cm.open_at(ev.x, ev.y)
     }
   })
   comma_ui::context_menu_node(layer, anchor, cm, fn() {
@@ -1026,8 +1025,7 @@ pub fn deck_review_card_live(
         open_source(link)
       }
     })
-    home_link_menu_live(f.layer, card, m, source_link_fn, allow=fn() { !on_control() }, in_comma=open_source)
-    let _ = card_head_node(
+    let head = card_head_node(
       card,
       m,
       fn() { r_fn().title },
@@ -1041,6 +1039,8 @@ pub fn deck_review_card_live(
       drag?=head_drag,
       grabs~,
     )
+    // Only the source button in the head owns the link menu, never the draft or footer controls.
+    home_link_menu_live(f.layer, card, m, source_link_fn, keys=head, allow=fn() { !on_control() }, in_comma=open_source)
     card_body_node(card, scroll?=body_scroll, fn(secs : view::View) {
       routine_card_body_live(secs, f, lc, r_fn, chosen, current_words, editor_ref, draft_view_ref?=draft_view_ref)
     })
@@ -2222,7 +2222,10 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
         if o > 0.0 { o } else { 0.0 }
       }
     }
-    let _ = chat_col.margin(view::Live::By(fn() { (0.0, 0.0, drawer_over(chat_col), 0.0) }))
+    // Bound presses only where the drawer cuts the chat. Otherwise the composer's menu can extend past the column.
+    let _ = chat_col
+    .margin(view::Live::By(fn() { (0.0, 0.0, drawer_over(chat_col), 0.0) }))
+    .bounds_input(view::Live::By(fn() { drawer_over(chat_col) > 0.0 }))
     home_thread_rail(desk, f, thread_in, drawer_in, thread_drawer, thread_size, active)
     let chat_inner = chat_col.box(fn(inner : view::View) -> Unit {
       let _ = inner.fill()

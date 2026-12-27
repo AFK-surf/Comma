@@ -1,3 +1,8 @@
+import type {
+  WhiteboardCoreGetResult,
+  WhiteboardCorePutResult,
+  WhiteboardRealtimeTicketResult,
+} from "../contract.ts";
 import { z } from "zod";
 
 /**
@@ -603,6 +608,256 @@ export function createCollabGuestClient(
     downloadFileUrl(sessionToken: string, path: string): string {
       const params = new URLSearchParams({ path, token: sessionToken });
       return `${root}/task/files/download?${params.toString()}`;
+    },
+
+    whiteboardUploadUrl(sessionToken: string, filePath: string): string {
+      const name = filePath.replace(/^\/?uploads\//, "").trim();
+      const params = new URLSearchParams({ token: sessionToken });
+      return `${root}/task/whiteboard/uploads/${encodeURIComponent(name)}?${params.toString()}`;
+    },
+
+    async readWhiteboardUpload(
+      sessionToken: string,
+      filePath: string,
+      signal?: AbortSignal
+    ): Promise<{ bytes: Uint8Array; type: string } | null> {
+      const name = filePath.replace(/^\/?uploads\//, "").trim();
+      if (!name) return null;
+      try {
+        const res = await fetchImpl(
+          `${root}/task/whiteboard/uploads/${encodeURIComponent(name)}`,
+          {
+            method: "GET",
+            headers: { authorization: `Bearer ${sessionToken}` },
+            credentials: "omit",
+            referrerPolicy: "no-referrer",
+            ...(signal ? { signal } : {}),
+          }
+        );
+        if (!res.ok) return null;
+        const buf = await res.arrayBuffer();
+        return {
+          bytes: new Uint8Array(buf),
+          type: res.headers.get("content-type") ?? "",
+        };
+      } catch {
+        return null;
+      }
+    },
+
+    async readWhiteboardAvatar(
+      sessionToken: string,
+      avatarUrl: string,
+      signal?: AbortSignal
+    ): Promise<{ bytes: Uint8Array; type: string } | null> {
+      const match =
+        /^\/v1\/comma\/public\/collaborations\/task\/whiteboard\/avatars\/([^/]+)\/([^/?#]+)$/.exec(
+          avatarUrl.trim()
+        );
+      if (!match) return null;
+      const userId = decodeURIComponent(match[1]!);
+      const avatarId = decodeURIComponent(match[2]!);
+      if (!userId || !avatarId) return null;
+      try {
+        const res = await fetchImpl(
+          `${root}/task/whiteboard/avatars/${encodeURIComponent(userId)}/${encodeURIComponent(avatarId)}`,
+          {
+            method: "GET",
+            headers: { authorization: `Bearer ${sessionToken}` },
+            credentials: "omit",
+            referrerPolicy: "no-referrer",
+            ...(signal ? { signal } : {}),
+          }
+        );
+        if (!res.ok) return null;
+        const buf = await res.arrayBuffer();
+        return {
+          bytes: new Uint8Array(buf),
+          type: res.headers.get("content-type") ?? "",
+        };
+      } catch {
+        return null;
+      }
+    },
+
+    async getWhiteboard(
+      sessionToken: string,
+      signal?: AbortSignal
+    ): Promise<WhiteboardCoreGetResult> {
+      try {
+        const res = await fetchImpl(`${root}/task/whiteboard`, {
+          method: "GET",
+          headers: {
+            accept: "application/json",
+            authorization: `Bearer ${sessionToken}`,
+          },
+          credentials: "omit",
+          referrerPolicy: "no-referrer",
+          ...(signal ? { signal } : {}),
+        });
+        if (res.status === 404) return { kind: "not_found" };
+        if (!res.ok) {
+          return { kind: "error", status: res.status, message: `HTTP ${res.status}` };
+        }
+        const data = (await res.json()) as Record<string, unknown>;
+        const etag = res.headers.get("etag") ?? "";
+        const revision =
+          (typeof data.revision === "string" && data.revision) ||
+          etag.replace(/^W\//, "").replace(/^"+|"+$/g, "");
+        if (!revision) {
+          return {
+            kind: "error",
+            status: res.status,
+            message: "Missing revision header",
+          };
+        }
+        return { kind: "ok", board: data.board, revision };
+      } catch (error) {
+        return {
+          kind: "error",
+          message: error instanceof Error ? error.message : "Network error",
+        };
+      }
+    },
+
+    async putWhiteboard(
+      sessionToken: string,
+      params: { board: unknown; ifMatch: string; connId?: string },
+      signal?: AbortSignal
+    ): Promise<WhiteboardCorePutResult> {
+      const trimmedRev = params.ifMatch.trim();
+      if (!trimmedRev) {
+        return { kind: "error", status: 428, message: "Missing If-Match revision" };
+      }
+      const headers: Record<string, string> = {
+        accept: "application/json",
+        authorization: `Bearer ${sessionToken}`,
+        "content-type": "application/json",
+        "if-match": `"${trimmedRev}"`,
+      };
+      if (params.connId?.trim()) {
+        headers["x-whiteboard-conn-id"] = params.connId.trim();
+      }
+      try {
+        const res = await fetchImpl(`${root}/task/whiteboard`, {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({ board: params.board }),
+          credentials: "omit",
+          referrerPolicy: "no-referrer",
+          ...(signal ? { signal } : {}),
+        });
+        const etag = res.headers.get("etag") ?? "";
+        const cleanEtag = etag.replace(/^W\//, "").replace(/^"+|"+$/g, "");
+        if (res.status === 412) {
+          let conflict: Record<string, unknown> | null = null;
+          try {
+            conflict = (await res.json()) as Record<string, unknown>;
+          } catch {
+            conflict = null;
+          }
+          const remoteRev =
+            (typeof conflict?.revision === "string" && conflict.revision) || cleanEtag;
+          return {
+            kind: "conflict",
+            board: conflict?.board,
+            revision: remoteRev,
+          };
+        }
+        if (res.ok) {
+          let data: Record<string, unknown> | null = null;
+          try {
+            data = (await res.json()) as Record<string, unknown>;
+          } catch {
+            data = null;
+          }
+          const newRev =
+            (typeof data?.revision === "string" && data.revision) ||
+            cleanEtag ||
+            trimmedRev;
+          return {
+            kind: "ok",
+            board: data?.board !== undefined ? data.board : params.board,
+            revision: newRev,
+          };
+        }
+        return { kind: "error", status: res.status, message: `HTTP ${res.status}` };
+      } catch (error) {
+        return {
+          kind: "error",
+          message: error instanceof Error ? error.message : "Network error",
+        };
+      }
+    },
+
+    async mintWhiteboardRealtimeTicket(
+      sessionToken: string,
+      signal?: AbortSignal
+    ): Promise<WhiteboardRealtimeTicketResult> {
+      try {
+        const res = await fetchImpl(`${root}/task/whiteboard/realtime-ticket`, {
+          method: "POST",
+          headers: {
+            accept: "application/json",
+            authorization: `Bearer ${sessionToken}`,
+            "content-type": "application/json",
+          },
+          body: "{}",
+          credentials: "omit",
+          referrerPolicy: "no-referrer",
+          ...(signal ? { signal } : {}),
+        });
+        if (!res.ok) {
+          return { kind: "error", status: res.status, message: `HTTP ${res.status}` };
+        }
+        const data = (await res.json()) as Record<string, unknown>;
+        const actor =
+          data.actor && typeof data.actor === "object"
+            ? (data.actor as Record<string, unknown>)
+            : null;
+        if (
+          typeof data.ticket !== "string" ||
+          typeof data.ws_url !== "string" ||
+          typeof data.conn_id !== "string" ||
+          typeof data.server_now_ms !== "number" ||
+          !actor ||
+          typeof actor.user_id !== "string"
+        ) {
+          return {
+            kind: "error",
+            status: res.status,
+            message: "Invalid realtime ticket response",
+            nonRetryable: true,
+          };
+        }
+        return {
+          kind: "ok",
+          ticket: {
+            ticket: data.ticket,
+            ws_url: data.ws_url,
+            conn_id: data.conn_id,
+            server_now_ms: data.server_now_ms,
+            actor: {
+              user_id: actor.user_id,
+              display_name:
+                typeof actor.display_name === "string" ? actor.display_name : "",
+              ...(typeof actor.avatar_url === "string" || actor.avatar_url === null
+                ? { avatar_url: actor.avatar_url }
+                : {}),
+              color_index:
+                typeof actor.color_index === "number" ? actor.color_index : 0,
+              role: typeof actor.role === "string" ? actor.role : "guest",
+              is_guest: actor.is_guest === true,
+              can_write: actor.can_write !== false,
+            },
+          },
+        };
+      } catch (error) {
+        return {
+          kind: "error",
+          message: error instanceof Error ? error.message : "Network error",
+        };
+      }
     },
   };
 }

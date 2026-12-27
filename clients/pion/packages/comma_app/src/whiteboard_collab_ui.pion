@@ -1,0 +1,932 @@
+// Whiteboard AI-Native Multi-AI Cursors UI & pure `.Paint` overlays (Pion / Invar native client, SSOT Contract v3).
+// - 100% pure `.Paint` rendering for 240Hz AI cursors, concentric progress arcs, provenance rounded-elbow dashed
+//   lines, and concurrent drag dashed ghosts (`laid == 0`, `idle_2s == 0`).
+// - Self (`requester.user_id == my_user_id`) solid `PAL[c]` pill vs Other/System neutral pill (`#FFFFFF` / `#27282B`).
+// - Concentric 16pt circular requester avatar + 9.25pt radius (1.5pt round-cap) progress ring centered at `(12, 12)`.
+// - Virtual skeleton placeholder cards reusing `wb_skeleton_gpu_layer` for Chat-driven AI ops.
+// - Subtle connection status pill for `Reconnecting` (`4008`/`4010`) and `ReadOnlyEnded` (`4004`).
+
+import "comma_app_state"
+import "comma_board"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "dmath"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+let wb_ai_pill_h : Double = 24.0
+let wb_ai_pill_radius : Double = 12.0
+let wb_ai_avatar_size : Double = 16.0
+let wb_ai_ring_radius : Double = 9.25
+let wb_ai_ring_stroke : Double = 1.5
+let wb_ai_deg_to_rad : Double = 0.017453292519943295
+
+///|
+/// Resolved per-frame screen geometry for one visible AI cursor (computed deterministically in one pass).
+pub struct PlacedAiCursor {
+  pub id : String
+  pub color_index : Int
+  pub is_self : Bool
+  pub has_requester : Bool
+  pub compact : Bool
+  pub tip_x : Double
+  pub tip_y : Double
+  pub pill_x : Double
+  pub pill_y : Double
+  pub pill_w : Double
+  pub opacity : Double
+  pub prov_opacity : Double
+  pub ring_frac : Double
+  pub ring_deg : Double
+  pub source_node_id : String
+  pub target_sx : Double
+  pub target_sy : Double
+  pub target_sw : Double
+  pub target_sh : Double
+  pub lane : Int
+}
+
+fn wb_ai_worker_display_label(w : comma_board::AiWorkerInfo) -> String {
+  if w.label != "" {
+    w.label
+  } else if w.kind == "video_model" {
+    msg("whiteboard_ai_worker_video")
+  } else {
+    msg("whiteboard_ai_worker_image")
+  }
+}
+
+fn wb_ai_initial(name : String) -> String {
+  let trimmed = name.trim(" \t\r\n").to_string()
+  if trimmed == "" {
+    "?"
+  } else {
+    trimmed.slice(0, 1).to_string()
+  }
+}
+
+///|
+/// Maps a backend whiteboard requester `avatar_url` (`/v1/comma/whiteboards/:group/:board/avatars/:uid/:aid`)
+/// to its `MoreCmd::LoadMedia` key (`"wb-avatar:..."`), or `https://` to `web_picture_key`.
+/// Never passes a raw unauthenticated `/v1/...` HTTP path directly to `View::image`.
+pub fn wb_avatar_media_key(avatar_url : String) -> String {
+  if avatar_url == "" {
+    ""
+  } else if comma_protocol::parse_whiteboard_avatar_path(avatar_url).is_some() {
+    "wb-avatar:" + avatar_url
+  } else if avatar_url.starts_with("https://") {
+    web_picture_key(avatar_url)
+  } else {
+    ""
+  }
+}
+
+///|
+/// Parses a `"wb-avatar:..."` media key back into `(group, board, uid, aid)` for `comma_bridge::media_source`.
+pub fn wb_avatar_of_key(key : String) -> Option[(String, String, String, String)] {
+  if key.starts_with("wb-avatar:") {
+    comma_protocol::parse_whiteboard_avatar_path(key.slice(10, key.length()))
+  } else {
+    None
+  }
+}
+
+///|
+/// Viewport bounding-box + minimum-size (`>= 4pt`) culling for virtual skeleton placeholders (1:1 with real cards).
+pub fn wb_virtual_rect_on_screen(
+  eng : comma_board::BoardEngine,
+  vr : comma_board::VirtualPlaceholderRect,
+  vw : Double,
+  vh : Double,
+) -> Bool {
+  let (sx, sy) = eng.world_to_screen(vr.x, vr.y)
+  let z = eng.doc.camera.zoom
+  let sw = vr.w * z
+  let sh = vr.h * z
+  sw >= wb_skel_min_screen && sh >= wb_skel_min_screen && sx < vw && sy < vh && sx + sw > 0.0 && sy + sh > 0.0
+}
+
+fn wb_ai_text_width_est(s : String) -> Double {
+  let mut w = 0.0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    w += if c > 0x024F { 12.0 } else { 6.8 }
+  }
+  w
+}
+
+///|
+/// Estimates full pill width (screen pt) matching §5.2 metrics:
+/// - With requester: `4 + 16 + 7` (27pt) + worker + (5pt + action if present) + `10pt` right padding.
+/// - Without requester: `10pt` left + worker + (5pt + action if present) + `10pt` right padding.
+pub fn wb_ai_estimate_pill_width(st : comma_board::AiCursorState) -> Double {
+  let w_txt = wb_ai_worker_display_label(st.frame.worker)
+  let a_txt = st.frame.action_label
+  let text_w = wb_ai_text_width_est(w_txt) + (if a_txt != "" { 5.0 + wb_ai_text_width_est(a_txt) } else { 0.0 })
+  let pad_w = match st.frame.requester {
+    Some(_) => 27.0 + 10.0
+    None => 10.0 + 10.0
+  }
+  comma_board::clamp_d(pad_w + text_w, 48.0, 260.0)
+}
+
+fn wb_ai_dashed_line_w(out : Array[paint::Shape], x1 : Double, y1 : Double, x2 : Double, y2 : Double, stroke : Int64, width : Double) -> Unit {
+  let dx = x2 - x1
+  let dy = y2 - y1
+  let len = (dx * dx + dy * dy).sqrt()
+  if len < 1.0 {
+    return
+  }
+  let ux = dx / len
+  let uy = dy / len
+  let dash = 5.0
+  let gap = 3.5
+  let mut d = 0.0
+  let mut guard_n = 0
+  while d < len && guard_n < 160 {
+    let d2 = (d + dash).min(len)
+    out.push(paint::shape_of([([x1 + ux * d, y1 + uy * d, x1 + ux * d2, y1 + uy * d2], false)], stroke=stroke, width=width))
+    d = d + dash + gap
+    guard_n = guard_n + 1
+  }
+}
+
+///|
+/// Draws a dashed (`3pt` dash, `4pt` gap) orthogonal rounded-elbow path (`r = 6pt`) from `(x0, y0)` via `xm` to `(x1, y1)`.
+fn wb_ai_provenance_dashed_elbow(
+  out : Array[paint::Shape],
+  x0 : Double,
+  y0 : Double,
+  xm : Double,
+  x1 : Double,
+  y1 : Double,
+  stroke : Int64,
+  width : Double,
+) -> Unit {
+  let pts : Array[(Double, Double)] = []
+  let dy = y1 - y0
+  if dy.abs() < 1.0 || (xm - x0).abs() < 2.0 || (x1 - xm).abs() < 2.0 {
+    pts.push((x0, y0))
+    pts.push((x1, y1))
+  } else {
+    let sgn_x1 = if xm >= x0 { 1.0 } else { -1.0 }
+    let sgn_y = if y1 >= y0 { 1.0 } else { -1.0 }
+    let sgn_x2 = if x1 >= xm { 1.0 } else { -1.0 }
+    let max_r1 = ((xm - x0).abs() * 0.5).min(dy.abs() * 0.5)
+    let max_r2 = ((x1 - xm).abs() * 0.5).min(dy.abs() * 0.5)
+    let r1 = (6.0).min(max_r1)
+    let r2 = (6.0).min(max_r2)
+    pts.push((x0, y0))
+    // Corner 1: (xm - sgn_x1*r1, y0) -> quad(xm, y0) -> (xm, y0 + sgn_y*r1)
+    let c1ax = xm - sgn_x1 * r1
+    let c1ay = y0
+    let c1bx = xm
+    let c1by = y0 + sgn_y * r1
+    for s in 0..<5 {
+      let t = s.to_double() / 4.0
+      let inv = 1.0 - t
+      pts.push((inv * inv * c1ax + 2.0 * inv * t * xm + t * t * c1bx, inv * inv * c1ay + 2.0 * inv * t * y0 + t * t * c1by))
+    }
+    // Corner 2: (xm, y1 - sgn_y*r2) -> quad(xm, y1) -> (xm + sgn_x2*r2, y1)
+    let c2ax = xm
+    let c2ay = y1 - sgn_y * r2
+    let c2bx = xm + sgn_x2 * r2
+    let c2by = y1
+    for s in 0..<5 {
+      let t = s.to_double() / 4.0
+      let inv = 1.0 - t
+      pts.push((inv * inv * c2ax + 2.0 * inv * t * xm + t * t * c2bx, inv * inv * c2ay + 2.0 * inv * t * y1 + t * t * c2by))
+    }
+    pts.push((x1, y1))
+  }
+
+  // Walk polyline emitting exact `3pt` dash / `4pt` gap segments.
+  let dash_len = 3.0
+  let gap_len = 4.0
+  let period = dash_len + gap_len
+  let mut dist = 0.0
+  let mut guard_n = 0
+  for i in 0..<(pts.length() - 1) {
+    let (ax, ay) = pts[i]
+    let (bx, by) = pts[i + 1]
+    let seg_len = ((bx - ax) * (bx - ax) + (by - ay) * (by - ay)).sqrt()
+    if seg_len < 0.1 {
+      continue
+    }
+    let ux = (bx - ax) / seg_len
+    let uy = (by - ay) / seg_len
+    let mut pos = 0.0
+    while pos < seg_len && guard_n < 320 {
+      let phase = dist - (dist / period).floor() * period
+      if phase < dash_len {
+        let take = (dash_len - phase).min(seg_len - pos)
+        if take >= 0.3 {
+          out.push(paint::shape_of([([ax + ux * pos, ay + uy * pos, ax + ux * (pos + take), ay + uy * (pos + take)], false)], stroke=stroke, width=width))
+        }
+        pos += take
+        dist += take
+      } else {
+        let skip = (period - phase).min(seg_len - pos)
+        pos += skip
+        dist += skip
+      }
+      guard_n += 1
+    }
+  }
+}
+
+///|
+/// Samples a circular arc centered at `(cx, cy)` with radius `r`, starting at `start_deg` sweeping `sweep_deg`.
+fn wb_ai_arc_polyline(cx : Double, cy : Double, r : Double, start_deg : Double, sweep_deg : Double, segs : Int) -> Array[Double] {
+  let pts : Array[Double] = []
+  let steps = if segs < 4 { 4 } else { segs }
+  for i in 0..<(steps + 1) {
+    let deg = start_deg + sweep_deg * (i.to_double() / steps.to_double())
+    let rad = deg * wb_ai_deg_to_rad
+    pts.push(cx + r * dmath::cos(rad))
+    pts.push(cy + r * dmath::sin(rad))
+  }
+  pts
+}
+
+///|
+/// Builds concentric `(12, 12)` progress track + rotating/closing arc shapes for an AI cursor pill.
+fn wb_ai_progress_ring_shapes(
+  track_color : Int64,
+  arc_color : Int64,
+  arc_frac : Double,
+  start_deg : Double,
+) -> Array[paint::Shape] {
+  let shapes : Array[paint::Shape] = []
+  let track_pts = wb_ai_arc_polyline(12.0, 12.0, wb_ai_ring_radius, 0.0, 360.0, 28)
+  shapes.push(paint::shape_of([(track_pts, true)], stroke=track_color, width=wb_ai_ring_stroke))
+  if arc_frac > 0.005 {
+    let clamped = comma_board::clamp_d(arc_frac, 0.0, 1.0)
+    if clamped >= 0.995 {
+      let full_pts = wb_ai_arc_polyline(12.0, 12.0, wb_ai_ring_radius, 0.0, 360.0, 28)
+      shapes.push(paint::shape_of([(full_pts, true)], stroke=arc_color, width=wb_ai_ring_stroke))
+    } else {
+      let sweep = clamped * 360.0
+      let segs = (clamped * 28.0).ceil().to_int()
+      let arc_pts = wb_ai_arc_polyline(12.0, 12.0, wb_ai_ring_radius, start_deg, sweep, if segs < 8 { 8 } else { segs })
+      shapes.push(paint::shape_of([(arc_pts, false)], stroke=arc_color, width=wb_ai_ring_stroke))
+    }
+  }
+  shapes
+}
+
+///|
+/// Computes deterministic screen-space positions, 7-slot resting endpoint de-overlap, flight interpolation,
+/// and compact-fold state for all visible AI cursors (max 24, ordered by `(started_at_ms, id)`).
+pub fn wb_collab_placed_ai_cursors(
+  eng : comma_board::BoardEngine,
+  collab : comma_board::CollabSession,
+  vw : Double,
+  vh : Double,
+  now_ms : Int64,
+) -> Array[PlacedAiCursor] {
+  let vis = collab.visible_ai_cursors()
+  if vis.length() == 0 {
+    return []
+  }
+  let zoom = eng.doc.camera.zoom
+  let vrects = collab.virtual_placeholders(eng.doc)
+  let my_uid = collab.local_actor.user_id
+
+  // Resolve reading & working endpoint anchors for each visible AI cursor.
+  let read_inputs : Array[comma_board::AiSlotInput] = []
+  let work_inputs : Array[comma_board::AiSlotInput] = []
+  let metas : Array[(comma_board::AiCursorState, Double, Double, Double, Double, Double, Bool, Double, Double, Double, Double)] = []
+
+  for st in vis {
+    let full_w = wb_ai_estimate_pill_width(st)
+    let has_req = st.frame.requester is Some(_)
+
+    // Locate target card rect (real node in doc.nodes OR deterministic virtual placeholder).
+    let (tw_x, tw_y, tw_w, tw_h) = match eng.find_node(st.frame.node_id) {
+      Some(tn) => {
+        let r = eng.effective_rect(tn)
+        (r.x, r.y, r.w, r.h)
+      }
+      None => {
+        let mut found = (80.0, 120.0, 400.0, 300.0)
+        for vr in vrects {
+          if vr.activity_id == st.frame.id {
+            found = (vr.x, vr.y, vr.w, vr.h)
+            break
+          }
+        }
+        found
+      }
+    }
+    let (tsx, tsy) = eng.world_to_screen(tw_x, tw_y)
+    let tsw = tw_w * zoom
+    let tsh = tw_h * zoom
+
+    // Compact fold when target card screen width < full_w + 12pt (and requester avatar exists to show).
+    let compact = has_req && tsw < full_w + 12.0
+    let eff_pill_w = if compact { wb_ai_pill_h } else { full_w }
+
+    let (work_tx, work_ty) = comma_board::ai_working_anchor(tsx, tsy, tsw, tsh, eff_pill_w)
+
+    // Locate source card rect for reading anchor (fallback to working anchor if source missing/deleted).
+    let (read_tx, read_ty) = match eng.find_node(st.frame.source_node_id) {
+      Some(sn) => {
+        let sr = eng.effective_rect(sn)
+        let (ssx, ssy) = eng.world_to_screen(sr.x, sr.y)
+        comma_board::ai_reading_anchor(ssx, ssy, sr.w * zoom, sr.h * zoom, st.frame.lane)
+      }
+      None => (work_tx, work_ty)
+    }
+
+    read_inputs.push(comma_board::AiSlotInput::{
+      id: st.frame.id,
+      started_at_ms: st.frame.started_at_ms,
+      tip_x: read_tx,
+      tip_y: read_ty,
+      pill_w: eff_pill_w,
+      pill_h: wb_ai_pill_h,
+    })
+    work_inputs.push(comma_board::AiSlotInput::{
+      id: st.frame.id,
+      started_at_ms: st.frame.started_at_ms,
+      tip_x: work_tx,
+      tip_y: work_ty,
+      pill_w: eff_pill_w,
+      pill_h: wb_ai_pill_h,
+    })
+    metas.push((st, read_tx, read_ty, work_tx, work_ty, eff_pill_w, compact, tsx, tsy, tsw, tsh))
+  }
+
+  // Evaluate 7-slot avoidance strictly at resting endpoints (reading & working), NEVER mid-flight!
+  let read_slots = comma_board::layout_ai_cursor_slots(read_inputs, vw, vh)
+  let work_slots = comma_board::layout_ai_cursor_slots(work_inputs, vw, vh)
+
+  let find_slot = fn(slots : Array[comma_board::AiSlotOffset], id : String) -> (Double, Double) {
+    for s in slots {
+      if s.id == id {
+        return (s.dx, s.dy)
+      }
+    }
+    (12.0, 17.0)
+  }
+
+  let out : Array[PlacedAiCursor] = []
+  for meta in metas {
+    let (st, rtx, rty, wtx, wty, eff_pill_w, compact, tsx, tsy, tsw, tsh) = meta
+    let op = st.cursor_opacity(now_ms)
+    let prov_op = st.provenance_opacity(now_ms)
+    if op <= 0.001 && prov_op <= 0.001 {
+      continue
+    }
+    let f = st.flight_progress(now_ms, eng.reduced_motion)
+    let (rdx, rdy) = find_slot(read_slots, st.frame.id)
+    let (wdx, wdy) = find_slot(work_slots, st.frame.id)
+    let tip_x = rtx + (wtx - rtx) * f
+    let tip_y = rty + (wty - rty) * f
+    let off_x = rdx + (wdx - rdx) * f
+    let off_y = rdy + (wdy - rdy) * f
+    out.push(PlacedAiCursor::{
+      id: st.frame.id,
+      color_index: st.frame.color_index,
+      is_self: st.is_self(my_uid),
+      has_requester: st.frame.requester is Some(_),
+      compact,
+      tip_x,
+      tip_y,
+      pill_x: tip_x + off_x,
+      pill_y: tip_y + off_y,
+      pill_w: eff_pill_w,
+      opacity: op,
+      prov_opacity: prov_op,
+      ring_frac: st.ring_arc_fraction(now_ms, eng.reduced_motion),
+      ring_deg: st.ring_angle_deg(now_ms, eng.reduced_motion),
+      source_node_id: st.frame.source_node_id,
+      target_sx: tsx,
+      target_sy: tsy,
+      target_sw: tsw,
+      target_sh: tsh,
+      lane: st.frame.lane,
+    })
+  }
+  out
+}
+
+///|
+/// Pure `.Paint`-only builder for all AI-Native collaboration canvas graphics (`laid == 0` at 240Hz),
+/// accepting precomputed `placed` cursors so a single frame computes 7-slot avoidance at most once.
+pub fn wb_build_collab_overlay_with_placed(
+  eng : comma_board::BoardEngine,
+  collab : comma_board::CollabSession,
+  placed : Array[PlacedAiCursor],
+  dark~ : Bool = false,
+) -> (Array[paint::Rect], Array[paint::Shape]) {
+  let rects : Array[paint::Rect] = []
+  let shapes : Array[paint::Shape] = []
+  let zoom = eng.doc.camera.zoom
+
+  // 1. Concurrent drag dashed ghost boxes (`1.5pt` dashed + 10% fill).
+  for lt in collab.live_ops {
+    if lt.is_ghost {
+      let pc = comma_board::collab_peer_color(lt.color_index)
+      let (sx, sy) = eng.world_to_screen(lt.cur_x, lt.cur_y)
+      let sw = lt.cur_w * zoom
+      let sh = lt.cur_h * zoom
+      if sw >= 2.0 && sh >= 2.0 {
+        rects.push(paint::rect_of(sx, sy, sw, sh, color=comma_ui::alpha(pc, 0.10)))
+        wb_ai_dashed_line_w(shapes, sx, sy, sx + sw, sy, pc, 1.5)
+        wb_ai_dashed_line_w(shapes, sx + sw, sy, sx + sw, sy + sh, pc, 1.5)
+        wb_ai_dashed_line_w(shapes, sx + sw, sy + sh, sx, sy + sh, pc, 1.5)
+        wb_ai_dashed_line_w(shapes, sx, sy + sh, sx, sy, pc, 1.5)
+      }
+    }
+  }
+
+  // 2. Provenance dashed lines (grouped by source_node_id so multi-way fan-outs stagger y0 & xm without crossing).
+  let prov_groups : Map[String, Array[PlacedAiCursor]] = Map::new()
+  for p in placed {
+    if p.prov_opacity > 0.001 && p.source_node_id != "" {
+      match eng.find_node(p.source_node_id) {
+        Some(_) => {
+          match prov_groups.get(p.source_node_id) {
+            Some(arr) => arr.push(p)
+            None => prov_groups.set(p.source_node_id, [p])
+          }
+        }
+        None => () // Source node deleted -> provenance line disappears immediately!
+      }
+    }
+  }
+  for src_id in prov_groups.keys() {
+    match (eng.find_node(src_id), prov_groups.get(src_id)) {
+      (Some(sn), Some(group)) => {
+        // Sort fan-out by target vertical center so lines never cross!
+        let gn = group.length()
+        for i in 1..<gn {
+          let key = group[i]
+          let key_cy = key.target_sy + key.target_sh * 0.5
+          let mut j = i - 1
+          while j >= 0 && (group[j].target_sy + group[j].target_sh * 0.5) > key_cy {
+            group[j + 1] = group[j]
+            j -= 1
+          }
+          group[j + 1] = key
+        }
+        let sr = eng.effective_rect(sn)
+        let (ssx, ssy) = eng.world_to_screen(sr.x, sr.y)
+        let ssw = sr.w * zoom
+        let ssh = sr.h * zoom
+        let x0 = ssx + ssw
+        let base_y0 = ssy + ssh * 0.5
+        for idx, p in group {
+          let offset_i = idx.to_double() - (gn - 1).to_double() * 0.5
+          let y0 = comma_board::clamp_d(base_y0 + offset_i * 12.0, ssy + 8.0, ssy + comma_board::max_d(8.0, ssh - 8.0))
+          let x1 = p.target_sx
+          let y1 = p.target_sy + p.target_sh * 0.5
+          // Stagger midpoint xm monotonically by distance from center so parallel vertical elbows stay separated.
+          let span = x1 - x0
+          let xm_frac = if gn <= 1 {
+            0.5
+          } else {
+            let norm = idx.to_double() / (gn - 1).to_double()
+            if y1 >= y0 { 0.36 + 0.28 * (1.0 - norm) } else { 0.36 + 0.28 * norm }
+          }
+          let xm = x0 + span * xm_frac
+          let base_color = if dark { comma_board::collab_dark_ring_color(p.color_index) } else { comma_board::collab_peer_color(p.color_index) }
+          let stroke = comma_ui::alpha(base_color, 0.62 * p.prov_opacity)
+          wb_ai_provenance_dashed_elbow(shapes, x0, y0, xm, x1, y1, stroke, 1.5)
+        }
+      }
+      _ => ()
+    }
+  }
+
+  // 3. Multi-AI Cursor arrows (3-layer §5.1 + drop shadow).
+  for p in placed {
+    if p.opacity <= 0.001 {
+      continue
+    }
+    let op = p.opacity
+    let shadow_pts = comma_board::figma_cursor_polygon(p.tip_x, p.tip_y + 1.0)
+    let pts = comma_board::figma_cursor_polygon(p.tip_x, p.tip_y)
+    let pc = comma_board::collab_peer_color(p.color_index)
+    // Soft drop shadow (0 1 1.5 rgba(16, 24, 40, 0.30))
+    shapes.push(paint::shape_of([(shadow_pts, true)], fill=comma_ui::alpha(0x101828FFL, 0.22 * op)))
+    // Layer 1: dark outer halo (rgba(0,0,0,0.24), 4pt stroke)
+    shapes.push(paint::shape_of([(pts, true)], stroke=comma_ui::alpha(0x000000FFL, 0.24 * op), width=4.0))
+    // Layer 2: crisp white border (#FFFFFF, 3pt stroke)
+    shapes.push(paint::shape_of([(pts, true)], stroke=comma_ui::alpha(0xFFFFFFFFL, op), width=3.0))
+    // Layer 3: OKLCH worker color fill (PAL[c])
+    shapes.push(paint::shape_of([(pts, true)], fill=comma_ui::alpha(pc, op)))
+  }
+
+  (rects, shapes)
+}
+
+///|
+/// Convenience wrapper that computes `placed` once and delegates to `wb_build_collab_overlay_with_placed`.
+pub fn wb_build_collab_overlay(
+  eng : comma_board::BoardEngine,
+  collab : comma_board::CollabSession,
+  vw : Double,
+  vh : Double,
+  now_ms : Int64,
+  dark~ : Bool = false,
+) -> (Array[paint::Rect], Array[paint::Shape]) {
+  let placed = wb_collab_placed_ai_cursors(eng, collab, vw, vh, now_ms)
+  wb_build_collab_overlay_with_placed(eng, collab, placed, dark~)
+}
+
+///|
+/// Mounts in-memory virtual skeleton placeholder cards inside `world` for Chat-driven `ai_activity` frames
+/// whose `node_id` is not yet in `.cboard.json`, reusing the existing OKLCH normal-map skeleton shader!
+pub fn wb_collab_virtual_skeletons_node(
+  stage : view::View,
+  canvas : view::View,
+  slot : comma_app_state::BoardSlot,
+  canvas_bg : () -> Int64,
+  skel_kit : WbSkelKit,
+) -> Unit {
+  let eng = slot.engine
+  let collab = slot.collab
+  stage.each(
+    fn() {
+      let _ = slot.collab_rev.get()
+      let _ = slot.chrome_rev.get()
+      collab.virtual_placeholders(eng.doc)
+    },
+    fn(vr : comma_board::VirtualPlaceholderRect) { vr.activity_id },
+    fn(nv : view::View, vr_sig : signals::Signal[comma_board::VirtualPlaceholderRect]) -> Unit {
+      let aid = signals::untracked(fn() { vr_sig.get().activity_id })
+      let skel_gpu_ok : signals::Signal[Bool] = signals::signal(true)
+      let node_size = fn() -> (Double, Double) {
+        let vr = vr_sig.get()
+        (vr.w, vr.h)
+      }
+      let node_dark = fn() -> Bool {
+        !comma_board::is_light_color(canvas_bg())
+      }
+      let node_on_screen = fn() -> Bool {
+        signals::untracked(fn() {
+          let vr = vr_sig.get()
+          let (vw, vh) = wb_told_size(canvas)
+          wb_virtual_rect_on_screen(eng, vr, vw, vh)
+        })
+      }
+      let _ = nv
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .points(view::Live::Is(false))
+      .clips(view::Live::Is(true))
+      .radius(view::Live::Is(wb_skeleton_radius()))
+      .width(view::Live::By(fn() { Some(vr_sig.get().w) }))
+      .height(view::Live::By(fn() { Some(vr_sig.get().h) }))
+      .drawn_off(view::Live::By(fn() {
+        let vr = vr_sig.get()
+        (vr.x, vr.y)
+      }), exact=true)
+      .rects(view::Live::By(fn() {
+        let vr = vr_sig.get()
+        wb_skeleton_rects(vr.w, vr.h, canvas_bg())
+      }))
+
+      nv.show(fn() { wb_skel_gpu_able() && skel_gpu_ok.get() }, at_once=true, fn(gl : view::View) -> Unit {
+        let _ = gl.over(view::Live::Is(true)).points(view::Live::Is(false))
+        wb_skeleton_gpu_layer(gl, skel_kit, "__virt_" + aid, node_size, canvas_bg, node_dark, node_on_screen, skel_gpu_ok)
+      })
+    },
+  )
+}
+
+fn wb_ai_activity_ids(collab : comma_board::CollabSession) -> Array[String] {
+  let out : Array[String] = []
+  for st in collab.visible_ai_cursors() {
+    out.push(st.frame.id)
+  }
+  out
+}
+
+///|
+/// Mounts both Layer 2c (collab overlay `.Paint` shapes/rects) and Layer 2d (`.Paint`-positioned 24pt concentric
+/// AI cursor capsule pills) sharing a single per-frame `wb_collab_placed_ai_cursors` computation (`paint_rev`).
+pub fn wb_collab_layers_node(
+  canvas : view::View,
+  m : comma_app_state::AppModel,
+  slot : comma_app_state::BoardSlot,
+) -> Unit {
+  let eng = slot.engine
+  let collab = slot.collab
+
+  // Single per-frame computation of `wb_collab_placed_ai_cursors` shared across overlay rects, shapes, and pills.
+  let placed_frame_sig = signals::computed_ref(fn(_was : Option[(Array[PlacedAiCursor], Map[String, PlacedAiCursor])]) {
+    let _ = slot.paint_rev.get()
+    let _ = slot.collab_rev.get()
+    let _ = slot.chrome_rev.get()
+    let now = if collab.last_now_ms > 0L { collab.last_now_ms } else { signals::untracked(fn() { m.ask_now() }) }
+    let (vw, vh) = wb_told_size(canvas)
+    let placed = wb_collab_placed_ai_cursors(eng, collab, vw, vh, now)
+    let map : Map[String, PlacedAiCursor] = Map::new()
+    for p in placed {
+      map.set(p.id, p)
+    }
+    (placed, map)
+  })
+  placed_frame_sig.set_broadcast(true)
+
+  let overlay_sig = signals::computed_ref(fn(_was : Option[(Array[paint::Rect], Array[paint::Shape])]) {
+    let (placed, _) = placed_frame_sig.get()
+    wb_build_collab_overlay_with_placed(eng, collab, placed, dark=comma_ui::is_dark())
+  })
+  overlay_sig.set_broadcast(true)
+
+  // Layer 2c: AI-Native collaboration overlay (concurrent drag ghosts, provenance elbows, cursor arrows).
+  let _ = canvas.box(fn(co : view::View) -> Unit {
+    let _ = co
+    .over(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    .rects(view::Live::By(fn() { overlay_sig.get().0 }))
+    .shapes(view::Live::By(fn() { overlay_sig.get().1 }))
+  })
+
+  // Layer 2d: AI cursor concentric 24pt capsule pills sharing `placed_frame_sig`.
+  wb_collab_cursor_pills_with_placed(canvas, m, slot, placed_frame_sig)
+}
+
+///|
+/// Mounts `.Paint`-positioned 24pt concentric AI cursor capsule pills (`laid == 0` at 240Hz).
+pub fn wb_collab_cursor_pills_node(
+  canvas : view::View,
+  m : comma_app_state::AppModel,
+  slot : comma_app_state::BoardSlot,
+) -> Unit {
+  let eng = slot.engine
+  let collab = slot.collab
+  let placed_frame_sig = signals::computed_ref(fn(_was : Option[(Array[PlacedAiCursor], Map[String, PlacedAiCursor])]) {
+    let _ = slot.paint_rev.get()
+    let _ = slot.collab_rev.get()
+    let _ = slot.chrome_rev.get()
+    let now = if collab.last_now_ms > 0L { collab.last_now_ms } else { signals::untracked(fn() { m.ask_now() }) }
+    let (vw, vh) = wb_told_size(canvas)
+    let placed = wb_collab_placed_ai_cursors(eng, collab, vw, vh, now)
+    let map : Map[String, PlacedAiCursor] = Map::new()
+    for p in placed {
+      map.set(p.id, p)
+    }
+    (placed, map)
+  })
+  placed_frame_sig.set_broadcast(true)
+  wb_collab_cursor_pills_with_placed(canvas, m, slot, placed_frame_sig)
+}
+
+fn wb_collab_cursor_pills_with_placed(
+  canvas : view::View,
+  m : comma_app_state::AppModel,
+  slot : comma_app_state::BoardSlot,
+  placed_frame_sig : signals::Computed[(Array[PlacedAiCursor], Map[String, PlacedAiCursor])],
+) -> Unit {
+  let collab = slot.collab
+  let requested_avatars : Map[String, Bool] = Map::new()
+
+  let resolve_avatar = fn(avatar_url : String) -> Option[String] {
+    let mk = wb_avatar_media_key(avatar_url)
+    if mk == "" {
+      return None
+    }
+    match m.media_of(mk) {
+      Some(comma_app_state::MediaState::MediaHere(bytes, _)) if bytes.length() > 0 => {
+        let img_key = mem_key(mk)
+        ui::add_image(img_key, bytes)
+        Some(img_key)
+      }
+      None => {
+        if !requested_avatars.contains(mk) {
+          requested_avatars.set(mk, true)
+          signals::untracked(fn() {
+            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(mk))))
+          })
+        }
+        None
+      }
+      _ => None
+    }
+  }
+
+  canvas.each(
+    fn() {
+      let _ = slot.collab_rev.get()
+      wb_ai_activity_ids(collab)
+    },
+    fn(aid : String) { aid },
+    fn(pill : view::View, aid_sig : signals::Signal[String]) -> Unit {
+      let aid = signals::untracked(fn() { aid_sig.get() })
+      let init_st = collab.ai_activities.get(aid)
+      let color_idx = match init_st { Some(st) => st.frame.color_index; None => 0 }
+      let requester_opt = match init_st { Some(st) => st.frame.requester; None => None }
+      let has_req = requester_opt is Some(_)
+      let req_name = match requester_opt { Some(r) => r.name; None => "" }
+      let req_initial = wb_ai_initial(req_name)
+      let worker_color = comma_board::collab_peer_color(color_idx)
+
+      let req_avatar_now = fn() -> String {
+        let _ = slot.collab_rev.get()
+        match collab.ai_activities.get(aid) {
+          Some(st) => match st.frame.requester { Some(r) => r.avatar_url; None => "" }
+          None => ""
+        }
+      }
+
+      let worker_label_now = fn() -> String {
+        let _ = slot.collab_rev.get()
+        match collab.ai_activities.get(aid) {
+          Some(st) => wb_ai_worker_display_label(st.frame.worker)
+          None => msg("whiteboard_ai_worker_image")
+        }
+      }
+
+      let action_label_now = fn() -> String {
+        let _ = slot.collab_rev.get()
+        match collab.ai_activities.get(aid) {
+          Some(st) => st.frame.action_label
+          None => ""
+        }
+      }
+
+      let find_placed = fn() -> Option[PlacedAiCursor] {
+        placed_frame_sig.get().1.get(aid)
+      }
+
+      let is_compact = fn() -> Bool {
+        match find_placed() {
+          Some(p) => p.compact
+          None => false
+        }
+      }
+
+      let _ = pill
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .points(view::Live::Is(false))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .height(view::Live::Is(Some(wb_ai_pill_h)))
+      .padding(view::Live::By(fn() {
+        if !has_req {
+          (10.0, 0.0, 10.0, 0.0)
+        } else if is_compact() {
+          (4.0, 0.0, 4.0, 0.0)
+        } else {
+          (4.0, 0.0, 10.0, 0.0)
+        }
+      }))
+      .alpha(view::Live::By(fn() {
+        match find_placed() {
+          Some(p) => p.opacity
+          None => 0.0
+        }
+      }))
+      .drawn_off(view::Live::By(fn() {
+        match find_placed() {
+          Some(p) => (p.pill_x, p.pill_y)
+          None => (-99999.0, -99999.0)
+        }
+      }), exact=true)
+
+      // Unified solid Worker PAL[c] surface for all AI cursors (self, other, system) + 0.5pt white/34% inset hairline.
+      comma_ui::face(
+        pill,
+        fn() { wb_ai_pill_radius },
+        fn() { worker_color },
+        edge=fn() { (0.5, comma_ui::alpha(0xFFFFFFFFL, 0.34)) },
+        shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) },
+      )
+
+      // Concentric (12, 12) progress ring overlay (9.25pt radius, 1.5pt round cap) — strictly `.Paint`-only!
+      if has_req {
+        let _ = pill.box(fn(ring : view::View) -> Unit {
+          let _ = ring
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .width(view::Live::Is(Some(wb_ai_pill_h)))
+          .height(view::Live::Is(Some(wb_ai_pill_h)))
+          .points(view::Live::Is(false))
+          .shapes(view::Live::By(fn() {
+            let track_col = comma_ui::alpha(0xFFFFFFFFL, 0.30)
+            let arc_col = 0xFFFFFFFFL
+            match find_placed() {
+              Some(p) => wb_ai_progress_ring_shapes(track_col, arc_col, p.ring_frac, p.ring_deg)
+              None => []
+            }
+          }))
+        })
+
+        // 16x16pt circular requester avatar centered at (12, 12) (4pt inset from left/top of 24pt pill).
+        // Always renders crisp white initial badge while unready or failed; overlays decoded `mem_key` image once `MediaHere`.
+        let _ = pill.box(fn(av : view::View) -> Unit {
+          let _ = av
+          .width(view::Live::Is(Some(wb_ai_avatar_size)))
+          .height(view::Live::Is(Some(wb_ai_avatar_size)))
+          .clips(view::Live::Is(true))
+          .radius(view::Live::Is(wb_ai_avatar_size * 0.5))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          comma_ui::face(
+            av,
+            fn() { comma_tokens::radius_full },
+            fn() { 0xFFFFFFFFL },
+          )
+          let init_look = view::WordsLook::{
+            ..comma_ui::words_in(comma_tokens::type_micro, weight=comma_tokens::weight_semibold, max_lines=1),
+            size: 9.0,
+            line: 11.0,
+          }
+          let _ = av.box(fn(tw : view::View) -> Unit {
+            let _ = tw
+            .words(view::Live::Is(req_initial), look=init_look)
+            .ink(view::Live::Is(worker_color))
+          })
+          av.show(fn() { resolve_avatar(req_avatar_now()).is_some() }, at_once=true, fn(img_v : view::View) -> Unit {
+            let _ = img_v
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+            .image(view::Live::By(fn() {
+              match resolve_avatar(req_avatar_now()) {
+                Some(img_key) => Some((img_key, "", 32))
+                None => None
+              }
+            }))
+            .image_fades(view::Live::Is(false))
+          })
+        })
+      }
+
+      // Worker label (12pt 600) + 5pt gap + optional action_label (12pt 450, words_trim=true); hidden in compact mode.
+      pill.show(fn() { !is_compact() }, at_once=true, fn(labels : view::View) -> Unit {
+        let _ = labels
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::By(fn() { if action_label_now() != "" { 5.0 } else { 0.0 } }))
+        .margin(view::Live::Is((if has_req { 7.0 } else { 0.0 }, 0.0, 0.0, 0.0)))
+
+        let text_ink = fn() -> Int64 { 0xFFFFFFFFL }
+        let worker_look = view::WordsLook::{
+          ..comma_ui::words_in(comma_tokens::type_micro, weight=comma_tokens::weight_semibold, max_lines=1),
+          size: 12.0,
+          line: 16.0,
+        }
+        let _ = labels.box(fn(ww : view::View) -> Unit {
+          let _ = ww.words(view::Live::By(worker_label_now), look=worker_look).ink(view::Live::By(text_ink))
+        })
+
+        labels.show(fn() { action_label_now() != "" }, at_once=true, fn(aw : view::View) -> Unit {
+          let action_look = view::WordsLook::{
+            ..comma_ui::words_in(comma_tokens::type_micro, weight=450, max_lines=1),
+            size: 12.0,
+            line: 16.0,
+          }
+          let _ = aw
+          .max_width(view::Live::Is(Some(112.0)))
+          .words(view::Live::By(action_label_now), look=action_look)
+          .words_trim(view::Live::Is(true))
+          .ink(view::Live::By(fn() { comma_ui::alpha(text_ink(), 0.78) }))
+        })
+      })
+    },
+  )
+}
+
+///|
+/// Subtle top-center connection status pill for `Reconnecting` (`4008`/`4010`) and `ReadOnlyEnded` (`4004`).
+pub fn wb_collab_status_banner_node(
+  canvas : view::View,
+  slot : comma_app_state::BoardSlot,
+) -> Unit {
+  let collab = slot.collab
+  let status_text = fn() -> String {
+    let _ = slot.collab_rev.get()
+    match collab.conn_state {
+      comma_board::CollabConnState::Reconnecting(_, _) => msg("whiteboard_collab_reconnecting")
+      comma_board::CollabConnState::ReadOnlyEnded => msg("whiteboard_collab_task_ended_readonly")
+      _ => ""
+    }
+  }
+  let _ = canvas.box(fn(lane : view::View) -> Unit {
+    let _ = lane
+    .over(view::Live::Is(true), edges=(Some(comma_tokens::space_lg), Some(comma_tokens::space_lg), Some(comma_tokens::space_lg), None))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .points(view::Live::Is(false))
+    lane.show(fn() { status_text() != "" }, at_once=true, fn(pill : view::View) -> Unit {
+      let _ = pill
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .height(view::Live::Is(Some(28.0)))
+      .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+      comma_ui::face(
+        pill,
+        fn() { comma_tokens::radius_full },
+        fn() { comma_ui::colors().bg_popup_secondary },
+        edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+        shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) },
+      )
+      let _ = words_node(pill, status_text, comma_tokens::type_micro, fn() { comma_ui::colors().text_secondary }, max_lines=1, weight=comma_tokens::weight_medium)
+    })
+  })
+}

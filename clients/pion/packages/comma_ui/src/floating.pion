@@ -936,14 +936,16 @@ fn room_beside(anchor : view::View, gap : Double) -> Option[Double] {
 
 // (what scrolls a menu's rows in `m`: as tall as they are, giving way where `m` is held shorter (its `max_height`),
 // faded `space-3xl` at most at an edge more goes on past (Menu.tsx's ScrollArea `edgeBlur`, `scrollbar={false}`))
-// (`bleed`: how far the scrolled part's cut stands out of its rows on either side, for what is drawn past them)
+// (`bleed`: how far the scrolled part's cut stands out of its rows on either side, for what is drawn past them; over and
+// under them, as far as a focus ring is)
 fn menu_scroll(m : view::View, rows : (view::View) -> Unit, bleed~ : Double = 0.0) -> Unit {
   let _ = m.box(fn(a : view::View) -> Unit {
     let _ = a.shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))
     if bleed > 0.0 {
-      let _ = a.margin(view::Live::Is((-bleed, 0.0, -bleed, 0.0)))
+      let ring = focus_ring_width()
+      let _ = a.margin(view::Live::Is((-bleed, -ring, -bleed, -ring)))
       scroll_node(a, view::Scroll::new(), fn() { true }, fn(inner : view::View) -> Unit {
-        let _ = inner.padding(view::Live::Is((bleed, 0.0, bleed, 0.0)))
+        let _ = inner.padding(view::Live::Is((bleed, ring, bleed, ring)))
         rows(inner)
       })
     } else {

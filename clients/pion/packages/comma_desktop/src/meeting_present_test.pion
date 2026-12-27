@@ -170,7 +170,7 @@ test "MoreHost: a meeting recorded by itself and over before the answer is kept,
       Some(f) => debug_assert(f.source_path == MPD_WAV, "its recording")
       None => debug_assert(false, "its recording kept, same=\{same}: " + lane_debug(r.app, r.b, r.mh))
     }
-    mo_sent(r.app, r.b, r.mh, occ, "up_9", "t_nine")
+    mo_sent(r.app, r.b, r.mh, occ, "up_9", "t_meet")
     debug_assert(mo_opens(r.b, "us.zoom.xos:80000"), "said saved, same=\{same}")
     r.t.dispose()
   }

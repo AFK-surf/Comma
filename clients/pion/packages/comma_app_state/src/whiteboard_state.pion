@@ -1,13 +1,15 @@
 // Whiteboard app state (no IO):
 // - DraftBoardSelection & compose_with_board_selections (SSOT v1/v2 section 3)
 // - BoardLoadState (Loading | Loaded | NotFound | LoadError) + single-flight ETag CAS save queue
-// - BoardSlot holding per-board `comma_board::BoardEngine`, paint/chrome/error signals & memory-only preview_keys
+// - BoardSlot holding per-board `comma_board::BoardEngine`, paint/chrome/error signals & memory-only stand-ins
+// - A chat picture's way onto its board (board_flight.pion)
 // - PendingBoardPin / PendingBoardCropUpload (strict `/uploads/...` validation — never persist raw media_key)
 // - PendingBoardTaskWatch (an AI edit inside the board's own Task: `image-ops` for remove_bg / upscale, a message into
 //   the Task for quick_edit / split_layers; multi-image `split_layers`, no-image failure, orphans failed on reload)
 
 import "comma_board"
 import "comma_protocol"
+import "json"
 import "signals"
 
 ///|
@@ -98,17 +100,44 @@ pub enum BoardLoadState {
 }
 
 ///|
+/// Queued `open_or_focus_media_in_board` request deferred while the board is still cold-loading (`BoardLoadState::Loading`)
+/// so deduplication runs against the real remote document instead of creating a duplicate card on an empty doc.
+#derive(Eq)
+pub struct PendingMediaOpen {
+  pub conversation_id : String
+  pub title : String
+  pub file_path : String
+  pub media_key : String
+  pub mime_type : String
+  pub natural_w : Int
+  pub natural_h : Int
+  pub source_message_id : String
+  pub source_attachment_index : Int
+  pub is_video : Bool
+  pub duration_ms : Int
+  pub now_ms : Int64
+  pub default_title : String
+}
+
+///|
 /// Per-board live state held in `WhiteboardState`.
 /// `paint_rev` increments on 240Hz transient gestures (pan/zoom/drag/snap/crop) so only `.Paint` properties redraw (`laid == 0`).
 /// `chrome_rev` increments on selection/doc/toolbar structural changes (node add/delete, selection change, crop mode enter/exit).
 pub struct BoardSlot {
   pub engine : comma_board::BoardEngine
+  pub collab : comma_board::CollabSession
   pub paint_rev : signals::Signal[Int]
   pub chrome_rev : signals::Signal[Int]
+  // (collab presence/follow/status chrome changes: presence stack, Follow bar, reconnect/read-only banner)
+  pub collab_rev : signals::Signal[Int]
   // (canvas background / grid changes: read by the canvas ground, grid and HUD only, so a toggle lays nothing out)
   pub canvas_rev : signals::Signal[Int]
   pub error_sig : signals::Signal[String]
-  pub preview_keys : Map[String, String]
+  // (an asset's `file_path` to the media key of the chat's picture it is: drawn for it till the board has read its own)
+  pub stand_ins : Map[String, String]
+  // (the card just opened from the chat, for the canvas to bring into view once it is laid out; "" none)
+  pub bring_into_view : signals::Signal[String]
+  pub pending_media_opens : Array[PendingMediaOpen]
   pub mut base_doc : comma_board::BoardDoc
   pub mut load_state : BoardLoadState
   pub mut loading : Bool
@@ -117,6 +146,12 @@ pub struct BoardSlot {
   pub mut save_pending : Bool
   pub mut in_flight_doc : Option[comma_board::BoardDoc]
   pub mut error : String
+  pub mut rt_ticket_in_flight : Bool
+  pub mut rt_ws_connected : Bool
+  pub mut rt_reconnect_at_ms : Int64
+  pub mut rt_orphan_recheck_at_ms : Int64
+  pub mut rt_hello_received : Bool
+  pub mut rt_reloading_for_rev : Bool
 }
 
 ///|
@@ -125,15 +160,23 @@ pub fn BoardSlot::new(
   revision~ : String = "",
   load_state~ : BoardLoadState = BoardLoadState::Loading,
 ) -> BoardSlot {
+  let paint_rev = signals::signal(0)
+  paint_rev.set_broadcast(true)
   let chrome_rev = signals::signal(0)
   chrome_rev.set_broadcast(true)
+  let collab_rev = signals::signal(0)
+  collab_rev.set_broadcast(true)
   BoardSlot::{
     engine: comma_board::BoardEngine::new(doc, revision~),
-    paint_rev: signals::signal(0),
+    collab: comma_board::CollabSession::new(comma_board::CollabPeerInfo::empty()),
+    paint_rev,
     chrome_rev,
+    collab_rev,
     canvas_rev: signals::signal(0),
     error_sig: signals::signal(""),
-    preview_keys: Map::new(),
+    stand_ins: Map::new(),
+    bring_into_view: signals::signal(""),
+    pending_media_opens: [],
     base_doc: doc,
     load_state,
     loading: false,
@@ -142,6 +185,12 @@ pub fn BoardSlot::new(
     save_pending: false,
     in_flight_doc: None,
     error: "",
+    rt_ticket_in_flight: false,
+    rt_ws_connected: false,
+    rt_reconnect_at_ms: 0L,
+    rt_orphan_recheck_at_ms: 0L,
+    rt_hello_received: false,
+    rt_reloading_for_rev: false,
   }
 }
 
@@ -172,6 +221,13 @@ pub fn BoardSlot::bump_chrome(self : BoardSlot) -> Unit {
 }
 
 ///|
+/// Collab presence/Follow/connection status changed: updates top-right presence bar & Follow banner + repaints overlay.
+pub fn BoardSlot::bump_collab(self : BoardSlot) -> Unit {
+  self.collab_rev.set(signals::untracked(fn() { self.collab_rev.get() }) + 1)
+  self.bump_paint()
+}
+
+///|
 /// Pending chat-image-to-board pin request (waiting for `POST .../workspace-file` to return `/uploads/...`).
 #derive(Eq)
 pub struct PendingBoardPin {
@@ -185,6 +241,8 @@ pub struct PendingBoardPin {
   pub source_conversation_id : String
   pub source_message_id : String
   pub source_attachment_index : Int
+  pub is_video : Bool
+  pub duration_ms : Int
   // When non-empty, this pin replaces the placeholder node for `resolve_task_id`.
   pub resolve_task_id : String
   // When non-empty (`split_layers` 2nd..Nth outputs), inserts as sibling node next to `sibling_of`.
@@ -217,9 +275,10 @@ pub struct PendingBoardTaskWatch {
 }
 
 ///|
-/// Whether `action` is answered by `image-ops` at once (remove_bg, upscale), not by the Task's agent.
+/// Whether `action` is answered silently on the canvas via `POST .../image-ops` (`remove_bg`, `upscale`, `quick_edit`, `split_layers`),
+/// never inserting an automated message into Chat.
 pub fn board_edit_is_direct(action : String) -> Bool {
-  action == "remove_bg" || action == "upscale"
+  action == "remove_bg" || action == "upscale" || action == "quick_edit" || action == "split_layers"
 }
 
 ///|
@@ -236,6 +295,8 @@ pub struct PendingBoardCropUpload {
   pub title : String
   pub prompt : String
   pub thread : String
+  // ("add": the chat's picture it is of, by its media key)
+  pub media_key : String
   pub mime_type : String
   pub natural_w : Int
   pub natural_h : Int
@@ -267,6 +328,8 @@ pub struct WhiteboardState {
   pub exporting_nodes : signals::Signal[Array[String]]
   pub exported_downloads : signals::Signal[Array[(String, String, String)]]
   pub pending_tasks : signals::Signal[Array[PendingBoardTaskWatch]]
+  // (the chat picture on its way onto its board: board_flight.pion)
+  pub flight : signals::Signal[Option[BoardFlight]]
   pub mut seq : Int
 }
 
@@ -281,6 +344,7 @@ pub fn WhiteboardState::new() -> WhiteboardState {
     exporting_nodes: signals::signal([]),
     exported_downloads: signals::signal([]),
     pending_tasks: signals::signal([]),
+    flight: signals::signal(None),
     seq: 1,
   }
 }
@@ -296,6 +360,7 @@ pub fn WhiteboardState::forget(self : WhiteboardState) -> Unit {
   self.exporting_nodes.set([])
   self.exported_downloads.set([])
   self.pending_tasks.set([])
+  self.flight.set(None)
 }
 
 fn WhiteboardState::next_seq(self : WhiteboardState) -> Int {
@@ -332,13 +397,54 @@ pub fn AppModel::board_slot(
 }
 
 ///|
-/// Triggers (or retries) `GET /v1/comma/groups/:g/whiteboards/:id` for `board_id`.
+/// Triggers (or retries) `GET` for `board_id` (uses collaborator route when the task is a joined collaboration).
 pub fn AppModel::load_board(self : AppModel, board_id : String) -> Unit {
   let slot = self.board_slot(board_id)
   slot.load_state = BoardLoadState::Loading
   slot.loading = true
   slot.set_error("")
-  self.ask_work(WorkCmd::LoadBoard(board_id))
+  let cid = slot.engine.doc.conversation_id
+  if cid != "" {
+    self.ask_work(WorkCmd::LoadBoardCollab(board_id, cid))
+  } else {
+    self.ask_work(WorkCmd::LoadBoard(board_id))
+  }
+}
+
+///|
+/// Requests a short-lived realtime ticket for `board_id` (`POST .../realtime-ticket`).
+pub fn AppModel::request_board_realtime_ticket(self : AppModel, board_id : String) -> Unit {
+  let slot = self.board_slot(board_id)
+  if slot.rt_ticket_in_flight || slot.rt_ws_connected || slot.collab.is_ended() {
+    return
+  }
+  slot.rt_ticket_in_flight = true
+  self.ask_work(WorkCmd::BoardRealtimeTicket(board_id, slot.engine.doc.conversation_id))
+}
+
+///|
+/// Sends a serialized ephemeral JSON frame over the board's realtime WebSocket.
+pub fn AppModel::send_board_ws_frame(self : AppModel, board_id : String, frame_json : String) -> Unit {
+  match self.more.whiteboard.slots.get(board_id) {
+    Some(slot) if slot.rt_ws_connected && !slot.collab.is_ended() && frame_json != "" =>
+      self.ask_work(WorkCmd::BoardWsSend(board_id, frame_json))
+    _ => ()
+  }
+}
+
+///|
+/// Closes the board's realtime WebSocket cleanly.
+pub fn AppModel::close_board_ws(self : AppModel, board_id : String) -> Unit {
+  match self.more.whiteboard.slots.get(board_id) {
+    Some(slot) => {
+      slot.rt_ticket_in_flight = false
+      slot.rt_ws_connected = false
+      slot.collab.conn_state = comma_board::CollabConnState::Disconnected
+      slot.bump_collab()
+    }
+    None => ()
+  }
+  self.ask_work(WorkCmd::BoardWsClose(board_id))
 }
 
 ///|
@@ -391,6 +497,9 @@ pub fn AppModel::set_board_show_grid(self : AppModel, board_id : String, show : 
 pub fn AppModel::save_board(self : AppModel, board_id : String) -> Unit {
   match self.more.whiteboard.slots.get(board_id) {
     Some(slot) => {
+      if slot.collab.is_read_only() {
+        return
+      }
       match slot.load_state {
         BoardLoadState::Loading => {
           slot.save_pending = true
@@ -421,7 +530,11 @@ pub fn AppModel::save_board(self : AppModel, board_id : String) -> Unit {
       }
       let doc_json = comma_board::encode_board(doc_snap)
       let base_json = comma_board::encode_board(slot.base_doc)
-      self.ask_work(WorkCmd::SaveBoard(board_id, rev, doc_json, base_json))
+      let conn_id = slot.collab.local_conn_id
+      let cid = slot.engine.doc.conversation_id
+      // Always route through SaveBoardCollab with task_conversation_id so comma_core resolves workspace vs
+      // collaborator route solely via `membership_of(cid)` even while `conn_id == ""` (before ticket / reconnecting).
+      self.ask_work(WorkCmd::SaveBoardCollab(board_id, cid, rev, doc_json, base_json, conn_id))
     }
     None => ()
   }
@@ -453,9 +566,132 @@ pub fn default_conversation_board_id(conversation_id : String) -> String {
 }
 
 ///|
-/// Loop 1: Adds a chat image to the current conversation's whiteboard.
+/// Slice 1 idempotent natural entry for generated images & videos:
+/// If a node with the same `file_path` already exists on this Task's whiteboard, opens the board and selects/focuses
+/// that node without inserting a duplicate. Otherwise inserts the media node (image or video) and opens the board.
+/// `source`: where it is drawn in the chat, for its card to come from there (board_flight.pion); none, it is there at once.
+pub fn AppModel::open_or_focus_media_in_board(
+  self : AppModel,
+  conversation_id : String,
+  title : String,
+  file_path : String,
+  media_key : String,
+  mime_type : String,
+  natural_w : Int,
+  natural_h : Int,
+  source_message_id : String,
+  source_attachment_index : Int,
+  is_video : Bool,
+  duration_ms : Int,
+  now_ms : Int64,
+  default_title~ : String = "Whiteboard",
+  source? : FlightSource,
+) -> String {
+  let sidebar_was_open = signals::untracked(fn() { self.right_sidebar_open.get() })
+  let board_id = self.show_conversation_board(conversation_id, default_title)
+  match source {
+    Some(src) => self.begin_board_flight(board_id, src, sidebar_was_open, media_key)
+    None => self.end_board_flight()
+  }
+  self.put_media_on_board(conversation_id, title, file_path, media_key, mime_type, natural_w, natural_h, source_message_id, source_attachment_index, is_video, duration_ms, now_ms, default_title)
+  board_id
+}
+
+// Task `conversation_id`'s board as the sidebar's tab, read unless it is here. Its id.
+fn AppModel::show_conversation_board(self : AppModel, conversation_id : String, default_title : String) -> String {
+  let board_id = default_conversation_board_id(conversation_id)
+  let existed = self.more.whiteboard.slots.contains(board_id)
+  let slot = self.board_slot(board_id, title=default_title, conversation_id~)
+  self.act(AppAction::Sidebar(SidebarAct::OpenBoard(board_id, slot.engine.doc.title)))
+  if !existed {
+    self.load_board(board_id)
+  }
+  board_id
+}
+
+// `open_or_focus_media_in_board` less the sidebar: what a board just read does with what was asked of it meanwhile, its
+// tab left as the person has it by then.
+fn AppModel::put_media_on_board(
+  self : AppModel,
+  conversation_id : String,
+  title : String,
+  file_path : String,
+  media_key : String,
+  mime_type : String,
+  natural_w : Int,
+  natural_h : Int,
+  source_message_id : String,
+  source_attachment_index : Int,
+  is_video : Bool,
+  duration_ms : Int,
+  now_ms : Int64,
+  default_title : String,
+) -> Unit {
+  let board_id = default_conversation_board_id(conversation_id)
+  let slot = self.board_slot(board_id, title=default_title, conversation_id~)
+  // P1-12: While cold-loading, defer dedup/insert until remote `wb_load` resolves so we never create duplicate cards.
+  if !(slot.load_state is BoardLoadState::Loaded) && !(slot.load_state is BoardLoadState::NotFound) {
+    if !slot.loading {
+      self.load_board(board_id)
+    }
+    let req = PendingMediaOpen::{
+      conversation_id,
+      title,
+      file_path,
+      media_key,
+      mime_type,
+      natural_w,
+      natural_h,
+      source_message_id,
+      source_attachment_index,
+      is_video,
+      duration_ms,
+      now_ms,
+      default_title,
+    }
+    let mut dup = false
+    for q in slot.pending_media_opens {
+      let same_p = file_path != "" && q.file_path == file_path
+      let same_s = source_message_id != "" &&
+        q.source_message_id == source_message_id &&
+        q.source_attachment_index == source_attachment_index &&
+        source_attachment_index >= 0
+      if same_p || same_s {
+        dup = true
+        break
+      }
+    }
+    if !dup {
+      slot.pending_media_opens.push(req)
+    }
+    return
+  }
+  // Idempotency check: match existing node by file_path (or source_message_id + attachment index).
+  for n in slot.engine.doc.nodes {
+    let same_path = file_path != "" && n.asset.file_path == file_path
+    let same_src = source_message_id != "" &&
+      n.asset.source_message_id == source_message_id &&
+      n.asset.source_attachment_index == source_attachment_index &&
+      source_attachment_index >= 0
+    // (one uploaded from here has neither: its card is told by the picture it stands in with)
+    let same_picture = match slot.stand_ins.get(n.asset.file_path) {
+      Some(k) => media_key != "" && original_key(k) == original_key(media_key)
+      None => false
+    }
+    if same_path || same_src || same_picture {
+      slot.engine.selected = [n.id]
+      slot.bump_chrome()
+      self.board_media_here(board_id, n.id, media_key)
+      return
+    }
+  }
+  self.put_image_on_board(board_id, conversation_id, title, file_path, media_key, mime_type, natural_w, natural_h, source_message_id, source_attachment_index, now_ms, is_video, duration_ms)
+}
+
+///|
+/// Loop 1: Adds a chat image (or video when `is_video=true`) to the current conversation's whiteboard.
 /// - Valid `/uploads/...` path: inserts directly and triggers gated save.
-/// - Message attachment (`source_message_id != ""`): pins via `WorkCmd::PinBoardFile`.
+/// - Message attachment (`source_message_id != ""`): pins via `WorkCmd::PinBoardFile` preserving `is_video` & `duration_ms`.
 /// - Non-attachment image with cached bytes in `media_of(media_key)`: uploads via `WorkCmd::UploadBoardFile` first.
 /// - NEVER writes a raw `media_key` into `asset.file_path`!
 pub fn AppModel::add_image_to_board(
@@ -471,19 +707,50 @@ pub fn AppModel::add_image_to_board(
   source_attachment_index : Int,
   now_ms : Int64,
   default_title~ : String = "Whiteboard",
+  is_video~ : Bool = false,
+  duration_ms~ : Int = 0,
 ) -> String {
-  let board_id = default_conversation_board_id(conversation_id)
-  let existed = self.more.whiteboard.slots.contains(board_id)
-  let slot = self.board_slot(board_id, title=default_title, conversation_id~)
-  self.act(AppAction::Sidebar(SidebarAct::OpenBoard(board_id, slot.engine.doc.title)))
-  if !existed {
-    self.load_board(board_id)
-  }
+  let board_id = self.show_conversation_board(conversation_id, default_title)
+  self.end_board_flight()
+  self.put_image_on_board(board_id, conversation_id, title, file_path, media_key, mime_type, natural_w, natural_h, source_message_id, source_attachment_index, now_ms, is_video, duration_ms)
+  board_id
+}
+
+// `add_image_to_board` less the sidebar.
+fn AppModel::put_image_on_board(
+  self : AppModel,
+  board_id : String,
+  conversation_id : String,
+  title : String,
+  file_path : String,
+  media_key : String,
+  mime_type : String,
+  natural_w : Int,
+  natural_h : Int,
+  source_message_id : String,
+  source_attachment_index : Int,
+  now_ms : Int64,
+  is_video : Bool,
+  duration_ms : Int,
+) -> Unit {
+  let slot = self.board_slot(board_id)
   if comma_board::is_valid_upload_path(file_path) {
-    let _ = self.insert_board_image_node(board_id, title, file_path, mime_type, natural_w, natural_h, conversation_id, source_message_id, source_attachment_index, now_ms)
-    return board_id
+    let nid = if is_video {
+      self.insert_board_video_node(board_id, title, file_path, mime_type, natural_w, natural_h, duration_ms, conversation_id, source_message_id, source_attachment_index, now_ms)
+    } else {
+      self.insert_board_image_node(board_id, title, file_path, mime_type, natural_w, natural_h, conversation_id, source_message_id, source_attachment_index, now_ms)
+    }
+    self.board_media_here(board_id, nid, media_key)
+    return
   }
   if source_message_id != "" {
+    // (pressed again before its first pin is answered: that one's card is this one's too)
+    for k in self.more.whiteboard.pending_pins.keys() {
+      match self.more.whiteboard.pending_pins.get(k) {
+        Some(p) if p.board_id == board_id && p.source_message_id == source_message_id && p.source_attachment_index == source_attachment_index && p.resolve_task_id == "" && p.sibling_of == "" => return
+        _ => ()
+      }
+    }
     let pin_key = "wb:" + self.more.whiteboard.next_seq().to_string()
     self.more.whiteboard.pending_pins.set(pin_key, PendingBoardPin::{
       pin_key,
@@ -496,16 +763,25 @@ pub fn AppModel::add_image_to_board(
       source_conversation_id: conversation_id,
       source_message_id,
       source_attachment_index,
+      is_video,
+      duration_ms,
       resolve_task_id: "",
       sibling_of: "",
       sibling_action: "",
       sibling_prompt: "",
     })
     self.ask_work(WorkCmd::PinBoardFile(pin_key, conversation_id, source_message_id, source_attachment_index))
-    return board_id
+    return
   }
   // Non-attachment image without valid `/uploads/...` path: upload cached bytes first, never persist raw media_key!
   if media_key != "" {
+    // (pressed again before it is uploaded: once)
+    for k in self.more.whiteboard.pending_uploads.keys() {
+      match self.more.whiteboard.pending_uploads.get(k) {
+        Some(up) if up.intent == "add" && up.board_id == board_id && up.media_key == media_key => return
+        _ => ()
+      }
+    }
     match signals::untracked(fn() { self.media_of(media_key) }) {
       Some(MediaState::MediaHere(bytes, mt)) if bytes.length() > 0 => {
         let up_key = "wb-add-" + now_ms.to_string() + "-" + self.more.whiteboard.next_seq().to_string()
@@ -521,18 +797,19 @@ pub fn AppModel::add_image_to_board(
           title,
           prompt: "",
           thread: conversation_id,
+          media_key,
           mime_type: if mt != "" { mt } else { mime_type },
           natural_w,
           natural_h,
         })
-        self.ask_work(WorkCmd::UploadBoardFile(up_key, fname, bytes))
-        return board_id
+        self.ask_work(WorkCmd::UploadBoardFile(up_key, conversation_id, fname, bytes))
+        return
       }
       _ => ()
     }
   }
   slot.set_error("whiteboard_error_pin")
-  board_id
+  self.fail_board_flight(board_id, media_key~)
 }
 
 fn AppModel::insert_board_image_node(
@@ -556,7 +833,7 @@ fn AppModel::insert_board_image_node(
     return ""
   }
   let (disp_w, disp_h) = if natural_w > 0 && natural_h > 0 {
-    let base = 360.0
+    let base = comma_board::media_card_side
     if natural_w >= natural_h {
       (base, comma_board::max_d(base * natural_h.to_double() / natural_w.to_double(), 64.0))
     } else {
@@ -627,6 +904,67 @@ fn AppModel::insert_board_image_node(
   nid
 }
 
+fn AppModel::insert_board_video_node(
+  self : AppModel,
+  board_id : String,
+  title : String,
+  file_path : String,
+  mime_type : String,
+  natural_w : Int,
+  natural_h : Int,
+  duration_ms : Int,
+  source_conversation_id : String,
+  source_message_id : String,
+  source_attachment_index : Int,
+  now_ms : Int64,
+) -> String {
+  let slot = self.board_slot(board_id)
+  if !comma_board::is_valid_upload_path(file_path) {
+    slot.set_error("whiteboard_error_pin")
+    return ""
+  }
+  let (disp_w, disp_h) = if natural_w > 0 && natural_h > 0 {
+    let base = comma_board::media_card_side
+    if natural_w >= natural_h {
+      (base, comma_board::max_d(base * natural_h.to_double() / natural_w.to_double(), 64.0))
+    } else {
+      (comma_board::max_d(base * natural_w.to_double() / natural_h.to_double(), 64.0), base)
+    }
+  } else {
+    (360.0, 202.5)
+  }
+  let (px, py) = comma_board::place_standalone_node(disp_w, disp_h, slot.engine.doc.nodes)
+  let mut max_z = 0
+  for n in slot.engine.doc.nodes {
+    if n.z_index > max_z { max_z = n.z_index }
+  }
+  let nid = slot.engine.next_node_id(now_ms)
+  let node = comma_board::BoardNode::new_video(
+    nid,
+    if title != "" { title } else { "Video" },
+    px,
+    py,
+    disp_w,
+    disp_h,
+    if natural_w > 0 { natural_w } else { 1280 },
+    if natural_h > 0 { natural_h } else { 720 },
+    max_z + 1,
+    comma_board::BoardAsset::{
+      file_path,
+      mime_type: if mime_type != "" { mime_type } else { "video/mp4" },
+      source_conversation_id,
+      source_message_id,
+      source_attachment_index,
+    },
+    comma_board::BoardVideoMeta::new(if duration_ms > 0 { duration_ms } else { 0 }),
+    now_ms,
+  )
+  let _ = slot.engine.add_node(node, select=true, now_ms)
+  slot.bump_chrome()
+  self.save_board(board_id)
+  nid
+}
+
 // --- Loop 3: AI edit inside the board's own Task -> auto-resolve placeholder ------------------------------------------
 
 ///|
@@ -670,11 +1008,11 @@ pub fn board_edit_message(
   compose_with_attachments(ask + "\n\n" + ctx, [(if source_title != "" { source_title } else { "image.png" }, source_file_path)])
 }
 
-// (watch `w`'s edit asked, its source at `file_path`: `image-ops` at once, else its message into the Task, the Task's
-// messages there now noted as no reply to it)
+// (watch `w`'s edit asked, its source at `file_path`: `image-ops` at once for remove_bg/upscale/quick_edit,
+// else its message into the Task for split_layers, the Task's messages there now noted as no reply to it)
 fn AppModel::dispatch_board_edit(self : AppModel, w : PendingBoardTaskWatch, file_path : String) -> Unit {
   if board_edit_is_direct(w.action) {
-    self.ask_work(WorkCmd::BoardImageOp(w.board_id, w.node_id, w.task_id, w.conversation_id, w.action, w.source_node_id, file_path, w.source_title))
+    self.ask_work(WorkCmd::BoardImageOp(w.board_id, w.node_id, w.task_id, w.conversation_id, w.action, w.source_node_id, file_path, w.source_title, w.prompt))
     return
   }
   let seen : Array[String] = []
@@ -717,11 +1055,12 @@ fn AppModel::begin_board_edit(self : AppModel, w : PendingBoardTaskWatch, now_ms
         title: w.source_title,
         prompt: w.prompt,
         thread: w.conversation_id,
+        media_key: "",
         mime_type: "image/png",
         natural_w: 0,
         natural_h: 0,
       })
-      self.ask_work(WorkCmd::UploadBoardFile(up_key, "wb_crop_" + now_ms.to_string() + ".png", bytes))
+      self.ask_work(WorkCmd::UploadBoardFile(up_key, w.conversation_id, "wb-crop-" + w.board_id + "-" + w.source_node_id + ".png", bytes))
     }
     _ => self.dispatch_board_edit(w, w.source_file_path)
   }
@@ -755,7 +1094,7 @@ pub fn AppModel::start_board_edit_task(
     return None
   }
   let seq = self.more.whiteboard.next_seq()
-  let req_id = "wb-op-" + now_ms.to_string() + "-" + seq.to_string()
+  let req_id = "wb-op-" + now_ms.to_string() + "-" + comma_board::actor_id_tag(slot.engine.hlc.actor_id) + "-" + seq.to_string()
   let placeholder_id = slot.engine.next_node_id(now_ms)
   let (px, py) = comma_board::place_derived_node(src, src.w, src.h, slot.engine.doc.nodes)
   let mut max_z = 0
@@ -848,7 +1187,7 @@ pub fn AppModel::retry_board_edit_task(
     return false
   }
   let seq = self.more.whiteboard.next_seq()
-  let req_id = "wb-op-" + now_ms.to_string() + "-" + seq.to_string()
+  let req_id = "wb-op-" + now_ms.to_string() + "-" + comma_board::actor_id_tag(slot.engine.hlc.actor_id) + "-" + seq.to_string()
   let prompt = pt.prompt.unwrap_or("")
   if !slot.engine.reset_pending_task(placeholder_node_id, req_id, now_ms) {
     return false
@@ -1100,6 +1439,7 @@ pub fn AppModel::drop_media_to_board(
     title,
     prompt: "",
     thread: slot.engine.doc.conversation_id,
+    media_key: "",
     mime_type,
     natural_w,
     natural_h,
@@ -1107,9 +1447,9 @@ pub fn AppModel::drop_media_to_board(
   if needs_normalize {
     self.ask_work(WorkCmd::NormalizeBoardMedia(up_key, board_id, slot.engine.doc.conversation_id, title, mime_type, bytes))
   } else if kind == "video" {
-    self.ask_work(WorkCmd::UploadBoardFileStream(up_key, title, mime_type, bytes))
+    self.ask_work(WorkCmd::UploadBoardFileStream(up_key, slot.engine.doc.conversation_id, title, mime_type, bytes))
   } else {
-    self.ask_work(WorkCmd::UploadBoardFile(up_key, title, bytes))
+    self.ask_work(WorkCmd::UploadBoardFile(up_key, slot.engine.doc.conversation_id, title, bytes))
   }
   node_id
 }
@@ -1180,11 +1520,12 @@ pub fn AppModel::extract_frame_to_board(
     title,
     prompt: "",
     thread: slot.engine.doc.conversation_id,
+    media_key: "",
     mime_type: "image/png",
     natural_w: if natural_w > 0 { natural_w } else { src.natural_w },
     natural_h: if natural_h > 0 { natural_h } else { src.natural_h },
   })
-  self.ask_work(WorkCmd::UploadBoardFile(up_key, "wb_frame_" + now_ms.to_string() + ".png", png_bytes))
+  self.ask_work(WorkCmd::UploadBoardFile(up_key, slot.engine.doc.conversation_id, "wb_frame_" + now_ms.to_string() + ".png", png_bytes))
   Some(node_id)
 }
 
@@ -1215,142 +1556,20 @@ pub fn AppModel::upload_board_crop(
     title,
     prompt: "",
     thread,
+    media_key: "",
     mime_type: "image/png",
     natural_w: 0,
     natural_h: 0,
   })
-  self.ask_work(WorkCmd::UploadBoardFile(up_key, "wb_crop_" + now_ms.to_string() + ".png", bytes))
-}
-
-fn AppModel::set_board_watch_pinning(self : AppModel, task_id : String) -> Unit {
-  let cur = signals::untracked(fn() { self.more.whiteboard.pending_tasks.get() })
-  let next : Array[PendingBoardTaskWatch] = []
-  let mut changed = false
-  for w in cur {
-    if w.task_id == task_id && !w.pinning {
-      next.push(PendingBoardTaskWatch::{ ..w, pinning: true })
-      changed = true
-    } else {
-      next.push(w)
+  let task_cid = if thread != "" {
+    thread
+  } else {
+    match self.more.whiteboard.slots.get(board_id) {
+      Some(s) => s.engine.doc.conversation_id
+      None => ""
     }
   }
-  if changed {
-    self.more.whiteboard.pending_tasks.set(next)
-  }
-}
-
-// (whether message `m` is an agent's reply: another's, its words no person's own)
-fn wb_agent_reply(m : Message) -> Bool {
-  if m.from == "" {
-    return false
-  }
-  for p in m.parts {
-    match p {
-      Part::Said(_) => return false
-      _ => ()
-    }
-  }
-  true
-}
-
-///|
-/// Reads the board's Task for the replies to its `quick_edit` / `split_layers` messages: the agent's replies since the
-/// message went, their pictures pinned onto the placeholder (`split_layers`' later ones beside it, once the agent's turn
-/// is over); a turn over with replies and no picture fails it (`whiteboard_error_no_image`).
-pub fn AppModel::poll_board_edit_tasks(self : AppModel, now_ms : Int64) -> Unit {
-  let watches = signals::untracked(fn() { self.more.whiteboard.pending_tasks.get() })
-  if watches.length() == 0 {
-    return
-  }
-  let tasks_now = signals::untracked(fn() { self.tasks.get() })
-  for w in watches {
-    if w.pinning || !w.sent || board_edit_is_direct(w.action) || w.conversation_id == "" {
-      continue
-    }
-    let msgs = signals::untracked(fn() { self.thread_messages(w.conversation_id) })
-    let found_files : Array[(String, Int, String, String, String)] = []
-    let mut replied = false
-    for m in msgs {
-      if wb_agent_reply(m) && !w.seen.contains(m.id) {
-        replied = true
-        for f in signals::untracked(fn() { self.files_of(m.id) }) {
-          if f.kind == "image" || f.mime.starts_with("image/") {
-            found_files.push((f.message, f.index, f.mime, chat_file_key(f), f.path))
-          }
-        }
-      }
-    }
-    if !replied {
-      continue
-    }
-    let settled = match find_task(tasks_now, w.conversation_id) {
-      Some(t) => t.state == TaskState::Done || t.state == TaskState::NeedsReview || t.state == TaskState::Cancelled
-      None => false
-    }
-    let working = !settled && signals::untracked(fn() { self.activity_working(w.conversation_id) })
-    if found_files.length() > 0 {
-      // (`split_layers`: every layer at once, as the agent's turn ends)
-      if w.action == "split_layers" && working {
-        continue
-      }
-      self.set_board_watch_pinning(w.task_id)
-      let mut dispatched_primary = false
-      for idx, item in found_files {
-        let (msg_id, att_idx, mime, media_key, raw_path) = item
-        let is_primary = idx == 0
-        if msg_id != "" {
-          let pin_key = "wb:" + self.more.whiteboard.next_seq().to_string()
-          self.more.whiteboard.pending_pins.set(pin_key, PendingBoardPin::{
-            pin_key,
-            board_id: w.board_id,
-            title: if is_primary { w.source_title } else { w.source_title + " (" + (idx + 1).to_string() + ")" },
-            mime_type: mime,
-            media_key,
-            natural_w: 0,
-            natural_h: 0,
-            source_conversation_id: w.conversation_id,
-            source_message_id: msg_id,
-            source_attachment_index: att_idx,
-            resolve_task_id: if is_primary { w.task_id } else { "" },
-            sibling_of: if is_primary { "" } else { w.node_id },
-            sibling_action: w.action,
-            sibling_prompt: w.prompt,
-          })
-          self.ask_work(WorkCmd::PinBoardFile(pin_key, w.conversation_id, msg_id, att_idx))
-          if is_primary { dispatched_primary = true }
-        } else if comma_board::is_valid_upload_path(raw_path) {
-          if is_primary {
-            dispatched_primary = true
-            self.finish_board_task_watch(w.board_id, w.task_id, Some(raw_path), mime, None, now_ms)
-          } else {
-            let _ = self.insert_board_image_node(
-              w.board_id,
-              w.source_title + " (" + (idx + 1).to_string() + ")",
-              raw_path,
-              mime,
-              0,
-              0,
-              w.conversation_id,
-              "",
-              0,
-              now_ms,
-              lineage=Some(comma_board::BoardLineage::{
-                parent_node_id: Some(w.source_node_id),
-                source_task_id: Some(w.conversation_id),
-                action: Some(w.action),
-                prompt: if w.prompt != "" { Some(w.prompt) } else { None },
-              }),
-            )
-          }
-        }
-      }
-      if !dispatched_primary {
-        self.finish_board_task_watch(w.board_id, w.task_id, None, "image/png", Some("whiteboard_error_pin"), now_ms)
-      }
-    } else if !working {
-      self.finish_board_task_watch(w.board_id, w.task_id, None, "image/png", Some("whiteboard_error_no_image"), now_ms)
-    }
-  }
+  self.ask_work(WorkCmd::UploadBoardFile(up_key, task_cid, "wb-crop-" + board_id + "-" + node_id + ".png", bytes))
 }
 
 fn AppModel::finish_board_task_watch(
@@ -1514,21 +1733,39 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
               } else {
                 None
               }
-              let nid = self.insert_board_image_node(
-                pin.board_id,
-                pin.title,
-                path,
-                pin.mime_type,
-                pin.natural_w,
-                pin.natural_h,
-                pin.source_conversation_id,
-                pin.source_message_id,
-                pin.source_attachment_index,
-                now,
-                lineage=lin,
-                anchor~,
-              )
-              if pin.sibling_of != "" && nid != "" {
+              let nid = if pin.is_video {
+                self.insert_board_video_node(
+                  pin.board_id,
+                  pin.title,
+                  path,
+                  pin.mime_type,
+                  pin.natural_w,
+                  pin.natural_h,
+                  pin.duration_ms,
+                  pin.source_conversation_id,
+                  pin.source_message_id,
+                  pin.source_attachment_index,
+                  now,
+                )
+              } else {
+                self.insert_board_image_node(
+                  pin.board_id,
+                  pin.title,
+                  path,
+                  pin.mime_type,
+                  pin.natural_w,
+                  pin.natural_h,
+                  pin.source_conversation_id,
+                  pin.source_message_id,
+                  pin.source_attachment_index,
+                  now,
+                  lineage=lin,
+                  anchor~,
+                )
+              }
+              if pin.sibling_of == "" {
+                self.board_media_here(pin.board_id, nid, pin.media_key)
+              } else if nid != "" {
                 match self.more.whiteboard.slots.get(pin.board_id) {
                   Some(slot) => {
                     slot.engine.start_reveal_anim(nid, now.to_double())
@@ -1546,6 +1783,7 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
               let slot = self.board_slot(pin.board_id)
               slot.set_error("whiteboard_error_pin")
               slot.bump_chrome()
+              self.fail_board_flight(pin.board_id, media_key=pin.media_key)
             }
           }
         }
@@ -1598,7 +1836,7 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
             }
             "add" => {
               if valid {
-                let _ = self.insert_board_image_node(
+                let nid = self.insert_board_image_node(
                   up.board_id,
                   up.title,
                   path,
@@ -1610,10 +1848,12 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
                   0,
                   now,
                 )
+                self.board_media_here(up.board_id, nid, up.media_key)
               } else {
                 let slot = self.board_slot(up.board_id)
                 slot.set_error("whiteboard_error_pin")
                 slot.bump_chrome()
+                self.fail_board_flight(up.board_id, media_key=up.media_key)
               }
             }
             "drop_image" | "drop_video" | "extract_frame" => {
@@ -1669,7 +1909,7 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
         match comma_board::decode_board(e.said("board")) {
           Ok(remote) => {
             let rev = e.said("revision")
-            let had_local_edits = slot.engine.dirty && slot.engine.doc.nodes.length() > 0
+            let had_local_edits = slot.engine.dirty
             if had_local_edits {
               slot.engine.doc = comma_board::merge_boards(slot.base_doc, slot.engine.doc, remote)
               slot.save_pending = true
@@ -1679,28 +1919,26 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
             }
             slot.base_doc = remote
             slot.engine.revision = rev
+            if rev != "" {
+              slot.collab.last_rev = rev
+            }
             slot.load_state = BoardLoadState::Loaded
             slot.engine.rebuild_grid()
             slot.set_error("")
-            // (an edit left running with no request of this client's in flight is no longer waited for: failed, to be
-            // retried or deleted, never a skeleton swept for ever)
-            let live : Array[String] = []
-            for w in signals::untracked(fn() { self.more.whiteboard.pending_tasks.get() }) {
-              if w.board_id == e.key { live.push(w.task_id) }
+            let was_rev_reload = slot.rt_reloading_for_rev
+            slot.rt_reloading_for_rev = false
+            // P1-4: Never mark remote/collaborator running cards failed on remote `rev` reload.
+            // Only reconcile after `hello.activities` has arrived (and past the 300s grace window).
+            if !was_rev_reload && slot.rt_hello_received {
+              let now = signals::untracked(fn() { self.ask_now() })
+              let _ = self.reconcile_orphaned_image_ops(e.key, now)
             }
-            let now = signals::untracked(fn() { self.ask_now() })
-            let orphans : Array[String] = []
-            for n in slot.engine.doc.nodes {
-              match n.pending_task {
-                Some(pt) if pt.status == "running" && !live.contains(pt.task_id) => orphans.push(pt.task_id)
-                _ => ()
+            if slot.pending_media_opens.length() > 0 {
+              let queued = slot.pending_media_opens.copy()
+              slot.pending_media_opens.clear()
+              for req in queued {
+                self.put_media_on_board(req.conversation_id, req.title, req.file_path, req.media_key, req.mime_type, req.natural_w, req.natural_h, req.source_message_id, req.source_attachment_index, req.is_video, req.duration_ms, req.now_ms, req.default_title)
               }
-            }
-            for t in orphans {
-              let _ = slot.engine.resolve_pending_task(t, None, "image/png", 0, 0, Some("whiteboard_status_failed"), now)
-            }
-            if orphans.length() > 0 {
-              slot.save_pending = true
             }
             slot.bump_chrome()
             if slot.save_pending {
@@ -1710,6 +1948,7 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
           Err(err) => {
             slot.load_state = BoardLoadState::LoadError(err)
             slot.set_error("whiteboard_error_load")
+            self.fail_board_flight(e.key)
             slot.bump_chrome()
           }
         }
@@ -1717,12 +1956,20 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
         slot.load_state = BoardLoadState::NotFound
         slot.engine.revision = ""
         slot.set_error("")
+        if slot.pending_media_opens.length() > 0 {
+          let queued = slot.pending_media_opens.copy()
+          slot.pending_media_opens.clear()
+          for req in queued {
+            self.put_media_on_board(req.conversation_id, req.title, req.file_path, req.media_key, req.mime_type, req.natural_w, req.natural_h, req.source_message_id, req.source_attachment_index, req.is_video, req.duration_ms, req.now_ms, req.default_title)
+          }
+        }
         slot.bump_chrome()
         if slot.save_pending || slot.engine.dirty {
           self.save_board(e.key)
         }
       } else {
         slot.load_state = BoardLoadState::LoadError(if e.code != "" { e.code } else { "load_failed" })
+        self.fail_board_flight(e.key)
         slot.set_error("whiteboard_error_load")
         slot.bump_chrome()
       }
@@ -1738,7 +1985,10 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
           if e.ok {
             slot.load_state = BoardLoadState::Loaded
             let rev = e.said("revision")
-            if rev != "" { slot.engine.revision = rev }
+            if rev != "" {
+              slot.engine.revision = rev
+              slot.collab.last_rev = rev
+            }
             let saved = match comma_board::decode_board(e.said("board")) {
               Ok(s) => s
               Err(_) => sent_doc.unwrap_or(slot.engine.doc)
@@ -1781,12 +2031,119 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
       match its {
         Some(w) => {
           let now = signals::untracked(fn() { self.ask_now() })
-          let path = e.said("file_path")
-          if e.ok && comma_board::is_valid_upload_path(path) {
-            let mime = e.said("mime_type")
-            self.finish_board_task_watch(w.board_id, w.task_id, Some(path), if mime != "" { mime } else { "image/png" }, None, now)
+          let parsed_layers : Array[(String, String, String)] = []
+          let layers_raw = e.said("layers_json")
+          if e.ok && layers_raw != "" {
+            match json::parse(layers_raw) {
+              Ok(json::Json::Array(xs)) => {
+                for item in xs {
+                  match item.get_str("file_path") {
+                    Some(fp) if comma_board::is_valid_upload_path(fp) => {
+                      let mt = item.get_str("mime_type").unwrap_or("image/png")
+                      let nm = item.get_str("name").unwrap_or("")
+                      parsed_layers.push((fp, if mt != "" { mt } else { "image/png" }, nm))
+                    }
+                    _ => ()
+                  }
+                }
+              }
+              _ => ()
+            }
+          }
+          if e.ok && parsed_layers.length() > 1 {
+            let ly0 = parsed_layers[0]
+            self.finish_board_task_watch(w.board_id, w.task_id, Some(ly0.0), ly0.1, None, now)
+            match self.more.whiteboard.slots.get(w.board_id) {
+              Some(slot) => {
+                let anchor_node = match slot.engine.find_node(w.node_id) {
+                  Some(n) => Some(n)
+                  None => slot.engine.find_node(w.source_node_id)
+                }
+                let src_opt = slot.engine.find_node(w.source_node_id)
+                let mut added_any = false
+                let extra_count = parsed_layers.length() - 1
+                let (dw, dh, nw, nh) = match anchor_node {
+                  Some(an) => (an.w, an.h, an.natural_w, an.natural_h)
+                  None => (320.0, 320.0, 0, 0)
+                }
+                let sizes : Array[(Double, Double)] = []
+                for _ in 0..<extra_count {
+                  sizes.push((dw, dh))
+                }
+                let positions : Array[(Double, Double)] = match anchor_node {
+                  Some(an) => comma_board::place_split_layers_nodes(an, sizes, slot.engine.doc.nodes)
+                  None => {
+                    let fallback : Array[(Double, Double)] = []
+                    for _ in 0..<extra_count {
+                      fallback.push(comma_board::place_standalone_node(dw, dh, slot.engine.doc.nodes))
+                    }
+                    fallback
+                  }
+                }
+                let mut max_z = 0
+                for n in slot.engine.doc.nodes {
+                  if n.z_index > max_z { max_z = n.z_index }
+                }
+                for idx in 1..<parsed_layers.length() {
+                  let ly = parsed_layers[idx]
+                  let (px, py) = if idx - 1 < positions.length() {
+                    positions[idx - 1]
+                  } else {
+                    match src_opt {
+                      Some(src) => comma_board::place_derived_node(src, dw, dh, slot.engine.doc.nodes)
+                      None => comma_board::place_standalone_node(dw, dh, slot.engine.doc.nodes)
+                    }
+                  }
+                  max_z += 1
+                  let nid = slot.engine.next_node_id(now)
+                  let label = if ly.2 != "" { ly.2 } else { w.source_title + " · layer " + (idx + 1).to_string() }
+                  let sib = comma_board::BoardNode::{
+                    ..comma_board::BoardNode::new_image(
+                      nid,
+                      label,
+                      px,
+                      py,
+                      dw,
+                      dh,
+                      nw,
+                      nh,
+                      max_z,
+                      comma_board::BoardAsset::{
+                        file_path: ly.0,
+                        mime_type: ly.1,
+                        source_conversation_id: w.conversation_id,
+                        source_message_id: "",
+                        source_attachment_index: -1,
+                      },
+                      now,
+                    ),
+                    lineage: comma_board::BoardLineage::{
+                      parent_node_id: Some(w.source_node_id),
+                      source_task_id: Some(w.conversation_id),
+                      action: Some(w.action),
+                      prompt: if w.prompt != "" { Some(w.prompt) } else { None },
+                    },
+                  }
+                  if slot.engine.add_node(sib, select=false, now) {
+                    slot.engine.start_reveal_anim(nid, now.to_double())
+                    added_any = true
+                  }
+                }
+                if added_any {
+                  slot.bump_chrome()
+                  self.save_board(w.board_id)
+                }
+              }
+              None => ()
+            }
           } else {
-            self.finish_board_task_watch(w.board_id, w.task_id, None, "image/png", Some("whiteboard_status_failed"), now)
+            let path = if parsed_layers.length() == 1 { parsed_layers[0].0 } else { e.said("file_path") }
+            if e.ok && comma_board::is_valid_upload_path(path) {
+              let mime = if parsed_layers.length() == 1 { parsed_layers[0].1 } else { e.said("mime_type") }
+              self.finish_board_task_watch(w.board_id, w.task_id, Some(path), if mime != "" { mime } else { "image/png" }, None, now)
+            } else {
+              self.finish_board_task_watch(w.board_id, w.task_id, None, "image/png", Some("whiteboard_status_failed"), now)
+            }
           }
         }
         None => ()
@@ -1830,8 +2187,214 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
       }
       true
     }
+    "wb_rt_ticket" => {
+      match self.more.whiteboard.slots.get(e.key) {
+        Some(slot) => {
+          slot.rt_ticket_in_flight = false
+          if e.ok {
+            let now = signals::untracked(fn() { self.ask_now() })
+            let conn_id = e.said("conn_id")
+            let server_now_ms = parse_i64_or_zero(e.said("server_now_ms"))
+            let actor = comma_board::CollabPeerInfo::{
+              conn_id,
+              user_id: e.said("actor_user_id"),
+              display_name: e.said("actor_display_name"),
+              avatar_url: e.said("actor_avatar_url"),
+              color_index: parse_int_or_zero(e.said("actor_color_index")),
+              role: { let r = e.said("actor_role"); if r != "" { r } else { "member" } },
+              is_guest: e.said("actor_is_guest") == "true",
+              can_write: e.said("can_write") != "false",
+            }
+            slot.collab.apply_ticket_actor(conn_id, server_now_ms, actor, now)
+            if server_now_ms > 0L {
+              slot.engine.set_server_offset_ms(slot.collab.server_offset_ms)
+            }
+            if actor.user_id != "" {
+              slot.engine.set_hlc_actor(actor.user_id)
+            }
+            let ws_url = e.said("ws_url")
+            if ws_url != "" {
+              slot.collab.conn_state = comma_board::CollabConnState::Connecting
+              slot.bump_collab()
+              self.ask_work(WorkCmd::BoardWsConnect(e.key, ws_url))
+            }
+          } else if e.status == 403 || e.status == 404 {
+            slot.collab.conn_state = comma_board::CollabConnState::ReadOnlyEnded
+            slot.bump_collab()
+          } else {
+            let now = signals::untracked(fn() { self.ask_now() })
+            match slot.collab.on_ws_close(1006, now) {
+              comma_board::CollabConnState::Reconnecting(_, next_ms) => slot.rt_reconnect_at_ms = next_ms
+              _ => slot.rt_reconnect_at_ms = 0L
+            }
+            slot.bump_collab()
+          }
+        }
+        None => ()
+      }
+      true
+    }
+    "wb_ws" => {
+      match self.more.whiteboard.slots.get(e.key) {
+        Some(slot) => {
+          let now = signals::untracked(fn() { self.ask_now() })
+          if e.task == "open" {
+            slot.rt_ws_connected = true
+            slot.rt_reconnect_at_ms = 0L
+            slot.collab.conn_state = comma_board::CollabConnState::Connected
+            slot.bump_collab()
+          } else if e.task == "frame" {
+            let raw = e.said("frame")
+            match comma_board::decode_server_frame(raw) {
+              Ok(msg) => {
+                let is_hello = msg is comma_board::CollabServerMsg::Hello(_, _, _, _)
+                let is_chrome = is_hello || (msg is comma_board::CollabServerMsg::AiActivity(_))
+                let has_server_clock = match msg {
+                  comma_board::CollabServerMsg::Hello(_, s_now, _, _) => s_now > 0L
+                  comma_board::CollabServerMsg::Pong(s_now) => s_now > 0L
+                  _ => false
+                }
+                let needs_reload = match slot.collab.on_server_msg(msg, now) {
+                  Some(_new_rev) => {
+                    slot.rt_reloading_for_rev = true
+                    self.load_board(e.key)
+                    true
+                  }
+                  None => false
+                }
+                if has_server_clock {
+                  slot.engine.set_server_offset_ms(slot.collab.server_offset_ms)
+                }
+                if is_hello {
+                  slot.rt_hello_received = true
+                  if !needs_reload {
+                    let _ = self.reconcile_orphaned_image_ops(e.key, now)
+                  }
+                }
+                if is_chrome {
+                  slot.bump_collab()
+                } else {
+                  // Strictly .Paint-only: zero layout invalidation on remote live updates!
+                  slot.bump_paint()
+                }
+              }
+              Err(_) => ()
+            }
+          } else if e.task == "close" {
+            slot.rt_ws_connected = false
+            slot.rt_hello_received = false
+            if e.code == "unsupported" {
+              // Host/platform does not support realtime WS (e.g., web fallback): stay cleanly disconnected without reconnect storm.
+              slot.collab.conn_state = comma_board::CollabConnState::Disconnected
+              slot.rt_reconnect_at_ms = 0L
+            } else {
+              match slot.collab.on_ws_close(e.status, now) {
+                comma_board::CollabConnState::Reconnecting(_, next_ms) => slot.rt_reconnect_at_ms = next_ms
+                _ => slot.rt_reconnect_at_ms = 0L
+              }
+            }
+            slot.bump_collab()
+          }
+        }
+        None => ()
+      }
+      true
+    }
     _ => false
   }
+}
+
+///|
+/// Grace window (5 minutes) before a `running` card with no local `pending_tasks` and no live `ai_activity`
+/// is considered a true orphan and transitioned to `failed`.
+pub let board_orphan_grace_ms : Int64 = 300000L
+
+///|
+/// Reconciles genuinely orphaned `running` cards after `hello.activities` has been received:
+/// - Never runs before `hello.activities` arrives or on read-only sessions.
+/// - Never fails a card that has a local in-flight `pending_tasks` watch, an active `ai_activity`
+///   matching its `node_id` or `task_id`, or `updated_at_ms` within the 300s grace period.
+pub fn AppModel::reconcile_orphaned_image_ops(self : AppModel, board_id : String, now_ms : Int64) -> Bool {
+  let slot = match self.more.whiteboard.slots.get(board_id) {
+    Some(s) => s
+    None => return false
+  }
+  if !(slot.load_state is BoardLoadState::Loaded) || !slot.rt_hello_received || slot.collab.is_read_only() || now_ms <= 0L {
+    return false
+  }
+  let live_local : Array[String] = []
+  for w in signals::untracked(fn() { self.more.whiteboard.pending_tasks.get() }) {
+    if w.board_id == board_id {
+      live_local.push(w.task_id)
+    }
+  }
+  let live_act_nodes : Array[String] = []
+  let live_act_ids : Array[String] = []
+  for k in slot.collab.ai_activities.keys() {
+    match slot.collab.ai_activities.get(k) {
+      Some(st) if !st.expired && !st.frame.phase.is_terminal() => {
+        if st.frame.node_id != "" { live_act_nodes.push(st.frame.node_id) }
+        if st.frame.id != "" { live_act_ids.push(st.frame.id) }
+      }
+      _ => ()
+    }
+  }
+  let orphans : Array[String] = []
+  let mut earliest_recheck : Int64 = 0L
+  for n in slot.engine.doc.nodes {
+    match n.pending_task {
+      Some(pt) if pt.status == "running" => {
+        let has_local = live_local.contains(pt.task_id)
+        let has_ai = live_act_nodes.contains(n.id) || live_act_ids.contains(pt.task_id)
+        let within_grace = n.updated_at_ms > 0L && now_ms - n.updated_at_ms <= board_orphan_grace_ms
+        if !has_local && !has_ai {
+          if within_grace {
+            let expire_at = n.updated_at_ms + board_orphan_grace_ms + 1L
+            if earliest_recheck == 0L || expire_at < earliest_recheck {
+              earliest_recheck = expire_at
+            }
+          } else {
+            orphans.push(pt.task_id)
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  let prev_recheck = slot.rt_orphan_recheck_at_ms
+  slot.rt_orphan_recheck_at_ms = earliest_recheck
+  if orphans.length() == 0 {
+    if earliest_recheck != prev_recheck {
+      slot.bump_collab()
+    }
+    return false
+  }
+  for t in orphans {
+    let _ = slot.engine.resolve_pending_task(t, None, "image/png", 0, 0, Some("whiteboard_status_failed"), now_ms)
+  }
+  slot.save_pending = true
+  slot.bump_chrome()
+  if earliest_recheck != prev_recheck {
+    slot.bump_collab()
+  }
+  self.save_board(board_id)
+  true
+}
+
+fn parse_i64_or_zero(s : String) -> Int64 {
+  if s == "" {
+    return 0L
+  }
+  let mut acc = 0L
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 0x30 && c <= 0x39 {
+      acc = acc * 10L + (c - 0x30).to_int64()
+    } else {
+      return 0L
+    }
+  }
+  acc
 }
 
 fn parse_int_or_zero(s : String) -> Int {

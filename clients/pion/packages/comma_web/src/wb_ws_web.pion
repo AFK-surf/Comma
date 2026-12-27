@@ -1,0 +1,154 @@
+// Browser Whiteboard Realtime WebSocket wiring for `comma_web`:
+// - Translates `comma_core::Effect::WhiteboardWsOpen` / `WhiteboardWsSend` / `WhiteboardWsClose` into browser
+//   `wb-ws-bridge.mjs` calls via an injectable `WebWbWsPort` (native unit tests inject a recording port; browser
+//   port calls `ui::env("__wb_ws_*")`).
+// - Parses `comma.wb_ws` events back into `comma_core::Input::WhiteboardWsOpened` / `WhiteboardWsFrame` /
+//   `WhiteboardWsClosed`, validates WebSocket URL trust boundaries, scrubs URL/ticket from close reasons,
+//   and drops late events after close.
+
+import "comma_core"
+import "comma_protocol"
+import "json"
+import "ui"
+
+pub let wb_ws_channel : String = "comma.wb_ws"
+
+pub struct WebWbWsPort {
+  pub open : (Int, String, String) -> Bool
+  pub send : (Int, String) -> Bool
+  pub close : (Int) -> Unit
+}
+
+pub struct WebWbWsState {
+  port : WebWbWsPort
+  active : Map[Int, String]
+}
+
+pub fn WebWbWsState::new(port : WebWbWsPort) -> WebWbWsState {
+  WebWbWsState::{ port, active: Map::new() }
+}
+
+pub fn browser_wb_ws_port() -> WebWbWsPort {
+  WebWbWsPort::{
+    open: fn(id : Int, url : String, protocol : String) -> Bool {
+      let payload = comma_protocol::encode(json::Json::obj([
+        ("id", json::Json::Int(id.to_int64())),
+        ("url", json::Json::Str(url)),
+        ("protocol", json::Json::Str(protocol)),
+      ]))
+      ui::env("__wb_ws_open:" + payload) == "1"
+    },
+    send: fn(id : Int, text : String) -> Bool {
+      let payload = comma_protocol::encode(json::Json::obj([
+        ("id", json::Json::Int(id.to_int64())),
+        ("text", json::Json::Str(text)),
+      ]))
+      ui::env("__wb_ws_send:" + payload) == "1"
+    },
+    close: fn(id : Int) {
+      let _ = ui::env("__wb_ws_close:" + id.to_string())
+    },
+  }
+}
+
+///|
+/// Validates that a whiteboard realtime WebSocket URL points only to a trusted `wss://` Salix/Comma API origin
+/// (or loopback in local development). Reuses `is_trusted_mesh_relay_url` for identical trust boundaries.
+pub fn is_trusted_wb_ws_url(url : String, api_origin~ : String = "", page_origin~ : String = "") -> Bool {
+  is_trusted_mesh_relay_url(url, api_origin=api_origin, page_origin=page_origin)
+}
+
+///|
+/// Removes any occurrence of the WebSocket URL or `?ticket=` query from a close reason string.
+pub fn scrub_wb_ws_reason(raw : String, url : String) -> String {
+  let mut msg = raw.trim(" ").to_string()
+  if msg == "" {
+    return ""
+  }
+  if url != "" && msg.contains(url) {
+    msg = replace_all_str(msg, url, "<redacted>")
+  }
+  let qidx = msg.index_of("?ticket=")
+  if qidx >= 0 {
+    msg = msg.slice(0, qidx)
+  }
+  msg
+}
+
+///|
+/// Decodes a `comma.wb_ws` bridge message into the corresponding `comma_core::Input`.
+pub fn parse_wb_ws_event(raw : String) -> Option[comma_core::Input] {
+  let v = match json::parse(raw) {
+    Ok(j) => j
+    Err(_) => return None
+  }
+  let kind = v.get_str("kind").unwrap_or("")
+  let id = v.get_i64("id").unwrap_or(-1L).to_int()
+  if id < 0 {
+    return None
+  }
+  if kind == "opened" {
+    Some(comma_core::Input::WhiteboardWsOpened(id))
+  } else if kind == "frame" || kind == "text" {
+    let text = v.get_str("text").unwrap_or("")
+    Some(comma_core::Input::WhiteboardWsFrame(id, text))
+  } else if kind == "closed" {
+    let code = v.get_i64("code").unwrap_or(0L).to_int()
+    let reason = v.get_str("reason").unwrap_or("")
+    Some(comma_core::Input::WhiteboardWsClosed(id, code, reason))
+  } else {
+    None
+  }
+}
+
+///|
+/// Validates the WebSocket URL and opens a browser whiteboard realtime socket via `port.open`.
+/// Returns `Some(Input::WhiteboardWsClosed(id, 0, ...))` immediately if rejected or bridge unavailable.
+pub fn WebWbWsState::open(self : WebWbWsState, id : Int, url : String, api_origin : String, page_origin : String) -> Option[comma_core::Input] {
+  let trimmed = url.trim(" ").to_string()
+  if !is_trusted_wb_ws_url(trimmed, api_origin=api_origin, page_origin=page_origin) {
+    return Some(comma_core::Input::WhiteboardWsClosed(id, 0, "untrusted_ws_url"))
+  }
+  if !(self.port.open)(id, trimmed, comma_protocol::WHITEBOARD_REALTIME_SUBPROTOCOL) {
+    return Some(comma_core::Input::WhiteboardWsClosed(id, 0, "unavailable"))
+  }
+  self.active.set(id, trimmed)
+  None
+}
+
+///|
+/// Sends a text frame on an active whiteboard realtime WebSocket. Drops sends for closed/unknown IDs.
+pub fn WebWbWsState::send(self : WebWbWsState, id : Int, text : String) -> Unit {
+  if self.active.get(id).is_some() {
+    let _ = (self.port.send)(id, text)
+  }
+}
+
+///|
+/// Closes an active whiteboard realtime WebSocket and suppresses any subsequent late events for `id`.
+pub fn WebWbWsState::close(self : WebWbWsState, id : Int) -> Unit {
+  self.active.remove(id)
+  (self.port.close)(id)
+}
+
+///|
+/// Filters and sanitizes an inbound `comma.wb_ws` event against active connections.
+pub fn WebWbWsState::on_message(self : WebWbWsState, raw : String) -> Option[comma_core::Input] {
+  let ev = match parse_wb_ws_event(raw) {
+    Some(e) => e
+    None => return None
+  }
+  match ev {
+    comma_core::Input::WhiteboardWsOpened(id) | comma_core::Input::WhiteboardWsFrame(id, _) =>
+      if self.active.get(id).is_some() { Some(ev) } else { None }
+    comma_core::Input::WhiteboardWsClosed(id, code, reason) =>
+      match self.active.get(id) {
+        Some(url) => {
+          self.active.remove(id)
+          Some(comma_core::Input::WhiteboardWsClosed(id, code, scrub_wb_ws_reason(reason, url)))
+        }
+        None => None
+      }
+    _ => None
+  }
+}

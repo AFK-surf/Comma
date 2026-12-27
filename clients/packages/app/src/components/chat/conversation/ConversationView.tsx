@@ -11,8 +11,10 @@ import {
   agentBrowserPlace,
   hasAgentBrowserAutoOpened,
   markAgentBrowserAutoOpened,
+  markAgentBrowserClosed,
   recordAgentBrowserOrigin,
   setAgentBrowserPlace,
+  useAgentBrowserClosed,
   useAgentBrowserPlace,
 } from "./browser/agentBrowserPlace";
 import { FloatingAgentBrowser } from "./browser/FloatingAgentBrowser";
@@ -24,12 +26,21 @@ import {
   type MediaMenuSource,
 } from "../../file-preview/useMediaContextMenu";
 import { measureImageBlobDimensions } from "../../whiteboard/cropExport";
+import {
+  decodeVideoMetadataAndPoster,
+  inferVideoMimeType,
+} from "../../whiteboard/mediaDrop";
 import { createCoreWhiteboardClient } from "../../whiteboard/whiteboardApi";
 import {
   defaultConversationBoardId,
   whiteboardTaskConversationId,
 } from "../../whiteboard/engine/schema";
 import { enqueueIncomingWhiteboardImage } from "../../whiteboard/whiteboardStore";
+import {
+  pressedMedia,
+  whiteboardBoardKey,
+  whiteboardFly,
+} from "../../whiteboard/whiteboardFlyTransition";
 import {
   DynamicUiDraftContext,
   DynamicUiLinkContext,
@@ -65,6 +76,10 @@ import type {
   ConversationViewState,
 } from "../composer/conversationDraft";
 import { useTaskSummary } from "../../tasks/useTaskArchive";
+import {
+  ThreadWhiteboardOpenContext,
+  type ThreadWhiteboardOpenTarget,
+} from "../thread/threadContexts";
 import { useTaskSequenceEntry } from "../../tasks/taskSequence";
 import { TaskShareButton } from "../../tasks/TaskShareButton";
 import { TaskMembers, useMembership, useTogetherRole } from "../../people/TaskMembers";
@@ -123,6 +138,11 @@ import { FocusComputerUseScreens } from "../../remote-screen/WorkerComputerUseSc
 import { CodingScreenInline } from "../tasks/CodingScreenInline";
 import { useCodingScreenLive } from "../tasks/useCodingScreenLive";
 import { ParticipantStatusSlot } from "../thread/activity/ActivityLine";
+import { ChatImageGeneratingCard } from "../thread/activity/ChatImageGeneratingCard";
+import {
+  ChatImageRevealContext,
+  useChatImageGenerationLifecycle,
+} from "../thread/activity/chatImageGenerationLifecycle";
 import { ShellIconButton } from "../../ShellIconButton";
 import { TaskRunDialog } from "../tasks/TaskRunDialog";
 import { TaskRunSwitchContext, TaskTurnFailureContext } from "../tasks/taskRunSwitch";
@@ -972,11 +992,14 @@ export const ConversationView = memo(function ConversationView({
   const optionalSidebarActions = useOptionalChatSidebarActions();
   // Only a Task's own board takes images, and only those its agent made (`whiteboard-contract.md` v4).
   const whiteboardConversationId = whiteboardTaskConversationId(state.conversation);
+  // The picture of the last press or context menu: what "Edit in Whiteboard" is about.
+  const pressedMediaRef = useRef<ReturnType<typeof pressedMedia>>(null);
   const handleAddToWhiteboard = useCallback(
     async (source: MediaMenuSource, resolvedBlob?: Blob) => {
       if (!whiteboardEnabled) return;
       const resolvedGroupId = groupId ?? stateRef.current.conversation?.group_id;
-      const resolvedWorkspaceId = workspaceId;
+      const resolvedWorkspaceId =
+        workspaceId ?? (membership ? resolvedGroupId : undefined);
       const resolvedConversationId =
         whiteboardConversationId ?? stateRef.current.conversation?.id;
       if (
@@ -989,7 +1012,41 @@ export const ConversationView = memo(function ConversationView({
       ) {
         return;
       }
-      const boardClient = createCoreWhiteboardClient(callCore);
+      // One board per Task.
+      const targetBoardId = defaultConversationBoardId(resolvedConversationId);
+      // The picture lifts off, then the sidebar opens, both in the click itself:
+      // the board loads while the file is pinned and read.
+      const flightId = whiteboardFly.begin({
+        boardKey: whiteboardBoardKey(resolvedGroupId, targetBoardId),
+        mediaKey: `${source.attachment.messageId}:${source.attachment.attachmentIndex}`,
+        media: pressedMediaRef.current,
+      });
+      optionalSidebarActions.openWhiteboard(
+        {
+          workspaceId: resolvedWorkspaceId,
+          groupId: resolvedGroupId,
+          conversationId: resolvedConversationId,
+        },
+        {
+          boardId: targetBoardId,
+          title:
+            stateRef.current.conversation?.title?.trim() ||
+            messages.whiteboard_default_title(),
+          groupId: resolvedGroupId,
+          conversationId: resolvedConversationId,
+          workspaceId: resolvedWorkspaceId,
+        }
+      );
+      const boardClient = createCoreWhiteboardClient(
+        callCore,
+        membership
+          ? {
+              scope: "collaborator",
+              groupId: resolvedGroupId,
+              taskId: resolvedConversationId,
+            }
+          : undefined
+      );
 
       let filePath = "";
       let blob = resolvedBlob;
@@ -1017,34 +1074,83 @@ export const ConversationView = memo(function ConversationView({
           filePath = uploaded.path;
         }
       } catch {
+        whiteboardFly.cancel(flightId);
         toast.error(messages.whiteboard_error_pin());
         return;
       }
 
       if (!filePath) {
+        whiteboardFly.cancel(flightId);
         toast.error(messages.whiteboard_error_pin());
         return;
       }
 
-      const mimeType =
+      const rawMimeType =
         source.attachment?.mimeType || resolvedBlob?.type || blob?.type || "image/png";
+      const isVideo =
+        source.kind === "video" ||
+        Boolean(source.video) ||
+        rawMimeType.startsWith("video/");
+      const mimeType = isVideo
+        ? inferVideoMimeType(source.fileName || "video.mp4", rawMimeType)
+        : rawMimeType;
 
-      const dims = blob
-        ? await measureImageBlobDimensions(blob)
-        : { width: 1024, height: 1024 };
+      let naturalWidth = 1024;
+      let naturalHeight = 1024;
+      let durationMs = source.durationMs;
+      let posterPath = source.posterPath;
+      let posterBlob: Blob | undefined;
 
-      // One board per Task.
-      const targetBoardId = defaultConversationBoardId(resolvedConversationId);
-      const targetBoardTitle =
-        stateRef.current.conversation?.title?.trim() ||
-        messages.whiteboard_default_title();
+      if (isVideo) {
+        const videoInfo = blob
+          ? await decodeVideoMetadataAndPoster(blob).catch(() => ({
+              width: 1280,
+              height: 720,
+              durationMs: source.durationMs ?? 0,
+              posterBlob: null,
+            }))
+          : {
+              width: 1280,
+              height: 720,
+              durationMs: source.durationMs ?? 0,
+              posterBlob: null,
+            };
+        naturalWidth = videoInfo.width;
+        naturalHeight = videoInfo.height;
+        if (durationMs === undefined) {
+          durationMs = videoInfo.durationMs;
+        }
+        if (!posterPath && videoInfo.posterBlob) {
+          try {
+            const posterUp = await boardClient.uploadGroupFile(
+              resolvedGroupId,
+              videoInfo.posterBlob,
+              `${(source.fileName || "video").replace(/\.[^.]+$/, "")}-poster.png`
+            );
+            posterPath = posterUp.path;
+            posterBlob = videoInfo.posterBlob;
+          } catch {
+            /* Keep video playable even if poster upload fails. */
+          }
+        }
+      } else {
+        const dims = blob
+          ? await measureImageBlobDimensions(blob)
+          : { width: 1024, height: 1024 };
+        naturalWidth = dims.width;
+        naturalHeight = dims.height;
+      }
 
       enqueueIncomingWhiteboardImage({
         id: `${filePath}-${uiClock.now()}`,
+        kind: isVideo ? "video" : "image",
         groupId: resolvedGroupId,
         conversationId: resolvedConversationId,
         boardId: targetBoardId,
-        title: (source.fileName || "Image").replace(/\.[^.]+$/, ""),
+        title: (source.fileName || (isVideo ? "Video" : "Image")).replace(
+          /\.[^.]+$/,
+          ""
+        ),
         asset: {
           file_path: filePath,
           mime_type: mimeType,
@@ -1053,29 +1159,19 @@ export const ConversationView = memo(function ConversationView({
           source_message_id: source.attachment?.messageId ?? null,
           source_attachment_index: source.attachment?.attachmentIndex ?? null,
         },
-        naturalWidth: dims.width,
-        naturalHeight: dims.height,
+        naturalWidth,
+        naturalHeight,
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(posterPath !== undefined ? { posterPath } : {}),
+        ...(posterBlob !== undefined ? { posterBlob } : {}),
         blob,
+        ...(flightId !== undefined ? { flightId } : {}),
       });
-
-      optionalSidebarActions.openWhiteboard(
-        {
-          workspaceId: resolvedWorkspaceId,
-          groupId: resolvedGroupId,
-          conversationId: resolvedConversationId,
-        },
-        {
-          boardId: targetBoardId,
-          title: targetBoardTitle,
-          groupId: resolvedGroupId,
-          conversationId: resolvedConversationId,
-          workspaceId: resolvedWorkspaceId,
-        }
-      );
     },
     [
       callCore,
       groupId,
+      membership,
       messages,
       optionalSidebarActions,
       whiteboardConversationId,
@@ -1084,16 +1180,41 @@ export const ConversationView = memo(function ConversationView({
     ]
   );
 
+  const handleOpenMediaInWhiteboard = useCallback(
+    (target: ThreadWhiteboardOpenTarget) => {
+      void handleAddToWhiteboard({
+        fileName: target.fileName,
+        fromAgent: true,
+        kind: target.kind,
+        ...(target.durationMs !== undefined ? { durationMs: target.durationMs } : {}),
+        ...(target.posterPath !== undefined ? { posterPath: target.posterPath } : {}),
+        attachment: {
+          groupId: target.groupId,
+          conversationId: target.conversationId,
+          messageId: target.messageId,
+          attachmentIndex: target.attachmentIndex,
+          fileName: target.fileName,
+          ...(target.mimeType ? { mimeType: target.mimeType } : {}),
+          ...(target.size !== undefined ? { size: target.size } : {}),
+        },
+        resolve: target.resolve ?? (async () => new Blob()),
+      });
+    },
+    [handleAddToWhiteboard]
+  );
+
+  const canOpenMediaInWhiteboard = Boolean(
+    whiteboardEnabled &&
+    optionalSidebarActions &&
+    taskGroupId &&
+    (workspaceId || membership) &&
+    whiteboardConversationId
+  );
+
   const { open: openImageMenu, menu: imageMenu } = useMediaContextMenu(
     handleAttachFiles,
     actions.attachConversationFiles,
-    whiteboardEnabled &&
-      optionalSidebarActions &&
-      groupId &&
-      workspaceId &&
-      whiteboardConversationId
-      ? handleAddToWhiteboard
-      : undefined
+    canOpenMediaInWhiteboard ? handleAddToWhiteboard : undefined
   );
   // handleSend only needs the state at click time. Reading it through a ref
   // keeps the callback identity stable across emits, which keeps the memoized
@@ -2076,6 +2197,7 @@ export const ConversationView = memo(function ConversationView({
   const handleClickCapture = useCallback(
     (event: ReactMouseEvent<HTMLElement>) => {
       longPress.onClickCapture(event);
+      pressedMediaRef.current = pressedMedia(event.target) ?? pressedMediaRef.current;
       if (event.defaultPrevented) return;
       recordLinkClick(event);
       if (!onOpenInCommaBrowser) return;
@@ -2104,6 +2226,7 @@ export const ConversationView = memo(function ConversationView({
   const handleContextMenuCapture = useCallback(
     (event: ReactMouseEvent<HTMLElement>) => {
       longPress.onContextMenuCapture();
+      pressedMediaRef.current = pressedMedia(event.target) ?? pressedMediaRef.current;
       if (event.target instanceof Element) {
         if (event.target.closest('[data-media-context-menu="true"]')) return;
         const media = event.target.closest("img, video");
@@ -2835,7 +2958,7 @@ export const ConversationView = memo(function ConversationView({
       ? state.participantStatus?.participantId
       : undefined;
   // The browser a Task's Worker runs is its host's: a member is not shown it, so does not ask for it.
-  const { browser, refresh: refreshBrowser } = useSessionBrowser(
+  const { browser: rawBrowser, refresh: refreshBrowser } = useSessionBrowser(
     surfaceActive && live && !membership,
     workspaceId,
     conversationId,
@@ -2843,8 +2966,14 @@ export const ConversationView = memo(function ConversationView({
   );
   // The browser floats over the chat or is docked as a Chat Sidebar tab; the place is the browser's, so the trigger,
   // the floating panel and the tab follow one another.
-  const browserKey =
-    browser && workspaceId ? agentBrowserId(workspaceId, browser) : undefined;
+  const rawBrowserKey =
+    rawBrowser && workspaceId ? agentBrowserId(workspaceId, rawBrowser) : undefined;
+  const browserClosedLocally = useAgentBrowserClosed(
+    rawBrowserKey,
+    rawBrowser?.updated_at
+  );
+  const browser = browserClosedLocally ? undefined : rawBrowser;
+  const browserKey = browser ? rawBrowserKey : undefined;
   const browserPlace = useAgentBrowserPlace(browserKey);
   // A browser that closed, or another one in its place, starts hidden the next time; leaving the chat hides a
   // floating one, while a docked tab stays in the sidebar.
@@ -3068,6 +3197,17 @@ export const ConversationView = memo(function ConversationView({
     [runPlace]
   );
   const screenLive = useCodingScreenLive(sandboxScreen !== undefined, state.messages);
+  const {
+    showSkeleton: showImageGeneratingCard,
+    revealContextValue: imageRevealContext,
+  } = useChatImageGenerationLifecycle({
+    conversationKey: selectedConversationId ?? state.conversation?.id ?? "",
+    messages: state.messages,
+    activity: state.activity,
+    participantStatus: state.participantStatus,
+    participantStatuses: state.participantStatuses,
+    streaming: state.reply?.streaming === true,
+  });
   const responseFeedback = useCallback(
     ({ hasResponse }: { hasResponse: boolean }) => (
       <>
@@ -3087,6 +3227,16 @@ export const ConversationView = memo(function ConversationView({
           workerStarting={taskStarting}
           liveMilestone={isTask ? state.taskActivity?.liveMilestone : undefined}
         />
+        {showImageGeneratingCard ? (
+          <ChatImageGeneratingCard
+            nodeId={
+              selectedConversationId ??
+              state.conversation?.id ??
+              "chat-image-generating"
+            }
+            surfaceActive={surfaceActive}
+          />
+        ) : null}
         <FocusComputerUseScreens
           activeParticipant={
             threadGroupId &&
@@ -3116,6 +3266,10 @@ export const ConversationView = memo(function ConversationView({
       openRunSwitch,
       isTask,
       state.taskActivity?.liveMilestone,
+      showImageGeneratingCard,
+      selectedConversationId,
+      state.conversation?.id,
+      surfaceActive,
     ]
   );
   // The newest reply's identity: a Router reply may have filed label
@@ -3540,74 +3694,82 @@ export const ConversationView = memo(function ConversationView({
                                                 <RouterThreadBarContext.Provider
                                                   value={threadBar}
                                                 >
-                                                  <ConversationThread
-                                                    live={live}
-                                                    routerOnboarding={
-                                                      routerOnboardingConfig
-                                                    }
-                                                    assistantDraft={
-                                                      visibleAssistantDraft
-                                                    }
-                                                    assistantResponseSlotId={
-                                                      state.conversation?.id ??
-                                                      "conversation"
-                                                    }
-                                                    conversationId={
-                                                      state.conversation?.id
-                                                    }
-                                                    conversationKind={
-                                                      isTask
-                                                        ? "agent_task"
-                                                        : "user_chat"
-                                                    }
-                                                    defaultAssistantActorRole={
-                                                      isTask ? undefined : "router"
-                                                    }
-                                                    groupId={threadGroupId}
-                                                    afterMessages={transcriptTail}
-                                                    anchoredTails={anchoredTails}
-                                                    responseFeedback={
-                                                      isTask
-                                                        ? undefined
-                                                        : responseFeedback
-                                                    }
-                                                    messages={state.messages}
-                                                    originConversationId={
-                                                      state.originConversationId
-                                                    }
-                                                    originMessages={
-                                                      state.originMessages
-                                                    }
-                                                    hasEarlier={
-                                                      state.history?.hasOlder === true
-                                                    }
-                                                    loadingEarlier={
-                                                      state.history?.loadingOlder ===
-                                                      true
-                                                    }
-                                                    onLoadEarlier={actions.older}
-                                                    onOpenConversationRef={
-                                                      onOpenConversationRef
-                                                    }
-                                                    onOutgoingAnimationComplete={
-                                                      finishOutgoingLaunch
-                                                    }
-                                                    onPreviewLocalFile={
-                                                      actions.previewLocalFile
-                                                    }
-                                                    onDiscard={actionsMemo.discard}
-                                                    onExitReplyThread={closeReplyThread}
-                                                    onRetry={actionsMemo.retry}
-                                                    outgoingLaunches={outgoingLaunches}
-                                                    replyThread={replyThread}
-                                                    revealMessageHandle={
-                                                      revealMessageHandleRef
-                                                    }
-                                                    revealTurnHandle={
-                                                      revealTurnHandleRef
-                                                    }
-                                                    workspaceId={threadWorkspaceId}
-                                                  />
+                                                  <ChatImageRevealContext.Provider
+                                                    value={imageRevealContext}
+                                                  >
+                                                    <ConversationThread
+                                                      live={live}
+                                                      routerOnboarding={
+                                                        routerOnboardingConfig
+                                                      }
+                                                      assistantDraft={
+                                                        visibleAssistantDraft
+                                                      }
+                                                      assistantResponseSlotId={
+                                                        state.conversation?.id ??
+                                                        "conversation"
+                                                      }
+                                                      conversationId={
+                                                        state.conversation?.id
+                                                      }
+                                                      conversationKind={
+                                                        isTask
+                                                          ? "agent_task"
+                                                          : "user_chat"
+                                                      }
+                                                      defaultAssistantActorRole={
+                                                        isTask ? undefined : "router"
+                                                      }
+                                                      groupId={threadGroupId}
+                                                      afterMessages={transcriptTail}
+                                                      anchoredTails={anchoredTails}
+                                                      responseFeedback={
+                                                        isTask
+                                                          ? undefined
+                                                          : responseFeedback
+                                                      }
+                                                      messages={state.messages}
+                                                      originConversationId={
+                                                        state.originConversationId
+                                                      }
+                                                      originMessages={
+                                                        state.originMessages
+                                                      }
+                                                      hasEarlier={
+                                                        state.history?.hasOlder === true
+                                                      }
+                                                      loadingEarlier={
+                                                        state.history?.loadingOlder ===
+                                                        true
+                                                      }
+                                                      onLoadEarlier={actions.older}
+                                                      onOpenConversationRef={
+                                                        onOpenConversationRef
+                                                      }
+                                                      onOutgoingAnimationComplete={
+                                                        finishOutgoingLaunch
+                                                      }
+                                                      onPreviewLocalFile={
+                                                        actions.previewLocalFile
+                                                      }
+                                                      onDiscard={actionsMemo.discard}
+                                                      onExitReplyThread={
+                                                        closeReplyThread
+                                                      }
+                                                      onRetry={actionsMemo.retry}
+                                                      outgoingLaunches={
+                                                        outgoingLaunches
+                                                      }
+                                                      replyThread={replyThread}
+                                                      revealMessageHandle={
+                                                        revealMessageHandleRef
+                                                      }
+                                                      revealTurnHandle={
+                                                        revealTurnHandleRef
+                                                      }
+                                                      workspaceId={threadWorkspaceId}
+                                                    />
+                                                  </ChatImageRevealContext.Provider>
                                                 </RouterThreadBarContext.Provider>
                                                 {threadHost?.kind === "home" ? (
                                                   <HomeRouterThreadSidebar
@@ -3799,6 +3961,10 @@ export const ConversationView = memo(function ConversationView({
           key={browserKey}
           binding={browser}
           onRefresh={refreshBrowser}
+          onClosed={() => {
+            markAgentBrowserClosed(browserKey, browser.updated_at);
+            setAgentBrowserPlace(browserKey, "closed");
+          }}
           id={browserPanelId}
           workspaceId={workspaceId}
           place="floating"
@@ -3823,186 +3989,190 @@ export const ConversationView = memo(function ConversationView({
 
   return (
     <MediaMenuContext.Provider value={openImageMenu}>
-      <section
-        aria-label={homeSurfaceLabel ?? messages.chat_region()}
-        className="comma-chat-route relative flex min-h-0 w-full min-w-0 flex-1 flex-col bg-main-panel-bg"
-        data-variant={variant}
-        onClickCapture={handleClickCapture}
-        onContextMenuCapture={handleContextMenuCapture}
-        onPointerCancel={longPress.onPointerCancel}
-        onPointerDown={longPress.onPointerDown}
-        onPointerMove={longPress.onPointerMove}
-        onPointerUp={longPress.onPointerUp}
-        ref={routeRef}
+      <ThreadWhiteboardOpenContext.Provider
+        value={canOpenMediaInWhiteboard ? handleOpenMediaInWhiteboard : undefined}
       >
-        <OverlayBoundaryProvider boundaryRef={routeRef}>
-          {variant === "home" ? null : (
-            <ContentHeader aria-busy={connecting} className="comma-chat-header">
-              <div
-                className="flex min-w-0 flex-1 items-center gap-sm"
-                data-task-header={isTask ? "true" : undefined}
-              >
-                {showTitleSkeleton ? (
-                  <span
-                    aria-hidden="true"
-                    className="h-4 w-32 max-w-full rounded-md bg-quaternary motion-safe:animate-pulse"
-                    data-testid="chat-title-loading"
-                  />
-                ) : (
-                  <h1 className="comma-chat-title">
-                    {/* The placeholder giving way to the first title is no rename. */}
-                    <TitleSwap
-                      identity={resolvedTitle ? selectedConversationId : undefined}
-                      text={title}
+        <section
+          aria-label={homeSurfaceLabel ?? messages.chat_region()}
+          className="comma-chat-route relative flex min-h-0 w-full min-w-0 flex-1 flex-col bg-main-panel-bg"
+          data-variant={variant}
+          onClickCapture={handleClickCapture}
+          onContextMenuCapture={handleContextMenuCapture}
+          onPointerCancel={longPress.onPointerCancel}
+          onPointerDown={longPress.onPointerDown}
+          onPointerMove={longPress.onPointerMove}
+          onPointerUp={longPress.onPointerUp}
+          ref={routeRef}
+        >
+          <OverlayBoundaryProvider boundaryRef={routeRef}>
+            {variant === "home" ? null : (
+              <ContentHeader aria-busy={connecting} className="comma-chat-header">
+                <div
+                  className="flex min-w-0 flex-1 items-center gap-sm"
+                  data-task-header={isTask ? "true" : undefined}
+                >
+                  {showTitleSkeleton ? (
+                    <span
+                      aria-hidden="true"
+                      className="h-4 w-32 max-w-full rounded-md bg-quaternary motion-safe:animate-pulse"
+                      data-testid="chat-title-loading"
                     />
-                  </h1>
-                )}
-                {syncPausedStatus}
-                {isTask &&
-                !connecting &&
-                variant === "route" &&
-                live &&
-                groupId &&
-                selectedConversationId &&
-                // A Task together is not shared publicly: it holds its members' words, which they did not publish.
-                !togetherTask &&
-                !togetherRole &&
-                !state.unsupported?.includes("share") ? (
-                  <TaskShareButton
-                    conversationId={selectedConversationId}
-                    groupId={groupId}
-                    status={taskStatus}
-                    title={title}
-                    updatedAt={presentation?.updated_at}
-                    workspaceId={threadWorkspaceId}
-                  />
-                ) : null}
-                {isTask && !showTaskPanel ? (
-                  <div
-                    className="comma-chat-task-meta flex shrink-0 items-center"
-                    data-testid="task-conversation-meta"
-                  >
-                    {headerTaskStatus && taskStatusLabel ? (
-                      <Badge
-                        className="shrink-0 whitespace-nowrap border-0 bg-quaternary py-xxs pl-xs pr-md text-primary"
-                        data-testid="task-conversation-status"
-                        size="sm"
-                      >
-                        <span
-                          aria-hidden
-                          className="comma-icon-slot size-4 shrink-0 [&_svg]:size-4"
+                  ) : (
+                    <h1 className="comma-chat-title">
+                      {/* The placeholder giving way to the first title is no rename. */}
+                      <TitleSwap
+                        identity={resolvedTitle ? selectedConversationId : undefined}
+                        text={title}
+                      />
+                    </h1>
+                  )}
+                  {syncPausedStatus}
+                  {isTask &&
+                  !connecting &&
+                  variant === "route" &&
+                  live &&
+                  groupId &&
+                  selectedConversationId &&
+                  // A Task together is not shared publicly: it holds its members' words, which they did not publish.
+                  !togetherTask &&
+                  !togetherRole &&
+                  !state.unsupported?.includes("share") ? (
+                    <TaskShareButton
+                      conversationId={selectedConversationId}
+                      groupId={groupId}
+                      status={taskStatus}
+                      title={title}
+                      updatedAt={presentation?.updated_at}
+                      workspaceId={threadWorkspaceId}
+                    />
+                  ) : null}
+                  {isTask && !showTaskPanel ? (
+                    <div
+                      className="comma-chat-task-meta flex shrink-0 items-center"
+                      data-testid="task-conversation-meta"
+                    >
+                      {headerTaskStatus && taskStatusLabel ? (
+                        <Badge
+                          className="shrink-0 whitespace-nowrap border-0 bg-quaternary py-xxs pl-xs pr-md text-primary"
+                          data-testid="task-conversation-status"
+                          size="sm"
                         >
-                          {taskStatusIcon(headerTaskStatus, {
-                            loopStop: taskStop,
-                            loopStanding: taskStanding,
-                          })}
-                        </span>
-                        {taskStatusLabel}
-                      </Badge>
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
-              {headerTrailing}
-              {!taskPanelProps ? browserTrigger : null}
-              {variant !== "rail" && taskPanelProps ? (
-                <TaskPanelToggle
-                  fold={taskPanelFold}
-                  panel={taskPanelProps}
-                  panelId={taskPanelId}
-                />
-              ) : null}
-            </ContentHeader>
-          )}
-
-          {browserPanel}
-
-          {variant === "home" ? (
-            <HomeLayout>
-              {leadingPanel}
-              <div className="comma-home-chat">
-                {browserTrigger || syncPausedStatus ? (
-                  <div
-                    data-agent-browser-header=""
-                    className="flex h-11 shrink-0 items-center justify-end gap-sm px-xl"
-                  >
-                    {syncPausedStatus}
-                    {browserTrigger}
-                  </div>
-                ) : null}
-                {conversationContent}
-              </div>
-              {trailingPanel}
-            </HomeLayout>
-          ) : (
-            <TaskPanelBody
-              floatingActions={
-                variant === "rail" && onOpenPage ? (
-                  <ShellIconButton
-                    icon="expand"
-                    label={messages.chat_task_open()}
-                    onClick={onOpenPage}
-                    testId="chat-open-page"
+                          <span
+                            aria-hidden
+                            className="comma-icon-slot size-4 shrink-0 [&_svg]:size-4"
+                          >
+                            {taskStatusIcon(headerTaskStatus, {
+                              loopStop: taskStop,
+                              loopStanding: taskStanding,
+                            })}
+                          </span>
+                          {taskStatusLabel}
+                        </Badge>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+                {headerTrailing}
+                {!taskPanelProps ? browserTrigger : null}
+                {variant !== "rail" && taskPanelProps ? (
+                  <TaskPanelToggle
+                    fold={taskPanelFold}
+                    panel={taskPanelProps}
+                    panelId={taskPanelId}
                   />
-                ) : undefined
-              }
-              floatingTrigger={variant === "rail"}
-              fold={taskPanelFold}
-              panel={taskPanelProps}
-              panelId={taskPanelId}
-            >
-              {conversationContent}
-            </TaskPanelBody>
-          )}
-          {switchingRun && actions.setTaskRun ? (
-            <TaskRunDialog
-              unsupported={state.unsupported}
-              onClose={() => setSwitchingRun(false)}
-              onSwitch={actions.setTaskRun}
-              run={state.taskRun}
-              workspaceId={threadWorkspaceId}
+                ) : null}
+              </ContentHeader>
+            )}
+
+            {browserPanel}
+
+            {variant === "home" ? (
+              <HomeLayout>
+                {leadingPanel}
+                <div className="comma-home-chat">
+                  {browserTrigger || syncPausedStatus ? (
+                    <div
+                      data-agent-browser-header=""
+                      className="flex h-11 shrink-0 items-center justify-end gap-sm px-xl"
+                    >
+                      {syncPausedStatus}
+                      {browserTrigger}
+                    </div>
+                  ) : null}
+                  {conversationContent}
+                </div>
+                {trailingPanel}
+              </HomeLayout>
+            ) : (
+              <TaskPanelBody
+                floatingActions={
+                  variant === "rail" && onOpenPage ? (
+                    <ShellIconButton
+                      icon="expand"
+                      label={messages.chat_task_open()}
+                      onClick={onOpenPage}
+                      testId="chat-open-page"
+                    />
+                  ) : undefined
+                }
+                floatingTrigger={variant === "rail"}
+                fold={taskPanelFold}
+                panel={taskPanelProps}
+                panelId={taskPanelId}
+              >
+                {conversationContent}
+              </TaskPanelBody>
+            )}
+            {switchingRun && actions.setTaskRun ? (
+              <TaskRunDialog
+                unsupported={state.unsupported}
+                onClose={() => setSwitchingRun(false)}
+                onSwitch={actions.setTaskRun}
+                run={state.taskRun}
+                workspaceId={threadWorkspaceId}
+              />
+            ) : null}
+            <LinkContextMenu
+              disabledActions={linkMenuDisabledActions}
+              isOpen={isLinkMenuOpen}
+              labels={linkMenuLabels}
+              onAction={handleLinkMenuAction}
+              onOpenChange={handleLinkMenuOpenChange}
+              pointerOffsets={linkMenuPointerOffsets}
+              triggerRef={routeRef}
             />
-          ) : null}
-          <LinkContextMenu
-            disabledActions={linkMenuDisabledActions}
-            isOpen={isLinkMenuOpen}
-            labels={linkMenuLabels}
-            onAction={handleLinkMenuAction}
-            onOpenChange={handleLinkMenuOpenChange}
-            pointerOffsets={linkMenuPointerOffsets}
-            triggerRef={routeRef}
-          />
-          <SelectionActionBar
-            actions={selectionActions}
-            anchor={
-              isCopyMenuOpen || shareImageState.isOpen
-                ? null
-                : (selectionQuote?.anchor ?? null)
-            }
-            ariaLabel={messages.chat_selection_menu()}
-            direction={selectionQuote?.direction ?? "none"}
-            {...(selectionReply ? { reply: selectionReply } : {})}
-          />
-          <CopyContextMenu
-            isOpen={isCopyMenuOpen}
-            disabledActions={copyMenuDisabledActions}
-            labels={copyMenuLabels}
-            onAction={handleCopyMenuAction}
-            onOpenChange={handleCopyMenuOpenChange}
-            pointerOffsets={copyMenuPointerOffsets}
-            triggerRef={routeRef}
-          />
-          <TextShareImageDialog
-            isOpen={shareImageState.isOpen}
-            onClose={() =>
-              setShareImageState((current) => ({ ...current, isOpen: false }))
-            }
-            payload={shareImageState.payload}
-            sourceTitle={shareSourceTitle}
-          />
-          {imageMenu}
-        </OverlayBoundaryProvider>
-      </section>
+            <SelectionActionBar
+              actions={selectionActions}
+              anchor={
+                isCopyMenuOpen || shareImageState.isOpen
+                  ? null
+                  : (selectionQuote?.anchor ?? null)
+              }
+              ariaLabel={messages.chat_selection_menu()}
+              direction={selectionQuote?.direction ?? "none"}
+              {...(selectionReply ? { reply: selectionReply } : {})}
+            />
+            <CopyContextMenu
+              isOpen={isCopyMenuOpen}
+              disabledActions={copyMenuDisabledActions}
+              labels={copyMenuLabels}
+              onAction={handleCopyMenuAction}
+              onOpenChange={handleCopyMenuOpenChange}
+              pointerOffsets={copyMenuPointerOffsets}
+              triggerRef={routeRef}
+            />
+            <TextShareImageDialog
+              isOpen={shareImageState.isOpen}
+              onClose={() =>
+                setShareImageState((current) => ({ ...current, isOpen: false }))
+              }
+              payload={shareImageState.payload}
+              sourceTitle={shareSourceTitle}
+            />
+            {imageMenu}
+          </OverlayBoundaryProvider>
+        </section>
+      </ThreadWhiteboardOpenContext.Provider>
     </MediaMenuContext.Provider>
   );
 });

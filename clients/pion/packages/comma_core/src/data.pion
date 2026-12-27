@@ -544,6 +544,7 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     self.fail_all_held("workspace_switched", keep_quick=true)
     self.abort_all_group_uploads(clear=true)
     self.forget_team_files()
+    self.forget_agent_browser()
     self.clear_session_history(HistorySlot::HistoryPanel)
     self.clear_session_history(HistorySlot::HistoryCard)
     self.clear_session_history(HistorySlot::HistoryPreview)

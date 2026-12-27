@@ -33,11 +33,11 @@ pub fn side_tab_name(m : comma_app_state::AppModel, t : comma_app_state::SideTab
   }
 }
 
-// (a Drive tab's file by its name; a System File opened before its space is listed by its path's (DrivePreviewPanel.tsx))
+// (a Drive tab's file by its name, the one it last had once the file is listed no more; a System File opened before its space is listed by its path's (DrivePreviewPanel.tsx))
 fn drive_tab_file_name(m : comma_app_state::AppModel, id : String) -> String {
   match comma_app_state::find_file(m.files.get(), id) {
     Some(fl) => fl.name
-    None => match comma_app_state::system_file_path(id) { Some(path) => system_file_name(path); None => "" }
+    None => match comma_app_state::system_file_path(id) { Some(path) => system_file_name(path); None => m.drive_tab_name(id) }
   }
 }
 

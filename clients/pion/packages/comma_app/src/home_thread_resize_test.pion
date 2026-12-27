@@ -85,6 +85,14 @@ fn htr_near(a : Double, b : Double) -> Bool {
   (a - b).abs() <= 1.0
 }
 
+fn htr_tab_stop(label : String) -> Bool {
+  guard ui::view_tree() is Some(tree) else { panic("Home has a view tree") }
+  for stop in tree.focus_order() {
+    if tree.said_label(stop.id) == label { return true }
+  }
+  false
+}
+
 test "home thread resize: the docked seam drags the thread wider toward the chat, previews without keeping, keeps once as let go" {
   let (m, t, fx) = htr_open(1440.0, 900.0)
   let (x0, w0) = htr_region(t)
@@ -215,6 +223,8 @@ test "home thread resize: a double press, Enter and Space reset to 380; the arro
 test "home thread resize: the drawer resizes from its own leading edge, leaving 32 of the chat, and keeps the width the rail shares" {
   let (m, t, fx) = htr_open(860.0, 760.0)
   debug_assert(m.folds.get().tasks, "860: a drawer")
+  let task = msg("tasks_open", args=[("title", "冒烟任务")])
+  debug_assert(htr_tab_stop(task), "Tab reaches the part of the dock button beside the drawer")
   let (x0, w0) = htr_region(t)
   debug_assert(htr_near(w0, 380.0), "380 at first: \{w0}")
   let (hx, hy) = htr_edge(t)
@@ -225,6 +235,7 @@ test "home thread resize: the drawer resizes from its own leading edge, leaving 
   t.release(hx - 100.0, hy)
   t.run_shown(300.0)
   debug_assert(htr_kept(fx) == ["480"] && htr_near(htr_region(t).1, 480.0), "kept once: \{htr_kept(fx).join(",")}")
+  debug_assert(!htr_tab_stop(task), "Tab skips the dock button wholly behind the wider drawer")
   // (dragged as far as it goes: the route less 32)
   let (hx2, hy2) = htr_edge(t)
   t.drag(hx2, hy2, 0.0, hy2)
@@ -238,6 +249,7 @@ test "home thread resize: the drawer resizes from its own leading edge, leaving 
   let dock_most = comma_app_state::home_thread_dock_max_width(m.route_width(), Some(m.home_greet_width()))
   let docked = if most < dock_most { most } else { dock_most }
   debug_assert(!m.folds.get().tasks && htr_near(htr_region(t).1, docked), "docked at the shared width, within the rail's room (\{docked}): \{htr_region(t).1}")
+  debug_assert(htr_tab_stop(task), "the dock button is reachable again beside the rail")
   t.dispose()
 }
 

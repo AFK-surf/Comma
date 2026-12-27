@@ -152,10 +152,21 @@ defmodule SalixAgent.PluginCatalogContext do
   defp installed_line([]),
     do: "Currently installed Comma plugins in this Workspace: none."
 
-  defp installed_line(installed),
-    do:
+  defp installed_line(installed) do
+    line =
       "Currently installed Comma plugins in this Workspace: " <>
         Enum.map_join(installed, ", ", & &1["id"]) <> "."
+
+    [line | Enum.flat_map(installed, &installed_hint/1)] |> Enum.join("\n")
+  end
+
+  # An installed plugin whose card also signs its owner in (Feishu, Lark).
+  defp installed_hint(entry) do
+    case install_when(entry) do
+      "" -> []
+      text -> ["- #{entry["id"]}, although installed:#{text}"]
+    end
+  end
 
   defp uninstalled_section([]), do: nil
 
@@ -177,12 +188,13 @@ defmodule SalixAgent.PluginCatalogContext do
   defp entry_line(entry) do
     summary = if entry["summary"] == "", do: "", else: ": " <> entry["summary"]
 
-    install_when =
-      if entry["device_local"] == true or entry["install_when"] in [nil, ""],
-        do: "",
-        else: " Call plugin.request_install first when #{entry["install_when"]}."
+    "- #{entry["id"]} (#{entry["name"]})#{summary}#{install_when(entry)}"
+  end
 
-    "- #{entry["id"]} (#{entry["name"]})#{summary}#{install_when}"
+  defp install_when(entry) do
+    if entry["device_local"] == true or entry["install_when"] in [nil, ""],
+      do: "",
+      else: " Call plugin.request_install first when #{entry["install_when"]}."
   end
 
   defp payload(summary, content) do
@@ -199,7 +211,7 @@ defmodule SalixAgent.PluginCatalogContext do
 
   defp digest(catalog) do
     text =
-      Enum.map(catalog["installed"], &["i", &1["id"]]) ++
+      Enum.map(catalog["installed"], &["i", &1["id"], install_when(&1)]) ++
         Enum.map(catalog["uninstalled"], &["u", &1["device_local"] == true, entry_line(&1)])
 
     :crypto.hash(:sha256, Jason.encode!(text))

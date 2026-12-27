@@ -201,16 +201,30 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
           end
         end
 
-        initial = {[], conversation, handoff_limit, delivered_copies(opts[:recovered] || [])}
+        candidates = for {item, _} <- ordered, do: {copy_signature(item), item}
+        entries = MailInteraction.entries(conversation)
+
+        {covered, failures, prior} =
+          probe_copies({ctx, home, profile.user_id}, entries, candidates, candidates)
+
+        settled = settle_coverage(covered, candidates, prior)
+        errors = Enum.map(failures, fn {_, reason} -> {:error, reason} end) ++ errors
+
+        initial =
+          {[], conversation, handoff_limit, prior ++ delivered_copies(opts[:recovered] || [])}
 
         {outcomes, _, _, delivered} =
           Enum.reduce_while(ordered, initial, fn {item, message}, state ->
             {acc, conv, left, delivered} = state
             signature = copy_signature(item)
+            copy = duplicate_of(signature, delivered)
 
             cond do
-              key = duplicate_of(signature, delivered) ->
-                settle_copy(item, key)
+              item in settled or copy == :blocked ->
+                {:cont, state}
+
+              copy ->
+                settle_copy(item, copy)
                 {:cont, state}
 
               left <= 0 ->
@@ -327,11 +341,63 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
     {Enum.reverse(kept), Enum.reverse(copies)}
   end
 
+  # Only competing observations need a read before the first handoff or replay.
+  defp probe_copies({ctx, home, owner}, entries, candidates, rivals) do
+    for {sig, item} = pair <- candidates,
+        sig,
+        duplicate_of(sig, List.delete(rivals, pair)),
+        {key, obs, entry} = resolve_existing_entry(entries, item, owner),
+        is_binary(obs) and entry["message_id"] != obs and is_nil(entry["pending"]),
+        reduce: {[], [], []} do
+      {done, errors, seen} = acc ->
+        address = {ctx.group_id, home, owner, ctx.agent_id}
+
+        case ConversationServer.probe_check(address, key, obs, check_request_id(key, obs)) do
+          {:ok, false} ->
+            acc
+
+          {:ok, true} ->
+            {[{item, item} | done], errors, [{sig, key} | seen]}
+
+          {:error, reason} ->
+            {done, [{key, reason} | errors], [{sig, :blocked} | seen]}
+        end
+    end
+  end
+
+  # Keep each witness in the retry queue until its copies have closed.
+  defp settle_coverage(proofs, candidates, seen) do
+    blocked = for {sig, :blocked} <- seen, do: {sig, :blocked}
+    covered = Enum.map(proofs, &elem(&1, 0))
+    copies = delivered_copies(covered)
+
+    {settled, blocked} =
+      for {sig, item} <- candidates,
+          item not in covered,
+          key = duplicate_of(sig, copies),
+          !duplicate_of(sig, blocked),
+          reduce: {covered, blocked} do
+        {items, failed} ->
+          case settle_copy(item, key) do
+            {:ok, :quiet} -> {[item | items], failed}
+            _ -> {[item | items], [{sig, :blocked} | failed]}
+          end
+      end
+
+    for {item, cmd} <- proofs,
+        !duplicate_of(copy_signature(item), blocked),
+        do: settle_covered(item, cmd)
+
+    settled
+  end
+
   defp delivered_copies(items), do: Enum.map(items, &{copy_signature(&1), Closure.item_key(&1)})
 
   defp settle_copy(item, key) do
-    Closure.settle_if_pending([item], "duplicate", item["urgency"], item["assessment"], of: key)
-    {:ok, :quiet}
+    count =
+      Closure.settle_if_pending([item], "duplicate", item["urgency"], item["assessment"], of: key)
+
+    if count > 0, do: {:ok, :quiet}, else: {:ok, :withdrawn}
   end
 
   defp committed_copy?(conv, item, owner) do
@@ -549,7 +615,12 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
       already_routed?(routed_entries, MapSet.new(), item) ->
         case ensure_routed_earlier_fallback(workspace, home, owner, routed_entries, item) do
           :ok ->
-            Closure.settle_if_pending([item], "routed_earlier")
+            {_, _, entry} = resolve_existing_entry(routed_entries, item, owner)
+
+            if entry["covered_by"],
+              do: settle_covered(item, item),
+              else: Closure.settle_if_pending([item], "routed_earlier")
+
             {:ok, :quiet}
 
           {:error, _key, reason} ->
@@ -1288,6 +1359,10 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
             )
             |> disposed(item, :quiet_hours)
 
+          {:error, {:already_presented, _}} ->
+            settle_covered(item, item)
+            disposed({:ok, :quiet}, item, :already_routed)
+
           {:ok, %{mode: mode, entry: committed, key: routed_key, request_id: routed_request_id}} ->
             fallback_result =
               if mode == :direct do
@@ -1960,14 +2035,40 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
         job.att["close_targets"] || pending_present?(job.entry, job.key, job.obs, owner)
       end)
 
+    # A newer version can expose an older reservation. Only retire proven
+    # history here. The newer version still needs its own decision.
+    superseded =
+      for {_, %{entry: entry, key: key, obs: obs}} <- remaining,
+          old = entry["message_id"],
+          old != obs and pending_present?(entry, key, old, owner),
+          entry["request_id"] == check_request_id(key, old) do
+        {key, ConversationServer.reconcile_pending_present(address, entry, :cover_only)}
+      end
+
+    blocked =
+      for {key, {:error, reason}} <- superseded,
+          not match?({:already_presented, _}, reason),
+          into: %{},
+          do: {key, reason}
+
     prior =
       for {signature, job} <- remaining,
           signature,
           job.entry["owner_id"] == owner,
           job.entry["message_id"] == job.obs,
           is_nil(job.entry["pending"]),
-          job.entry["presented_seq"] || job.entry["home_message_id"],
-          do: {signature, job.key}
+          job.entry["presented_seq"] || job.entry["home_message_id"] || job.entry["covered_by"],
+          do: {signature, job}
+
+    earlier = for {_, job} <- prior, job.entry["covered_by"], do: {job.item, job.item}
+
+    candidates =
+      for {sig, job} <- remaining -- prior, sig, is_nil(job.entry["pending"]), do: {sig, job.item}
+
+    {covered, failures, seen} = probe_copies({ctx, home, owner}, entries, candidates, jobs)
+
+    seen = seen ++ Enum.map(prior, fn {sig, job} -> {sig, job.key} end)
+    initial = {covered ++ earlier, Map.to_list(blocked) ++ failures, seen}
 
     # Check competitors before replay. A failed commit leaves its copies pending.
     probes =
@@ -1979,7 +2080,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
     ordered = Enum.sort_by(jobs, fn {_, job} -> probes[job.key] == {:ok, false} end)
 
     {done, errors, seen} =
-      Enum.reduce(ordered, {[], [], prior}, fn {signature, job}, {done, errors, seen} = acc ->
+      Enum.reduce(ordered, initial, fn {signature, job}, {done, errors, seen} = acc ->
         %{item: item, key: key, entry: entry, att: att} = job
         cmd = entry["pending"]["command"]
         copy = duplicate_of(signature, seen)
@@ -2015,8 +2116,13 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
             acc
 
           {:ok, _} when is_binary(copy) ->
-            settle_copy(item, copy)
-            acc
+            case settle_copy(item, copy) do
+              {:ok, :quiet} -> acc
+              _ -> {done, errors, [{signature, :blocked} | seen]}
+            end
+
+          {:error, {:already_presented, _}} ->
+            {[{item, cmd} | done], errors, [{signature, key} | seen]}
 
           {:ok, committed} ->
             seen = [{signature, key} | seen]
@@ -2047,14 +2153,35 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
         end
       end)
 
+    {proofs, routed} = Enum.split_with(done, &is_tuple/1)
+    settled = settle_coverage(proofs, candidates, seen)
+
     fresh =
       for {signature, job} <- remaining,
-          job.att["outcome"] != "resolved",
+          job.att["outcome"] != "resolved" and job.item not in settled,
+          not Map.has_key?(blocked, job.key),
           duplicate_of(signature, seen) != :blocked,
           do: job.item
 
-    refreshed = if jobs == [], do: conversation, else: refresh_home(ctx, home, conversation)
-    {Enum.reverse(done), Enum.reverse(errors), fresh, refreshed}
+    refreshed =
+      if jobs == [] and superseded == [],
+        do: conversation,
+        else: refresh_home(ctx, home, conversation)
+
+    {Enum.reverse(routed) ++ Enum.map(proofs, &elem(&1, 0)), Enum.reverse(errors), fresh,
+     refreshed}
+  end
+
+  defp settle_covered(item, command) do
+    Closure.settle_if_pending(
+      [Map.delete(item, "members")],
+      "routed_earlier",
+      command["urgency"],
+      command["assessment"],
+      pool: command["pool"],
+      decision: command["decision"],
+      reason: command["reason"]
+    )
   end
 
   defp check_request_id(key, observation),
@@ -2185,6 +2312,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
             %{
               "proactive_direct" => true,
               "proactive_pool" => "code",
+              "proactive_locale" => opts[:locale],
               "source_url" => item["url"]
             }
             |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
@@ -2211,6 +2339,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
               "account_id" => item["sourceId"],
               "toolkit" => item["toolkit"],
               "service" => service,
+              "locale" => opts[:locale],
               "url" => item["url"],
               "read" => read_recipe,
               "pool" => "code"
@@ -2259,6 +2388,17 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
           )
 
           base_command
+      end
+
+    command =
+      if match?("check:" <> _, request_id) and is_map(command["direct_home"]) do
+        put_in(
+          command,
+          ["direct_home", "metadata", "generation"],
+          (command["generation"] || 0) + 1
+        )
+      else
+        command
       end
 
     with {:ok, command} <- HomeMail.retire_completed_task(command, ctx, home) do

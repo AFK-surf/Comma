@@ -145,6 +145,7 @@ export function AgentBrowserPanel({
   id,
   binding,
   onRefresh,
+  onClosed,
   place = "docked",
   onPlace,
   canDock = true,
@@ -153,13 +154,14 @@ export function AgentBrowserPanel({
   id: string;
   binding: BrowserBinding;
   onRefresh: () => void;
+  onClosed?: (() => void) | undefined;
   place?: "floating" | "docked" | "inline";
   onPlace?: ((place: "closed" | "floating" | "docked") => void) | undefined;
   /** Whether a floating panel can go into a Chat Sidebar here. */
   canDock?: boolean;
 }) {
   const messages = useCommaMessages();
-  const session = useBrowserSession(workspaceId, binding, onRefresh);
+  const session = useBrowserSession(workspaceId, binding, onRefresh, onClosed);
   const [text, setText] = useState("");
   // What the reader types in the address bar, until they go there or leave it; the tab's address otherwise.
   const [address, setAddress] = useState<string>();

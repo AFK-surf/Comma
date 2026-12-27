@@ -822,6 +822,9 @@ defmodule CommaWeb.HomeMail do
               {:ok, direct_info}
             end
 
+          {:error, {:already_presented, _}} ->
+            {:ok, nil}
+
           error ->
             error
         end

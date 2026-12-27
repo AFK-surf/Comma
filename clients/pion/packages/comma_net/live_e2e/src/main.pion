@@ -8,7 +8,7 @@
 // Then the app starts again over the same cache and never opens that chat: a second session of the same account writes to
 // it, and the message must reach this device's kept copy by `?changes=1`. The Task is deleted on the server (the client
 // has no way to: run.sh does it, asked with a `NEED_DELETE <group> <conversation>` line): the copy and the draft must go.
-// With COMMA_LIVE_PART=tasks or =faults it runs the whole app but its window instead (tasks.pion, faults.pion).
+// With COMMA_LIVE_PART=tasks, =faults or =pages it runs the whole app but its window instead (the file of that name).
 // Each step is printed with its time; a step that never came is `FAIL waiting for <its name>` (run.sh's controls go by
 // these names). Exits 0 only if every check held.
 
@@ -258,10 +258,11 @@ pub fn main(world : World) -> Int {
   if env_get(world, "COMMA_LIVE_PART") == Some("tasks") {
     return tasks_part(world, api_url, api, mail, cache)
   }
-  if env_get(world, "COMMA_LIVE_PART") == Some("faults") {
+  let part = env_get(world, "COMMA_LIVE_PART").unwrap_or("")
+  if part == "faults" || part == "pages" {
     let gate_url = env_get(world, "COMMA_LIVE_GATE").unwrap_or("")
     return match origin_of(gate_url) {
-      Some(gate) => faults_part(world, gate_url, gate, api, mail, cache)
+      Some(gate) => if part == "faults" { faults_part(world, gate_url, gate, api, mail, cache) } else { pages_part(world, gate_url, gate, api, mail, cache) }
       None => {
         io_println("COMMA_LIVE_GATE must be a loopback origin")
         2

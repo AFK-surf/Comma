@@ -164,7 +164,6 @@ let sl_cli : String = "#!/bin/sh\ncd \"$2\"\n[ \"$3\" = mcp ] || exit 1\n" +
   "done\n"
 
 test "P-474: a node that does not answer: its list, its spaces and a refresh of both end as they are given up, not at their time limit" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   // (the call, what it waits on when given up, whether the spaces were answered, what it then says)
   let held : Array[(String, String, Bool, String)] = [
     ("list", "list", false, "list failed for notes: closed"),
@@ -202,7 +201,7 @@ test "P-474: a node that does not answer: its list, its spaces and a refresh of 
 let SL_LIMIT_MS : Int64 = 8000L
 
 fn sl_call(w : World, call : String, dir : String, stop : AtomicInt) -> String {
-  let bin = dir + "/synch"
+  let bin = px_named(dir + "/synch")
   let why = if call == "list" {
     match synch_mcp_list(w, bin, dir, ["notes"], "newest", false, SL_LIMIT_MS, stop) { Ok(_) => None; Err(e) => Some(e) }
   } else if call == "spaces" {

@@ -256,12 +256,13 @@ test "a page to read names the pictures it does not draw, in a link and in a cel
   debug_assert(page_markdown(front, edited).contains("[![build](https://img.example.com/b.svg)](https://example.com/ci)"), "to edit, as written")
 }
 
-test "a page to read says what HTML holds, never its tags or a comment; the page to edit keeps them" {
+test "a page to read says what HTML in words holds and keeps HTML on lines of its own, a comment too, as written; the page to edit keeps all of it" {
   let source = "Press <kbd>K</kbd> and H<sub>2</sub>O, <span style=\"color: red\">red</span><br>next <!-- in --> end ==lit==[^1]\n\n<!-- note -->\n\n<div>x</div>\n\n<p align=\"center\"><img src=\"map.png\" alt=\"Map\" width=\"200\"></p>\n\n<p align=\"center\"><img src=\"https://img.example.com/a.png\" alt=\"Far\"></p>\n\nLast\n"
   let (front, doc) = document_page(source, read=true, named=fn(alt : String) -> String { "<" + alt + ">" })
   debug_assert(page_line_words(doc.kids[0]) == "Press K and H2O, red\nnext  end lit[1]", page_line_words(doc.kids[0]))
-  debug_assert(doc.kids[1].kind == PmKind::PmRaw && doc.kids[1].word.contains("map.png"), "its own picture")
-  debug_assert(page_line_words(doc.kids[2]) == "<Far>" && page_line_words(doc.kids[3]) == "Last" && doc.kids.length() == 4, "and nothing else")
+  debug_assert(doc.kids[1].kind == PmKind::PmRaw && doc.kids[1].word == "<!-- note -->" && doc.kids[2].kind == PmKind::PmRaw && doc.kids[2].word == "<div>x</div>", "HTML as written")
+  debug_assert(doc.kids[3].kind == PmKind::PmRaw && doc.kids[3].word.contains("map.png"), "its own picture")
+  debug_assert(page_line_words(doc.kids[4]) == "<Far>" && page_line_words(doc.kids[5]) == "Last" && doc.kids.length() == 6, "and nothing else")
   let lit = doc.kids[0].kids
   let mut on = false
   for k in lit {
@@ -270,4 +271,62 @@ test "a page to read says what HTML holds, never its tags or a comment; the page
   debug_assert(on, "on its ground")
   let edited = document_page(source).1
   debug_assert(page_markdown(front, edited).contains("<kbd>K</kbd>") && page_markdown(front, edited).contains("<!-- note -->"), "as written")
+}
+
+test "HTML on lines of its own is read in one of three ways: a picture of the document's own, one named, all else as written" {
+  let read = fn(html : String) -> String {
+    let doc = document_page("Over\n\n" + html + "\n\nUnder\n", read=true, named=fn(name : String) -> String { "named " + name }).1
+    debug_assert(page_line_words(doc.kids[0]) == "Over" && page_line_words(doc.kids[doc.kids.length() - 1]) == "Under", "the words around \{html}")
+    let out : Array[String] = []
+    for i in 1..<(doc.kids.length() - 1) {
+      let k = doc.kids[i]
+      out.push(if k.kind == PmKind::PmRaw { "kept " + k.word } else { page_line_words(k) })
+    }
+    out.join(" | ")
+  }
+  // (nothing of it lost: a comment, one of many lines, a disclosure's parts, an element that only holds a picture)
+  for html in ["<!-- note -->", "<!-- one\n\ntwo -->", "<div align=\"center\">\n  <b>x</b>\n</div>", "<hr>", "<p>Hello</p>", "<p class=\"a\"><img src=\"map.png\"></p>", "<p>See <img src=\"https://img.example.com/a.png\" alt=\"Far\"> here</p>", "<img src=\"map.png\">", "<p align=\"justify\"><img src=\"map.png\"></p>", "<p><img src=\"\"></p>"] {
+    debug_assert(read(html) == "kept " + html, "\{html}: \{read(html)}")
+  }
+  debug_assert(read("<details>\n<summary>More</summary>\n\nInner\n\n</details>") == "kept <details>\n<summary>More</summary> | Inner | kept </details>", read("<details>\n<summary>More</summary>\n\nInner\n\n</details>"))
+  // (the document's own, drawn: set to a side, given a width, a video)
+  for html in ["<p align=\"center\"><img src=\"map.png\" alt=\"Map\" width=\"200\"></p>", "<p align=\"right\"><video src=\"clip.mp4\" controls></video></p>"] {
+    debug_assert(read(html) == "kept " + html, "\{html}: \{read(html)}")
+  }
+  // (one of an address, or of its own but not as the page writes it, is named: by its words, else its address)
+  for c in [
+    ("<p align=\"center\"><img src=\"https://img.example.com/a.png\" alt=\"Far\"></p>", "Far"),
+    ("<p><img src=\"https://img.example.com/a.png\"></p>", "https://img.example.com/a.png"),
+    ("<p>\n  <img src=\"https://img.example.com/a.png\" alt=\"\" width=\"20\">\n</p>", "https://img.example.com/a.png"),
+    ("<p align=\"left\"><video src=\"https://img.example.com/c.mp4\" controls></video></p>", "https://img.example.com/c.mp4"),
+    ("<p><img src=\"map.png\" alt=\"Map\"> and more</p>", "Map"),
+  ] {
+    debug_assert(read(c.0) == "named " + c.1, "\{c.0}: \{read(c.0)}")
+  }
+}
+
+test "HTML in a list's item and in a quote is kept there on a page to read" {
+  let doc = document_page("- One\n\n  <div>x</div>\n\n> Two\n>\n> <!-- y -->\n", read=true).1
+  let item = doc.kids[0].kids[0]
+  debug_assert(item.kids.length() == 2 && item.kids[1].kind == PmKind::PmRaw && item.kids[1].word == "<div>x</div>", "in an item")
+  let quote = doc.kids[1]
+  debug_assert(quote.kids.length() == 2 && quote.kids[1].kind == PmKind::PmRaw && quote.kids[1].word == "<!-- y -->", "in a quote")
+}
+
+test "an equation in words is kept, and whether `$$` is round it, on a page to read as on one to edit; written back as it was" {
+  let md = "One $x^2$ and $$y$$ or \\(z\\), $5 and $10\n"
+  for read in [true, false] {
+    let (front, doc) = document_page(md, read~)
+    let said : Array[String] = []
+    for k in doc.kids[0].kids {
+      if k.kind == PmKind::PmText { continue }
+      match k.held[0] {
+        MdNode::MdMath(tex, display) => said.push("\{k.word} \{tex} \{display}")
+        _ => abort(k.word)
+      }
+    }
+    debug_assert(said == ["$x^2$ x^2 false", "$y$ y true", "$z$ z false"], said.join(", "))
+    debug_assert(page_line_words(doc.kids[0]) == "One $x^2$ and $y$ or $z$, $5 and $10", page_line_words(doc.kids[0]))
+    debug_assert(page_markdown(front, doc).contains("$x^2$ and $y$ or $z$"), page_markdown(front, doc))
+  }
 }

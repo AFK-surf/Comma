@@ -229,6 +229,31 @@ fn face_picture(at : view::View, m : comma_app_state::AppModel, key : () -> Stri
 }
 
 ///|
+/// The person's own picture on a face (`at`): one being sent, from its bytes, else the saved one read by its revision.
+/// The one being sent is a revision like any other (profile.ts `pending-<n>`, useProfileAvatarUrl.ts): once it is saved
+/// it stays on the face until the saved one is read, never the picture before it or the initials between; none once
+/// that read is refused, and never on another account's face.
+pub fn own_face_picture(at : view::View, m : comma_app_state::AppModel) -> () -> Option[String] {
+  let saved = face_picture(at, m, fn() { let id = m.settings_feed.get().avatar_id; if id == "" { "" } else { own_avatar_key(id) } })
+  let sent : signals::Ref[Option[(String, String)]] = signals::ref_new(None)
+  at.memo_by(fn() -> Option[String] {
+    let f = m.settings_feed.get()
+    let who = m.account.get().email
+    let here = saved()
+    let reading = f.avatar_id != "" && (match m.media_of(own_avatar_key(f.avatar_id)) { None | Some(comma_app_state::MediaState::MediaAsked) => true; _ => false })
+    if f.avatar_pending is Some(_) {
+      sent.v = match own_avatar_src(m) { Some(src) => Some((who, src)); None => None }
+    } else if !reading {
+      sent.v = None
+    }
+    match sent.v {
+      Some((whose, src)) if whose == who => Some(src)
+      _ => here
+    }
+  }, fn(a, b) { a == b })
+}
+
+///|
 /// A workspace's face in `parent` (SidebarChrome.tsx `WorkspaceAvatar`) of `size`: the person's own avatar, round, for
 /// their personal workspace (or none known: UserAvatar, their picture else their initials); a team's or a guest's on a
 /// rounded square (TeamWorkspaceAvatar.tsx): a team's org icon where it has one, else the initials of its
@@ -244,14 +269,8 @@ pub fn workspace_face(parent : view::View, m : comma_app_state::AppModel, ws : (
   }, fn(slot : view::View, team : Option[(String, String)]) -> Unit {
     match team {
       None => {
-        // (UserAvatar: the picture being sent or saved (useProfileAvatarUrl.ts), else the name's initials)
-        let saved = face_picture(slot, m, fn() { let id = m.settings_feed.get().avatar_id; if id == "" { "" } else { own_avatar_key(id) } })
-        let _ = comma_ui::avatar_node(slot, fn() { profile_shown_name(m) }, size~, src=fn() {
-          match m.settings_feed.get().avatar_pending {
-            Some(_) => own_avatar_src(m)
-            None => saved()
-          }
-        })
+        // (UserAvatar: the person's own picture, else the name's initials)
+        let _ = comma_ui::avatar_node(slot, fn() { profile_shown_name(m) }, size~, src=own_face_picture(slot, m))
       }
       Some((id, kind)) => {
         // (its name and org icon revision now, the last known kept while the workspace is not there)
@@ -552,6 +571,9 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
   let whole = ScreenFull::new(layer.node())
   screen_full.provide_is(root, Some(whole))
   screen_full.provide_is(layer.node(), Some(whole))
+  // (a chat picture's way onto the whiteboard goes over both of the window's cards)
+  let flights = BoardFlights::new(m)
+  board_flights.provide_is(root, Some(flights))
   let filled = fn() { whole.on.get() }
   // (the sidebar closed under it, by its keys or as the route goes: out)
   root.reacts(fn() { m.right_sidebar_open.get() }, fn(open : Bool) { if !open && whole.on.untracked() { whole.leave() } }, at_start=false)
@@ -750,6 +772,7 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
       })
     })
   })
+  board_flight_node(root, flights)
   // (a route beyond the shell over the frame's body: an IM claim, a document's own window)
   let _ = root.box(fn(over : view::View) -> Unit {
     // (the whole window, as the web's routes outside the shell are)

@@ -1,15 +1,9 @@
-import "comma_store"
-
 fn auto_fixture(w : World) -> String {
-  let dir = match create_exclusive_temp_dir(comma_store::temp_dir(), prefix="drive-") { Some(path) => path; None => abort("test directory") }
+  let dir = px_dir(w, "drive")
   let _ = fs_write(w, dir + "/control.token", "0123456789abcdef0123456789abcdef")
   let _ = fs_write(w, dir + "/control.sock", "sock")
   let _ = fs_write(w, dir + "/spaces", "{\"id\":\"notes\",\"source_kind\":\"filesystem\",\"source_path\":\"" + dir + "\"},{\"id\":\"off\",\"source_kind\":\"filesystem\",\"source_path\":\"" + dir + "\"},{\"id\":\"replica\",\"retention\":\"current\",\"checkout_path\":\"" + dir + "/copy\"}")
-  let _ = fs_write(w, dir + "/synch", auto_cli)
-  if proc_exec_capture(w, ["/bin/chmod", "+x", dir + "/synch"]) is Err(_) {
-    let _ = remove_tree(w, dir, [])
-    abort("CLI")
-  }
+  let _ = px_program(w, dir + "/synch", auto_cli)
   dir
 }
 
@@ -31,7 +25,6 @@ let auto_cli : String = "#!/bin/sh\nset -eu\ncd \"$2\"\nshift 2\necho \"$*\" >> 
   "esac\n"
 
 test "synch auto: refresh publishes first and adopts a new remote file once" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let dir = auto_fixture(w)
   let link = SynchLink::new()
   let stop = AtomicInt::new(0)
@@ -41,7 +34,7 @@ test "synch auto: refresh publishes first and adopts a new remote file once" (w 
     spawn(sc, fn() -> Unit {
       let st = SynchWorkerState::new(abort=stop)
       st.data_dir = dir
-      st.synch_bin = dir + "/synch"
+      st.synch_bin = px_named(dir + "/synch")
       st.spaces.push(("notes", "Notes", dir, true))
       synch_commands(w, st, link, fn(ev) {
         match ev {
@@ -105,11 +98,10 @@ test "synch auto: cancellation between status and adopt and stale completion" (w
 }
 
 test "synch auto: filtered views, single flight and attachment reads while adoption waits" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   for view in [("key:other", "newest"), ("key:own", "strict")] {
     let dir = auto_fixture(w)
     let st = SynchWorkerState::new()
-    st.synch_bin = dir + "/synch"
+    st.synch_bin = px_named(dir + "/synch")
     st.data_dir = dir
     st.spaces.push(("notes", "Notes", dir, true))
     st.spaces.push(("off", "Paused", dir, false))
@@ -158,10 +150,9 @@ test "synch auto: filtered views, single flight and attachment reads while adopt
 }
 
 test "synch auto: ordinary refreshes during status let the same transfer finish" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let dir = auto_fixture(w)
   let st = SynchWorkerState::new()
-  st.synch_bin = dir + "/synch"
+  st.synch_bin = px_named(dir + "/synch")
   st.data_dir = dir
   st.spaces.push(("notes", "Notes", dir, true))
   st.adopting = true

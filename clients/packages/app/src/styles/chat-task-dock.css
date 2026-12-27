@@ -1669,3 +1669,78 @@
     animation: none;
   }
 }
+
+@keyframes comma-chat-image-skeleton-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* Live chat image generation skeleton card (`mode: 0` normal-map + OKLCH wave).
+   Matches single-image card geometry: 320x240 (4:3), 12px radius, 0.5px hairline.
+   Total separation from the activity bubble bottom is 20px (13px clear below the
+   7px thinking-bubble tail); inside `.comma-chat-turn` we subtract the parent's
+   `--comma-chat-turn-row-gap` so the combined spacing stays exactly 20px. */
+.comma-chat-image-generating-card {
+  position: relative;
+  display: block;
+  width: min(320px, 100%);
+  max-width: 100%;
+  aspect-ratio: 4 / 3;
+  margin-top: var(--spacing-2xl);
+  border: 0.5px solid rgba(17, 24, 39, 0.12);
+  border-radius: var(--radius-xl);
+  overflow: hidden;
+  box-sizing: border-box;
+  animation: comma-chat-image-skeleton-in 220ms var(--motion-easing-smooth-out) both;
+}
+
+.comma-chat-turn > .comma-chat-image-generating-card {
+  margin-top: calc(var(--spacing-2xl) - var(--comma-chat-turn-row-gap, 0px));
+}
+
+:is(.dark, [data-theme="Dark mode"]) .comma-chat-image-generating-card {
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.comma-chat-image-generating-card--fill {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  aspect-ratio: auto;
+  margin-top: 0;
+  border: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  animation: none;
+}
+
+.comma-chat-image-generating-card-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.comma-chat-image-reveal-canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-chat-image-generating-card {
+    animation: none;
+  }
+}
+
+:root[data-comma-reduced-motion="true"] .comma-chat-image-generating-card {
+  animation: none;
+}

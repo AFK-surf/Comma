@@ -7,13 +7,12 @@ import "comma_app_state"
 import "signals"
 
 test "Drive upload: a dropped folder's files go into the same folders of this device's Drive, a link in it left out" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = dd_rig(w)
   let from = r.dir + "/drop/Photos"
   let _ = fs_mkdir_p(w, from + "/sub/deep")
   let _ = fs_write(w, from + "/a.txt", "A")
   let _ = fs_write(w, from + "/sub/deep/b.txt", "B")
-  let _ = fs_symlink(w, r.dir + "/outside", from + "/link")
+  debug_assert(px_link(w, r.dir + "/outside", from + "/link"), "a link in it")
   let _ = fs_write(w, r.dir + "/drop/one.txt", "1")
   r.m.ui.notice.set(None)
   debug_assert(r.b.drop_paths_into_drive([from, r.dir + "/drop/one.txt"]), "taken")
@@ -26,7 +25,6 @@ test "Drive upload: a dropped folder's files go into the same folders of this de
 }
 
 test "D-10 Drive upload: a dropped file that cannot be read is said: Couldn't upload" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = dd_rig(w)
   r.m.ui.notice.set(None)
   debug_assert(r.b.drop_paths_into_drive([r.dir + "/drop/none.txt"]), "taken")
@@ -36,7 +34,6 @@ test "D-10 Drive upload: a dropped file that cannot be read is said: Couldn't up
 }
 
 test "Drive upload: a picked folder's files go into the same folders of this device's Drive" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = dd_rig(w)
   r.b.picked(comma_app_state::PickFor::PickUploadFolder, [("Proj/a.txt", "A".to_bytes()), ("Proj/sub/b.txt", "B".to_bytes())])
   dd_settle(w, r)
@@ -49,9 +46,8 @@ test "Drive upload: a picked folder's files go into the same folders of this dev
 }
 
 test "D-10 Drive: this device's Drive folder that cannot be opened is said, with why" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = dd_rig(w)
-  let _ = install_synch_host(r.b, SynchLink::new(), r.dir + "/node", "", r.dir + "/synch")
+  let _ = install_synch_host(r.b, SynchLink::new(), r.dir + "/node", "", px_named(r.dir + "/synch"))
   r.m.ui.notice.set(None)
   r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalOpenRoot))
   debug_assert(dd_said(r) == ("drive_open_local_failed_title", comma_app::msg("drive_node_rejected_description")), "said: " + dd_said(r).0 + " " + dd_said(r).1)

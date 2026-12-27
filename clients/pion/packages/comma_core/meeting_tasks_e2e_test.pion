@@ -106,9 +106,9 @@ fn mt_record(h : FakeHost) -> Unit {
 }
 
 // Parts `from`..`to` answered, each checked as the slice of the file it must be.
-fn mt_parts(h : FakeHost, upload : String, from : Int, to : Int, file~ : String = MT_WAV) -> Unit {
+fn mt_parts(h : FakeHost, upload : String, from : Int, to : Int, file~ : String = MT_WAV, group~ : String = "g_1") -> Unit {
   for part in from..=to {
-    let prefix = "/v1/comma/groups/g_1/uploads/" + upload + "/parts/" + part.to_string()
+    let prefix = "/v1/comma/groups/" + group + "/uploads/" + upload + "/parts/" + part.to_string()
     let r = match h.find("PUT", prefix) {
       Some(r) => r
       None => {
@@ -129,21 +129,21 @@ fn mt_parts(h : FakeHost, upload : String, from : Int, to : Int, file~ : String 
   }
 }
 
-fn mt_upload_all(h : FakeHost, file~ : String = MT_WAV, name~ : String = MT_NAME) -> Unit {
-  debug_assert(mt_last_body(h, "POST", "/v1/comma/groups/g_1/uploads").get_i64("size") == Some(MT_SIZE), "the upload's size")
-  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/uploads", 201, "{\"upload_id\":\"up_1\",\"part_size\":8388608}"), "upload begun")
-  mt_parts(h, "up_1", 1, 8, file~)
-  mt_complete(h, name~)
+fn mt_upload_all(h : FakeHost, file~ : String = MT_WAV, name~ : String = MT_NAME, group~ : String = "g_1") -> Unit {
+  debug_assert(mt_last_body(h, "POST", "/v1/comma/groups/" + group + "/uploads").get_i64("size") == Some(MT_SIZE), "the upload's size")
+  debug_assert(h.respond("POST", "/v1/comma/groups/" + group + "/uploads", 201, "{\"upload_id\":\"up_1\",\"part_size\":8388608}"), "upload begun")
+  mt_parts(h, "up_1", 1, 8, file~, group~)
+  mt_complete(h, name~, group~)
 }
 
-fn mt_complete(h : FakeHost, name~ : String = MT_NAME) -> Unit {
-  let done = mt_last_body(h, "POST", "/v1/comma/groups/g_1/uploads/up_1/complete")
+fn mt_complete(h : FakeHost, name~ : String = MT_NAME, group~ : String = "g_1") -> Unit {
+  let done = mt_last_body(h, "POST", "/v1/comma/groups/" + group + "/uploads/up_1/complete")
   debug_assert(done.get_str("name") == Some(name), "completed under its name")
   match done.get_array("etags") {
     Some(xs) => debug_assert(xs.length() == 8 && xs[0].as_str() == Some("e1") && xs[7].as_str() == Some("e8"), "every etag in order")
     None => debug_assert(false, "etags")
   }
-  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/uploads/up_1/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-" + MT_NAME + "\",\"name\":\"" + name + "\",\"size\":" + MT_SIZE.to_string() + "}"), "completed")
+  debug_assert(h.respond("POST", "/v1/comma/groups/" + group + "/uploads/up_1/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-" + MT_NAME + "\",\"name\":\"" + name + "\",\"size\":" + MT_SIZE.to_string() + "}"), "completed")
 }
 
 fn mt_finalize(h : FakeHost, smart : Bool) -> Unit {
@@ -389,38 +389,25 @@ test "meeting journal: a journal that cannot be read holds the lane; 32 waiting 
   }
 }
 
-test "meeting e2e: a move to the current workspace waits while that meeting is being sent; once it is not, it moves" {
+test "M5: a restored or sending occurrence cannot be moved and refusal never queues a second send" {
   let h = mt_host()
   mt_record(h)
   let occ = mt_occ(h)
   mt_finalize(h, true)
-  // (restarted with the meeting in a workspace that is no longer the current one)
-  let h2 = FakeHost::new(test_host_info())
-  for k in h.store.keys() {
-    h2.store.set(k, h.store.get(k).unwrap_or(""))
-  }
-  match comma_protocol::decode_meeting_journal(h.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")) {
-    Ok(xs) => {
-      for e in xs {
-        e.workspace = Some(("ws_0", "g_0"))
-      }
-      h2.store.set(comma_protocol::MEETING_JOURNAL_KEY, comma_protocol::encode_meeting_journal(xs))
-    }
-    Err(e) => debug_assert(false, "journal: " + e)
-  }
+  let h2 = mp_restarted(h, workspaces=LOST_BOTH)
   h2.files.set(MT_WAV, MT_SIZE)
-  h2.start()
-  mt_sign_in(h2, "u_1", workspaces="{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"},{\"group_id\":\"g_0\",\"id\":\"ws_0\",\"name\":\"Team\",\"status\":\"ready\"}]}")
-  h2.cmd(CoreCmd::Meeting(MeetingCmd::Retry(false, "", false)))
-  debug_assert(mt_count(h2, "POST", "/v1/comma/groups/g_0/uploads") == 1, "sent to its own workspace: " + mt_pending(h2) + " " + mt_state(h2) + " " + mt_sent(h2))
-  h2.cmd(CoreCmd::Meeting(MeetingCmd::Retry(true, occ, true)))
-  debug_assert(h2.core.meeting_entries()[0].occurrence_id == occ && mt_count(h2, "POST", "/v1/comma/groups/g_1/uploads") == 0 && mt_count(h2, "POST", "/v1/comma/groups/g_1/meeting-tasks") == 0, "not moved while its send runs")
-  debug_assert(h2.respond("POST", "/v1/comma/groups/g_0/uploads", 403, "{\"error\":\"forbidden\"}"), "the send ends")
-  // (the Retry's own send, queued behind it, runs next and ends too)
-  debug_assert(h2.respond("POST", "/v1/comma/groups/g_0/uploads", 403, "{\"error\":\"forbidden\"}"), "the queued send ends")
-  h2.cmd(CoreCmd::Meeting(MeetingCmd::Retry(true, occ, true)))
-  let moved = h2.core.meeting_entries()[0]
-  debug_assert(moved.occurrence_id != occ && moved.workspace == Some(("ws_1", "g_1")), "moved once its send ended")
+  h2.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  mp_cmd(h2, MeetingCmd::Retry(false, "", false))
+  debug_assert(mt_count(h2, "POST", MT_UPLOADS) == 1, "resumed in its own workspace")
+  mp_cmd(h2, MeetingCmd::Retry(true, occ, true))
+  debug_assert(h2.respond("POST", MT_UPLOADS, 403, "{}"), "first upload refused")
+  mp_cmd(h2, MeetingCmd::Retry(true, occ, true))
+  debug_assert(mt_count(h2, "POST", MT_UPLOADS) == 1 && mt_count(h2, "POST", MP_TASKS) == 0, "no resend or discard")
+  debug_assert(mt_count(h2, "POST", "/v1/comma/groups/g_t/meeting-tasks") == 0 && mp_entry(h2, occ).workspace == Some(("ws_1", "g_1")), "no new owner")
+  let p = h2.core.meeting_pending()[0]
+  debug_assert(p.status == "error" && p.error != "" && p.source_path == MT_WAV, "original file and visible reason")
+  mp_cmd(h2, MeetingCmd::Retry(true, occ, false))
+  debug_assert(mt_count(h2, "POST", MT_UPLOADS) == 2, "explicit original retry remains available")
 }
 
 test "meeting e2e: a recording larger than the server takes is failed as such, never sent" {
@@ -732,6 +719,7 @@ test "meeting Drive: what a recording is saved as: in Drive only where its own w
   for c in [
     ("team", "{\"data\":[" + row + ",\"kind\":\"team\"}]}", "drive=false|listed=true"),
     ("gone", "{\"data\":[{\"group_id\":\"g_9\",\"id\":\"ws_9\",\"name\":\"Mine\",\"status\":\"ready\"}]}", "drive=false|listed=true"),
+    ("reassigned group", "{\"data\":[" + row.replace("g_1", "g_other") + "}]}", "drive=false|listed=true"),
     ("personal", "{\"data\":[" + row + "}]}", "drive=true|listed=true"),
   ] {
     let h2 = FakeHost::new(test_host_info())
@@ -797,35 +785,204 @@ test "meeting Drive: one a crash left is recovered as the file it was kept as, f
   debug_assert(e.occurrence_id == occ && f.source_path == MT_M4A && f.recording.space == "comma-drive" && e.capture_path == "", "the same Task's: " + f.source_path)
 }
 
-test "meeting Drive: moved to a workspace without a Drive, its recording stays named where it is and its outputs are kept apart, on this device" {
-  let h = mt_host()
-  mt_record(h)
-  h.files.set(MT_M4A, MT_SIZE)
-  h.cmd(CoreCmd::Meeting(MeetingCmd::Finalize(MT_KEY, MT_M4A, MT_M4A_NAME, MT_SIZE, MT_MS, 1, 16000, true, "comma-drive")))
-  let h2 = FakeHost::new(test_host_info())
-  match comma_protocol::decode_meeting_journal(h.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")) {
-    Ok(xs) => {
-      for e in xs {
-        e.workspace = Some(("ws_0", "g_0"))
-      }
-      h2.store.set(comma_protocol::MEETING_JOURNAL_KEY, comma_protocol::encode_meeting_journal(xs))
-    }
-    Err(e) => debug_assert(false, "journal: " + e)
-  }
+test "M5: only a durable move closes the old empty Task, the recording stays on its original Drive" {
+  let h2 = lost_host()
+  mt_record(h2)
+  let old = mt_occ(h2)
   h2.files.set(MT_M4A, MT_SIZE)
-  h2.start()
-  mt_sign_in(h2, "u_1", workspaces="{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lab\",\"kind\":\"team\",\"status\":\"ready\"}]}")
-  h2.cmd(CoreCmd::Meeting(MeetingCmd::Retry(true, h2.core.meeting_entries()[0].occurrence_id, true)))
+  mp_cmd(h2, MeetingCmd::Finalize(MT_KEY, MT_M4A, MT_M4A_NAME, MT_SIZE, MT_MS, 1, 16000, true, "comma-drive"))
+  debug_assert(h2.respond("POST", MT_UPLOADS, 403, "{}"), "first upload refused before the first part")
+  h2.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  let tasks = "/v1/comma/groups/g_t/meeting-tasks"
+  h2.store_fails = true
+  mp_cmd(h2, MeetingCmd::Retry(true, old, true))
+  h2.store_fails = false
+  debug_assert(mt_occ(h2) == old && mt_count(h2, "POST", MP_TASKS + "/" + old) == 1 && mt_count(h2, "POST", tasks) == 0, "refused store closes nothing")
+  h2.store_keep_held = true
+  mp_cmd(h2, MeetingCmd::Retry(true, old, true))
+  debug_assert(mt_occ(h2) == old && mt_count(h2, "POST", MP_TASKS + "/" + old) == 1 && mt_count(h2, "POST", tasks) == 0, "no HTTP before the acknowledgement")
+  let disk = mp_restarted(h2, workspaces=LOST_BOTH).core.meeting_entries()[0]
+  debug_assert(disk.workspace == Some(("ws_t", "g_t")) && disk.occurrence_id != old, "one durable new owner")
+  h2.answer_kept()
   let e = h2.core.meeting_entries()[0]
-  debug_assert(e.workspace == Some(("ws_1", "g_1")), "moved: " + mt_sent(h2))
+  debug_assert(e.workspace == Some(("ws_t", "g_t")) && e.occurrence_id == disk.occurrence_id && mt_occ(h2) == e.occurrence_id, "moved once")
+  debug_assert(mp_told(h2, old) == "discard" && mt_count(h2, "POST", tasks) == 1, "then close and enter")
   debug_assert(mt_final(e).recording.space == "comma-drive", "its file is where it was: " + mt_final(e).recording.space)
   let occ = e.occurrence_id
-  let _ = h2.respond("POST", "/v1/comma/groups/g_1/meeting-tasks", 200, mt_receipt(occ, "awaiting_recording", 0))
-  mt_upload_all(h2, file=MT_M4A, name=MT_M4A_NAME)
-  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ, 200, mt_receipt(occ, "processing", 2)), "accepted: " + mt_sent(h2))
+  let _ = h2.respond("POST", tasks, 200, mt_team_receipt(occ, "awaiting_recording", 0))
+  mt_upload_all(h2, file=MT_M4A, name=MT_M4A_NAME, group="g_t")
+  debug_assert(h2.respond("POST", tasks + "/" + occ, 200, mt_team_receipt(occ, "processing", 2)), "accepted: " + mt_sent(h2))
   let task = "{\"status\":\"active\",\"title\":\"x\",\"messages\":[" + mt_agent_files("m_1", 5, ["Meeting 2023-11-15 06.13-06.47.summary.md"]) + "]}"
-  debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/conversations/t_m", 200, task), "the Task read: " + mt_sent(h2))
-  debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/conversations/t_m/messages/m_1/attachments/0", 200, "Notes"), "its summary read")
+  debug_assert(h2.respond("GET", "/v1/comma/groups/g_t/conversations/t_team", 200, task), "the Task read: " + mt_sent(h2))
+  debug_assert(h2.respond("GET", "/v1/comma/groups/g_t/conversations/t_team/messages/m_1/attachments/0", 200, "Notes"), "its summary read")
   let ws = h2.core.meeting_take_writes()
   debug_assert(ws.length() == 1 && ws[0].apart && ws[0].space == "" && ws[0].path == "recording/2023-11-15/" + MT_M4A_NAME, "never into the person's Drive")
+}
+
+fn mt_team_receipt(occ : String, phase : String, version : Int) -> String {
+  mt_receipt(occ, phase, version).replace("g_1", "g_t").replace("t_m", "t_team")
+}
+
+test "M4: accepting an old offer rotates its empty Task and freezes the new group through finalization" {
+  let h = lost_host()
+  h.files.set(MT_WAV, MT_SIZE)
+  let key = "zoom:offer"
+  let old = mp_entered(h, key, "Zoom")
+  h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  mp_cmd(h, MeetingCmd::Capture(key, "Zoom", 0, false, MT_WAV))
+  let occ = h.core.meeting_occurrence(key)
+  debug_assert(occ != old && mp_action(h, old) == "dismiss" && mp_entry(h, old).capture_path == "", "old empty Task closed")
+  debug_assert(mp_entry(h, occ).workspace == Some(("ws_t", "g_t")) && mp_entry(h, occ).capture_path == MT_WAV, "owns path in the accepted workspace")
+  debug_assert(h.core.meeting_keep_as(key, MT_WAV) is Some(keep) && !keep.drive, "the team recording stays out of personal Drive")
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(h.respond("POST", MP_TASKS + "/" + old, 200, mt_receipt(old, "dismissed", 1)), "old card dismissed")
+  let tasks = "/v1/comma/groups/g_t/meeting-tasks"
+  debug_assert(h.respond("POST", tasks, 200, mt_team_receipt(occ, "awaiting_recording", 0)), "team Task entered")
+  debug_assert(h.respond("POST", tasks + "/" + occ, 200, mt_team_receipt(occ, "recording", 1)), "team capture")
+  mp_cmd(h, MeetingCmd::Finalize(key, MT_WAV, MT_NAME, MT_SIZE, MT_MS, 1, 16000, false, ""))
+  mt_upload_all(h, group="g_t")
+  debug_assert(h.respond("POST", tasks + "/" + occ, 200, mt_team_receipt(occ, "saved", 2)), "team finalize")
+  debug_assert(mt_count(h, "POST", MT_UPLOADS) == 0 && h.core.meeting_pending().length() == 0, "never uploaded to the old group")
+}
+
+test "M4: queued Enter and Capture keep their dispatch group while the journal is held" {
+  for old in [true, false] {
+    let h = lost_host()
+    reread(h, LOST_BOTH.replace("]}", ",{\"group_id\":\"g_c\",\"id\":\"ws_c\",\"name\":\"Third\",\"kind\":\"team\",\"status\":\"ready\"}]}"))
+    h.store_keep_held = true
+    mp_cmd(h, MeetingCmd::Enter("manual:other:1", "", 0, false))
+    if old { mp_cmd(h, MeetingCmd::Enter("zoom:2", "Zoom", 0, false)) }
+    h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+    if !old { mp_cmd(h, MeetingCmd::Enter("zoom:2", "Zoom", 0, false)) }
+    mp_cmd(h, MeetingCmd::Capture("zoom:2", "Zoom", 0, false, MP_WAV))
+    h.cmd(CoreCmd::SelectWorkspace("ws_c"))
+    debug_assert(h.core.current_workspace() == Some("ws_c"), "third workspace selected")
+    h.answer_kept()
+    let occ = h.core.meeting_occurrence("zoom:2")
+    debug_assert(mp_entry(h, occ).workspace == Some(("ws_t", "g_t")) && mp_entry(h, occ).capture_path == MP_WAV, "bound at the click, before the acknowledgement")
+    debug_assert(mp_entry(mp_restarted(h), occ).workspace == Some(("ws_t", "g_t")), "also durable")
+    debug_assert(mt_count(h, "POST", "/v1/comma/groups/g_c/meeting-tasks") == 0, "no Task in the later workspace")
+  }
+}
+
+test "M4: loss of a team never lets an ordinary retry guess a new destination" {
+  let h = lost_host()
+  h.files.set(MT_WAV, MT_SIZE)
+  h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  reread(h, LOST_MINE)
+  mp_cmd(h, MeetingCmd::Capture(MT_KEY, "", 0, false, MT_WAV))
+  let occ = mt_occ(h)
+  mt_finalize(h, false)
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  mp_cmd(h, MeetingCmd::Retry(true, occ, false))
+  debug_assert(mt_state(h) == "error/" && mt_count(h, "POST", MP_TASKS) == 0 && mt_count(h, "POST", MT_UPLOADS) == 0, "explicit failure, no personal copy")
+  debug_assert(mp_entry(h, occ).workspace != Some(("ws_1", "g_1")) && h.core.meeting_pending()[0].source_path == MT_WAV, "original file remains available")
+}
+
+test "M5: lost finalize reply and lost request both forbid a second destination, the original retry is idempotent" {
+  for delivered in [false, true] {
+    let h = lost_host()
+    h.files.set(MT_WAV, MT_SIZE)
+    mt_record(h)
+    let occ = mt_occ(h)
+    let path = MP_TASKS + "/" + occ
+    mt_finalize(h, false)
+    mt_upload_all(h)
+    let first = mt_last_body(h, "POST", path)
+    let original = rp_last_body(h, "POST", path)
+    let uploaded = mp_entry(mp_restarted(h), occ).uploaded
+    debug_assert(uploaded is Some(u) && u.group_id == "g_1" && u.local_file_ref == MT_WAV && u.size == MT_SIZE, "uploaded object already durable")
+    debug_assert(first.get_str("action") == Some("finalize") && first.get_i64("version") == Some(2L), "finalize sent")
+    // Server records a version once. Dropping the request or just the reply looks identical on the device.
+    let accepted : Map[String, String] = Map::new()
+    let accept = fn() {
+      let req = match h.find("POST", path) { Some(s) => s.req; None => abort("missing finalize") }
+      let body = req.body.unwrap_or("")
+      debug_assert(req.path == path && body == original, "same group, occurrence, version, recording and uploaded path")
+      accepted.set(req.path, body)
+    }
+    if delivered { accept() }
+    h.advance(comma_protocol::REQUEST_TIMEOUT_MS)
+    debug_assert(mt_state(h) == "error/" && h.core.meeting.op is None, "request timed out")
+    h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+    let sent = h.sent.length()
+    mp_cmd(h, MeetingCmd::Retry(true, occ, true))
+    debug_assert(mt_occ(h) == occ && h.sent.length() == sent && h.core.meeting_pending()[0].source_path == MT_WAV, "move refused immediately")
+    debug_assert(accepted.contains(path) == delivered && mp_told(h, occ) == "finalize", "old Task never discarded")
+    mp_cmd(h, MeetingCmd::Retry(true, occ, false))
+    debug_assert(count_exact(h, "POST", path) == 3, "recording plus the two finalizes")
+    debug_assert(count_exact(h, "POST", MT_UPLOADS) == 1 && count_exact(h, "POST", MT_UPLOADS + "/up_1/complete") == 1, "one upload start and one completion")
+    debug_assert(mt_count(h, "PUT", MT_UPLOADS) == 8 && mp_entry(h, occ).uploaded == uploaded, "no repeated part or new object")
+    debug_assert(mt_count(h, "POST", "/v1/comma/groups/g_t/meeting-tasks") == 0 && mt_count(h, "POST", "/v1/comma/groups/g_t/uploads") == 0, "no second destination")
+    accept()
+    debug_assert(h.respond("POST", path, 200, mt_receipt(occ, "saved", 2)), "original Task confirmed")
+    debug_assert(accepted.keys().length() == 1 && mt_state(h) == "synced/" && h.core.meeting_pending().length() == 0, "one confirmed destination")
+  }
+}
+
+test "M5: an unsaved final cannot be moved or sent until an explicit retry in the original group" {
+  let h = lost_host()
+  h.files.set(MT_WAV, MT_SIZE)
+  mt_record(h)
+  let occ = mt_occ(h)
+  h.store_fails = true
+  mt_finalize(h, false)
+  h.store_fails = false
+  h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  let n = h.sent.length()
+  mp_cmd(h, MeetingCmd::Retry(true, occ, true))
+  debug_assert(h.sent.length() == n && mt_occ(h) == occ && h.core.meeting_pending()[0].status == "error", "not silently saved or moved")
+  mp_cmd(h, MeetingCmd::Retry(true, occ, false))
+  debug_assert(mt_count(h, "POST", MT_UPLOADS) == 1, "explicit retry in original group")
+}
+
+test "M5: closed v2 and mismatched receipts never report a saved recording or hold the next meeting" {
+  for bad in ["discarded", "dismissed", "task", "group", "occurrence", "version", "saving"] {
+    let h = mt_host()
+    mt_record(h)
+    let occ = mt_occ(h)
+    mt_finalize(h, true)
+    mt_upload_all(h)
+    let good = mt_receipt(occ, "processing", 2)
+    let body = match bad {
+      "task" => good.replace("t_m", "other_task")
+      "group" => good.replace("g_1", "g_t")
+      "occurrence" => good.replace(occ, "other_occurrence_0000")
+      "version" => mt_receipt(occ, "processing", 1)
+      _ => mt_receipt(occ, bad, 2)
+    }
+    debug_assert(h.respond("POST", MP_TASKS + "/" + occ, 200, body), "answered")
+    debug_assert(mt_state(h) == "error/" && h.core.meeting.op is None && h.core.meeting_pending()[0].status == "error", "never saved: " + bad)
+    let _ = mp_entered(h, "teams:next", "Teams")
+    mp_cmd(h, MeetingCmd::Retry(true, occ, false))
+    debug_assert(h.respond("POST", MP_TASKS + "/" + occ, 200, good) && mt_state(h) == "synced/", "retry confirms the same Task")
+  }
+}
+
+test "M10: five stalled attempts exhaust the budget despite new upload ids, another meeting can still send" {
+  let h = mt_host()
+  mt_record(h)
+  mt_finalize(h, false)
+  for i in 0..=MEETING_RETRY_DELAYS_MS.length() {
+    let id = "upload_" + i.to_string()
+    debug_assert(h.respond("POST", MT_UPLOADS, 201, "{\"upload_id\":\"" + id + "\",\"part_size\":8388608}"), "new id")
+    let part = MT_UPLOADS + "/" + id + "/parts/1"
+    debug_assert(h.respond("PUT", part, 503, "{}"), "zero bytes accepted")
+    let attempts = mt_count(h, "PUT", MT_UPLOADS)
+    if i == 0 {
+      let other = mp_entered(h, "zoom:during", "Zoom")
+      debug_assert(mp_entry(h, other).receipt.is_some() && mt_state(h) == "error/", "another Task enters during the first backoff")
+    }
+    if i < MEETING_RETRY_DELAYS_MS.length() {
+      h.advance(MEETING_RETRY_DELAYS_MS[i] - 1L)
+      debug_assert(mt_count(h, "PUT", MT_UPLOADS) == attempts, "not early")
+      h.advance(1L)
+      debug_assert(h.respond("PUT", part, 404, "{}"), "resumed id expired")
+    } else {
+      h.advance(300000L)
+      debug_assert(mt_count(h, "PUT", MT_UPLOADS) == attempts && h.core.meeting.op is None, "no more retries")
+    }
+  }
+  debug_assert(mt_state(h) == "error/" && h.core.meeting_pending()[0].status == "error", "one visible failure")
+  let _ = mp_entered(h, "teams:next", "Teams")
 }

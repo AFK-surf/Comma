@@ -24,6 +24,7 @@ import {
   OpenAiIcon,
   SettingsSliderHorizontalIcon,
   SquareCursorIcon,
+  StatusWaitingIcon,
 } from "../icons";
 import { InputField } from "../input";
 import { ScrollArea } from "../scroll-area";
@@ -40,7 +41,6 @@ import { cx } from "../utils";
 import type { TaskView } from "../task-board";
 import {
   TASK_STATUS_COLUMNS,
-  taskNeutralIcon,
   taskStatusLabel,
   type TaskStatusBucket,
   type TaskWorker,
@@ -392,7 +392,7 @@ function TaskStatusFilter({
               appearance="sidebar"
               contentClassName="h-8"
               gutter="none"
-              icon={taskNeutralIcon()}
+              icon={<StatusWaitingIcon />}
               id="status"
               shortcut={<ChevronRightSmallIcon className="size-4" />}
             >

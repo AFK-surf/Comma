@@ -37,9 +37,9 @@ fn page_marks(m : EdMarks, code : Bool) -> Array[PmMark] {
   out
 }
 
-fn page_words(nodes : Array[MdNode]) -> Array[PmNode] {
+fn page_words(nodes : Array[MdNode], read : Bool) -> Array[PmNode] {
   let runs : Array[(EdRun, EdMarks)] = []
-  editor_runs(nodes, no_marks(), runs)
+  editor_runs(nodes, no_marks(), runs, read~)
   let out : Array[PmNode] = []
   for r in runs {
     let marks = page_marks(r.1, r.0 is EdRun::EdCode(_))
@@ -53,8 +53,8 @@ fn page_words(nodes : Array[MdNode]) -> Array[PmNode] {
   out
 }
 
-fn page_line(nodes : Array[MdNode]) -> PmNode {
-  pm_node(PmKind::PmParagraph, page_words(nodes))
+fn page_line(nodes : Array[MdNode], read : Bool) -> PmNode {
+  pm_node(PmKind::PmParagraph, page_words(nodes, read))
 }
 
 // (an item's blocks: the first of them is always a paragraph)
@@ -81,7 +81,7 @@ fn page_list(start : Int, items : Array[Array[MdNode]], read : Bool) -> PmNode {
   let kids : Array[PmNode] = []
   for i, item in items {
     let (kind, done, blocks) = match tasks[i] {
-      Some((done, words)) if all || read => (PmKind::PmTask, done, [page_line(words)])
+      Some((done, words)) if all || read => (PmKind::PmTask, done, [page_line(words, read)])
       _ => (PmKind::PmItem, false, [])
     }
     for k in blocks.length()..<item.length() {
@@ -94,12 +94,12 @@ fn page_list(start : Int, items : Array[Array[MdNode]], read : Bool) -> PmNode {
 
 fn page_block(node : MdNode, out : Array[PmNode], read : Bool) -> Unit {
   match node {
-    MdNode::MdText(t) => if trim_all(t, written=true) != "" { out.push(page_line([node])) }
-    MdNode::MdHeading(level, words) => out.push(pm_node(PmKind::PmHeading, page_words(words), num=if level < 1 { 1 } else if level > 6 { 6 } else { level }))
+    MdNode::MdText(t) => if trim_all(t, written=true) != "" { out.push(page_line([node], read)) }
+    MdNode::MdHeading(level, words) => out.push(pm_node(PmKind::PmHeading, page_words(words, read), num=if level < 1 { 1 } else if level > 6 { 6 } else { level }))
     MdNode::MdWords(words) => {
       let pictures = only_pictures(words)
       if pictures == 0 {
-        out.push(page_line(words))
+        out.push(page_line(words, read))
         return
       }
       for w in words {
@@ -137,7 +137,7 @@ fn page_block(node : MdNode, out : Array[PmNode], read : Bool) -> Unit {
             past.push(MdNode::MdWords(cell.words))
             continue
           }
-          cells.push(pm_node(if r == 0 { PmKind::PmHead } else { PmKind::PmCell }, [page_line(cell.words)], word=cell.align))
+          cells.push(pm_node(if r == 0 { PmKind::PmHead } else { PmKind::PmCell }, [page_line(cell.words, read)], word=cell.align))
         }
         if cells.length() > 0 {
           kids.push(pm_node(PmKind::PmRow, cells, word=blocks_markdown(past).join("\n"), held=past))
@@ -269,7 +269,7 @@ fn tree_block(n : PmNode, out : Array[MdNode]) -> Unit {
 
 ///|
 /// A document's front matter as written, and its page for the editor; `read`: to read alone (`editor_doc`), where a
-/// picture that is not drawn is what `named` says for its words, and HTML is what is between its tags.
+/// picture that is not drawn is what `named` says for its words, and HTML in words is what is between its tags.
 pub fn document_page(markdown : String, read~ : Bool = false, named~ : (String) -> String = fn(alt : String) -> String { alt }) -> (String, PmNode) {
   let (front, page) = document_parts(markdown)
   let nodes = document_tree(page)
@@ -295,8 +295,8 @@ fn own_pictures(n : MdNode) -> Array[MdNode] {
   }
 }
 
-// (a line's words to read: every picture in them is named, an address never loaded; HTML is what is between its tags; what
-// the editor has no mark for is as written, a highlight on its ground)
+// (a line's words to read: every picture in them is named, an address never loaded; HTML is what is between its tags; an
+// equation is kept, to be drawn; what else the editor has no mark for is as written, a highlight on its ground)
 fn words_read(words : Array[MdNode], named : (String) -> String) -> Array[MdNode] {
   let out : Array[MdNode] = []
   let marked = fn(by : String, kids : Array[MdNode]) -> Unit {
@@ -320,30 +320,33 @@ fn words_read(words : Array[MdNode], named : (String) -> String) -> Array[MdNode
       }
       MdNode::MdTag(tag) => if tag_name(tag) == "br" { out.push(MdNode::MdBreak) }
       MdNode::MdNote(id) => out.push(MdNode::MdText("[" + id + "]"))
-      MdNode::MdMath(tex) => out.push(MdNode::MdText("$" + tex + "$"))
       _ => out.push(w)
     }
   }
   out
 }
 
-// (a picture written as HTML, to be sized or set to a side: its address and its words)
-fn html_picture(html : String) -> Option[(String, String)] {
-  let said = fn(name : String) -> String {
-    let at = find_str(html, 0, " " + name + "=\"")
-    if at < 0 { return "" }
-    let from = at + name.length() + 3
-    let e = find_str(html, from, "\"")
-    if e < 0 { "" } else { part(html, from, e) }
+// (what a picture written as HTML is named by: its words, else its address; None where the HTML does not begin as one.
+// MarkdownStream.tsx `pictureHtml`: `^<p(?: align="(?:left|center|right)")?>\s*<(?:img|video) src="([^"]+)"(?: alt="([^"]*)")?`)
+fn html_picture_name(html : String) -> Option[String] {
+  let t = trim_all(html, written=true)
+  let mut i = -1
+  for open in ["<p>", "<p align=\"left\">", "<p align=\"center\">", "<p align=\"right\">"] {
+    if t.starts_with(open) { i = open.length() }
   }
-  if !html.starts_with("<p") || !(html.contains("<img ") || html.contains("<video ")) || said("src") == "" {
-    return None
-  }
-  Some((said("src"), said("alt")))
+  if i < 0 { return None }
+  i = skip_space(t, i, written=true)
+  i += if str_at(t, i, "<img src=\"") { 10 } else if str_at(t, i, "<video src=\"") { 12 } else { return None }
+  let e = find_str(t, i, "\"")
+  if e <= i { return None }
+  let alt = " alt=\""
+  let z = if str_at(t, e + 1, alt) { find_str(t, e + 1 + alt.length(), "\"") } else { -1 }
+  let words = if z < 0 { "" } else { part(t, e + 1 + alt.length(), z) }
+  Some(if words != "" { words } else { part(t, i, e) })
 }
 
 // (blocks to read: a picture of the document's own is drawn, as a block between the words before it and those after it;
-// any other is named; HTML of its own lines, which says nothing here, is left out)
+// any other is named; other HTML on lines of its own, a comment too, is kept and shown as written: `htmlPolicy="escape"`)
 fn blocks_read(nodes : Array[MdNode], named : (String) -> String) -> Array[MdNode] {
   let out : Array[MdNode] = []
   for n in nodes {
@@ -383,10 +386,9 @@ fn blocks_read(nodes : Array[MdNode], named : (String) -> String) -> Array[MdNod
         out.push(MdNode::MdList(start, read))
       }
       MdNode::MdHtml(html) =>
-        match html_picture(html) {
-          Some((src, _)) if is_document_file(plain_address(src)) => out.push(n)
-          Some((_, alt)) => out.push(MdNode::MdWords([MdNode::MdText(named(alt))]))
-          None => ()
+        match html_picture_name(html) {
+          Some(name) if picture_html(html) is None => out.push(MdNode::MdWords([MdNode::MdText(named(name))]))
+          _ => out.push(n)
         }
       MdNode::MdQuote(kids) => out.push(MdNode::MdQuote(blocks_read(kids, named)))
       MdNode::MdTable(rows) => {

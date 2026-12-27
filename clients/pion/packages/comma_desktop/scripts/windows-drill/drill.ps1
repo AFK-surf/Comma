@@ -414,14 +414,22 @@ $SelfUpdate = {
     if (-not $aHolds) { Start-Sleep -Milliseconds 500 }
   }
   Verdict "4g" "held: a real station launcher (A) holds run\station.lock" $aHolds "A pid $($A.Id), exited: $($A.HasExited); its status: $aSaid; the previous station ended $($Summary['station_outlives_app_s']) s after the app was killed"
+  # Earlier hops can leave retry lines in the same log that B appends to.
+  $StationRetries = {
+    Get-ChildItem -LiteralPath $AppLogDir -Filter "log-*.log" -File -ErrorAction SilentlyContinue |
+      Select-String -Pattern "station:.*trying again" -ErrorAction SilentlyContinue
+  }
+  $priorRetries = @(& $StationRetries).Count
   $heldAt = Get-Date
   $null = Start-Process -FilePath (Join-Path $InstallRoot $ExeName) -PassThru
   $null = Wait-Sq "2.0.0-pion.4" 60
   # (B's first start retires the connection files it finds (retire_leftovers, main's own, for another PR): the one placed
   # before B is noted only; the one whose hash counts is placed once B says it tries again)
-  $logDir = $AppLogDir
   $d = (Get-Date).AddSeconds(40); $retrying = $false
-  while (-not $retrying -and (Get-Date) -lt $d) { $retrying = @(Get-ChildItem -LiteralPath $logDir -Filter "log-*.log" -File -ErrorAction SilentlyContinue | Where-Object { (Get-Content -Raw -LiteralPath $_.FullName -ErrorAction SilentlyContinue) -match "station:.*trying again" }).Count -gt 0; if (-not $retrying) { Start-Sleep -Milliseconds 500 } }
+  while (-not $retrying -and (Get-Date) -lt $d) {
+    $retrying = @(& $StationRetries).Count -gt $priorRetries
+    if (-not $retrying) { Start-Sleep -Milliseconds 500 }
+  }
   $Summary["held_preplaced_config_survives_first_start"] = Test-Path -LiteralPath $AConf
   $AConf2 = Join-Path $inst "ws-drill-a2.json"
   [System.IO.File]::WriteAllText($AConf2, [System.IO.File]::ReadAllText((Join-Path $Work "a-conf.json")))

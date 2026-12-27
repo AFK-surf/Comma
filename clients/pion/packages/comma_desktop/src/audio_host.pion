@@ -444,42 +444,47 @@ pub fn WavSink::open(w : World, path : String, rate : Int, channels : Int) -> Re
   WavSink::open_at(path, rate, channels)
 }
 
-fn WavSink::flush_disk(self : WavSink) -> Unit {
+fn write_pcm(h : Int, raw : String, len : Int) -> Int {
+  let result = unsafe { comma_wav_write(h, raw.as_cstr(), len) }
+  let _ = raw.length()
+  result
+}
+
+fn WavSink::flush_disk(self : WavSink, write~ : (Int, String, Int) -> Int = write_pcm) -> Unit {
   if self.file_h <= 0 || self.used <= 0 || self.write_err {
     return
   }
   let raw = self.chunk.to_string()
-  if (unsafe { comma_wav_write(self.file_h, raw.as_cstr(), self.used) }) != 0 {
+  if write(self.file_h, raw, self.used) != 0 {
     self.write_err = true
   }
-  let _ = raw.length()
   self.used = 0
 }
 
 ///|
 /// Flushes buffered PCM samples to disk so an unexpected crash preserves recorded audio for header repair.
-pub fn WavSink::sync_disk(self : WavSink) -> Unit {
+pub fn WavSink::sync_disk(self : WavSink, flush~ : (Int) -> Int = fn(h : Int) { unsafe { comma_wav_flush(h) } }) -> Unit {
   if self.file_h <= 0 {
     return
   }
   self.flush_disk()
-  if !self.write_err {
-    let _ = unsafe { comma_wav_flush(self.file_h) }
+  if !self.write_err && flush(self.file_h) != 0 {
+    self.write_err = true
   }
 }
 
 ///|
 /// Finalizes a streaming WAV file in place by patching exact RIFF and data lengths and closing the file.
-pub fn WavSink::finalize_file(self : WavSink) -> Result[WavSummary, String] {
+pub fn WavSink::finalize_file(self : WavSink, write~ : (Int, String, Int) -> Int = write_pcm) -> Result[WavSummary, String] {
   if self.file_h <= 0 {
     return Err("recording file is not open")
   }
-  self.flush_disk()
+  self.flush_disk(write~)
   let h = self.file_h
   self.file_h = 0
   if self.write_err {
-    unsafe { comma_wav_discard(h, self.file_path.as_cstr()) }
-    let _ = self.file_path.length()
+    // A short fwrite can still have appended whole frames. Close without unlinking.
+    unsafe { comma_wav_discard(h, "".as_cstr()) }
     return Err("failed while writing recording")
   }
   let data_bytes = self.samples * 2L
@@ -499,9 +504,11 @@ pub fn WavSink::discard_file(self : WavSink) -> Unit {
 }
 
 fn WavSink::put(self : WavSink, v : Int) -> Unit {
+  if self.write_err { return }
   if self.used + 2 > CHUNK_BYTES {
     if self.file_h > 0 {
       self.flush_disk()
+      if self.write_err { return }
     } else {
       self.chunks.push(self.chunk)
       self.chunk = Bytes::new(CHUNK_BYTES)
@@ -781,6 +788,8 @@ pub enum AudioEv {
   Saved(String, Int64, ImmArray[Byte])
   // Mid-recording stream drop after audio was already captured: partial WAV is finalized & kept, with explicit failure reason.
   SavedInterrupted(String, Int64, ImmArray[Byte], String)
+  // The meeting's WAV is still on disk, but its header could not be verified.
+  RepairFailed(String)
   NoAudio
   Cancelled
   // (no microphone can be opened)
@@ -837,11 +846,11 @@ pub fn inspect_wav_file(w : World, path : String) -> WavInspect {
       let u32 = fn(i : Int) -> Int64 { h[i].to_int().to_int64() | (h[i + 1].to_int().to_int64() << 8) | (h[i + 2].to_int().to_int64() << 16) | (h[i + 3].to_int().to_int64() << 24) }
       let rate = u32(24).to_int()
       let ch = u16(22)
-      let declared = u32(40)
-      let data = if declared == 0L || declared > size - 44L { size - 44L } else { declared }
-      if data <= 0L {
-        WavInspect::ConfirmedEmpty
-      } else if rate <= 0 || ch <= 0 {
+      // Only our mono 16-bit PCM layout. A successful repair call alone proves neither length.
+      let data = size - 44L
+      if u32(0) != 0x46464952L || u32(8) != 0x45564157L || u32(12) != 0x20746D66L || u32(36) != 0x61746164L ||
+        u32(16) != 16L || u16(20) != 1 || ch != 1 || rate <= 0 || u32(28) != rate.to_int64() * 2L ||
+        u16(32) != 2 || u16(34) != 16 || data % 2L != 0L || u32(4) != size - 8L || u32(40) != data {
         WavInspect::ReadFailed("invalid_header")
       } else {
         WavInspect::Valid(size, rate, ch, data)
@@ -853,7 +862,13 @@ pub fn inspect_wav_file(w : World, path : String) -> WavInspect {
 fn inspect_all(w : World, paths : ImmArray[String]) -> ImmArray[(String, WavInspect)] {
   let out : Array[(String, WavInspect)] = []
   for p in paths.to_array() {
-    out.push((p, inspect_wav_file(w, p)))
+    let check = inspect_wav_file(w, p)
+    if check == WavInspect::ReadFailed("invalid_header") {
+      let _ = repair_wav_file(p)
+      out.push((p, inspect_wav_file(w, p)))
+    } else {
+      out.push((p, check))
+    }
   }
   out.to_imm()
 }
@@ -1345,7 +1360,7 @@ fn take_prefix(q : Array[Double], n : Int) -> Array[Double] {
 // - System loopback denied/unavailable, mic OK: continues recording mic and emits `SystemAudioDegraded(reason)`.
 // - Mic denied/unavailable, system loopback OK: continues recording system audio and emits `MicUnavailable`.
 // - Both unavailable/denied (and not muted): emits `Denied`/`Unavailable` cleanly with zero fake audio.
-fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl : AtomicInt, mic_queue : ui::EventQueue[String], emit : (AudioEv) -> Unit) -> Unit {
+fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl : AtomicInt, mic_queue : ui::EventQueue[String], emit : (AudioEv) -> Unit, system_frames~ : (Int, Int) -> Array[Double] = scripted_system_frames) -> Unit {
   let mut cur_dev = device
   let mut mic_muted = cur_dev == "off"
   if ctl.load() >= 2 {
@@ -1526,7 +1541,7 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
         if !mic_muted {
           mic_raw = scripted_frames(fed, n)
         }
-        sys_raw = scripted_system_frames(fed, n)
+        sys_raw = system_frames(fed, n)
         fed = fed + n
       }
     } else {
@@ -1595,7 +1610,7 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
     }
 
     // While paused: drain and discard incoming audio from both tracks and clear mix queues so tracks stay aligned on resume.
-    if c == 1 {
+    if c == 1 || ctl.load() == 1 {
       if !was_paused {
         was_paused = true
         mic_q.clear()
@@ -1674,6 +1689,7 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
         sink.sync_disk()
         since_sync = 0
       }
+      if sink.write_err { break }
       if since_level >= level_every {
         let lm = frame_level(level_mic)
         let ls = frame_level(level_sys)
@@ -1691,7 +1707,7 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
   }
 
   // Drain any trailing buffered samples into the final mix on clean Stop (ctl == 2) or mid-stream failure.
-  if (ctl.load() == 2 || failed != "") && (mic_q.length() > 0 || sys_q.length() > 0) {
+  if !sink.write_err && (ctl.load() == 2 || failed != "") && (mic_q.length() > 0 || sys_q.length() > 0) {
     let m_tail = take_prefix(mic_q, mic_q.length())
     let s_tail = take_prefix(sys_q, sys_q.length())
     let mixed = mix_mono(MonoPcm::{ sample_rate: WAV_TARGET_RATE, samples: m_tail }, MonoPcm::{ sample_rate: WAV_TARGET_RATE, samples: s_tail })
@@ -1705,6 +1721,12 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
     unsafe { comma_audio_close(sys_h) }
   }
   unsafe { ptr_free(buf) }
+  finish_meeting(w, sink, ctl, failed, emit)
+}
+
+// Stop owns the file. For an interrupted write only the closed, re-read file can say how much survived.
+fn finish_meeting(w : World, sink : WavSink, ctl : AtomicInt, failed : String, emit : (AudioEv) -> Unit, write~ : (Int, String, Int) -> Int = write_pcm) -> Unit {
+  let path = sink.file_path
   if failed != "" && sink.samples == 0L {
     sink.discard_file()
     emit(AudioEv::Failed(failed))
@@ -1720,26 +1742,31 @@ fn record_meeting(w : World, device : String, path : String, scripted : Int, ctl
     emit(AudioEv::NoAudio)
     return
   }
-  match sink.finalize_file() {
-    Ok(summary) => {
-      let small : Array[Byte] = []
-      if summary.byte_length + 44 <= comma_host::ATTACH_FILE_MAX {
-        match fs_read_bytes(w, path) {
-          Ok(wav) => {
-            for i in 0..<wav.length() {
-              small.push(wav[i])
-            }
-          }
-          Err(_) => ()
-        }
-      }
-      if failed != "" {
-        emit(AudioEv::SavedInterrupted(path, summary.duration_ms, small.to_imm(), failed))
-      } else {
-        emit(AudioEv::Saved(path, summary.duration_ms, small.to_imm()))
+  let mut reason = failed
+  let summary = match sink.finalize_file(write~) {
+    Ok(summary) => summary
+    Err(why) => {
+      let _ = repair_wav_file(path)
+      reason = why
+      match inspect_wav_file(w, path) {
+        WavInspect::Valid(_, rate, 1, data) if rate == sink.out_rate && data <= sink.samples * 2L =>
+          WavSummary::{ byte_length: data.to_int(), channels: 1, duration_ms: data * 1000L / (rate.to_int64() * 2L), sample_rate: rate }
+        WavInspect::ConfirmedEmpty => return emit(AudioEv::NoAudio)
+        _ => return emit(AudioEv::RepairFailed(path))
       }
     }
-    Err(e) => emit(AudioEv::Failed("the recording could not be kept: " + e))
+  }
+  let small : Array[Byte] = []
+  if summary.byte_length + 44 <= comma_host::ATTACH_FILE_MAX {
+    match fs_read_bytes(w, path) {
+      Ok(wav) => { for i in 0..<wav.length() { small.push(wav[i]) } }
+      Err(_) => ()
+    }
+  }
+  if reason != "" {
+    emit(AudioEv::SavedInterrupted(path, summary.duration_ms, small.to_imm(), reason))
+  } else {
+    emit(AudioEv::Saved(path, summary.duration_ms, small.to_imm()))
   }
 }
 
@@ -1776,6 +1803,7 @@ pub struct AudioHost {
   pub mut selected_mic : String
   pub mut active_path : String
   mut dictation : Bool
+  mut detached : Bool
   // The dictation recording now was given up: whatever its capture still says is dropped, its file with it.
   mut dictation_cancelled : Bool
   // The kept recording whose words are waited on ("" none): given up, it goes too, whatever is recorded by then.
@@ -1815,6 +1843,7 @@ pub fn AudioHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[AudioCm
     selected_mic: "",
     active_path: "",
     dictation: false,
+    detached: false,
     dictation_cancelled: false,
     dictation_pending_path: "",
     live,
@@ -1843,15 +1872,18 @@ pub fn AudioHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[AudioCm
 /// subdirectory under `self.dir`, e.g. `recording/<YYYY-MM-DD>`; `capture_system`: dual-track system audio loopback +
 /// microphone mixed via `mix_mono`). False where one is under way already.
 pub fn AudioHost::start(self : AudioHost, device~ : String = "", dictation~ : Bool = true, sub_dir~ : String = "", capture_system~ : Bool = false) -> Bool {
-  if signals::untracked(fn() { self.phase.get() }) != RecPhase::RecIdle {
-    return false
-  }
+  self.prepare(dictation, sub_dir) && self.launch(device, capture_system)
+}
+
+// Reserve the path and accept controls, without opening either the file or a device.
+fn AudioHost::prepare(self : AudioHost, dictation : Bool, sub_dir : String) -> Bool {
+  if signals::untracked(fn() { self.phase.get() }) != RecPhase::RecIdle { return false }
   self.seq = self.seq + 1
   self.ctl = AtomicInt::new(0)
-  let done = AtomicInt::new(0)
-  self.done = done
+  self.done = AtomicInt::new(1)
   self.mic_queue = ui::EventQueue::new()
   self.dictation = dictation
+  self.detached = false
   self.dictation_cancelled = false
   if dictation {
     self.dictation_pending_path = ""
@@ -1862,6 +1894,20 @@ pub fn AudioHost::start(self : AudioHost, device~ : String = "", dictation~ : Bo
   let folder = if sub_dir == "" { self.dir } else { self.dir + "/" + sub_dir }
   let path = folder + "/" + RECORDING_PREFIX + suffix + ".wav"
   self.active_path = path
+  true
+}
+
+fn AudioHost::release_start(self : AudioHost) -> Unit {
+  self.active_path = ""
+  self.done.store(1)
+  self.phase.set(RecPhase::RecIdle)
+}
+
+fn AudioHost::launch(self : AudioHost, device : String, capture_system : Bool) -> Bool {
+  let path = self.active_path
+  let dictation = self.dictation
+  let done = AtomicInt::new(0)
+  self.done = done
   let cmd = if capture_system && !dictation {
     AudioCmd::RecordMeetingLive(device, path, self.scripted, self.ctl, self.mic_queue)
   } else if dictation && self.live is Some(l) {
@@ -1871,8 +1917,7 @@ pub fn AudioHost::start(self : AudioHost, device~ : String = "", dictation~ : Bo
   }
   if !self.worker.send(cmd) {
     self.drop_live()
-    self.active_path = ""
-    self.phase.set(RecPhase::RecIdle)
+    self.release_start()
     return false
   }
   let _ = self.worker.send(AudioCmd::Ended(done))
@@ -1880,20 +1925,22 @@ pub fn AudioHost::start(self : AudioHost, device~ : String = "", dictation~ : Bo
 }
 
 ///|
-/// Paused (only while it records).
+/// The worker can still be opening its devices. Only Started advances the starting phase.
 pub fn AudioHost::pause(self : AudioHost) -> Unit {
-  if signals::untracked(fn() { self.phase.get() }) == RecPhase::RecRecording {
+  let p = signals::untracked(fn() { self.phase.get() })
+  if (p == RecPhase::RecRecording || p == RecPhase::RecStarting) && self.ctl.load() == 0 {
     self.ctl.store(1)
-    self.phase.set(RecPhase::RecPaused)
+    if p == RecPhase::RecRecording { self.phase.set(RecPhase::RecPaused) }
   }
 }
 
 ///|
 /// Resumed (only while paused).
 pub fn AudioHost::resume(self : AudioHost) -> Unit {
-  if signals::untracked(fn() { self.phase.get() }) == RecPhase::RecPaused {
+  let p = signals::untracked(fn() { self.phase.get() })
+  if (p == RecPhase::RecPaused || p == RecPhase::RecStarting) && self.ctl.load() == 1 {
     self.ctl.store(0)
-    self.phase.set(RecPhase::RecRecording)
+    if p == RecPhase::RecPaused { self.phase.set(RecPhase::RecRecording) }
   }
 }
 
@@ -1912,6 +1959,8 @@ pub fn AudioHost::stop(self : AudioHost) -> Unit {
 /// Cancelled: nothing kept. Where the capture has ended already, a dictation's file goes at once.
 pub fn AudioHost::cancel(self : AudioHost) -> Unit {
   let p = signals::untracked(fn() { self.phase.get() })
+  // Once a meeting has accepted Stop, logout cannot turn the worker's remaining save into deletion.
+  if !self.dictation && (p == RecPhase::RecStopping || self.ctl.load() == 2) { return }
   if p != RecPhase::RecIdle {
     self.dictation_cancelled = self.dictation
     if !self.ended() {
@@ -2059,16 +2108,18 @@ pub fn AudioHost::list_devices(self : AudioHost) -> Unit {
 /// Scans the recordings directory to repair any crash-interrupted WAV headers (`notify`: true when user-initiated).
 /// Skips `self.active_path` while a recording is in progress so an unfinalized live WAV is never falsely repaired.
 pub fn AudioHost::repair_recordings(self : AudioHost, notify~ : Bool = false, epoch~ : Int = 0) -> Unit {
-  if self.dir == "" {
-    if notify {
-      self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingFolderOpening(false))))
-    }
-    return
+  if !self.try_repair(notify, epoch) && notify {
+    self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingFolderOpening(false))))
+    self.bridge.model.say(comma_app::msg("settings_meeting_recovery_folder_failed"), tone=comma_app_state::NoticeTone::NoticeFailed)
   }
+}
+
+fn AudioHost::try_repair(self : AudioHost, notify : Bool, epoch : Int) -> Bool {
+  if self.dir == "" { return false }
   let skip = if signals::untracked(fn() { self.phase.get() }) == RecPhase::RecIdle { "" } else { self.active_path }
   match self.util_worker {
-    Some(uw) => { let _ = uw.send(AudioUtilCmd::RepairRecordings(self.dir, skip, notify, epoch)) }
-    None => { let _ = self.worker.send(AudioCmd::RepairRecordings(self.dir, skip, notify, epoch)) }
+    Some(uw) => uw.send(AudioUtilCmd::RepairRecordings(self.dir, skip, notify, epoch))
+    None => self.worker.send(AudioCmd::RepairRecordings(self.dir, skip, notify, epoch))
   }
 }
 
@@ -2087,10 +2138,10 @@ pub fn AudioHost::select_mic(self : AudioHost, id : String) -> Unit {
 
 ///|
 /// The recordings' files read for their sizes and formats, on the utility thread (`AudioEv::Inspected` with `tag`).
-pub fn AudioHost::inspect(self : AudioHost, tag : String, paths : Array[String]) -> Unit {
+pub fn AudioHost::inspect(self : AudioHost, tag : String, paths : Array[String]) -> Bool {
   match self.util_worker {
-    Some(uw) => { let _ = uw.send(AudioUtilCmd::Inspect(tag, paths.to_imm())) }
-    None => { let _ = self.worker.send(AudioCmd::Inspect(tag, paths.to_imm())) }
+    Some(uw) => uw.send(AudioUtilCmd::Inspect(tag, paths.to_imm()))
+    None => self.worker.send(AudioCmd::Inspect(tag, paths.to_imm()))
   }
 }
 
@@ -2146,6 +2197,15 @@ pub fn AudioHost::heard(self : AudioHost, ev : AudioEv) -> Unit {
 }
 
 fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
+  // A departed account still owns the file. Suppress the former session's live UI until its worker ends.
+  if self.detached {
+    match ev {
+      AudioEv::Started(_, _) | AudioEv::Level(_) | AudioEv::MeetingLevels(_, _) | AudioEv::SystemAccess(_) |
+      AudioEv::MicSwitchFailed(_) | AudioEv::SystemAudioDegraded(_) | AudioEv::MicUnavailable | AudioEv::MicRestored |
+      AudioEv::TracksChanged(_, _) | AudioEv::NoInput => return
+      _ => ()
+    }
+  }
   // (a dictation's capture over with nothing to transcribe: nothing is heard live any more either)
   if self.dictation {
     match ev {
@@ -2187,7 +2247,7 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
   match ev {
     AudioEv::Started(_, _) =>
     if signals::untracked(fn() { self.phase.get() }) == RecPhase::RecStarting {
-      self.phase.set(RecPhase::RecRecording)
+      self.phase.set(if self.ctl.load() == 1 { RecPhase::RecPaused } else { RecPhase::RecRecording })
       if self.dictation && self.live is Some(l) { l.began() }
     }
     AudioEv::LiveJammed => if self.dictation && self.live is Some(l) { l.fail() }
@@ -2323,8 +2383,18 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
         return
       }
       self.last_bytes = small
+      if self.detached { return }
       self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingCaptureIssue(why))))
       notice(comma_app::msg("recording_interrupted_partial", args=[("reason", why)]), comma_app_state::NoticeTone::NoticeFailed)
+    }
+    AudioEv::RepairFailed(path) => {
+      self.active_path = ""
+      self.phase.set(RecPhase::RecIdle)
+      self.level.set(0.0)
+      unwire_meeting()
+      self.last_path = path
+      self.last_said = "repair_failed"
+      self.last_bytes = ImmArray::new()
     }
     AudioEv::NoAudio => {
       self.active_path = ""

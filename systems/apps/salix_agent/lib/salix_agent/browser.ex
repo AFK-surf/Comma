@@ -7,6 +7,7 @@ defmodule SalixAgent.Browser do
   @capture_size {1200, 630}
   # Failures before any input reached the page release admission at once.
   @local_failures ~w(driver_busy invalid_input invalid_url stale_element tab_not_found unsupported_operation target_not_found ambiguous_target wait_timeout dialog_open not_on_app_store_connect)
+  @read_operations ~w(tabs snapshot screenshot wait)
   def owner(ctx) do
     agent = ctx.agent_id
 
@@ -111,23 +112,74 @@ defmodule SalixAgent.Browser do
         end
 
       holder ->
-        with {:ok, token} <-
-               BrowserSettings.unseal(holder.token_ciphertext, holder.credential_scope),
-             {:ok, status} <- provider().status(holder, token) do
-          case status do
-            :active ->
-              :ok
-
-            :expired ->
-              with {:ok, _} <- BrowserBindings.expire(holder) do
-                Driver.stop(holder)
-                SalixAgent.CapabilityRequests.complete_browser_control(holder, "closed")
-                :ok
-              end
-          end
+        case expire_if_gone(holder) do
+          {:ok, :active} -> :ok
+          {:ok, :expired} -> :ok
+          {:error, :browser_operation_superseded} -> :ok
+          error -> error
         end
     end
   end
+
+  @doc """
+  Reconciles a ready binding whose driver is no longer alive against the
+  provider. If the provider confirms `:expired`, closes the binding and
+  completes any pending browser control handoff.
+  """
+  def reconcile_expired(%{status: "ready", provider_id: id} = row) when is_binary(id) do
+    if match?({:ok, _}, Driver.observe(row)) do
+      {:ok, :active}
+    else
+      expire_if_gone(row)
+    end
+  rescue
+    _ -> {:error, :browser_unavailable}
+  catch
+    :exit, _ -> {:error, :browser_outcome_unknown}
+  end
+
+  def reconcile_expired(_), do: {:ok, :active}
+
+  defp expire_if_gone(%{provider_id: id} = row) when is_binary(id) do
+    with {:ok, token} <- BrowserSettings.unseal(row.token_ciphertext, row.credential_scope),
+         {:ok, status} <- provider().status(row, token) do
+      case status do
+        :active ->
+          {:ok, :active}
+
+        :expired ->
+          case BrowserBindings.expire(row) do
+            {:ok, _} ->
+              Driver.stop(row)
+              SalixAgent.CapabilityRequests.complete_browser_control(row, "closed")
+              {:ok, :expired}
+
+            {:error, :browser_operation_superseded} ->
+              case BrowserBindings.get(row) do
+                nil ->
+                  SalixAgent.CapabilityRequests.complete_browser_control(row, "closed")
+                  {:ok, :expired}
+
+                %{status: "closed"} ->
+                  SalixAgent.CapabilityRequests.complete_browser_control(row, "closed")
+                  {:ok, :expired}
+
+                _ ->
+                  {:error, :browser_operation_superseded}
+              end
+
+            error ->
+              error
+          end
+      end
+    end
+  rescue
+    _ -> {:error, :browser_unavailable}
+  catch
+    :exit, _ -> {:error, :browser_outcome_unknown}
+  end
+
+  defp expire_if_gone(_), do: {:ok, :active}
 
   defp open_current(owner, settings) do
     case BrowserBindings.get(owner) do
@@ -182,7 +234,12 @@ defmodule SalixAgent.Browser do
       if principal == :asc_provision, do: :agent, else: principal
 
     with {:ok, row} <- BrowserBindings.claim(owner, claim_principal, operation) do
-      result = dispatch(row, operation, args, principal)
+      result =
+        try do
+          dispatch(row, operation, args, principal)
+        catch
+          :exit, _ -> {:error, :browser_outcome_unknown}
+        end
 
       case result do
         {:ok, value, updates} ->
@@ -197,20 +254,43 @@ defmodule SalixAgent.Browser do
             {:ok, Map.merge(BrowserBindings.public(final), value)}
           end
 
-        {:error, reason} when reason in [:browser_outcome_unknown, :browser_driver_unavailable] ->
-          {:error, reason}
+        {:error, :browser_driver_unavailable} ->
+          # Driver was never reached, so no remote mutation ran. Expire if the
+          # provider session is gone; otherwise release admission so callers can retry.
+          case expire_if_gone(row) do
+            {:ok, :expired} ->
+              {:error, :browser_not_ready}
+
+            _ ->
+              BrowserBindings.finish(row, %{})
+              {:error, :browser_driver_unavailable}
+          end
+
+        {:error, :browser_outcome_unknown} when operation in @read_operations ->
+          case expire_if_gone(row) do
+            {:ok, :expired} ->
+              {:error, :browser_not_ready}
+
+            _ ->
+              BrowserBindings.finish(row, %{})
+              {:error, :browser_outcome_unknown}
+          end
+
+        {:error, :browser_outcome_unknown} ->
+          {:error, :browser_outcome_unknown}
 
         {:error, reason, details} when reason in @local_failures ->
           BrowserBindings.finish(row, %{})
           {:error, reason, details}
 
         {:error, reason, _} ->
+          if operation in @read_operations, do: BrowserBindings.finish(row, %{})
           {:error, reason}
 
         {:error, reason} ->
           # Provider errors can follow a remote effect. Only explicit local
-          # validation errors release admission. All others require close.
-          if reason in [:browser_driver_busy | @local_failures] do
+          # validation errors (and read-only queries) release admission.
+          if operation in @read_operations or reason in [:browser_driver_busy | @local_failures] do
             BrowserBindings.finish(row, %{})
           end
 

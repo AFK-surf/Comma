@@ -52,6 +52,8 @@ test "native probe: a request that did not end as given up is told, by its step,
   let c = native_cancels(w, 3, after=-1, each_ms=300)
   debug_assert(c.tries == 3 && c.other.length() == 3, "each: " + native_list(c.other))
   for i, step in ["connect: ", "lookup: ", "reply: "] { debug_assert(c.other[i].starts_with(step), c.other[i]) }
+  // (at the probe's own limit, not whenever the system gives a connect up)
+  debug_assert(c.other[0] == "connect: connect timed out", c.other[0])
   debug_assert(!native_said("[]", true, c).1, "not well")
 }
 
@@ -86,6 +88,21 @@ test "native probe: a request that fails before it is given up, or is never give
 test "native probe: out of its time it ends, and says how far it came" (w : World) {
   let c = native_cancels(w, 200, limit_ms=300)
   debug_assert(c.tries < 200 && c.other.length() == 1 && c.other[0].starts_with("out of time"), native_list(c.other))
+}
+
+test "native probe: the handles are waited for while they fall, and no longer than its time" {
+  for x in [
+    // (falling to `most`; stopped falling; its time up at once, and after two looks)
+    ("falls", [9, 8, 7, 5, 4], 5, 99, 5, 3),
+    ("stopped", [9, 8], 5, 99, 8, 11),
+    ("late", [9, 8, 7, 5], 5, 0, 9, 0),
+    ("late then", [9, 8, 7, 5], 5, 2, 7, 2),
+  ] {
+    let (what, counts, most, late_after, left, pauses) = x
+    let mut at = 0
+    let n = native_settled(most, fn() { counts[if at < counts.length() { at } else { counts.length() - 1 }] }, fn() { at >= late_after }, fn() { at = at + 1 })
+    debug_assert(n == left && at == pauses, "\{what}: \{n} after \{at}")
+  }
 }
 
 test "native probe: names are looked up as before once it ends" (w : World) {

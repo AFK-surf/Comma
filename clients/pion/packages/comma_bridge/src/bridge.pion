@@ -200,6 +200,7 @@ pub struct Bridge {
   mut drive_opened : Bool
   mut drive_ver : Int
   mut agent_browser_ver : Int
+  mut agent_browser_gone_seq : Int
   mut agent_browser_watch : (String, String, String)
   mut home_browser_participant : (String, String, String)
   mut last_refreshed_browser_req_id : String
@@ -376,6 +377,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     drive_opened: false,
     drive_ver: -1,
     agent_browser_ver: -1,
+    agent_browser_gone_seq: 0,
     agent_browser_watch: ("", "", ""),
     home_browser_participant: ("", "", ""),
     last_refreshed_browser_req_id: "",
@@ -853,6 +855,7 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.drive_opened = false
   self.drive_ver = -1
   self.agent_browser_ver = -1
+  self.agent_browser_gone_seq = 0
   self.agent_browser_watch = ("", "", "")
   self.home_browser_participant = ("", "", "")
   self.last_refreshed_browser_req_id = ""

@@ -6,12 +6,17 @@ import {
   type ChatPanelImageCompareImage,
   type ChatPanelImageGroupImage,
 } from "@comma/ui/components/chat-panel";
-import { useContext, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ChatAttachment,
   ChatImagePreviewRef,
   LocalFilePreview,
 } from "@comma/core/chat";
+import {
+  ChatImageGeneratingCard,
+  ChatImageRevealOverlay,
+} from "../activity/ChatImageGeneratingCard";
+import { ChatImageRevealContext } from "../activity/chatImageGenerationLifecycle";
 import { MessageInlineVideo } from "../inline/MessageInlineVideo";
 import type { BeforeAfterImagePair } from "../rows/assistant/messageMarkdownImages";
 import { ThreadFileSourceContext } from "../threadContexts";
@@ -57,6 +62,12 @@ export function MessageAttachments({
   // place; a user's own files keep their pills.
   const inlineMediaSection = section === "all";
   const sourceContext = useContext(ThreadFileSourceContext);
+  const revealContext = useContext(ChatImageRevealContext);
+  const shouldRevealMessage =
+    fromAgent &&
+    inlineMediaSection &&
+    revealContext?.revealMessageIds.has(messageId) === true;
+  const completedRevealImageIdsRef = useRef<Set<string>>(new Set());
   // The mounted message owns the deck and its loaded images. Scrolling only
   // gates unfinished acquisitions; it must not reset the presentation.
   const [imageGroupExpanded, setImageGroupExpanded] = useState(false);
@@ -107,30 +118,127 @@ export function MessageAttachments({
     targets.previewImages.map((item) => [item.position, item] as const)
   );
   const pendingPreviewKeySet = new Set(pendingPreviewKeys);
-  const readyGroupImages = groupedPreviews.flatMap(({ image, position }) =>
-    comparedPositions.has(position) || pendingPairPositions.has(position) ? [] : [image]
+  const readyGroupEntries = groupedPreviews.flatMap((entry) =>
+    comparedPositions.has(entry.position) || pendingPairPositions.has(entry.position)
+      ? []
+      : [entry]
   );
-  const showProgressiveGroup = imageGroupSettled || readyGroupImages.length > 0;
-  const displayImages: ChatPanelImageGroupImage[] = showProgressiveGroup
-    ? attachments.flatMap<ChatPanelImageGroupImage>((attachment, position) => {
+  const showProgressiveGroup = imageGroupSettled || readyGroupEntries.length > 0;
+  const rawDisplayEntries = showProgressiveGroup
+    ? attachments.flatMap<
+        | {
+            kind: "ready";
+            position: number;
+            imageId: string;
+            ready: ImagePreviews["groupedPreviews"][number];
+          }
+        | {
+            kind: "loading";
+            position: number;
+            imageId: string;
+            attachment: ChatAttachment;
+          }
+      >((attachment, position) => {
         if (!showImages || !targets.imagePositions.has(position)) return [];
         if (comparedPositions.has(position) || pendingPairPositions.has(position))
           return [];
         const ready = groupedPreviewByPosition.get(position);
-        if (ready) return [ready.image];
+        if (ready) {
+          return [
+            {
+              kind: "ready",
+              position,
+              imageId: imageCardId(messageId, ready.image, position),
+              ready,
+            },
+          ];
+        }
         if (imageGroupSettled) return [];
         const previewImage = previewImageByPosition.get(position);
         if (!previewImage || !pendingPreviewKeySet.has(previewImage.key)) return [];
         return [
           {
-            alt: attachmentLabel(attachment, messagesApi),
-            id: `${messageId}:${position}`,
-            loading: true,
-            src: "",
+            kind: "loading",
+            position,
+            imageId: `${messageId}:${position}`,
+            attachment,
           },
         ];
       })
     : [];
+  // Matches ChatPanelImageGroup's collapsed stack visibility: >3 images in a
+  // collapsed stack only paint the front card and the first two fanned cards
+  // (indices 0..2); deeper cards stay hidden (`paintsImage = false`) and must
+  // neither hold overlays nor block `markRevealed`.
+  const collapsedStackVisibleLimit =
+    rawDisplayEntries.length > 3 && !imageGroupExpanded ? 3 : rawDisplayEntries.length;
+  const visibleRevealIdsKey = rawDisplayEntries
+    .flatMap((entry, visibleIndex) =>
+      entry.kind === "ready" && visibleIndex < collapsedStackVisibleLimit
+        ? [entry.imageId]
+        : []
+    )
+    .join("\n");
+  const visibleRevealIds = useMemo(
+    () => (visibleRevealIdsKey ? visibleRevealIdsKey.split("\n") : []),
+    [visibleRevealIdsKey]
+  );
+  const markRevealedIfComplete = useCallback(() => {
+    if (!shouldRevealMessage || !imageGroupSettled) return;
+    if (visibleRevealIds.every((id) => completedRevealImageIdsRef.current.has(id))) {
+      revealContext?.markRevealed(messageId);
+    }
+  }, [
+    imageGroupSettled,
+    messageId,
+    revealContext,
+    shouldRevealMessage,
+    visibleRevealIds,
+  ]);
+  const handleImageRevealComplete = useCallback(
+    (imageId: string) => {
+      completedRevealImageIdsRef.current.add(imageId);
+      markRevealedIfComplete();
+    },
+    [markRevealedIfComplete]
+  );
+  useEffect(() => {
+    markRevealedIfComplete();
+  }, [markRevealedIfComplete]);
+  const displayImages: ChatPanelImageGroupImage[] = rawDisplayEntries.map(
+    (entry, visibleIndex) => {
+      const isVisibleSlot = visibleIndex < collapsedStackVisibleLimit;
+      if (entry.kind === "ready") {
+        if (
+          shouldRevealMessage &&
+          isVisibleSlot &&
+          !completedRevealImageIdsRef.current.has(entry.imageId)
+        ) {
+          return {
+            ...entry.ready.image,
+            overlay: (
+              <ChatImageRevealOverlay
+                nodeId={entry.imageId}
+                onComplete={() => handleImageRevealComplete(entry.imageId)}
+              />
+            ),
+          };
+        }
+        return entry.ready.image;
+      }
+      return {
+        alt: attachmentLabel(entry.attachment, messagesApi),
+        id: entry.imageId,
+        loading: true,
+        src: "",
+        ...(shouldRevealMessage && isVisibleSlot
+          ? {
+              overlay: <ChatImageGeneratingCard fill nodeId={entry.imageId} />,
+            }
+          : {}),
+      };
+    }
+  );
   const nonImageAttachments =
     section === "images"
       ? []
@@ -199,6 +307,13 @@ export function MessageAttachments({
           align={inlineMediaSection ? "start" : "end"}
           count={placeholderImageCount}
           expanded={imageGroupExpanded}
+          renderCardOverlay={
+            shouldRevealMessage
+              ? (index) => (
+                  <ChatImageGeneratingCard fill nodeId={`${messageId}:${index}`} />
+                )
+              : undefined
+          }
         />
       ) : null}
       {sourceContext
@@ -276,6 +391,14 @@ export function MessageAttachments({
       ) : null}
     </div>
   );
+}
+
+function imageCardId(
+  messageId: string,
+  image: { id?: string | undefined },
+  position: number
+): string {
+  return image.id ?? `${messageId}:${position}`;
 }
 
 function comparedImage(

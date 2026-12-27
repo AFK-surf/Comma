@@ -882,6 +882,10 @@ pub struct AppModel {
   mut landing : Bool
   // The Drive files a sidebar tab held as the last action ended (`drive_follow`): one no tab holds now is let go.
   drive_held : Array[String]
+  // Each one's name as it was last listed: what its tab says once the file is out of the listing, deleted on another
+  // computer. (ChatSidebarDrivePreview `name` is the one it was opened by; a tab here says a new name as it is listed, so
+  // it keeps that one, never the one before it.)
+  drive_names : Map[String, String]
   // The host's live Inbox (None: the Inbox lists the tasks), how often its next page was asked for, Home's Router
   // chat's unread replies, and Drive's spaces as a signal (`spaces` holds the same, for what reads it once).
   inbox_feed : signals::Signal[Option[InboxFeed]]
@@ -1195,6 +1199,7 @@ pub fn AppModel::new(
     tasks_known: false,
     landing: false,
     drive_held: [],
+    drive_names: Map::new(),
     inbox_feed: signals::signal(None),
     inbox_more: signals::signal(0),
     router_unread: signals::signal(0L),
@@ -2463,6 +2468,10 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         self.inbox_unread_only.set(false)
         self.more.work.links.set([])
         self.sidebar_forget()
+        self.agent_browser.set(agent_browser_empty())
+        self.agent_browser_frame.set(agent_browser_frame_empty())
+        // (the picture it was sending is its own: never on a face made for the next one before that one's feed comes)
+        self.settings_feed.set(SettingsFeed::{ ..signals::untracked(fn() { self.settings_feed.get() }), avatar_id: "", avatar_pending: None })
       }
       // P1-5: Direct SignedIn(A) -> SignedIn(B) switch clears A's onboarding & assistant state BEFORE publishing B's user_id
       // so reactive onboarding triggers observe onboarding == None for B.
@@ -2703,6 +2712,8 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.ui.workspaces.set([])
       self.ui.workspace_id.set("")
       self.sidebar_forget()
+      self.agent_browser.set(agent_browser_empty())
+      self.agent_browser_frame.set(agent_browser_frame_empty())
       self.ui.notice.set(None)
       self.ui.notice_queue.set([])
       self.ui.notices_gone.set([])
@@ -2798,6 +2809,8 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.ui.draft_queue.clear()
       self.ui.workspace_gen.set(signals::untracked(fn() { self.ui.workspace_gen.get() }) + 1)
       self.sidebar_forget()
+      self.agent_browser.set(agent_browser_empty())
+      self.agent_browser_frame.set(agent_browser_frame_empty())
       self.forget_followups()
       self.back_stack.clear()
       self.forward_stack.clear()
@@ -4407,6 +4420,7 @@ fn AppModel::show_drive(self : AppModel) -> Unit {
   }
   self.drive_spaces.set(shown_spaces)
   self.files.set(shown_files)
+  self.drive_names_follow()
   let at = signals::untracked(fn() { self.drive.get() })
   // (System Files opened by a link before they are listed: kept, listed as they come)
   let mut known = at.space == drive_system_space

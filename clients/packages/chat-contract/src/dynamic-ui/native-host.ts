@@ -10,6 +10,8 @@ const NATIVE_TYPES = new Set([
   "card-state",
   "error",
   "ready",
+  "height",
+  "settled",
   "map-snapshot",
 ]);
 /** The runtime's policy, plus the `data:` images of the map bases the app draws. */
@@ -29,6 +31,12 @@ export function nativeWire(message: unknown): string | undefined {
   return new TextEncoder().encode(wire).length <= DYNAMIC_UI_WIRE_MAX_BYTES
     ? wire
     : undefined;
+}
+
+/** A frame whose scheme is not its page's gets an opaque backdrop, so the page takes the widget's. */
+function applyScheme(theme: unknown) {
+  const scheme = (theme as { scheme?: unknown } | undefined)?.scheme;
+  document.documentElement.style.colorScheme = scheme === "dark" ? "dark" : "light";
 }
 
 /**
@@ -79,6 +87,7 @@ export function installDynamicUiHost(native: (wire: string) => void) {
       await ready;
       if (stopped) return;
       window.removeEventListener("message", listener);
+      applyScheme(init.theme);
       const channel = new MessageChannel();
       port = channel.port1;
       port.addEventListener("message", (event: MessageEvent) => {
@@ -118,7 +127,10 @@ export function installDynamicUiHost(native: (wire: string) => void) {
         "*",
         [channel.port2]
       );
-      for (const message of pending.values()) port.postMessage(message);
+      for (const message of pending.values()) {
+        if (message.type === "theme") applyScheme(message.theme);
+        port.postMessage(message);
+      }
       pending.clear();
     },
     /**
@@ -128,6 +140,7 @@ export function installDynamicUiHost(native: (wire: string) => void) {
     post(message: Record<string, unknown>) {
       if (stopped) return;
       if (port) {
+        if (message.type === "theme") applyScheme(message.theme);
         port.postMessage(message);
         return;
       }

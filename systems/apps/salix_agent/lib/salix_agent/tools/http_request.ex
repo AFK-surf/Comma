@@ -129,6 +129,123 @@ defmodule SalixAgent.Tools.HttpRequest do
   @spec max_response_bytes() :: pos_integer()
   def max_response_bytes, do: @max_response_bytes
 
+  @doc """
+  SSRF-safe public HTTP(S) GET helper reusing this module's DNS-pinned Mint
+  transport (no redirects, bounded response bytes and timeout).
+  """
+  @spec public_get(String.t(), keyword()) ::
+          {:ok,
+           %{
+             status: pos_integer() | nil,
+             headers: [{String.t(), String.t()}],
+             body: binary(),
+             truncated: boolean()
+           }}
+          | {:error, term()}
+  def public_get(url, opts \\ []) when is_binary(url) and is_list(opts) do
+    max_bytes =
+      opts
+      |> Keyword.get(:max_bytes, 131_072)
+      |> clamp_bound(@min_response_bytes, @max_response_bytes, 131_072)
+
+    accept =
+      Keyword.get(opts, :accept, "text/html, text/plain, application/xhtml+xml;q=0.9, */*;q=0.5")
+
+    headers = [
+      {"accept", accept},
+      {"accept-encoding", "identity"},
+      {"user-agent", @user_agent}
+    ]
+
+    deadline_ms =
+      case Keyword.get(opts, :deadline_ms) do
+        ms when is_integer(ms) ->
+          ms
+
+        _ ->
+          timeout_ms =
+            case Keyword.get(opts, :timeout_ms, 8_000) do
+              ms when is_integer(ms) -> min(ms, @max_timeout_ms)
+              _ -> 8_000
+            end
+
+          SystemsClock.monotonic_time(:millisecond) + timeout_ms
+      end
+
+    remaining_before = deadline_ms - SystemsClock.monotonic_time(:millisecond)
+
+    if remaining_before <= 0 do
+      {:error, :timeout}
+    else
+      with {:ok, uri} <- parse_public_uri(url),
+           {:ok, addresses} <-
+             resolve_public_addresses_bounded(uri.host, min(remaining_before, @max_timeout_ms)) do
+        remaining = deadline_ms - SystemsClock.monotonic_time(:millisecond)
+
+        if remaining <= 0 do
+          {:error, :timeout}
+        else
+          connect_fn = fn scheme, timeout ->
+            connect(scheme, addresses, uri.host, uri.port, timeout)
+          end
+
+          case perform(
+                 uri,
+                 connect_fn,
+                 "GET",
+                 headers,
+                 nil,
+                 min(remaining, @max_timeout_ms),
+                 max_bytes
+               ) do
+            {:ok, _resp} = ok ->
+              if SystemsClock.monotonic_time(:millisecond) >= deadline_ms do
+                {:error, :timeout}
+              else
+                ok
+              end
+
+            other ->
+              other
+          end
+        end
+      end
+    end
+  end
+
+  defp resolve_public_addresses_bounded(host, timeout_ms) do
+    case SystemsClock.run_bounded(fn -> resolve_public_addresses(host) end, timeout_ms) do
+      {:ok, result} -> result
+      :timeout -> {:error, :timeout}
+      {:exit, reason} -> {:error, {:resolve_failed, reason}}
+    end
+  end
+
+  defp clamp_bound(value, low, high, _default) when is_integer(value),
+    do: value |> max(low) |> min(high)
+
+  defp clamp_bound(_value, _low, _high, default), do: default
+
+  defp parse_public_uri(url) do
+    trimmed = String.trim(url)
+
+    with true <- trimmed != "" and byte_size(trimmed) <= 2_048,
+         {:ok, %URI{scheme: scheme, host: host, userinfo: nil} = uri} <- URI.new(trimmed),
+         true <- scheme in ["http", "https"],
+         true <- is_binary(host) and host != "" do
+      {:ok, %{uri | fragment: nil}}
+    else
+      _ -> {:error, :invalid_url}
+    end
+  end
+
+  defp resolve_public_addresses(host) do
+    allow_private =
+      SystemsRuntime.get_env(:salix_agent, :http_request_allow_private_hosts, false) == true
+
+    Destination.resolve(host, allow_private: allow_private)
+  end
+
   @doc false
   @spec request(map(), map()) :: String.t()
   def request(args, ctx) when is_map(args) do

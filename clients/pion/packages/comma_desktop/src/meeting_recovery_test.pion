@@ -1,0 +1,269 @@
+// The real file, the audio worker's last decision, and the UI host's journal and utility handoffs.
+
+fn mr_sink(w : World, path : String) -> WavSink {
+  let sink = match WavSink::open(w, path, 16000, 1) { Ok(s) => s; Err(e) => abort(e) }
+  for _ in 0..<16000 { sink.put(0x1234) }
+  sink.sync_disk()
+  debug_assert(!sink.write_err && inspect_wav(path) == Some((32044L, 36L, 0L)), "a durable second before interruption")
+  sink
+}
+
+fn mr_pcm(w : World, path : String, prefix : Int, tail : Int) -> Unit {
+  let data = (prefix + tail).to_int64() * 2L
+  debug_assert(inspect_wav(path) == Some((44L + data, 36L + data, data)), "both sizes agree with the real file")
+  debug_assert(inspect_wav_file(w, path) == WavInspect::Valid(44L + data, 16000, 1, data), "verified header")
+  let bytes = match fs_read_bytes(w, path) { Ok(b) => b; Err(_) => abort("missing audio") }
+  for i in 0..<(prefix + tail) {
+    let sample = bytes[44 + 2 * i].to_int() | (bytes[45 + 2 * i].to_int() << 8)
+    debug_assert(sample == (if i < prefix { 0x1234 } else { 0x4000 }), "unmodified PCM marker")
+  }
+}
+
+test "M1: short final write repairs both lengths and times the surviving markers only" (w : World) {
+  let dir = sv_dir(w)
+  let path = dir + "/recordings/recording-1.wav"
+  let sink = mr_sink(w, path)
+  for _ in 0..<800 { sink.put(0x4000) }
+  let events : Array[AudioEv] = []
+  finish_meeting(w, sink, AtomicInt::new(2), "", fn(ev : AudioEv) { events.push(ev) },
+    write=fn(h : Int, raw : String, len : Int) {
+      debug_assert(len == 1600 && write_pcm(h, raw, 320) == 0, "only the first 160 frames reached disk")
+      -1
+    })
+  debug_assert(events.length() == 1 && events[0] is AudioEv::SavedInterrupted(_, 1010L, _, _), "a partial recording, actual duration")
+  mr_pcm(w, path, 16000, 160)
+  sv_done(w, dir)
+}
+
+test "M1: a periodic flush failure stops PCM admission and preserves the good prefix" (w : World) {
+  let dir = sv_dir(w)
+  let path = dir + "/recordings/recording-2.wav"
+  let sink = mr_sink(w, path)
+  sink.sync_disk(flush=fn(_ : Int) { -1 })
+  sink.write(scripted_frames(0, 960))
+  debug_assert(sink.write_err && sink.samples == 16000L && sink.used == 0, "no samples after the error")
+  let events : Array[AudioEv] = []
+  finish_meeting(w, sink, AtomicInt::new(0), "", fn(ev : AudioEv) { events.push(ev) })
+  debug_assert(events.length() == 1 && events[0] is AudioEv::SavedInterrupted(_, 1000L, _, _), "saved interrupted")
+  mr_pcm(w, path, 16000, 0)
+  sv_done(w, dir)
+}
+
+test "M1: an incomplete frame survives failed verification with a retryable path and no discard" (w : World) {
+  let dir = sv_dir(w)
+  let (app, b, a, mh, _, t) = lane_rig(Map::new(), [], dir=dir)
+  mo_do(b, comma_app_state::MeetingEvent::StartManual(1000L))
+  let occ = mo_begun(app, b, a, mh)
+  let path = a.active_path
+  let sink = mr_sink(w, path)
+  sink.put(0x4000)
+  mo_do(b, comma_app_state::MeetingEvent::StopRecording(2000L))
+  finish_meeting(w, sink, a.ctl, "", fn(ev : AudioEv) { a.heard(ev) }, write=fn(h : Int, raw : String, _len : Int) {
+    let _ = write_pcm(h, raw, 1)
+    -1
+  })
+  frames(t)
+  debug_assert(fs_size(w, path) == 32045L && inspect_wav_file(w, path) is WavInspect::ReadFailed(_), "the prefix and odd byte remain")
+  debug_assert(recorder(b) is comma_app_state::MeetingRecorder::UploadFailed("local_read", _) && b.model.more.meeting_local_path.get() == path, "recoverable file shown")
+  let e = mo_entry(b, occ)
+  debug_assert(e.capture_path == path && e.action == "recording" && e.final_.is_none(), "journal still owns it")
+  debug_assert(lane_count(app, "POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ) == 1 && lane_count(app, "POST", "/v1/comma/groups/g_demo/uploads") == 0, "no discard or broken upload")
+  t.dispose()
+  sv_done(w, dir)
+}
+
+test "M11: a pause before Started discards every paused marker, resume records the next packet" (w : World) {
+  let dir = sv_dir(w)
+  let (_, _, a, _, _, t) = lane_rig(Map::new(), [], dir=dir)
+  debug_assert(a.start(dictation=false, capture_system=true), "worker asked")
+  let path = a.active_path
+  a.pause()
+  a.resume()
+  debug_assert(a.phase.get() == RecPhase::RecStarting && a.ctl.load() == 0, "resume supersedes an earlier pause")
+  a.pause()
+  debug_assert(a.phase.get() == RecPhase::RecStarting && a.ctl.load() == 1, "pause latched before devices open")
+  record_meeting(w, "off", path, 1920, a.ctl, a.mic_queue, fn(ev : AudioEv) {
+    a.heard(ev)
+    if ev is AudioEv::Started(_, _) { debug_assert(a.phase.get() == RecPhase::RecPaused, "started paused") }
+  }, system_frames=fn(from : Int, count : Int) {
+    let frames : Array[Double] = []
+    let marker = if from == 0 { -0.75 } else { 0.5 }
+    for _ in 0..<count { frames.push(marker); frames.push(marker) }
+    if from == 0 { a.resume() } else { a.stop(); a.pause(); a.resume() }
+    frames
+  })
+  debug_assert(a.ctl.load() == 2 && a.phase.get() == RecPhase::RecIdle && a.last_path == path, "controls never undo stop")
+  mr_pcm(w, path, 0, 320)
+  t.dispose()
+  sv_done(w, dir)
+}
+
+fn mr_login(b : comma_bridge::Bridge, mh : MoreHost, t : ui::Tester) -> Unit {
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  mh.check_session_isolation()
+  frames(t)
+}
+
+test "M3: stop then sign out preserves real PCM, rapid sign-in rechecks the skipped live path at idle" (w : World) {
+  for rapid in [true, false] {
+    let dir = sv_dir(w)
+    let files : Map[String, Int64] = Map::new()
+    let (app, b, a, mh, _, t) = lane_rig(files, [], dir=dir)
+    mo_do(b, comma_app_state::MeetingEvent::StartManual(1000L))
+    let occ = mo_begun(app, b, a, mh)
+    let path = a.active_path
+    let sink = mr_sink(w, path)
+    let account = b.ports.core.meeting_account()
+    files.set(path, 32044L)
+    app.host.files.set(path, 32044L)
+    mo_do(b, comma_app_state::MeetingEvent::StopRecording(2000L))
+    b.act(comma_app_state::AppAction::SignOut)
+    if rapid { mh.check_session_isolation() } else { mh.tick_meeting(); mh.check_session_isolation() }
+    a.cancel()
+    debug_assert(a.ctl.load() == 2 && a.phase.get() == RecPhase::RecStopping && !mh.meeting, "no conversion to cancel")
+    if rapid {
+      mr_login(b, mh, t)
+      debug_assert(mo_entry(b, occ).action == "recording" && mo_entry(b, occ).capture_path == path && !mh.recovering, "startup left the live file alone")
+    }
+    finish_meeting(w, sink, a.ctl, "", fn(ev : AudioEv) { a.heard(ev) })
+    mr_pcm(w, path, 16000, 0)
+    if !rapid {
+      debug_assert(lane_count(app, "POST", "/v1/comma/groups/g_demo/uploads") == 0, "no upload while signed out")
+      mr_login(b, mh, t)
+    }
+    frames(t)
+    let e = mo_entry(b, occ)
+    debug_assert(e.account == account && e.action == "finalize" && e.final_ is Some(f) && f.source_path == path, "same occurrence recovered")
+    debug_assert(lane_count(app, "POST", "/v1/comma/groups/g_demo/uploads") == 1 && !mh.meeting, "one recovery, no stale card")
+    t.dispose()
+    sv_done(w, dir)
+  }
+}
+
+test "M8: worker-confirmed active cancellation frees its exact journal slot even after logout" {
+  let (_, b, a, mh, _, t) = lane_rig(Map::new(), [])
+  mo_do(b, comma_app_state::MeetingEvent::StartManual(1000L))
+  a.heard(AudioEv::Started(16000, 1))
+  let path = a.active_path
+  b.act(comma_app_state::AppAction::SignOut)
+  mh.check_session_isolation()
+  debug_assert(a.ctl.load() == 3 && b.ports.core.meeting_entries()[0].capture_path == path, "cancel requested, not yet confirmed")
+  a.heard(AudioEv::Cancelled)
+  mr_login(b, mh, t)
+  debug_assert(b.ports.core.meeting_entries().length() == 0 && b.model.more.meeting_pending_syncs.get().length() == 0, "no missing-file ghost")
+  t.dispose()
+}
+
+test "M6: preallocated path waits for the journal behind a held write but never waits for HTTP" {
+  let (app, b, a, mh, devices, t) = lane_rig(Map::new(), [])
+  app.host.store_keep_held = true
+  mh.lane(comma_core::MeetingCmd::Enter("manual:other:1", "", 0, false))
+  mo_do(b, comma_app_state::MeetingEvent::StartManual(1000L))
+  let key = mh.meeting_key
+  let path = a.active_path
+  debug_assert(path != "" && mh.starting && devices.length() == 0 && b.ports.core.meeting_occurrence(key) == "", "no worker before store")
+  mh.effect(comma_app_state::MoreCmd::PauseMeeting(true))
+  app.host.answer_kept()
+  mh.sync_lane()
+  let occ = b.ports.core.meeting_occurrence(key)
+  debug_assert(devices.length() == 1 && !mh.starting && mo_entry(b, occ).capture_path == path, "dispatch exactly once after local save")
+  debug_assert(app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("").contains(path) && lane_count(app, "POST", "/v1/comma/groups/g_demo/meeting-tasks") == 1, "already durable, previous HTTP unanswered")
+  a.heard(AudioEv::Started(16000, 1))
+  debug_assert(a.phase.get() == RecPhase::RecPaused && a.ctl.load() == 1, "pause behind local write also honoured")
+  t.dispose()
+}
+
+test "M6: a refused initial write, a full journal and an unreadable journal never start an orphan capture" {
+  for full in [false, true] {
+    let (app, b, a, mh, devices, t) = lane_rig(Map::new(), [])
+    if full {
+      for i in 0..<32 { mh.lane(comma_core::MeetingCmd::Enter("manual:old:" + i.to_string(), "", 0, false)) }
+    } else { app.host.store_fails = true }
+    mo_do(b, comma_app_state::MeetingEvent::StartManual(1000L))
+    debug_assert(recorder(b) is comma_app_state::MeetingRecorder::UploadFailed(_, _) && a.phase.get() == RecPhase::RecIdle, "visible local refusal")
+    debug_assert(devices.length() == 0 && a.active_path == "" && !mh.meeting && !mh.starting, "nothing dispatched")
+    debug_assert(b.ports.core.meeting_entries().length() == (if full { 32 } else { 0 }), "old entries unchanged")
+    let (_, names) = mh_toast(b)
+    debug_assert(names.contains("settings_meeting_recovery_open_folder"), "existing recordings can still be opened")
+    t.dispose()
+  }
+  let r = ask_app("ask", "not valid JSON", "")
+  mo_do(r.b, comma_app_state::MeetingEvent::StartManual(1000L))
+  debug_assert(r.b.ports.core.meeting_load_error() != "" && r.audio.phase.get() == RecPhase::RecIdle && !r.mh.meeting, "corruption blocks the worker")
+  debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::UploadFailed(_, _) && r.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY) == Some("not valid JSON"), "visible error without overwriting the journal")
+  r.t.dispose()
+}
+
+test "M8: a startup read failure can be retried in Settings without a restart" {
+  let r = restarted()
+  let path = r.entry(r.crash).capture_path
+  r.unread.push(path)
+  r.answer()
+  r.answer()
+  let pending = r.b.model.more.meeting_pending_syncs.get()
+  debug_assert(pending.length() == 1 && pending[0].id == r.crash && pending[0].local_path == path && pending[0].status == "error", "local file and retry visible")
+  r.meeting(comma_app_state::MeetingEvent::StartManual(1000L))
+  r.audio.heard(AudioEv::Started(16000, 1))
+  let live = r.audio.active_path
+  let next = r.b.ports.core.meeting_occurrence(r.mh.meeting_key)
+  debug_assert(live != "" && live != path && r.entry(next).capture_path == live, "another recording can start")
+  r.unread.clear()
+  r.mh.effect(comma_app_state::MoreCmd::RetryPendingSync(r.crash, false))
+  r.answer()
+  debug_assert(r.entry(r.crash).final_ is Some(f) && f.source_path == path && r.entry(r.crash).capture_path == "", "original Task recovered")
+  debug_assert(r.audio.active_path == live && r.mh.meeting && r.entry(next).capture_path == live, "retry leaves the new recording alone")
+  r.t.dispose()
+}
+
+test "M9: closed repair and inspection workers release the recorder with a visible error" {
+  let (_, b, a, mh, devices, t) = lane_rig(Map::new(), [])
+  if a.util_worker is Some(u) { u.close() }
+  mh.recover_meetings()
+  debug_assert(!mh.recovering && mh.recover_epoch < 0, "repair rejected")
+  mo_do(b, comma_app_state::MeetingEvent::StartManual(1000L))
+  let occ = b.ports.core.meeting_occurrence(mh.meeting_key)
+  let path = a.active_path
+  a.heard(AudioEv::Started(16000, 1))
+  mo_do(b, comma_app_state::MeetingEvent::StopRecording(2000L))
+  a.heard(AudioEv::Saved(path, 1000L, ImmArray::new()))
+  debug_assert(mh.saving == MeetingSave::NotSaving && recorder(b) is comma_app_state::MeetingRecorder::UploadFailed("local_read", _), "inspect rejected")
+  debug_assert(mo_entry(b, occ).capture_path == path, "path retained")
+  mo_do(b, comma_app_state::MeetingEvent::StartManual(3000L))
+  debug_assert(mh.meeting && devices.length() == 2, "next meeting starts")
+  t.dispose()
+}
+
+test "M9: swallowed repair and inspect replies time out once, late duplicates cannot change another recording" {
+  let r = restarted()
+  let deadline = r.mh.recover_until
+  r.mh.check_inspections(deadline - 1L)
+  debug_assert(r.mh.recovering, "not before deadline")
+  r.mh.check_inspections(deadline)
+  debug_assert(!r.mh.recovering && r.entry(r.crash).capture_path != "", "recovery released")
+  r.answer()
+  debug_assert(!r.mh.recovering && r.held.length() == 0, "late repair ignored")
+  r.t.dispose()
+  let x = restarted()
+  x.answer()
+  x.answer()
+  x.uploads(x.crash)
+  let (occ, path) = x.records(1000L)
+  x.stops(2000L, path)
+  let tag = x.mh.inspections.keys()[0]
+  let until = match x.mh.inspections.get(tag) { Some((_, _, due)) => due; None => abort("no deadline") }
+  x.mh.check_inspections(until - 1L)
+  debug_assert(x.mh.saving == MeetingSave::Inspecting, "before deadline")
+  x.mh.check_inspections(until)
+  x.mh.check_inspections(until + 1L)
+  debug_assert(x.mh.saving == MeetingSave::NotSaving && recorder(x.b) is comma_app_state::MeetingRecorder::UploadFailed("local_read", _), "stop released")
+  let (next, live) = x.records(3000L)
+  let late = x.held.remove(0)
+  late()
+  late()
+  frames(x.t)
+  debug_assert(x.entry(occ).capture_path == path && x.entry(occ).final_.is_none(), "timed-out file still retryable")
+  debug_assert(x.entry(next).capture_path == live && x.mh.meeting && x.audio.active_path == live && recorder(x.b) is comma_app_state::MeetingRecorder::Recording(_, _), "later meeting unaffected")
+  x.t.dispose()
+}

@@ -897,6 +897,7 @@ defmodule SalixIM.MailInteractionTest do
               "generation" => 1,
               "state" => "active",
               "presented_seq" => 42,
+              "covered_by" => %{"generation" => 3, "message_id" => "earlier"},
               "display_names" => %{"channels" => %{"C01" => "general"}}
             }
           }
@@ -906,6 +907,7 @@ defmodule SalixIM.MailInteractionTest do
     public_before = MailInteraction.public(MailInteraction.entries(conversation)[key])
     refute Map.has_key?(public_before, "display_names")
     refute Map.has_key?(public_before, "presented_seq")
+    refute Map.has_key?(public_before, "covered_by")
 
     updated =
       run(conversation, now, %{
@@ -925,6 +927,7 @@ defmodule SalixIM.MailInteractionTest do
 
     entry = MailInteraction.entries(updated)[key]
     refute Map.has_key?(entry, "presented_seq")
+    refute Map.has_key?(entry, "covered_by")
     refute Map.has_key?(MailInteraction.public(entry), "display_names")
   end
 

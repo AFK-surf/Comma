@@ -470,6 +470,8 @@ struct TranscriptWindow: Equatable {
         lines += 1 + run / 40
         let carried = row.files.count + row.attachedTexts.count
             + (row.message.map { $0.attachments.count + $0.refs.count + ($0.question == nil ? 0 : 3) } ?? 0)
-        return 36 + CGFloat(lines) * 20 + CGFloat(carried) * 60
+        // A generated UI shows as its card, whose height is known once it is drawn.
+        let cards = row.message?.dynamicUIs.count ?? 0
+        return 36 + CGFloat(lines) * 20 + CGFloat(carried) * 60 + CGFloat(cards) * 500
     }
 }

@@ -1506,6 +1506,7 @@ defmodule SalixIM.ConversationDelivery do
       "source_provider" => if(principal_ref && principal_ref["connect_id"], do: source_provider),
       "task_schedule" => schedule,
       "session_retention" => short_session_retention(rec, schedule, trusted_attachment_refs),
+      "min_tier" => preset_reflection_min_tier(rec),
       # The chat scope of a group triage investigation's Task, set only when
       # the Task was made (`SalixAgent.GroupTriagePolicy`).
       "group_triage" => rec["conversation_group_triage"],
@@ -1526,6 +1527,18 @@ defmodule SalixIM.ConversationDelivery do
          attachments in [nil, []] and is_nil(rec["owner_uploads"]),
        do: "short"
   end
+
+  defp preset_reflection_min_tier(%{
+         "conversation_kind" => "agent_task",
+         "conversation_proactive_reflection" => reflection
+       }) do
+    if SalixIM.Conversations.preset_reflection_task?(%{
+         "metadata" => %{"proactive_reflection" => reflection}
+       }),
+       do: "high"
+  end
+
+  defp preset_reflection_min_tier(_rec), do: nil
 
   defp with_meeting_authority(origin, rec) do
     case SystemsRuntime.get_env(:salix_im, :meeting_preparation_authority_mod) do

@@ -154,6 +154,8 @@ enum Timer {
   StationFollow(String, Int)
   // The followed stations' rows written to the device.
   StationRowsWrite
+  // This device's endpoint was not opened in time (stations.pion `stations_pump`): which opening.
+  MeshOpenTimeout(Int)
   // An open view of a Task's sandbox asks for its screen again (station_duplex.pion): the view's key and number.
   SandboxScreen(String, Int)
   // A screen view's station hold released after a lost connection (`REOPEN_WITHIN_MS`): (mesh_epoch, ws, station).
@@ -1225,6 +1227,9 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
     Input::LiveControlOpened(id) => self.on_live_control_opened(id)
     Input::LiveControlFrame(id, text) => self.on_live_control_frame(id, text)
     Input::LiveControlClosed(id, code, reason) => self.on_live_control_closed(id, code, reason)
+    Input::WhiteboardWsOpened(id) => self.on_wb_ws_opened(id)
+    Input::WhiteboardWsFrame(id, text) => self.on_wb_ws_frame(id, text)
+    Input::WhiteboardWsClosed(id, code, reason) => self.on_wb_ws_closed(id, code, reason)
     Input::MeshOpened(id, r) => self.on_mesh_opened(id, r)
     Input::MeshDone(id, r) => self.on_mesh_done(id, r)
     // (an answer to a batch asked and not taken yet; any other is none of this core's)
@@ -1406,6 +1411,7 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::StationEvents(ws, id) => self.station_events_again(ws, id)
     Timer::StationFollow(station, attempt) => self.station_follow_again(station, attempt)
     Timer::StationRowsWrite => self.write_station_rows()
+    Timer::MeshOpenTimeout(id) => self.on_mesh_open_timeout(id)
     Timer::SandboxScreen(key, gen) => self.sandbox_again(key, gen)
     Timer::ComputerRelease(epoch, ws, station) => self.on_computer_release(id, epoch, ws, station)
     Timer::ComputerReconnect(epoch, ws, station) => self.on_computer_reconnect(id, epoch, ws, station)

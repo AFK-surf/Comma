@@ -950,13 +950,13 @@ fn row_body(v : view::View, layer : Option[comma_ui::Layer], e : DocEditing, r :
       comma_app_state::PmKind::PmRule => rule_line(c, e, r.lines[0])
       comma_app_state::PmKind::PmRaw => kept_block(c, layer, e, r.lines[0])
       // (a diagram is drawn where it is read)
-      comma_app_state::PmKind::PmCode if e.reading && !e.compared && comma_ui::is_mermaid_info(r.node.word) => {
+      comma_app_state::PmKind::PmCode if e.read_page() && comma_ui::is_mermaid_info(r.node.word) => {
         let _ = comma_ui::mermaid_node(c, comma_app_state::line_text(r.node), loc=locale())
       }
       comma_app_state::PmKind::PmCode => {
         let _ = c.box(fn(code : view::View) -> Unit {
           let how = comma_app_state::diff_of(r.node.marks)
-          let read = e.reading && !e.compared
+          let read = e.read_page()
           comma_ui::face(code, fn() { if how != 0 { comma_tokens::radius_xxs } else { comma_tokens::radius_xl } }, fn() { if how != 0 { diff_ground(how) } else { comma_ui::colors().markdown_bg_table } })
           if read { read_code_head(code, r) }
           let _ = code.box(fn(pre : view::View) -> Unit {
@@ -1199,8 +1199,9 @@ fn DocEditing::holds(self : DocEditing, key : String, v : view::View) -> Unit {
 ///|
 /// How a line's words look by their marks (documentPreview.css): bold, italic, struck, code in its face and colours, a
 /// link's ink under a line, a colour of the document's or its ground; what is kept as written in the code face; `code`:
-/// all of it; `done`: a ticked task's words, struck and quieter.
-fn line_sets(n : comma_app_state::PmNode, done~ : Bool = false) -> Array[ui::WordsSet] {
+/// all of it; `done`: a ticked task's words, struck and quieter; `read`: on the page read, where code in a link has the
+/// link's ink. How big code is and the room round it are `line_runs`'.
+fn line_sets(n : comma_app_state::PmNode, done~ : Bool = false, read~ : Bool = false) -> Array[ui::WordsSet] {
   let c = comma_ui::colors()
   let out : Array[ui::WordsSet] = []
   let mut at = 0
@@ -1212,7 +1213,7 @@ fn line_sets(n : comma_app_state::PmNode, done~ : Bool = false) -> Array[ui::Wor
     let mut color = if done { c.text_tertiary } else { 0L }
     let mut ground = 0L
     let mut strike = done
-    if k.kind == comma_app_state::PmKind::PmKept {
+    if k.kind == comma_app_state::PmKind::PmKept && !(read && inline_equation(k) is Some(_)) {
       style = hostapi::style_mono
       ground = c.bg_secondary
     }
@@ -1228,7 +1229,7 @@ fn line_sets(n : comma_app_state::PmNode, done~ : Bool = false) -> Array[ui::Wor
         }
         comma_app_state::PmMarkKind::PmCodeWords => {
           style = style | hostapi::style_mono
-          color = c.markdown_text_inline_code
+          if !read || comma_app_state::pm_mark_in(k.marks, comma_app_state::PmMarkKind::PmLink) is None { color = c.markdown_text_inline_code }
           ground = c.markdown_bg_inline_code
         }
         comma_app_state::PmMarkKind::PmColor => if m.value != "" { color = document_ink(m.value) }
@@ -1282,7 +1283,7 @@ fn code_sets(code : String, info : String, by : Highlighter) -> Array[ui::WordsS
 fn line_wide(v : view::View, cell : view::View, e : DocEditing, l : comma_app_state::PageLine, weight : Int) -> () -> Option[Double] {
   let said = v.tracks(fn() {
     let _ = l.told.get()
-    let runs = line_runs(l.node)
+    let runs = line_measured(e, l.node)
     let composed = e.composed.get()
     if composed != "" && (match e.view.spot(e.ed.sel.head) { Some((at, _)) => at.key == l.key; None => false }) {
       runs.push(text::span(composed))
@@ -1298,16 +1299,14 @@ fn line_wide(v : view::View, cell : view::View, e : DocEditing, l : comma_app_st
   }
 }
 
-// (a line's words in pieces, to be measured: each in the face and weight the canvas sets it in (`line_sets`))
-fn line_runs(n : comma_app_state::PmNode) -> Array[text::Run] {
-  let runs : Array[text::Run] = []
-  for k in n.kids {
-    let has = fn(mark : comma_app_state::PmMarkKind) -> Bool { comma_app_state::pm_mark_in(k.marks, mark) is Some(_) }
-    let words = if k.kind == comma_app_state::PmKind::PmText { k.word } else { canvas_words(comma_app_state::pm_node(comma_app_state::PmKind::PmParagraph, [k])) }
-    let weight = if has(comma_app_state::PmMarkKind::PmBold) { comma_tokens::weight_bold } else if has(comma_app_state::PmMarkKind::PmLink) { comma_tokens::weight_medium } else { 0 }
-    runs.push(text::span(words, weight~, italic=has(comma_app_state::PmMarkKind::PmItalic), mono=k.kind == comma_app_state::PmKind::PmKept || has(comma_app_state::PmMarkKind::PmCodeWords)))
-  }
-  runs
+// (whether a page is the one read, not a version compared with another: Electron draws that as the page written in)
+fn DocEditing::read_page(self : DocEditing) -> Bool {
+  self.reading && !self.compared
+}
+
+// (a table's line in pieces, to be measured: each as the canvas sets it)
+fn line_measured(e : DocEditing, n : comma_app_state::PmNode) -> Array[text::Run] {
+  line_runs(n, line_sets(n, read=e.read_page()), [], size=comma_tokens::type_small.size, line=comma_tokens::type_small.line, read=e.read_page(), parted=!e.reading)
 }
 
 // (what a table's cell says, to be measured as the canvas sets it: at no tracking)
@@ -1319,9 +1318,26 @@ fn line_said(runs : Array[text::Run], weight : Int) -> view::TrackCell {
   view::TrackCell::Said(runs, look, view::RunsLook::{ link: 0L, pressed: 0L, code_ink: 0L, code_ground: 0L, code_scale: 1.0, words: false, cjk: None, code_cjk: None })
 }
 
+// (`letter-spacing`: a heading's by its level, and none for the rest of the page, a table's smaller words too)
+fn line_tracking(n : comma_app_state::PmNode, role : comma_tokens::TypeRole) -> Double {
+  if n.kind == comma_app_state::PmKind::PmHeading { role.tracking } else { 0.0 }
+}
+
+// (a line in pieces with the passages asked about marked. A line all of one size is left to its sets, which say all
+// there is of it: none; but a heading's letters are set closer, and only pieces are)
+fn line_pieces(e : DocEditing, l : comma_app_state::PageLine, role : comma_tokens::TypeRole, done : Bool) -> Array[text::Run] {
+  if !line_boxed(l.node) && line_tracking(l.node, role) == 0.0 {
+    return []
+  }
+  let marks : Array[ui::WordsSet] = []
+  match e.passage { Some(t) => passage_marks(marks, t, e, l); None => () }
+  line_runs(l.node, line_sets(l.node, done~, read=e.read_page()), marks, size=role.size, line=role.line, read=e.read_page(), parted=!e.reading)
+}
+
 // (a line of words, written in; `code`: a block of code to read, in this language's colours)
 fn line_words(parent : view::View, e : DocEditing, l : comma_app_state::PageLine, role : comma_tokens::TypeRole, weight : Int, done~ : Bool = false, along~ : view::Along = view::Along::Start, code? : String) -> Unit {
   let lexed = Highlighter::new()
+  let tracking = line_tracking(l.node, role)
   let _ = parent.box(fn(v : view::View) -> Unit {
     e.holds(l.key, v)
     let _ = v.fills_across(view::Live::Is(along == view::Along::Start)).min_width(view::Live::Is(Some(0.0)))
@@ -1345,12 +1361,13 @@ fn line_words(parent : view::View, e : DocEditing, l : comma_app_state::PageLine
             let _ = l.told.get()
             let sets = match code {
               Some(info) if l.node.kids.length() == 1 && l.node.kids[0].marks.length() == 0 => code_sets(l.node.kids[0].word, info, lexed)
-              _ => line_sets(l.node, done~)
+              _ => line_sets(l.node, done~, read=e.read_page())
             }
             match e.passage { Some(t) => passage_marks(sets, t, e, l); None => () }
             sets
           },
-          look=comma_ui::words_in(role, weight~, wrap=true),
+          runs=fn() { let _ = l.told.get(); line_pieces(e, l, role, done) },
+          look=view::WordsLook::{ ..comma_ui::words_in(role, weight~, wrap=true), tracking: view::Spacing::Ems(tracking) },
           font_size=fn() { role.size },
           line=fn() { role.line },
           placeholder=fn() {

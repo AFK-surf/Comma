@@ -662,6 +662,58 @@ body[data-comma-window-role="browser-agent-control"] #root {
   }
 }
 
+/* External Email Guest Whiteboard: 1 : 1.35 split >= 860px, full-screen push < 860px. */
+.comma-collab-guest .comma-chat-body[data-whiteboard-open="true"] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  overflow: clip;
+}
+
+.comma-collab-guest .comma-chat-body[data-whiteboard-open="true"] > .comma-chat-main {
+  display: none;
+}
+
+/* The pane takes its column in one step and slides in from the window's edge by
+   transform, as the app's right sidebar does. */
+.comma-collab-guest-whiteboard-pane {
+  animation: comma-collab-guest-whiteboard-enter var(--motion-duration-panel-enter)
+    var(--motion-easing-surface-smooth-out);
+}
+
+@keyframes comma-collab-guest-whiteboard-enter {
+  from {
+    transform: translateX(100%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-collab-guest-whiteboard-pane {
+    animation: none;
+  }
+}
+
+:root[data-comma-reduced-motion="true"] .comma-collab-guest-whiteboard-pane {
+  animation: none;
+}
+
+.comma-collab-guest-whiteboard-mobile-bar {
+  display: flex;
+}
+
+@container comma-window (min-width: 860px) {
+  .comma-collab-guest .comma-chat-body[data-whiteboard-open="true"] {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+  }
+
+  .comma-collab-guest .comma-chat-body[data-whiteboard-open="true"] > .comma-chat-main {
+    display: flex;
+  }
+
+  .comma-collab-guest-whiteboard-mobile-bar {
+    display: none;
+  }
+}
+
 /* The grid track owns the clip, while the surface keeps its expanded width.
    The final 16px of each track belongs to its full-height handle. */
 .comma-home-rail {

@@ -171,16 +171,19 @@ pub fn faults_part(w : World, gate_url : String, at : comma_net::Origin, api : c
       since = clock_now_ms(w)
     }
     if !met_all(1) { return false }
-    run.check(model_ids(m).length() == 0 && loading(), "it has no model yet, and says it is reading them")
+    run.check(model_ids(m).length() == 0, "it has no model yet")
     true
   })
+  // (it says it is reading them at every look until they are there: one that gave up has failed)
+  let mut gave_up = false
   l.step("the models once it is set up", STEP_MS, fn(_f : Bool) -> Bool {
     models = model_ids(m)
-    run.why = "models: " + models.length().to_string() + ", reading: " + loading().to_string()
-    if models.length() == 0 || loading() { return false }
+    if models.length() == 0 && !loading() { gave_up = true }
+    run.why = "models: " + models.length().to_string() + ", reading: " + loading().to_string() + ", gave up: " + gave_up.to_string()
+    if gave_up || models.length() == 0 || loading() { return false }
     let took = clock_now_ms(w) - since
     for r in reads() { let _ = gate.end(r.0) }
-    run.check(took >= PREPARING_S * 1000L, "read again by itself after the server's wait (" + took.to_string() + " ms): " + models.join(", "))
+    run.check(took >= PREPARING_S * 1000L, "it says it is reading them until they are there, read again by itself after the server's wait (" + took.to_string() + " ms): " + models.join(", "))
     true
   })
   l.step("the reads while it is set up again", STEP_MS, fn(f : Bool) -> Bool {
@@ -217,14 +220,22 @@ pub fn faults_part(w : World, gate_url : String, at : comma_net::Origin, api : c
     models = model_ids(m)
     models.length() > 1 && !loading()
   })
+  let mut opened = 0L
   l.step("the models after one read was refused", STEP_MS, fn(f : Bool) -> Bool {
     if f {
       new_task(false)
       gate.take("profiles", "GET", comma_protocol::model_profiles_path(run.ws), times=1, answer=Some((500, comma_protocol::jobj([("error", comma_protocol::jstr("internal_error"))]))))
       new_task(true)
       since = 0L
+      opened = clock_now_ms(w)
     }
     let met = gate.met("profiles")
+    // (the window opened while the reads of the step before are still out asks for no others: opened again, till it does)
+    if met == 0 && clock_now_ms(w) - opened > 1000L {
+      new_task(false)
+      new_task(true)
+      opened = clock_now_ms(w)
+    }
     if since == 0L && met == 1 {
       since = clock_now_ms(w)
       run.say("the read of the keys was refused")
@@ -324,13 +335,17 @@ pub fn faults_part(w : World, gate_url : String, at : comma_net::Origin, api : c
     since = clock_now_ms(w)
     true
   })
-  l.step("why the reply failed", STEP_MS, fn(f : Bool) -> Bool {
+  let mut back = false
+  l.step("why the reply failed", STEP_MS, fn(_f : Bool) -> Bool {
     if clock_now_ms(w) - since < 1000L { return false }
+    if !back {
+      back = true
+      run.check(comma_app_state::feed_status_of(replies().replies, task) == "", "the refusal come, the other workspace still says nothing of it")
+    }
     if signals::untracked(fn() { m.ui.workspace_id.get() }) != first {
       l.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace(first)))
       return false
     }
-    let _ = f
     let mut entry = false
     for e in replies().entries { if e.conversation == task { entry = true } }
     let said = comma_app_state::feed_status_of(replies().replies, task)
@@ -370,7 +385,7 @@ pub fn faults_part(w : World, gate_url : String, at : comma_net::Origin, api : c
     if f {
       let other = run.group.slice(0, run.group.length() - 1) + (if run.group.ends_with("A") { "B" } else { "A" })
       let (st, body) = run.write("POST", comma_protocol::assistant_chat_path(other), comma_protocol::assistant_chat_body())
-      run.check(st == 403 || st == 404, "the server refuses the chat of a group that is not the account's (" + st.to_string() + " " + body + ")")
+      run.check(st == 403 || st == 404, "the server refuses the chat of a group there is not (" + st.to_string() + " " + body + ")")
       gate.take("home", "POST", comma_protocol::assistant_chat_path(run.group), answer=Some((st, json::parse(body).unwrap_or(json::Json::Null))))
       l.act(comma_app_state::AppAction::RetryHomeChat)
     }

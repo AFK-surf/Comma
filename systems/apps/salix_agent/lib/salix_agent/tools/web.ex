@@ -53,6 +53,7 @@ defmodule SalixAgent.Tools.Web do
 
   alias SalixAgent.Egress.Destination
   alias SalixAgent.FileBackend
+  alias SalixAgent.Tools.HttpRequest
 
   @exa_default_base_url "https://api.exa.ai"
   @exa_max_urls_per_request 10
@@ -62,6 +63,16 @@ defmodule SalixAgent.Tools.Web do
   @exa_contents_hard_max_urls 5
   @exa_contents_default_chars 1_500
   @exa_contents_hard_max_chars 4_000
+  @direct_fetch_per_url_timeout_ms 5_000
+  @direct_fetch_total_budget_ms 20_000
+  @direct_fetch_max_bytes 131_072
+  @html_title_re ~r/<title\b[^>]*>(.*?)<\/title>/isu
+  @html_drop_blocks_re ~r/<!--.*?-->|<(script|style|noscript)\b[^>]*>.*?<\/\1\s*>/isu
+  @html_drop_unclosed_re ~r/<(?:script|style|noscript)\b.*|<!--.*/isu
+  @html_tag_re ~r/<[^>]+>/u
+  @html_entity_re ~r/&(?:nbsp|amp|lt|gt|quot|apos|#39);/
+  @html_sniff_re ~r/<html\b/i
+  @whitespace_re ~r/\s+/u
   @max_script_file_size SalixAgent.Spinfoam.Build.max_source_bytes()
   @normal_auto_wait_seconds SalixAgent.Tools.AsyncPolicy.normal_tool_auto_wait_seconds()
   @host_gateway_opts [safety: "write"]
@@ -113,7 +124,7 @@ defmodule SalixAgent.Tools.Web do
       urls
       |> Enum.filter(&is_binary/1)
       |> Enum.map(&String.trim/1)
-      |> Enum.filter(&public_url?/1)
+      |> Enum.filter(&allowed_contents_url?/1)
       |> Enum.uniq()
       |> Enum.take(max_urls)
 
@@ -123,7 +134,17 @@ defmodule SalixAgent.Tools.Web do
       case SystemsRuntime.get_env(:salix_agent, :exa_api_key) do
         key when is_binary(key) and key != "" ->
           req_opts = Keyword.drop(opts, [:max_urls, :max_characters])
-          contents_request(clean_urls, key, max_chars, req_opts)
+
+          case contents_request(clean_urls, key, max_chars, req_opts) do
+            {:error, {:http, 402}} ->
+              case direct_fetch_contents(clean_urls, max_chars, req_opts) do
+                [_ | _] = items -> {:ok, items}
+                [] -> {:error, {:http, 402}}
+              end
+
+            other ->
+              other
+          end
 
         _ ->
           {:error, :not_configured}
@@ -186,6 +207,185 @@ defmodule SalixAgent.Tools.Web do
 
   defp clamp_int(n, low, high) when is_integer(n), do: n |> max(low) |> min(high)
   defp clamp_int(_n, low, _high), do: low
+
+  defp allowed_contents_url?(url) when is_binary(url) do
+    if SystemsRuntime.get_env(:salix_agent, :http_request_allow_private_hosts, false) == true do
+      trimmed = String.trim(url)
+
+      with true <- trimmed != "" and byte_size(trimmed) <= 2_048,
+           {:ok, %URI{scheme: scheme, host: host, userinfo: nil}} <- URI.new(trimmed),
+           true <- scheme in ~w(http https),
+           true <- is_binary(host) and host != "" do
+        true
+      else
+        _ -> false
+      end
+    else
+      public_url?(url)
+    end
+  end
+
+  defp allowed_contents_url?(_url), do: false
+
+  defp direct_fetch_contents([], _max_chars, _opts), do: []
+
+  defp direct_fetch_contents(urls, max_chars, opts) do
+    per_url_timeout =
+      case Keyword.get(opts, :receive_timeout) do
+        ms when is_integer(ms) and ms > 0 -> min(ms, @direct_fetch_per_url_timeout_ms)
+        _ -> @direct_fetch_per_url_timeout_ms
+      end
+
+    total_deadline = SystemsClock.monotonic_time(:millisecond) + @direct_fetch_total_budget_ms
+
+    urls
+    |> Enum.reduce_while([], fn url, acc ->
+      now = SystemsClock.monotonic_time(:millisecond)
+      remaining = total_deadline - now
+
+      if remaining < 500 do
+        {:halt, acc}
+      else
+        url_deadline = now + min(per_url_timeout, remaining)
+
+        case direct_fetch_one(url, max_chars, url_deadline) do
+          {:ok, item} -> {:cont, [item | acc]}
+          :skip -> {:cont, acc}
+        end
+      end
+    end)
+    |> Enum.reverse()
+  end
+
+  defp direct_fetch_one(url, max_chars, deadline_ms) do
+    case HttpRequest.public_get(url,
+           deadline_ms: deadline_ms,
+           max_bytes: @direct_fetch_max_bytes
+         ) do
+      {:ok, %{status: status, headers: headers, body: body, truncated: truncated}}
+      when status in 200..299 and is_binary(body) ->
+        with true <- SystemsClock.monotonic_time(:millisecond) < deadline_ms,
+             true <- identity_encoding?(headers),
+             true <- text_response?(headers),
+             {:ok, valid_body} <- valid_utf8_body(body, truncated) do
+          {title, text} = extract_title_and_text(valid_body, headers, max_chars)
+
+          if (title == "" and text == "") or
+               SystemsClock.monotonic_time(:millisecond) >= deadline_ms do
+            :skip
+          else
+            item =
+              %{"url" => url, "title" => title, "text" => text}
+              |> Map.reject(fn {_k, v} -> v == "" end)
+
+            {:ok, item}
+          end
+        else
+          _ -> :skip
+        end
+
+      _ ->
+        :skip
+    end
+  end
+
+  defp identity_encoding?(headers) do
+    case header_value(headers, "content-encoding") do
+      nil -> true
+      "" -> true
+      "identity" -> true
+      _ -> false
+    end
+  end
+
+  defp valid_utf8_body(body, truncated) when is_binary(body) do
+    case :unicode.characters_to_binary(body, :utf8, :utf8) do
+      valid when is_binary(valid) ->
+        {:ok, valid}
+
+      {:incomplete, valid_prefix, _rest} when truncated == true ->
+        {:ok, valid_prefix}
+
+      _ ->
+        :error
+    end
+  end
+
+  defp text_response?(headers) do
+    case content_type(headers) do
+      nil ->
+        true
+
+      ct ->
+        String.starts_with?(ct, "text/") or
+          ct in ~w(application/xhtml+xml application/xml application/json)
+    end
+  end
+
+  defp content_type(headers) do
+    case header_value(headers, "content-type") do
+      nil -> nil
+      value -> value |> String.split(";", parts: 2) |> hd() |> String.trim()
+    end
+  end
+
+  defp header_value(headers, target) do
+    Enum.find_value(headers, fn {k, v} ->
+      if String.downcase(to_string(k)) == target do
+        v |> to_string() |> String.trim() |> String.downcase()
+      end
+    end)
+  end
+
+  defp extract_title_and_text(body, headers, max_chars) do
+    ct = content_type(headers)
+
+    html? =
+      ct in ["text/html", "application/xhtml+xml"] or
+        (ct == nil and Regex.match?(@html_sniff_re, String.slice(body, 0, 2048)))
+
+    if html? do
+      cleaned =
+        body
+        |> String.replace(@html_drop_blocks_re, " ")
+        |> String.replace(@html_drop_unclosed_re, " ")
+
+      title =
+        case Regex.run(@html_title_re, cleaned, capture: :all_but_first) do
+          [raw] -> raw |> decode_html_entities() |> normalize_ws() |> String.slice(0, 256)
+          _ -> ""
+        end
+
+      text =
+        cleaned
+        |> String.replace(@html_tag_re, " ")
+        |> decode_html_entities()
+        |> normalize_ws()
+        |> String.slice(0, max_chars)
+
+      {title, text}
+    else
+      {"", body |> normalize_ws() |> String.slice(0, max_chars)}
+    end
+  end
+
+  defp decode_html_entities(text) do
+    Regex.replace(@html_entity_re, text, fn
+      "&nbsp;" -> " "
+      "&amp;" -> "&"
+      "&lt;" -> "<"
+      "&gt;" -> ">"
+      "&quot;" -> "\""
+      "&apos;" -> "'"
+      "&#39;" -> "'"
+    end)
+  end
+
+  defp normalize_ws(text) do
+    text
+    |> String.replace(@whitespace_re, " ")
+    |> String.trim()
+  end
 
   @doc "The shared Exa search used by agent tools and Mini Apps."
   def search(query, opts \\ [])
@@ -322,6 +522,14 @@ defmodule SalixAgent.Tools.Web do
          ) do
       {:ok, %{status: status, body: resp}} when status in 200..299 ->
         format_contents(resp)
+
+      {:ok, %{status: 402, body: resp}} ->
+        safe_urls = urls |> Enum.filter(&allowed_contents_url?/1) |> Enum.uniq()
+
+        case direct_fetch_contents(safe_urls, @exa_text_max_characters, []) do
+          [_ | _] = items -> format_contents(%{"results" => items})
+          [] -> raise "web.read_pages: failed: http 402: #{error_body(resp)}"
+        end
 
       {:ok, %{status: status, body: resp}} ->
         raise "web.read_pages: failed: http #{status}: #{error_body(resp)}"

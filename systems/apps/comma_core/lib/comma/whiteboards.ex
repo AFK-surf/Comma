@@ -41,6 +41,22 @@ defmodule Comma.Whiteboards do
   def tombstone_ttl_ms, do: @tombstone_ttl_ms
   def max_clock_skew_ms, do: @max_clock_skew_ms
 
+  @doc """
+  Returns the canonical whiteboard ID for a task conversation (`wb_<task_id>`).
+  If `task_id` already starts with `"wb_"`, returns it unchanged.
+  """
+  @spec canonical_task_board_id(String.t()) :: String.t()
+  def canonical_task_board_id("wb_" <> _ = board_id), do: board_id
+
+  def canonical_task_board_id(task_id) when is_binary(task_id) do
+    safe =
+      task_id
+      |> String.replace(~r/[^A-Za-z0-9_-]/, "")
+      |> String.slice(0, 48)
+
+    if safe == "", do: "wb_default", else: "wb_" <> safe
+  end
+
   @doc "PubSub topic for whiteboard revision and realtime broadcasts."
   @spec pubsub_topic(String.t(), String.t()) :: String.t()
   def pubsub_topic(group_id, board_id) when is_binary(group_id) and is_binary(board_id),
@@ -90,6 +106,54 @@ defmodule Comma.Whiteboards do
   end
 
   def board_references_upload_path?(_board, _path), do: false
+
+  @doc """
+  Returns true when `path` is a temporary whiteboard crop upload scoped to
+  `board_id` (`wb-crop-<board_id>-...` or `whiteboard-crop-<board_id>-...`)
+  and `source_node_id` exists on `board`.
+
+  This allows collaborators/guests to run `image-ops` immediately after
+  uploading a cropped PNG before saving `.cboard.json`, while strictly blocking
+  reads of unreferenced files or crops belonging to other tasks/boards.
+  """
+  @spec board_allows_crop_upload_path?(term(), term(), term(), term()) :: boolean()
+  def board_allows_crop_upload_path?(%{"nodes" => nodes}, board_id, source_node_id, path)
+      when is_list(nodes) and is_binary(board_id) and is_binary(source_node_id) and
+             is_binary(path) do
+    if valid_board_id?(board_id) and valid_upload_path?(path) and
+         board_has_node?(nodes, source_node_id) do
+      crop_filename_for_board?(path, board_id)
+    else
+      false
+    end
+  end
+
+  def board_allows_crop_upload_path?(_board, _board_id, _source_node_id, _path), do: false
+
+  defp board_has_node?(nodes, node_id) do
+    Enum.any?(nodes, fn
+      %{"id" => ^node_id} -> true
+      _ -> false
+    end)
+  end
+
+  defp crop_filename_for_board?(path, board_id) do
+    # path already matched @upload_path_regex: /uploads/<22-char-token>-<filename>
+    prefix_len = byte_size("/uploads/") + 22 + 1
+
+    if byte_size(path) > prefix_len do
+      filename = binary_part(path, prefix_len, byte_size(path) - prefix_len)
+
+      Enum.any?(["wb-crop-", "whiteboard-crop-"], fn crop_prefix ->
+        expected_prefix = crop_prefix <> board_id
+
+        String.starts_with?(filename, expected_prefix <> "-") or
+          String.starts_with?(filename, expected_prefix <> ".")
+      end)
+    else
+      false
+    end
+  end
 
   @doc "Canonical Router VFS path for a whiteboard document."
   @spec board_path(String.t()) :: String.t()
@@ -673,8 +737,8 @@ defmodule Comma.Whiteboards do
          :ok <- validate_optional_hlc(node["hlc"], "node.hlc"),
          :ok <- validate_field_hlcs(node["field_hlcs"]),
          :ok <- validate_crop(node["crop"]),
-         :ok <- validate_asset(node["asset"]),
-         :ok <- validate_pending_task(node["pending_task"]) do
+         :ok <- validate_pending_task(node["pending_task"]),
+         :ok <- validate_asset(node["asset"], node["pending_task"]) do
       :ok
     end
   end
@@ -725,15 +789,19 @@ defmodule Comma.Whiteboards do
   defp validate_crop(_crop),
     do: {:error, {:bad_request, "crop must be an object with finite numeric u0, v0, u1, v1"}}
 
-  defp validate_asset(nil), do: :ok
+  defp validate_asset(nil, _pending_task), do: :ok
 
-  defp validate_asset(asset) when is_map(asset) do
+  defp validate_asset(asset, pending_task) when is_map(asset) do
     case Map.get(asset, "file_path") do
       nil ->
         :ok
 
       "" ->
-        :ok
+        if is_map(pending_task) do
+          :ok
+        else
+          {:error, {:bad_request, "asset.file_path must match /uploads/<token>-<name>"}}
+        end
 
       path when is_binary(path) ->
         if valid_upload_path?(path) do
@@ -747,7 +815,8 @@ defmodule Comma.Whiteboards do
     end
   end
 
-  defp validate_asset(_asset), do: {:error, {:bad_request, "asset must be an object"}}
+  defp validate_asset(_asset, _pending_task),
+    do: {:error, {:bad_request, "asset must be an object"}}
 
   defp validate_pending_task(nil), do: :ok
 

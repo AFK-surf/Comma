@@ -1,10 +1,10 @@
 /**
  * Floating chrome of the whiteboard canvas: the shared surface classes, the
- * top-center board breadcrumb, the bottom-center canvas dock (item scrubber,
- * fit, history, grid, background, zoom) and the canvas background picker. The
- * canvas stays full-bleed under all of it. Navigation chrome is always the
- * dark surface (`NAV_THEME`), like a tooltip; the selection toolbar follows
- * the app theme.
+ * top-center connection status banner (shown only on reconnecting / read-only),
+ * the bottom-center canvas dock (item scrubber, fit, history, grid, background,
+ * zoom) and the canvas background picker. The canvas stays full-bleed under all
+ * of it. Navigation chrome is always the dark surface (`NAV_THEME`), like a
+ * tooltip; the selection toolbar follows the app theme.
  */
 
 import { useCommaMessages } from "@comma/i18n/react";
@@ -42,6 +42,7 @@ import {
   Radio,
   RadioGroup,
 } from "react-aria-components";
+import type { CollabConnectionState } from "./engine/collab";
 import {
   hexToHsv,
   hsvToHex,
@@ -76,7 +77,7 @@ export const whiteboardHudShadowClasses =
 export const whiteboardRaisedShadowClasses =
   "shadow-md dark:shadow-[inset_0_0.5px_0_0_var(--color-alpha-white-10),var(--shadow-md)]";
 
-/** The dock and breadcrumb: dark surface, top highlight, a soft lift off the canvas. */
+/** The dock and status pill: dark surface, top highlight, a soft lift off the canvas. */
 const navSurfaceClasses = cx(
   whiteboardFloatingSurfaceClasses,
   "shadow-[inset_0_0.5px_0_0_var(--color-alpha-white-10),var(--shadow-lg)]"
@@ -137,67 +138,63 @@ export function HudIconButton({
 }
 
 // ---------------------------------------------------------------------------
-// Breadcrumb (top center)
+// Connection status banner (top center, abnormal states only)
 // ---------------------------------------------------------------------------
 
 /**
- * The Task's board and the selected item's name, on the dark nav surface.
- * A Task has one board, so there is nothing to switch: a click fits the view.
+ * Compact top-center status pill shown only during abnormal collaboration states
+ * (`reconnecting` or `readonly_ended`). Returns `null` in normal states so the
+ * top of the canvas stays completely clean.
  */
 export function BoardBreadcrumb({
-  title,
-  nodeTitle,
-  onFit,
+  connectionState,
 }: {
-  title: string;
-  /** The selected item's name, shown after the board's. */
-  nodeTitle: string | null;
-  onFit: () => void;
+  connectionState?: CollabConnectionState | undefined;
 }) {
   const messages = useCommaMessages();
+
+  const statusBadge =
+    connectionState === "reconnecting"
+      ? {
+          kind: "reconnecting" as const,
+          label: messages.whiteboard_collab_reconnecting(),
+        }
+      : connectionState === "readonly_ended"
+        ? {
+            kind: "readonly" as const,
+            label: messages.whiteboard_collab_task_ended_readonly(),
+          }
+        : null;
+
+  if (!statusBadge) return null;
+
   return (
     <div
-      className="pointer-events-none absolute inset-x-0 top-lg z-30 flex justify-center px-lg"
+      className="pointer-events-none absolute inset-x-0 top-3 z-30 flex justify-center px-3"
       data-theme={NAV_THEME}
     >
-      <Button
-        hierarchy="tertiary-gray"
-        size="normal"
+      <div
         className={cx(
-          "pointer-events-auto max-w-full min-w-0 rounded-full px-lg text-sm",
+          "pointer-events-auto inline-flex h-7 max-w-full items-center gap-1.5 rounded-full px-md text-xs font-medium",
           navSurfaceClasses,
-          "hover:bg-tertiary"
+          statusBadge.kind === "reconnecting"
+            ? "text-warning-primary"
+            : "text-secondary"
         )}
-        aria-label={messages.whiteboard_fit_view()}
-        data-testid="whiteboard-breadcrumb"
+        data-testid={`whiteboard-collab-status-${statusBadge.kind}`}
         onPointerDown={stopCanvasPointer}
-        onPress={onFit}
       >
-        <span className="flex min-w-0 items-center gap-sm">
-          <span
-            className={cx(
-              "min-w-0 truncate",
-              nodeTitle ? "shrink-[2] text-secondary" : "font-medium text-primary"
-            )}
-            data-testid="whiteboard-title"
-          >
-            {title}
-          </span>
-          {nodeTitle ? (
-            <>
-              <span aria-hidden className="shrink-0 text-quaternary">
-                /
-              </span>
-              <span
-                className="min-w-0 truncate font-medium text-primary"
-                data-testid="whiteboard-breadcrumb-node"
-              >
-                {nodeTitle}
-              </span>
-            </>
-          ) : null}
-        </span>
-      </Button>
+        <span
+          aria-hidden
+          className={cx(
+            "size-1.5 shrink-0 rounded-full",
+            statusBadge.kind === "reconnecting"
+              ? "bg-warning-solid"
+              : "bg-fg-quaternary"
+          )}
+        />
+        <span className="truncate">{statusBadge.label}</span>
+      </div>
     </div>
   );
 }

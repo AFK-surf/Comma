@@ -104,13 +104,31 @@ fn live_control_for(channel : comma_protocol::CommaChannel, value : Option[Strin
 }
 
 fn ws_ev_opened(id : Int, sub : String) -> NetEvent {
-  if sub == comma_protocol::LIVE_CONTROL_SUBPROTOCOL { NetEvent::LiveControlOpened(id) } else { NetEvent::VoiceCallOpened(id) }
+  if sub == comma_protocol::LIVE_CONTROL_SUBPROTOCOL {
+    NetEvent::LiveControlOpened(id)
+  } else if sub == comma_protocol::WHITEBOARD_REALTIME_SUBPROTOCOL {
+    NetEvent::WhiteboardWsOpened(id)
+  } else {
+    NetEvent::VoiceCallOpened(id)
+  }
 }
 fn ws_ev_msg(id : Int, text : String, sub : String) -> NetEvent {
-  if sub == comma_protocol::LIVE_CONTROL_SUBPROTOCOL { NetEvent::LiveControlFrame(id, text) } else { NetEvent::VoiceCallMessage(id, text) }
+  if sub == comma_protocol::LIVE_CONTROL_SUBPROTOCOL {
+    NetEvent::LiveControlFrame(id, text)
+  } else if sub == comma_protocol::WHITEBOARD_REALTIME_SUBPROTOCOL {
+    NetEvent::WhiteboardWsFrame(id, text)
+  } else {
+    NetEvent::VoiceCallMessage(id, text)
+  }
 }
 fn ws_ev_closed(id : Int, code : Int, reason : String, sub : String) -> NetEvent {
-  if sub == comma_protocol::LIVE_CONTROL_SUBPROTOCOL { NetEvent::LiveControlClosed(id, code, reason) } else { NetEvent::VoiceCallClosed(id, code, reason) }
+  if sub == comma_protocol::LIVE_CONTROL_SUBPROTOCOL {
+    NetEvent::LiveControlClosed(id, code, reason)
+  } else if sub == comma_protocol::WHITEBOARD_REALTIME_SUBPROTOCOL {
+    NetEvent::WhiteboardWsClosed(id, code, reason)
+  } else {
+    NetEvent::VoiceCallClosed(id, code, reason)
+  }
 }
 
 fn parse_upgrade_response(
@@ -118,7 +136,9 @@ fn parse_upgrade_response(
   expected_accept : String,
   subprotocol~ : String = comma_protocol::VOICE_SUBPROTOCOL,
 ) -> Result[Unit, String] {
-  match ws_validate_handshake(head, expected_accept, [subprotocol], require_subprotocol=true) {
+  let require_sub = subprotocol != comma_protocol::WHITEBOARD_REALTIME_SUBPROTOCOL
+  let allowed = if require_sub { [subprotocol] } else { [] }
+  match ws_validate_handshake(head, expected_accept, allowed, require_subprotocol=require_sub) {
     Ok(_) => Ok(())
     Err(why) => {
       if why.starts_with("websocket upgrade refused (") && why.ends_with(")") {
@@ -653,8 +673,8 @@ fn VoiceSocketManager::open(
       fresh
     }
   }
-  // Never publish a socket without writing session.start/session.resume first.
-  if first_frame == "" {
+  // Never publish a voice/live-control socket without writing its opening frame first (whiteboard realtime waits for server `hello`).
+  if first_frame == "" && subprotocol != comma_protocol::WHITEBOARD_REALTIME_SUBPROTOCOL {
     events.send(ws_ev_closed(conn_id, 0, "missing_first_frame", subprotocol))
     return
   }
@@ -1054,14 +1074,24 @@ fn run_voice_ws_conn(
   }
   let client_key = ws_random_key()
   let expected_accept = ws_accept_key(client_key)
+  let sub_hdr = if subprotocol != "" && subprotocol != comma_protocol::WHITEBOARD_REALTIME_SUBPROTOCOL {
+    "Sec-WebSocket-Protocol: " + subprotocol + "\r\n"
+  } else {
+    ""
+  }
+  let auth_hdr = if api_key != "" {
+    "Authorization: Bearer " + api_key + "\r\n"
+  } else {
+    ""
+  }
   let req = "GET " + target + " HTTP/1.1\r\n" +
     "Host: " + origin.host_header() + "\r\n" +
     "Upgrade: websocket\r\n" +
     "Connection: Upgrade\r\n" +
     "Sec-WebSocket-Key: " + client_key + "\r\n" +
     "Sec-WebSocket-Version: 13\r\n" +
-    "Sec-WebSocket-Protocol: " + subprotocol + "\r\n" +
-    "Authorization: Bearer " + api_key + "\r\n\r\n"
+    sub_hdr +
+    auth_hdr + "\r\n"
 
   match transport {
     VoiceTransport::Duplex(d) =>
@@ -1155,17 +1185,19 @@ fn run_duplex_ws(
   for i in 0..<leftover_len {
     leftover[i] = raw_head[head_end + 4 + i]
   }
-  // 3. Send opening protocol frame (`session.start` or `session.resume`) before publishing connection & starting audio.
-  let f = ws_encode_client_frame_seeded(1, first_frame.to_bytes(), os_random_i64())
-  match duplex_write_all_bounded(d, f, hs_deadline_us, intr) {
-    Ok(_) => ()
-    Err(why) => {
-      hs_done.store(1)
-      d.close()
-      if !out_q.is_aborted() {
-        events.send(ws_ev_closed(conn_id, 1006, why, subprotocol))
+  // 3. Send opening protocol frame (`session.start` or `session.resume`) when required before publishing connection.
+  if first_frame != "" {
+    let f = ws_encode_client_frame_seeded(1, first_frame.to_bytes(), os_random_i64())
+    match duplex_write_all_bounded(d, f, hs_deadline_us, intr) {
+      Ok(_) => ()
+      Err(why) => {
+        hs_done.store(1)
+        d.close()
+        if !out_q.is_aborted() {
+          events.send(ws_ev_closed(conn_id, 1006, why, subprotocol))
+        }
+        return
       }
-      return
     }
   }
   hs_done.store(1)
@@ -1430,16 +1462,18 @@ fn run_mactls_ws(
   for i in 0..<leftover_len {
     leftover[i] = raw_head[head_end + 4 + i]
   }
-  let f = ws_encode_client_frame_seeded(1, first_frame.to_bytes(), os_random_i64())
-  match sc.write_bytes(f) {
-    Ok(_) => ()
-    Err(_) => {
-      hs_done.store(1)
-      sc.close()
-      if !out_q.is_aborted() {
-        events.send(ws_ev_closed(conn_id, 1006, "start_write_failed", subprotocol))
+  if first_frame != "" {
+    let f = ws_encode_client_frame_seeded(1, first_frame.to_bytes(), os_random_i64())
+    match sc.write_bytes(f) {
+      Ok(_) => ()
+      Err(_) => {
+        hs_done.store(1)
+        sc.close()
+        if !out_q.is_aborted() {
+          events.send(ws_ev_closed(conn_id, 1006, "start_write_failed", subprotocol))
+        }
+        return
       }
-      return
     }
   }
   hs_done.store(1)

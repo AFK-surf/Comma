@@ -22,6 +22,7 @@ export const agentBrowserId = (
 ) => JSON.stringify([workspaceId, binding.agent_id, binding.session_id]);
 
 const places = new Map<string, AgentBrowserPlace>();
+const closedVersions = new Map<string, string>();
 const listeners = new Set<() => void>();
 const viewerIds = new Map<string, string>();
 const autoOpenedHandoffs = new Set<string>();
@@ -94,6 +95,29 @@ function subscribe(listener: () => void) {
   };
 }
 
+export function markAgentBrowserClosed(id: string, updatedAt: string) {
+  if (closedVersions.get(id) === updatedAt) return;
+  closedVersions.set(id, updatedAt);
+  for (const listener of listeners) listener();
+}
+
+export function isAgentBrowserClosedVersion(
+  id: string | undefined,
+  updatedAt: string | undefined
+): boolean {
+  if (!id || !updatedAt) return false;
+  return closedVersions.get(id) === updatedAt;
+}
+
 export function useAgentBrowserPlace(id: string | undefined): AgentBrowserPlace {
   return useSyncExternalStore(subscribe, () => (id ? agentBrowserPlace(id) : "closed"));
+}
+
+export function useAgentBrowserClosed(
+  id: string | undefined,
+  updatedAt: string | undefined
+): boolean {
+  return useSyncExternalStore(subscribe, () =>
+    isAgentBrowserClosedVersion(id, updatedAt)
+  );
 }

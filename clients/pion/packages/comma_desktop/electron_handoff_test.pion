@@ -640,50 +640,42 @@ test "reviewOwnership old directory absent at plan reappears before commit" {
 }
 
 // (the reviewer's probe on `799032fff4`: the Electron app's instances directory cannot be listed when deciding)
-test "reviewOwnership cannot list the old station's instances when deciding" {
- // (POSIX: Windows has no mode bits that shut a directory or a file to its owner)
- if desktop_os() == DesktopOs::Windows {
-  return
- }
+test "reviewOwnership cannot list the old station's instances when deciding" (w : World) {
  let p = ho_setup("unreadable-instances")
  let path = p.electron + "/station/connector/instances"
- debug_assert(unsafe { comma_browser_chmod_path(path.as_cstr(),0) } == 0,"fixture")
+ debug_assert(px_shut(w, path), "shut")
  let (_,h) = ho_run(p)
  let after = p.pion + "/station/connector/instances"
- let _ = unsafe { comma_browser_chmod_path(after.as_cstr(),448) }
- let _ = unsafe { comma_browser_chmod_path(path.as_cstr(),448) }
+ px_open(w, after)
+ px_open(w, path)
  debug_assert(handoff_views(h).0 != "", "station enabled; state=" + h.dirs_state + " old file in active directory=" + ls_fs_exists(after + "/ws_1-0123456789ab.json").to_string())
 }
 
-test "electron handoff: what cannot be read is never taken for nothing: it waits, nothing moved, and goes on once readable" {
-  // (POSIX: Windows has no mode bits that shut a directory or a file to its owner)
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
+test "electron handoff: what cannot be read is never taken for nothing: it waits, nothing moved, and goes on once readable" (w : World) {
   // (the instances directory unreadable: no plan, nothing moved, neither runs; readable again: moved out, then the station)
   let p = ho_setup("unreadable-then")
   let inst = p.electron + "/station/connector/instances"
-  let _ = unsafe { comma_browser_chmod_path(inst.as_cstr(), 0) }
+  debug_assert(px_shut(w, inst), "shut")
   let (_, h) = ho_run(p)
   debug_assert(h.dirs_state == "decide" && h.reason == "unreadable" && h.group.length() == 0, "waits, no plan: " + h.to_json())
   debug_assert(ho_owner(p.electron + "/station") == "electron station" && !ls_fs_exists(p.pion + "/station"), "nothing moved")
   debug_assert(handoff_views(h) == ("deferred:unreadable", "deferred:unreadable"), "both told why")
-  let _ = unsafe { comma_browser_chmod_path(inst.as_cstr(), 448) }
+  px_open(w, inst)
   let (_, h2) = ho_run(p)
   debug_assert(h2.dirs_state == "committed" && h2.instances.length() == 0 && h2.instances_moved == 1, "then planned whole and done")
   debug_assert(ls_fs_exists(p.pion + "/electron-handoff-quarantine/ws_1-0123456789ab.json") && handoff_views(h2) == ("", ""), "moved out before the station runs")
   // (the Electron app's whole folder unreadable: not taken for absent)
   let q = ho_setup("unreadable-root")
-  let _ = unsafe { comma_browser_chmod_path(q.electron.as_cstr(), 0) }
+  debug_assert(px_shut(w, q.electron), "shut")
   let (_, h3) = ho_run(q)
-  let _ = unsafe { comma_browser_chmod_path(q.electron.as_cstr(), 448) }
+  px_open(w, q.electron)
   debug_assert(h3.dirs_state == "decide" && h3.reason == "unreadable", "not absent: " + h3.to_json())
   // (this app's side of one unreadable while renaming: the plan waits as it is)
   let r = ho_setup("unreadable-renaming")
   let _ = ho_run(r, stop_after=1)
-  let _ = unsafe { comma_browser_chmod_path(r.pion.as_cstr(), 0) }
+  debug_assert(px_shut(w, r.pion), "shut")
   let (_, h4) = ho_run_noread(r)
-  let _ = unsafe { comma_browser_chmod_path(r.pion.as_cstr(), 448) }
+  px_open(w, r.pion)
   debug_assert(h4.dirs_state == "renaming" && h4.reason == "unreadable", "waits as it is: " + h4.to_json())
   debug_assert(ho_run(r).1.dirs_state == "committed", "then carried on")
 }

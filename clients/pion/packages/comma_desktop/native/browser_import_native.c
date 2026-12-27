@@ -713,6 +713,30 @@ int32_t comma_browser_chmod_path(const char *path, int32_t mode) {
 #endif
 }
 
+/* For tests: this process and what it starts give up Windows' backup and restore rights for good, so an access list holds
+ * for them as for a person's app. An administrator's process started from Git's shell has both turned on, and listing,
+ * opening or removing a file then passes any list. 0 when they are gone; elsewhere nothing to do. */
+int32_t comma_test_drop_backup_rights(void) {
+#ifdef _WIN32
+  HANDLE tok = NULL;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return -1;
+  const wchar_t *names[2] = {L"SeBackupPrivilege", L"SeRestorePrivilege"};
+  int32_t rc = 0;
+  for (int i = 0; i < 2; i++) {
+    TOKEN_PRIVILEGES tp;
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_REMOVED;
+    /* (one it never had is said by GetLastError alone: gone all the same) */
+    if (!LookupPrivilegeValueW(NULL, names[i], &tp.Privileges[0].Luid) ||
+        !AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL)) rc = -1;
+  }
+  CloseHandle(tok);
+  return rc;
+#else
+  return 0;
+#endif
+}
+
 /* Windows DPAPI unprotect (NULL entropy, matching Chromium os_crypt_win.cc). */
 void *comma_browser_dpapi_unprotect(const uint8_t *data, int64_t len, int64_t *out_len) {
   *out_len = -1;

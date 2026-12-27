@@ -3,16 +3,21 @@ name = "comma_net_live_e2e"
 version = "0.1.0"
 
 # The core and the native host against a real Comma server on this machine, the self-host stack run.sh starts from the
-# image CI built of `main`: no scripted answers but the model's. By hand or nightly, never in the merge queue.
+# image CI built of `main`: no scripted answers but the model's and, in two parts, the few gate.mjs gives. By hand or nightly, never in the merge queue.
 [dependencies]
 comma_protocol = { workspace = true }
 comma_core = { workspace = true }
 comma_store = { workspace = true }
 comma_net = { workspace = true }
 comma_tls = { workspace = true }
-# (the app itself, all but its window: src/tasks.pion)
+# (the app itself, all but its window: src/app.pion)
 comma_host = { workspace = true }
 comma_bridge = { workspace = true }
 comma_app_state = { workspace = true }
+# (its pages, laid out with no window: src/pages.pion)
+comma_app = { workspace = true }
+comma_ui = { workspace = true }
+ui = { workspace = true }
+view = { workspace = true }
 signals = { workspace = true }
 json = { workspace = true }

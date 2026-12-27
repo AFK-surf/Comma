@@ -169,7 +169,7 @@ test "a new meeting the journal could not save leaves the earlier one as it is" 
   mp_cmd(h2, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
   h2.store_fails = true
   mp_cmd(h2, MeetingCmd::Continue(mp_asked(h2, "Zoom"), false))
-  debug_assert(mt_count(h2, "POST", MP_TASKS) == 0 && h2.core.meeting_occurrence("zoom:2") == "" && !h2.core.meeting_entered("zoom:2"), "nothing sent: " + mt_sent(h2))
+  debug_assert(mt_count(h2, "POST", MP_TASKS) == 0 && h2.core.meeting_occurrence("zoom:2") == "" && h2.core.meeting_entered("zoom:2"), "still asked, nothing sent: " + mt_sent(h2))
   debug_assert((match h2.core.meeting_state("zoom:2") { Some(s) => s.status == "error"; None => false }) && mp_action(h2, old) == "", "said, the earlier one kept: " + mp_action(h2, old))
 }
 
@@ -204,7 +204,7 @@ test "another meeting's upload goes on while the question stands, and what waits
   debug_assert(mp_action(h2, old) == "recording", "what waited was not lost: " + mp_action(h2, old))
 }
 
-test "a new meeting refused for want of room lets what waited go on" {
+test "a new meeting refused for want of room keeps the earlier meeting and its question" {
   let h = mt_host()
   let old = mp_entered(h, "zoom:1", "Zoom")
   for i in 0..<31 {
@@ -221,7 +221,7 @@ test "a new meeting refused for want of room lets what waited go on" {
   for key in ["zoom:2", "teams:1"] {
     debug_assert(match h2.core.meeting_state(key) { Some(s) => s.status == "error"; None => false }, "said: " + key)
   }
-  debug_assert(mp_action(h2, old) == "dismiss" && !h2.core.meeting_entered("teams:1"), "nothing left waiting: nobody in a meeting, the earlier one closed")
+  debug_assert(mp_action(h2, old) == "" && mp_asked(h2, "Zoom") == id && !h2.core.meeting_entered("teams:1"), "the same question is retryable")
 }
 
 test "a meeting being saved is on its way to its Task" {
@@ -337,6 +337,7 @@ test "a recording made while the question stands is recovered into the earlier o
     h2.store_keep_held = held
     if held { mp_cmd(h2, MeetingCmd::Enter("manual:1:1", "", 0, false)) }
     mp_cmd(h2, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+    debug_assert(h2.core.meeting_entered("zoom:2") && h2.core.meeting_occurrence("zoom:2") == "", "on its way, held=\{held}")
     mp_cmd(h2, MeetingCmd::Change("zoom:2", "recording", MP_WAV))
     if held { h2.answer_kept() }
     debug_assert(h2.core.meeting_ask() is Some(_) && mp_action(h2, old) == "" && mt_count(h2, "POST", MP_TASKS + "/" + old) == 0, "asked, the earlier one told nothing: " + mt_sent(h2))
@@ -405,7 +406,7 @@ test "another meeting recorded while the question stands is saved: a second of i
     debug_assert(occ != "" && occ != old && mp_entry(h2, occ).capture_path == m.2, "its own, saved: " + m.0)
   }
   debug_assert(mp_asked(h2, "Zoom") == id && mp_entry(h2, old).capture_path == "/data/recordings/recording-3.wav", "still asked, only its own recording noted")
-  // (one with a question of its own to come waits for the first, and so does what is said of it)
+  // (one of another app's earlier meeting is asked about after it, and what is said of it waits for that)
   mp_cmd(h2, MeetingCmd::Enter("teams:2", "Teams", 0, false))
   mp_cmd(h2, MeetingCmd::Change("teams:2", "recording", MP_WAV))
   debug_assert(h2.core.meeting_occurrence("teams:2") == "" && h2.core.meeting_entered("teams:2") && mp_asked(h2, "Zoom") == id, "waits its turn")
@@ -413,4 +414,114 @@ test "another meeting recorded while the question stands is saved: a second of i
   mp_cmd(h2, MeetingCmd::Continue(id, true))
   mp_cmd(h2, MeetingCmd::Continue(mp_asked(h2, "Teams"), true))
   debug_assert(mp_action(h2, old) == "recording" && h2.core.meeting_occurrence("teams:2") == teams && mp_action(h2, teams) == "recording", "each its own: " + mp_action(h2, old) + "/" + mp_action(h2, teams))
+}
+
+test "two meetings with a question each: the recordings of both are recovered, each into its own earlier one's Task" {
+  let h = mt_host()
+  let zoom = mp_entered(h, "zoom:1", "Zoom")
+  let teams = mp_entered(h, "teams:1", "Teams")
+  let other = "/data/recordings/recording-3.wav"
+  let h2 = mp_restarted(h)
+  h2.files.set(other, MT_SIZE)
+  mp_cmd(h2, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+  let id = mp_asked(h2, "Zoom")
+  mp_cmd(h2, MeetingCmd::Enter("teams:2", "Teams", 0, false))
+  mp_cmd(h2, MeetingCmd::Change("teams:2", "recording", other))
+  debug_assert(mp_restarted(h2).core.meeting_interrupted() == [("teams:1", other)], "the one whose turn has not come")
+  mp_cmd(h2, MeetingCmd::Change("zoom:2", "recording", MP_WAV))
+  let h3 = mp_restarted(h2)
+  debug_assert(h3.core.meeting_interrupted() == [("zoom:1", MP_WAV), ("teams:1", other)], "both")
+  mp_present(h3, [])
+  debug_assert(mp_action(h3, zoom) == "" && mp_action(h3, teams) == "", "neither closed for being over")
+  mp_cmd(h3, MeetingCmd::Recover(other, "recording-3.wav", MT_SIZE, MT_MS, 1, 16000, true, "", other))
+  match mp_entry(h3, teams).final_ {
+    Some(f) => debug_assert(f.source_path == other && mp_entry(h3, zoom).final_.is_none(), "its own recording")
+    None => debug_assert(false, "recovered into it")
+  }
+  // (the first answered: the other is asked about, its recording as it was; thrown away, it is no longer noted)
+  mp_cmd(h2, MeetingCmd::Continue(id, false))
+  debug_assert(mp_asked(h2, "Teams") != id && mp_action(h2, zoom) == "dismiss" && mp_entry(h2, teams).capture_path == other, "the other's turn")
+  mp_cmd(h2, MeetingCmd::Change("teams:2", "discard", ""))
+  debug_assert(mp_restarted(h2).core.meeting_interrupted() == [("zoom:2", MP_WAV)], "thrown away")
+}
+
+test "another meeting's outputs are archived to the end while the question stands" {
+  let h = mt_host()
+  let _ = mp_entered(h, "zoom:1", "Zoom")
+  let h2 = mp_restarted(h)
+  h2.files.set(MT_WAV, MT_SIZE)
+  mt_record(h2)
+  let occ = mt_occ(h2)
+  mt_finalize(h2, true)
+  mt_upload_all(h2)
+  debug_assert(h2.respond("POST", MP_TASKS + "/" + occ, 200, mt_receipt(occ, "processing", 2)), "accepted")
+  mp_cmd(h2, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+  let id = mp_asked(h2, "Zoom")
+  let stem = "recording-1700000000000-1"
+  debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/conversations/t_m", 200, "{\"status\":\"active\",\"title\":\"Notes\",\"messages\":[" + mt_agent_files("m_9", 9, [stem + ".transcript.txt", stem + ".transcript.json", stem + ".summary.md"]) + "]}"), "its Task read")
+  for i in 0..<3 {
+    debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/conversations/t_m/messages/m_9/attachments/" + i.to_string(), 200, "# Notes"), "output " + i.to_string() + " read: " + mt_sent(h2))
+    debug_assert(mt_write_all(h2, true).length() == 1, "written")
+  }
+  debug_assert(mt_state(h2) == "synced/done" && mp_entry(h2, occ).outputs.length() == 3 && mp_asked(h2, "Zoom") == id, "archived, still asked: " + mt_state(h2))
+}
+
+test "M2: the answer transfers the only capture in the first batch, even across a crash before its acknowledgement" {
+  for same in [false, true] {
+    let before = mt_host()
+    let old = mp_entered(before, "zoom:1", "Zoom")
+    let h = mp_restarted(before)
+    mp_cmd(h, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+    let id = mp_asked(h, "Zoom")
+    mp_cmd(h, MeetingCmd::Change("zoom:2", "recording", MP_WAV))
+    debug_assert(mp_restarted(h).core.meeting_interrupted() == [("zoom:1", MP_WAV)], "old owner before the answer")
+    h.store_keep_held = true
+    mp_cmd(h, MeetingCmd::Continue(id, same))
+    let disk = mp_restarted(h)
+    debug_assert(disk.core.meeting_interrupted() == [("zoom:2", MP_WAV)], "exactly one new path before the acknowledgement")
+    let owner = if same { old } else { disk.core.meeting_entries()[1].occurrence_id }
+    debug_assert(mp_entry(disk, owner).capture_path == MP_WAV && (same || mp_action(disk, old) == "dismiss"), "one owner in the first batch")
+    debug_assert(mp_asked(h, "Zoom") == id && mt_count(h, "POST", MP_TASKS) == 0, "the question still stands")
+    mp_cmd(h, MeetingCmd::Continue(id, !same))
+    h.answer_kept()
+    debug_assert(h.core.meeting_ask() is None && h.core.meeting_occurrence("zoom:2") == owner && mp_action(h, owner) == "recording", "a repeated answer cannot switch owners")
+  }
+}
+
+test "M2: refusing only the first answer batch leaves the same question and one retryable owner" {
+  for same in [false, true] {
+    let before = mt_host()
+    let old = mp_entered(before, "zoom:1", "Zoom")
+    let h = mp_restarted(before)
+    mp_cmd(h, MeetingCmd::Capture("zoom:2", "Zoom", 0, false, MP_WAV))
+    let id = mp_asked(h, "Zoom")
+    h.store_keep_held = true
+    h.store_fails = true
+    mp_cmd(h, MeetingCmd::Continue(id, same))
+    h.store_fails = false
+    h.answer_kept()
+    debug_assert(mp_asked(h, "Zoom") == id && h.core.meeting_occurrence("zoom:2") == "", "still retryable")
+    debug_assert(mp_restarted(h).core.meeting_interrupted() == [("zoom:1", MP_WAV)] && mp_action(h, old) == "", "no new owner or close")
+    debug_assert(mt_count(h, "POST", MP_TASKS) == 0, "no command escaped the failed write")
+    mp_cmd(h, MeetingCmd::Continue(id, same))
+    debug_assert((h.core.meeting_occurrence("zoom:2") == old) == same && h.core.meeting_ask() is None, "retry commits the requested choice")
+    debug_assert(mp_restarted(h).core.meeting_interrupted() == [("zoom:2", MP_WAV)], "one durable owner after retry")
+  }
+}
+
+test "M7: an empty startup snapshot behind a question never discards the next manual recording" {
+  let before = mt_host()
+  let _ = mp_entered(before, "zoom:1", "Zoom")
+  let h = mp_restarted(before)
+  mp_cmd(h, MeetingCmd::Enter("zoom:2", "Zoom", 0, false))
+  let id = mp_asked(h, "Zoom")
+  mp_cmd(h, MeetingCmd::Settle("", true, ImmArray::new()))
+  mp_cmd(h, MeetingCmd::Enter(MT_KEY, "", 0, false))
+  mp_cmd(h, MeetingCmd::Change(MT_KEY, "recording", MP_WAV))
+  let occ = mt_occ(h)
+  mp_cmd(h, MeetingCmd::Continue(id, false))
+  debug_assert(mp_action(h, occ) == "recording" && mp_told(h, occ) != "discard", "the new meeting keeps recording")
+  let disk = mp_restarted(h)
+  mp_cmd(disk, MeetingCmd::Settle("", true, ImmArray::new()))
+  debug_assert(disk.core.meeting_interrupted() == [(MT_KEY, MP_WAV)] && mp_action(disk, occ) == "recording", "even a new empty snapshot cannot close a path")
 }

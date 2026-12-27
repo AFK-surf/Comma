@@ -10,6 +10,7 @@ import "comma_core"
 import "comma_protocol"
 import "comma_ui"
 import "json"
+import "signals"
 import "ui"
 import "view"
 
@@ -441,6 +442,32 @@ test "router threads e2e: the window's keys on an open thread: M, K and R taken,
   debug_assert(r.b.model.rt_open_root() != "" && !ui::focused_editor_in_node(root), "out of the composer, the thread open")
   debug_assert(handle_window_key(root, r.b, ui::key_escape, 0), "the next Escape taken")
   debug_assert(r.b.model.rt_open_root() == "", "and the thread closed")
+  t.dispose()
+  r.b.assert_current()
+}
+
+test "router threads e2e: Escape with a modal layer over an open thread is the layer's, the thread kept; the next one closes it" {
+  let a = rtb_msg("u-1", 1, "user", "Plan", summary=rtb_sum("u-1", 1, "a-2", 2))
+  let r = rtb_home([a])
+  let over = signals::signal(false)
+  let mut root_ref : Option[view::View] = None
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root_ref = Some(root)
+    render_app(root, r.b)
+    root.show(fn() { over.get() }, fn(v : view::View) -> Unit {
+      let _ = v.over(view::Live::Is(true)).modal(view::Live::Is(true))
+    })
+  }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  let root = match root_ref { Some(v) => v; None => panic() }
+  rtb_open(r, "u-1", a, [rtb_msg("a-2", 2, "agent", "Sure", root="u-1")], rtb_sum("u-1", 1, "a-2", 2))
+  t.run_shown(400.0)
+  over.set(true)
+  t.run_shown(100.0)
+  debug_assert(!handle_window_key(root, r.b, ui::key_escape, 0) && r.b.model.rt_open_root() != "", "left to the layer, the thread kept")
+  over.set(false)
+  t.run_shown(100.0)
+  debug_assert(handle_window_key(root, r.b, ui::key_escape, 0) && r.b.model.rt_open_root() == "", "with nothing over it: the thread closed")
   t.dispose()
   r.b.assert_current()
 }

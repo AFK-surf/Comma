@@ -1,4 +1,4 @@
-// What the parts that run the whole app (tasks.pion, faults.pion) share: one start of it but its window
+// What the parts that run the whole app (tasks.pion, faults.pion, pages.pion) share: one start of it but its window
 // (`comma_host::NetApp` and its net worker, comma_bridge and comma_app's model), driven through the actions its pages
 // dispatch, as comma_desktop's `--smoke-test` drives them against a stub; the steps it is taken through; and the server
 // asked beside it, with the app's own bearer, as another client of the account would.
@@ -14,8 +14,11 @@ import "comma_host"
 import "comma_net"
 import "comma_protocol"
 import "comma_store"
+import "comma_ui"
 import "json"
 import "signals"
+import "ui"
+import "view"
 
 // (run.sh ends a probe after ten minutes, with nothing said: the step it is at then says so itself before that)
 let RUN_MS : Int64 = 570000L
@@ -159,9 +162,12 @@ struct Launch {
   vaults : Channel[String]
   steps : Array[Step]
   mut section : String
+  // Its pages, laid out and drawn without a window (`render_app`, what the desktop's window mounts), where they are
+  // looked at: pressed as a person would, their clock taken on with the machine's.
+  page : Option[ui::Tester]
 }
 
-fn Run::launch(self : Run) -> Launch {
+fn Run::launch(self : Run, pages~ : Bool = false) -> Launch {
   let info = comma_core::HostInfo::{
     channel: comma_protocol::CommaChannel::Dev,
     client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "linux", version: Some("live-e2e") },
@@ -176,7 +182,7 @@ fn Run::launch(self : Run) -> Launch {
   let app = comma_host::NetApp::new(info, calls, self.app_url, fn(_u : String) { () }, fn(_s : comma_core::Settings) { () })
   let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false))
   app.on_step(fn() { b.sync() })
-  Launch::{ run: self, app, b, core: app.core, m: b.model, calls, results, vaults, steps: [], section: "" }
+  Launch::{ run: self, app, b, core: app.core, m: b.model, calls, results, vaults, steps: [], section: "", page: if pages { Some(ui::Tester::tree(fn(root : view::View) { comma_bridge::render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)) } else { None } }
 }
 
 fn Launch::act(self : Launch, a : comma_app_state::AppAction) -> Unit {
@@ -234,6 +240,7 @@ fn Launch::go(self : Launch, needed : Array[String]) -> Unit {
     })
     let mut at = 0
     let mut fresh = true
+    let mut drawn_at = clock_now_ms(w)
     while at < self.steps.length() {
       let looks = match results.recv() {
         None => break
@@ -244,6 +251,14 @@ fn Launch::go(self : Launch, needed : Array[String]) -> Unit {
         }
       }
       if !looks { continue }
+      match self.page {
+        Some(t) => {
+          let now = clock_now_ms(w)
+          t.run_for((now - drawn_at).to_double())
+          drawn_at = now
+        }
+        None => ()
+      }
       let step = self.steps[at]
       if fresh {
         if run.left.contains(step.section) {
@@ -271,6 +286,7 @@ fn Launch::go(self : Launch, needed : Array[String]) -> Unit {
       }
     }
     ticking.store(0)
+    match self.page { Some(t) => t.dispose(); None => () }
     self.app.quit()
   })
   // (the last one told is as it ended)

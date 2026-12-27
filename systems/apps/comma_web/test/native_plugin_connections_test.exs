@@ -314,19 +314,24 @@ defmodule CommaWeb.NativePluginConnectionsTest do
           {client_id, _secret} = member_app()
           true = form["client_id"] == client_id
           SystemsRuntime.put_env(:comma_web, :lark_member_scope, form["scope"])
+          conn = put_resp_content_type(conn, "application/json")
 
-          conn
-          |> put_resp_content_type("application/json")
-          |> send_resp(
-            200,
-            Jason.encode!(%{
-              "device_code" => "dc-member",
-              "user_code" => "WXYZ-9876",
-              "verification_uri_complete" => "https://accounts.example/verify?code=WXYZ-9876",
-              "interval" => 5,
-              "expires_in" => 240
-            })
-          )
+          if SystemsRuntime.get_env(:comma_web, :lark_member_refused, false) do
+            # An app made before it asked for the user scopes.
+            send_resp(conn, 400, ~s({"error":"invalid_scope"}))
+          else
+            send_resp(
+              conn,
+              200,
+              Jason.encode!(%{
+                "device_code" => "dc-member",
+                "user_code" => "WXYZ-9876",
+                "verification_uri_complete" => "https://accounts.example/verify?code=WXYZ-9876",
+                "interval" => 5,
+                "expires_in" => 240
+              })
+            )
+          end
 
         "/oauth/v3/token" ->
           {:ok, body, conn} = read_body(conn)
@@ -349,7 +354,12 @@ defmodule CommaWeb.NativePluginConnectionsTest do
                   "expires_in" => 7200,
                   "refresh_token_expires_in" => 604_800,
                   "scope" =>
-                    Enum.join(SalixIM.Provider.Lark.Registration.member_scopes("lark"), " ")
+                    :comma_web
+                    |> SystemsRuntime.get_env(
+                      :lark_member_granted,
+                      SalixIM.Provider.Lark.Registration.member_scopes("lark")
+                    )
+                    |> Enum.join(" ")
                 }
 
               true ->
@@ -554,6 +564,9 @@ defmodule CommaWeb.NativePluginConnectionsTest do
       {:comma_web, :lark_member_confirmed},
       {:comma_web, :lark_member_open_id},
       {:comma_web, :lark_member_throttled},
+      {:comma_web, :lark_member_refused},
+      {:comma_web, :lark_member_granted},
+      {:comma_web, :lark_member_im_disabled},
       {:comma_web, :lark_member_scope},
       {:comma_web, :lark_member_app},
       {:comma_web, :lark_directory},
@@ -1022,6 +1035,123 @@ defmodule CommaWeb.NativePluginConnectionsTest do
 
     assert same["connect_id"] == connect["connect_id"]
     assert {:ok, _removed} = PluginConnections.uninstall(user, %{}, w["id"], "lark")
+  end
+
+  for provider <- ~w(lark feishu) do
+    test "#{provider}: installed without the owner's sign-in, a chat request shows the card and its scans end it",
+         %{user: user, workspace: w} do
+      provider = unquote(provider)
+      {:ok, _} = Comma.Plugins.install(user, %{}, w["id"], provider)
+      conversation_id = SalixStore.Ids.new_conversation_id()
+
+      ask = fn call_id -> request_card(user, w, provider, conversation_id, call_id) end
+
+      assert {card, _events} = ask.("call-card")
+      assert %{"status" => "running", "request_id" => request_id} = Jason.decode!(card)
+
+      status = fn ->
+        {:ok, request} =
+          SalixAgent.CapabilityRequests.get(
+            w["default_group_id"],
+            request_id,
+            w["salix_tenant_id"]
+          )
+
+        request["status"]
+      end
+
+      press = fn opts -> PluginConnections.install(user, %{}, w["id"], provider, opts) end
+
+      # No bot yet: the card's first code makes it, its second signs the owner in.
+      assert {:ok, %{"registration" => %{"url" => url, "token" => token}}} = press.(%{})
+      assert url =~ "/page/cli?"
+      SystemsRuntime.put_env(:comma_web, :lark_confirmed, provider)
+
+      assert {:ok, %{"registration" => %{"step" => "member"}}} =
+               press.(%{"registration" => token})
+
+      # Cancelled there and pressed again, only the sign-in is left.
+      assert {:ok, %{"registration" => %{"step" => "member"}}} = press.(%{})
+
+      # An app without the scopes the sign-in needs is updated by a scan first.
+      SystemsRuntime.put_env(:comma_web, :lark_member_refused, true)
+
+      assert {:ok, %{"registration" => %{"url" => url, "token" => token} = update}} =
+               press.(%{})
+
+      refute update["step"]
+      assert URI.decode_query(URI.parse(url).query)["clientID"] == "cli_scanned"
+      SystemsRuntime.delete_env(:comma_web, :lark_member_refused)
+
+      assert {:ok, %{"registration" => %{"step" => "member", "token" => member_token}}} =
+               press.(%{"registration" => token})
+
+      assert status.() == "pending"
+      SystemsRuntime.put_env(:comma_web, :lark_member_confirmed, true)
+      assert {:ok, signed_in} = press.(%{"registration" => member_token})
+      refute Map.has_key?(signed_in, "registration")
+      assert status.() == "completed"
+
+      # Signed in, there is nothing left to ask for: no card, no scan.
+      assert %{"status" => "installed"} = Jason.decode!(ask.("call-again"))
+
+      assert {:ok, again} = press.(%{})
+      refute Map.has_key?(again, "registration")
+
+      assert {:ok, _removed} = PluginConnections.uninstall(user, %{}, w["id"], provider)
+    end
+  end
+
+  for provider <- ~w(lark feishu) do
+    test "#{provider}: a complete sign-in stays complete when the organization turns sending off",
+         %{user: user, workspace: w} do
+      provider = unquote(provider)
+      w = team_workspace!(w)
+      org_app!(w, provider, %{user["email"] => "ou_team_member"})
+
+      SystemsRuntime.put_env(
+        :comma_web,
+        :lark_member_granted,
+        SalixIM.Provider.Lark.Registration.desired_member_scopes(provider)
+      )
+
+      sign_in_team_member!(user, w, provider)
+      SystemsRuntime.put_env(:comma_web, :lark_member_im_disabled, ["im_speak"])
+
+      assert %{"status" => "installed"} =
+               Jason.decode!(request_card(user, w, provider, "cnv-send", "call-send"))
+
+      assert {:ok, again} = PluginConnections.install(user, %{}, w["id"], provider)
+      refute Map.has_key?(again, "registration")
+    end
+
+    test "#{provider}: a sign-in without the scopes the organization turned off is complete",
+         %{user: user, workspace: w} do
+      provider = unquote(provider)
+      w = team_workspace!(w)
+      org_app!(w, provider, %{user["email"] => "ou_team_member"})
+      SystemsRuntime.put_env(:comma_web, :lark_member_im_disabled, ["im_speak"])
+
+      granted =
+        SalixIM.Provider.Lark.Registration.member_scopes(provider) --
+          SalixStore.OAuth.LarkSuite.ScopeCatalog.disabled_only_scopes(["im_speak"])
+
+      # The sign-in lacks a scope a Workspace without that policy needs.
+      assert granted != SalixIM.Provider.Lark.Registration.member_scopes(provider)
+      SystemsRuntime.put_env(:comma_web, :lark_member_granted, granted)
+      sign_in_team_member!(user, w, provider)
+
+      assert %{"status" => "installed"} =
+               Jason.decode!(request_card(user, w, provider, "cnv-off", "call-off"))
+
+      assert {:ok, again} = PluginConnections.install(user, %{}, w["id"], provider)
+      refute Map.has_key?(again, "registration")
+
+      # Turned on again, the grant is short of it and the card comes back.
+      SystemsRuntime.delete_env(:comma_web, :lark_member_im_disabled)
+      assert {card, _events} = request_card(user, w, provider, "cnv-off", "call-on")
+      assert %{"status" => "running"} = Jason.decode!(card)
+    end
   end
 
   test "adding Lark again installs a bot a scan already connected, without a new scan", %{
@@ -1651,7 +1781,48 @@ defmodule CommaWeb.NativePluginConnectionsTest do
 
   defmodule DefaultMemberImPolicyBridge do
     def member_im_policy(_org_id),
-      do: {:ok, %{require_directory_email_match: false, personal_im_attribution_suffix: false}}
+      do:
+        {:ok,
+         %{
+           require_directory_email_match: false,
+           personal_im_attribution_suffix: false,
+           disabled_personal_im_capabilities:
+             SystemsRuntime.get_env(:comma_web, :lark_member_im_disabled, [])
+         }}
+  end
+
+  defp sign_in_team_member!(user, w, provider) do
+    SystemsRuntime.put_env(:comma_web, :lark_member_confirmed, true)
+    SystemsRuntime.put_env(:comma_web, :lark_member_open_id, "ou_team_member")
+
+    assert {:ok, %{"registration" => %{"step" => "member", "token" => token}}} =
+             PluginConnections.install(user, %{}, w["id"], provider)
+
+    assert {:ok, signed_in} =
+             PluginConnections.install(user, %{}, w["id"], provider, %{"registration" => token})
+
+    refute Map.has_key?(signed_in, "registration")
+  end
+
+  # The Router's `plugin.request_install` for the owner's message in a chat.
+  defp request_card(user, w, plugin_id, conversation_id, call_id) do
+    SalixAgent.Tools.PluginInstall.request_install(
+      %{"plugin_id" => plugin_id, "reason" => "Use your own account."},
+      %{
+        agent_id: w["router_agent_id"],
+        session_id: SalixStore.Ids.new_session_id(),
+        tool_call_id: call_id,
+        group_id: w["default_group_id"],
+        tenant_id: w["salix_tenant_id"],
+        acting:
+          {:person,
+           %{
+             "provider" => "internal",
+             "conversation_id" => conversation_id,
+             "principal_ref" => %{"namespace" => "comma_user", "subject_id" => user["id"]}
+           }, nil}
+      }
+    )
   end
 
   defp team_workspace!(w) do

@@ -231,7 +231,7 @@ defmodule CommaWeb.RecommendationCardAuthor do
          started
        ) do
     tenant_id = workspace["salix_tenant_id"]
-    locale = Comma.Accounts.locale(profile.user_id)
+    locale = context[:locale] || Comma.Accounts.locale(profile.user_id)
     selected_ids = MapSet.new(items, & &1["id"])
 
     llm_result =

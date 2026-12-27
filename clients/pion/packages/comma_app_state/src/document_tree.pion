@@ -18,7 +18,8 @@ pub enum MdNode {
   // A picture: its address, its words and its title.
   MdImage(String, String, String)
   MdBreak
-  MdMath(String)
+  // (its TeX, and whether `$$` is round it: drawn as an equation on a line of its own is, among the words)
+  MdMath(String, Bool)
   MdNote(String)
   // Where a footnote's text ends.
   MdNoteEnd
@@ -215,7 +216,7 @@ fn plain_of(nodes : Array[MdNode]) -> String {
   let sb = StringBuilder::new()
   for n in nodes {
     match n {
-      MdNode::MdText(t) | MdNode::MdCode(t) | MdNode::MdMath(t) => sb.write_string(t)
+      MdNode::MdText(t) | MdNode::MdCode(t) | MdNode::MdMath(t, _) => sb.write_string(t)
       MdNode::MdTag(tag) => sb.write_string(tag)
       MdNode::MdElement(open, c, close) => sb.write_string(open + plain_of(c) + close)
       MdNode::MdSpan(_, c) | MdNode::MdLink(_, _, c) => sb.write_string(plain_of(c))
@@ -292,7 +293,7 @@ fn Reading::words(self : Reading, toks : Array[InTok]) -> Array[MdNode] {
       InTok::InMarked(mark, kids) => out.push(MdNode::MdSpan(mark, self.words(kids)))
       InTok::InCode(code) => out.push(if is_web_address(code) { link_node(code, "", [MdNode::MdCode(code)]) } else { MdNode::MdCode(code) })
       InTok::InBreak => out.push(MdNode::MdBreak)
-      InTok::InMath(tex) => out.push(MdNode::MdMath(tex))
+      InTok::InMath(tex, display) => out.push(MdNode::MdMath(tex, display))
       InTok::InRef(picture, words, label, how) => self.reference(out, picture, words, label, how)
     }
   }
@@ -732,18 +733,18 @@ fn says_address(href : String, title : String, words : Array[MdNode]) -> Bool {
   title == "" && (said == href || "http://" + said == href || "mailto:" + said == href)
 }
 
-fn editor_runs(nodes : Array[MdNode], marks : EdMarks, out : Array[(EdRun, EdMarks)]) -> Unit {
+fn editor_runs(nodes : Array[MdNode], marks : EdMarks, out : Array[(EdRun, EdMarks)], read~ : Bool = false) -> Unit {
   for n in nodes {
     match n {
       MdNode::MdText(t) => if t != "" { out.push((EdRun::EdText(t.replace("\n", " ")), marks)) }
-      MdNode::MdSpan(MdMark::MarkBold, kids) => editor_runs(kids, EdMarks::{ ..marks, bold: true }, out)
-      MdNode::MdSpan(MdMark::MarkItalic, kids) => editor_runs(kids, EdMarks::{ ..marks, italic: true }, out)
-      MdNode::MdSpan(MdMark::MarkStrike, kids) => editor_runs(kids, EdMarks::{ ..marks, strike: true }, out)
+      MdNode::MdSpan(MdMark::MarkBold, kids) => editor_runs(kids, EdMarks::{ ..marks, bold: true }, out, read~)
+      MdNode::MdSpan(MdMark::MarkItalic, kids) => editor_runs(kids, EdMarks::{ ..marks, italic: true }, out, read~)
+      MdNode::MdSpan(MdMark::MarkStrike, kids) => editor_runs(kids, EdMarks::{ ..marks, strike: true }, out, read~)
       MdNode::MdLink(href, title, kids) => {
         // (a link in a link, or one without words, is kept as it is: no run would say its address)
         let own : Array[(EdRun, EdMarks)] = []
         if !marks.linked || says_address(href, title, kids) {
-          editor_runs(kids, if marks.linked { marks } else { EdMarks::{ ..marks, linked: true, href, title } }, own)
+          editor_runs(kids, if marks.linked { marks } else { EdMarks::{ ..marks, linked: true, href, title } }, own, read~)
         }
         let mut said = false
         for r in own {
@@ -756,11 +757,13 @@ fn editor_runs(nodes : Array[MdNode], marks : EdMarks, out : Array[(EdRun, EdMar
         }
       }
       MdNode::MdCode(code) => if code != "" { out.push((EdRun::EdCode(code), marks)) }
+      // (an equation is drawn in the line where it is read, and wears what words do)
+      MdNode::MdMath(_, _) if read => out.push((EdRun::EdKept(n), marks))
       MdNode::MdBreak => out.push((EdRun::EdBreak, no_marks()))
       MdNode::MdElement(tag, kids, _) =>
         match color_of_tag(tag) {
-          Some((true, name)) => editor_runs(kids, if marks.ground != "" { marks } else { EdMarks::{ ..marks, ground: name } }, out)
-          Some((false, name)) => editor_runs(kids, if marks.color != "" { marks } else { EdMarks::{ ..marks, color: name } }, out)
+          Some((true, name)) => editor_runs(kids, if marks.ground != "" { marks } else { EdMarks::{ ..marks, ground: name } }, out, read~)
+          Some((false, name)) => editor_runs(kids, if marks.color != "" { marks } else { EdMarks::{ ..marks, color: name } }, out, read~)
           None => out.push((EdRun::EdKept(n), link_alone(marks)))
         }
       _ => out.push((EdRun::EdKept(n), link_alone(marks)))
@@ -1483,7 +1486,7 @@ fn inline_markdown(nodes : Array[MdNode], cell : Bool) -> String {
       }
       MdNode::MdImage(src, alt, title) => "![" + escaped_text(alt, cell) + "](" + target_markdown(src, title, cell) + ")"
       MdNode::MdBreak => if cell { "<br>" } else { "  \n" }
-      MdNode::MdMath(tex) => if cell { cell_source("$" + tex + "$") } else { "$" + tex + "$" }
+      MdNode::MdMath(tex, _) => if cell { cell_source("$" + tex + "$") } else { "$" + tex + "$" }
       MdNode::MdNote(id) => "[^" + id + "]"
       MdNode::MdKept(source) => if cell { cell_source(source) } else { source }
       MdNode::MdTag(tag) => if cell { cell_source(tag) } else { tag }

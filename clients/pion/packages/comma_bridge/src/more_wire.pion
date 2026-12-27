@@ -2016,6 +2016,10 @@ fn Bridge::media_source(self : Bridge, input : String) -> Option[comma_protocol:
     Some((g, t, u, r)) => return Some(comma_protocol::FileSource::CollaborationAvatar(g, t, u, r))
     None => ()
   }
+  match comma_app::wb_avatar_of_key(key) {
+    Some((g, b, u, a)) => return Some(comma_protocol::FileSource::WhiteboardAvatar(g, b, u, a))
+    None => ()
+  }
   // (a Team Workspace's org icon (`comma_app::org_icon_key`): its face in the account menu and on the rail)
   match comma_app::org_icon_of_key(key) {
     Some((ws, revision)) => return Some(comma_protocol::FileSource::OrgIcon(ws, revision))
@@ -2032,11 +2036,11 @@ fn Bridge::media_source(self : Bridge, input : String) -> Option[comma_protocol:
   }
   if key.starts_with("file:") {
     // (a path in the workspace's files a message names: read in the active conversation's Group, else the workspace's)
-    let g = match self.active_chat_conv() {
-      Some((grp, _, _)) if grp != "" => grp
-      _ => if self.open_conv == "" { self.ws_group().1 } else { self.group_of(self.open_conv) }
+    let (g, task) = match self.active_chat_conv() {
+      Some((grp, conv, _)) if grp != "" => (grp, conv)
+      _ => if self.open_conv == "" { (self.ws_group().1, "") } else { (self.group_of(self.open_conv), self.open_conv) }
     }
-    return Some(comma_protocol::FileSource::GroupFile(g, "", key.slice(5, key.length())))
+    return Some(comma_protocol::FileSource::GroupFile(g, task, key.slice(5, key.length())))
   }
   // (a picture of a Public Task Share's message: read without credentials)
   match comma_app::public_share_media_address(key) {

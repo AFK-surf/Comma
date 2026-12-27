@@ -149,3 +149,24 @@ test "document passage: code offers Ask without inline formatting" {
   t.dispose()
   doc_editing_close(id)
 }
+
+test "document passage: marked in a line with code too, its pieces and the code asked about with them" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let t = passage_page(m, "Plan\n\nShip `now` today.\n")
+  let id = "chat-doc:" + comma_app_state::doc_edit_key("home", "att:sample:0", "example.md")
+  let e = match doc_editing(id) { Some(editor) => editor; None => abort("missing editor") }
+  let under = fn() -> String {
+    let out = StringBuilder::new()
+    for r in line_pieces(e, de_line(e, 1), comma_tokens::type_scale_text_md, false) { if r.underline { out.write_string("[\{r.text}]") } }
+    out.to_string()
+  }
+  debug_assert(under() == "" && line_pieces(e, de_line(e, 0), comma_tokens::type_scale_text_md, false).length() == 0, "none asked about; a line with no code has no pieces")
+  dft_pick(e, t, 1, 5, 14)
+  t.key(1108, mods=ui::mod_cmd)
+  t.run_for(200.0)
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  debug_assert(m.passages_for("home").length() == 1 && under() == "[now][ today]", under())
+  t.dispose()
+  doc_editing_close(id)
+}

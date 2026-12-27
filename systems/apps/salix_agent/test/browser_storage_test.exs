@@ -689,4 +689,53 @@ defmodule SalixAgent.BrowserStorageTest do
     refute result["exceptionDetails"]
     result["result"]["value"]
   end
+
+  test "tabs on an expired remote browser expires the binding instead of stranding pending", %{
+    owner: owner
+  } do
+    open(owner)
+    assert {:ok, _} = Browser.execute(owner, "request_control", %{})
+    row = BrowserBindings.get(owner)
+    assert :ok = Driver.stop(row)
+    assert {:ok, _} = Provider.close(row, nil)
+
+    assert {:error, :browser_not_ready} = Browser.execute(owner, "tabs", %{}, "human")
+    closed = BrowserBindings.get(owner)
+    assert closed.status == "closed"
+    assert is_nil(closed.pending)
+
+    # Subsequent reads never get stuck on :browser_outcome_pending.
+    assert {:error, :browser_not_ready} = Browser.execute(owner, "tabs", %{}, "human")
+  end
+
+  test "reconcile_expired closes a driverless expired binding even when pending was stranded", %{
+    owner: owner
+  } do
+    open(owner)
+    row = BrowserBindings.get(owner)
+    assert :ok = Driver.stop(row)
+    assert {:ok, _} = Provider.close(row, nil)
+
+    # Simulate an older stranded pending lock on an already-expired session.
+    {:ok, claimed} = BrowserBindings.claim(owner, "human", "tabs")
+    assert is_binary(claimed.pending)
+
+    assert {:ok, :expired} = Browser.reconcile_expired(claimed)
+    closed = BrowserBindings.get(owner)
+    assert closed.status == "closed"
+    assert is_nil(closed.pending)
+  end
+
+  test "reconcile_expired keeps an active driverless binding ready", %{owner: owner} do
+    open(owner)
+    row = BrowserBindings.get(owner)
+    assert :ok = Driver.stop(row)
+
+    assert {:ok, :active} = Browser.reconcile_expired(row)
+    still_ready = BrowserBindings.get(owner)
+    assert still_ready.status == "ready"
+    assert is_nil(still_ready.pending)
+
+    assert {:ok, _} = Browser.execute(owner, "close", %{})
+  end
 end

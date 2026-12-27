@@ -1052,7 +1052,7 @@ fn dxt_card(f : WordFile, tall : Double) -> ui::Tester {
   }, w=400.0, h=tall, theme=comma_ui::ui_theme, platform=0)
 }
 
-test "docx: a chat card's picture is set a part a frame too, till it is full or has had its share" {
+test "docx: a chat card's picture is set a part a frame too, till it is full" {
   let shown = fn(t : ui::Tester) -> Int {
     let mut n = 0
     for d in t.drawn() {
@@ -1072,14 +1072,226 @@ test "docx: a chat card's picture is set a part a frame too, till it is full or 
   t.run_for(3000.0)
   debug_assert(first > 0 && shown(t) > first + 50, "\{first} lines at first, \{shown(t)} then")
   t.dispose()
-  // (a table is on the page once all of it is set: one within the share, one past it)
-  for x in [(40000, true), (400000, false)] {
-    let t = dxt_card(dxt_read(dxt_nested(dxt_p(dxt_many(x.0)), 1) + dxt_page), 300.0)
-    debug_assert(shown(t) == 0, "\{x.0} bytes are not set at once")
+  // (a cell is on the page once all of it is set, however much that is)
+  for bytes in [40000, 400000] {
+    let t = dxt_card(dxt_read(dxt_nested(dxt_p(dxt_many(bytes)), 1) + dxt_page), 300.0)
+    debug_assert(shown(t) == 0, "\{bytes} bytes are not set at once")
     t.run_for(20000.0)
-    debug_assert((shown(t) > 0) == x.1, "\{shown(t)} lines of \{x.0} bytes")
+    debug_assert(shown(t) > 0, "nothing of \{bytes} bytes")
     t.dispose()
   }
+}
+
+// (`f` set as a chat card does, its page wanted as far down as `foot`; and the work that took)
+fn dxt_carded(f : WordFile, foot : Double) -> (DocxSet, Int) {
+  let t = ui::Tester::tree(fn(_r : view::View) { }, w=100.0, h=100.0, theme=comma_ui::ui_theme, platform=0)
+  let d = DocxSet::new(f, Array::make(f.fonts.length(), 0))
+  d.starts(816.0)
+  let mut n = 1
+  while !d.step_card(docx_step, foot) && n < 100000 {
+    n = n + 1
+  }
+  t.dispose()
+  (d, d.meter.worked)
+}
+
+test "docx: a chat card sets no more of a document than its picture shows: its first page, and that until it is full" {
+  let paras = StringBuilder()
+  let words = dxt_many(400000)
+  for i in 0..<1000 {
+    paras.write_string(dxt_p(words.slice(i * 399, i * 399 + 399).to_string()))
+  }
+  let (_, some) = dxt_carded(dxt_read(paras.to_string() + dxt_page), 400.0)
+  debug_assert(some < 3 * docx_step, "\{some} of work for a picture's few paragraphs")
+  let (d, one) = dxt_carded(dxt_read(dxt_p("first") + "<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>" + paras.to_string() + dxt_page), 5000.0)
+  debug_assert(d.next > 0 && one < 3 * docx_step, "\{one} of work for a page of a few words")
+}
+
+test "docx: a table on a chat card is laid as far as its picture shows, its lines as those of the whole one" {
+  let rows = StringBuilder()
+  for i in 0..<3000 {
+    rows.write_string("<w:tr>" + dxt_tc("Row \{i}") + (if i % 3 == 0 { dxt_tc("tall \{i}", look="<w:vMerge w:val=\"restart\"/>") } else { dxt_tc("", look="<w:vMerge/>") }) + "</w:tr>")
+  }
+  let body = "<w:tbl><w:tblPr>" + dxt_edges + "</w:tblPr><w:tblGrid><w:gridCol w:w=\"3000\"/><w:gridCol w:w=\"1500\"/></w:tblGrid>" + rows.to_string() + "</w:tbl>"
+  let f = dxt_read(body + dxt_page)
+  let whole = dxt_set(f)[0]
+  let foot = 600.0
+  let (d, _) = dxt_carded(f, foot)
+  let some : Array[SetItem] = []
+  for x in d.pages[0].tall { some.push(x) }
+  for b in d.pages[0].bands { for x in b { some.push(x) } }
+  // (what a point of the page is under, of what is over the foot: the lines cut there)
+  let words = fn(items : Array[SetItem]) -> Array[(Double, Double, String)] {
+    let out : Array[(Double, Double, String)] = []
+    for i in items {
+      match i.what { SetWhat::SetWords(s, _, _) => if i.y + i.h < foot { out.push((i.x, i.y, s)) }; _ => () }
+    }
+    out
+  }
+  let beside = fn(items : Array[SetItem]) -> Array[Double] {
+    let out : Array[Double] = []
+    for i in items {
+      match i.what { SetWhat::SetRule(_, _) => if i.h > i.w && i.y < 70.0 && i.y + i.h > foot { out.push(i.x) }; _ => () }
+    }
+    out
+  }
+  let (a, b) = (words(some), words(whole.items))
+  debug_assert(a.length() > 20 && a == b, "\{a.length()} words over the foot, \{b.length()} of the whole table's")
+  debug_assert(beside(some).length() == 3 && beside(some) == beside(whole.items), "\{beside(some).length()} lines down it, \{beside(whole.items).length()}")
+  debug_assert(some.length() * 20 < whole.items.length(), "\{some.length()} things of \{whole.items.length()}")
+}
+
+// ---- How long it takes
+
+// (`f` a step at a time by a clock on which looking at it takes `tick` ms: the most new words of a step, the steps, and what
+// is set)
+fn dxt_timed(f : WordFile, tick : Double) -> (Int, Int, DocxSet) {
+  let t = ui::Tester::tree(fn(_r : view::View) { }, w=100.0, h=100.0, theme=comma_ui::ui_theme, platform=0)
+  let now = signals::ref_new(0.0)
+  let d = DocxSet::new(f, Array::make(f.fonts.length(), 0), clock=fn() -> Double { now.v = now.v + tick; now.v })
+  d.starts(816.0)
+  let mut n = 0
+  let mut most = 0
+  while !d.all_set() && n < 1000000 {
+    let had = d.meter.widths.length()
+    d.step(docx_step, 0.0, 1.0)
+    let more = d.meter.widths.length() - had
+    most = if more > most { more } else { most }
+    n = n + 1
+  }
+  debug_assert(d.all_set(), "all set in \{n} steps")
+  t.dispose()
+  (most, n, d)
+}
+
+test "docx: a step ends when its time is up, within a paragraph's words too, and what is set is the same" {
+  let han = dxt_p(dxt_han(3000), look=dxt_both)
+  let words = dxt_p(dxt_many(4000)) + dxt_p("one" + dxt_again(" two", 300))
+  for x in [("letters", han), ("letters in tables", dxt_nested(han, 3)), ("words", words), ("words in tables", dxt_nested(words, 2))] {
+    let f = dxt_read(x.1 + dxt_page)
+    let whole = dxt_set(f)[0]
+    // (a letter a millisecond; and one for which there is never time)
+    for tick in [1.0, 20.0] {
+      let (most, steps, d) = dxt_timed(f, tick)
+      debug_assert(most <= (8.0 / tick).to_int() + 2, x.0 + ": \{most} new ones in one step of \{steps}")
+      let some : Array[SetItem] = []
+      for i in d.pages[0].tall { some.push(i) }
+      for b in d.pages[0].bands { for i in b { some.push(i) } }
+      debug_assert(d.sizes[0].1 == whole.h && some.length() == whole.items.length(), x.0 + ": \{some.length()} things, \{whole.items.length()} at once")
+      for i, w in whole.items {
+        let same = match (some[i].what, w.what) { (SetWhat::SetWords(a, _, _), SetWhat::SetWords(b, _, _)) => a == b; _ => true }
+        debug_assert(same && some[i].x == w.x && some[i].y == w.y, x.0 + ": thing \{i}")
+      }
+    }
+  }
+  // (more pages than one: the time is the step's, not each page's)
+  let (most, _, _) = dxt_timed(dxt_read(dxt_again("<w:p><w:r><w:t>a</w:t><w:br w:type=\"page\"/></w:r></w:p>", 40) + dxt_page), 1.0)
+  debug_assert(most <= 10, "\{most}")
+}
+
+// ---- Which of it first, and what each piece of work counts
+
+test "docx: the pages in view are set first, then the rest from the first on" {
+  // (in letters so small that no page grows)
+  let page = "<w:p><w:pPr><w:spacing w:line=\"60\" w:lineRule=\"exact\"/></w:pPr><w:r><w:rPr><w:sz w:val=\"4\"/></w:rPr><w:t>" + dxt_many(3000) + "</w:t><w:br w:type=\"page\"/></w:r></w:p>"
+  let f = dxt_read(dxt_again(page, 12) + dxt_page)
+  let t = ui::Tester::tree(fn(_r : view::View) { }, w=100.0, h=100.0, theme=comma_ui::ui_theme, platform=0)
+  let d = DocxSet::new(f, Array::make(f.fonts.length(), 0))
+  d.starts(816.0)
+  let begun = fn() -> Array[Int] {
+    let out : Array[Int] = []
+    for i, p in d.pages {
+      if p.set is Some(_) { out.push(i) }
+    }
+    out
+  }
+  let (y0, y1) = (d.tops[6] + 10.0, d.tops[7] + 10.0)
+  d.step(1, y0, y1)
+  debug_assert(begun() == [6], "the first in view first")
+  let mut n = 0
+  while !(d.pages[6].is_done() && d.pages[7].is_done()) && n < 1000 {
+    d.step(1, y0, y1)
+    n = n + 1
+  }
+  debug_assert(begun() == [6, 7], "\{begun().length()} pages begun, both in view set")
+  d.step(1, y0, y1)
+  debug_assert(begun() == [0, 6, 7], "then the first of all")
+  t.dispose()
+}
+
+test "docx: scrolled to its end as it opens, a long document shows that before what is over it is set" {
+  let page = "<w:p><w:pPr><w:spacing w:line=\"60\" w:lineRule=\"exact\"/></w:pPr><w:r><w:rPr><w:sz w:val=\"4\"/></w:rPr><w:t>" + dxt_many(12000) + "</w:t><w:br w:type=\"page\"/></w:r></w:p>"
+  let t = dxt_open(dxt_read(dxt_again(page, 120) + dxt_p("Paragraph 7") + dxt_page), h=1000.0)
+  t.run_for(50.0)
+  t.wheel(500.0, 400.0, 10000000.0)
+  t.run_for(600.0)
+  debug_assert(dxt_drawn(t) == [7], "\{dxt_drawn(t).length()} of the last page's words drawn")
+  t.dispose()
+}
+
+test "docx: a page that said no width is drawn as wide as it is found to be, in the middle" {
+  let t = dxt_open(dxt_read(dxt_p("Paragraph 3") + "<w:sectPr><w:pgMar w:left=\"900\" w:right=\"900\"/></w:sectPr>"))
+  t.run_for(300.0)
+  let mut x = 0.0
+  let mut w = 0.0
+  for d in t.drawn() {
+    if d.ground == comma_tokens::palette_base_white && d.h > 15.0 && d.w > 100.0 {
+      w = d.w
+    }
+    if d.words == "Paragraph 3" {
+      x = d.x
+    }
+  }
+  // (as wide as the column it would begin 60 px in)
+  debug_assert(x > 300.0 && x < 500.0 && w > 121.0 && w < 400.0, "\{x} in \{w}")
+  t.dispose()
+}
+
+test "docx: each thing done counts as work: words looked through, lines ended, things carried, paragraphs of nothing" {
+  let t = ui::Tester::tree(fn(_r : view::View) { }, w=100.0, h=100.0, theme=comma_ui::ui_theme, platform=0)
+  let set = fn(body : String) -> (DocxSet, WordPara) {
+    let f = dxt_read(body + dxt_page)
+    let d = DocxSet::new(f, Array::make(f.fonts.length(), 0))
+    d.starts(816.0)
+    let all : Array[WordPara] = []
+    dxt_paras(f.pages[0].flows[0].blocks, all)
+    (d, all[0])
+  }
+  // (pieces no words are in)
+  let (d, p) = set("<w:p>" + dxt_again("<w:bookmarkStart w:name=\"m\"/>", 5000) + "</w:p>")
+  let run = word_run(p.pieces, 0, p.pieces.length())
+  let _ = d.meter.words(run)
+  debug_assert(p.pieces.length() == 5000 && run.piece == docx_chunk_pieces, "\{run.piece} of \{p.pieces.length()} pieces at once")
+  // (lines of a letter)
+  let (d, p) = set(dxt_p(dxt_again("a ", 20000)))
+  let flow = d.meter.flow(0.0, 10.0, 0.0)
+  flow.para(p, fn() { })
+  d.meter.works(8000)
+  debug_assert(flow.cuts.length() > 100 && flow.cuts.length() <= 1000 + docx_chunk / 2, "\{flow.cuts.length()} lines")
+  // (things)
+  let things : Array[SetItem] = []
+  for _i in 0..<(10 * docx_moved) {
+    things.push(SetItem::{ x: 0.0, y: 0.0, w: 1.0, h: 1.0, what: SetWhat::SetGround(1L), para: -1 })
+  }
+  let (d, _) = set(dxt_p("a"))
+  let mut n = 0
+  d.meter.items(things, 0, fn(_i : SetItem) { n = n + 1 }, fn() { })
+  d.meter.works(2 * docx_moved)
+  debug_assert(n <= 3 * docx_moved, "\{n} things carried")
+  // (paragraphs)
+  let (d, _) = set(dxt_again("<w:p/>", 5000))
+  d.step(docx_step, 0.0, 1.0)
+  debug_assert(d.meter.paras > 100 && d.meter.paras <= docx_step / 16, "\{d.meter.paras} paragraphs")
+  // (and of the widths found only so many are kept)
+  let (d, p) = set(dxt_p(dxt_many(7 * (docx_widths_max + 3000))))
+  d.meter.para_wide(p, fn(_a : Double, _z : Double) { })
+  let mut most = 0
+  while d.meter.work.length() > 0 {
+    d.meter.works(docx_step)
+    most = if d.meter.widths.length() > most { d.meter.widths.length() } else { most }
+  }
+  debug_assert(most <= docx_widths_max && most > docx_widths_max / 2, "\{most} widths kept")
+  t.dispose()
 }
 
 // ---- The bounds of what is read
@@ -1217,6 +1429,18 @@ test "docx: a header's words count on each page it is on" {
     n = n + p.head.length()
   }
   debug_assert(f.cut && n <= 201 && n > 150, "on \{n} pages of \{f.pages.length()}")
+}
+
+test "docx: a header's runs count on each page it is on" {
+  let f = dxt_read(dxt_again("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>", 100) + "<w:sectPr><w:headerReference w:type=\"default\" r:id=\"h\"/></w:sectPr>", parts=[
+    ("word/_rels/document.xml.rels", ct_head + "<Relationships><Relationship Id=\"h\" Type=\"h\" Target=\"header1.xml\"/></Relationships>"),
+    ("word/header1.xml", ct_head + "<w:hdr " + dxt_ns + "><w:p>" + dxt_again("<w:r><w:t>a</w:t></w:r>", 2000) + "</w:p></w:hdr>"),
+  ])
+  let mut n = 0
+  for p in f.pages {
+    n = n + p.head.length()
+  }
+  debug_assert(f.cut && n <= docx_pieces_max / 2000 && n > docx_pieces_max / 2000 - 3, "on \{n} pages of \{f.pages.length()}")
 }
 
 test "docx: only so many pictures at a paragraph's side are gone round" {

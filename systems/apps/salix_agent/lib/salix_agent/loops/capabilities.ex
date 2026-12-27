@@ -164,16 +164,65 @@ defmodule SalixAgent.Loops.Capabilities do
   @spec transient_exit_error?(map() | nil) :: boolean()
   def transient_exit_error?(%{"capability" => capability, "message" => message} = error)
       when capability in @builtin and is_binary(message) do
-    transient_store_error?(error) or
-      String.ends_with?(message, "unavailable: :unavailable") or
-      message in @transient_builtin_messages or
-      Enum.any?(@transient_builtin_prefixes, &String.starts_with?(message, &1)) or
-      (capability == @notify and
-         (message in @transient_notify_messages or
-            Enum.any?(@transient_notify_prefixes, &String.starts_with?(message, &1))))
+    if capability == @notify and
+         String.starts_with?(message, "delivery failed: {:owner_unreachable, ") do
+      transient_owner_unreachable?(message)
+    else
+      transient_store_error?(error) or
+        String.ends_with?(message, "unavailable: :unavailable") or
+        message in @transient_builtin_messages or
+        Enum.any?(@transient_builtin_prefixes, &String.starts_with?(message, &1)) or
+        (capability == @notify and transient_notify_error?(message))
+    end
   end
 
   def transient_exit_error?(_other), do: false
+
+  @owner_unreachable_reason_pattern ~r/\Adelivery failed: \{:owner_unreachable, (?:"[^"]*"|:[A-Za-z0-9_]+), (.+)\z/s
+
+  @transient_owner_unreachable_reasons [
+    ":timeout}",
+    ":not_connected}",
+    ":noconnection}",
+    ":noproc}",
+    ":shutdown}",
+    "{:erpc, :timeout}}",
+    "{:erpc, :noconnection}}",
+    "{:erpc, :node_down}}"
+  ]
+
+  @transient_owner_unreachable_prefixes [
+    "%ErlangError{original: {:erpc, :timeout}",
+    "%ErlangError{original: {:erpc, :noconnection}",
+    "%ErlangError{original: {:erpc, :node_down}",
+    ":timeout,",
+    "{:timeout,",
+    "{{:timeout,",
+    "{:noproc,",
+    "{{:noproc,",
+    "%DBConnection.ConnectionError{",
+    "{%DBConnection.ConnectionError{",
+    "{{%DBConnection.ConnectionError{",
+    "{{%RuntimeError{message: \"Finch was unable to provide a connection within the timeout",
+    "{%RuntimeError{message: \"Finch was unable to provide a connection within the timeout",
+    "%RuntimeError{message: \"Finch was unable to provide a connection within the timeout"
+  ]
+
+  defp transient_notify_error?(message) do
+    message in @transient_notify_messages or
+      Enum.any?(@transient_notify_prefixes, &String.starts_with?(message, &1))
+  end
+
+  defp transient_owner_unreachable?(message) do
+    case Regex.run(@owner_unreachable_reason_pattern, message, capture: :all_but_first) do
+      [reason] ->
+        reason in @transient_owner_unreachable_reasons or
+          String.starts_with?(reason, @transient_owner_unreachable_prefixes)
+
+      _ ->
+        false
+    end
+  end
 
   @doc false
   @spec product_adapter_pending?(map() | nil) :: boolean()

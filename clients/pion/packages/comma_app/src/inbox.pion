@@ -480,7 +480,7 @@ fn inbox_filter_sections(m : comma_app_state::AppModel) -> Array[FilterSection] 
     let s2 = st
     statuses.push(FilterOption::{ id: s2.id(), label: status_of(s2).label(locale()), count: of(by_status, s2.id()), lead: Some(fn(v : view::View) { let _ = status_glyph_node(v, s2, comma_tokens::space_xl) }), group: "" })
   }
-  out.push(FilterSection::{ id: comma_app_state::inbox_by_status, label: msg("inbox_filter_task_status"), icon: "CircleDashedIcon", options: statuses, single: false })
+  out.push(FilterSection::{ id: comma_app_state::inbox_by_status, label: msg("inbox_filter_task_status"), icon: "StatusWaitingIcon", options: statuses, single: false })
   let requests = inbox_request_options(m, rows, metas)
   if requests.length() > 1 {
     out.push(FilterSection::{ id: comma_app_state::inbox_by_request, label: msg("tasks_filter_request"), icon: "NoteTextIcon", options: requests, single: false })
@@ -537,7 +537,7 @@ fn inbox_filter_sections(m : comma_app_state::AppModel) -> Array[FilterSection] 
     rules.push(FilterOption::{ id: o.id, label: o.label, count: o.count, lead: None, group: o.group })
   }
   if rules.length() > 0 {
-    out.push(FilterSection::{ id: comma_app_state::inbox_by_loop_rule, label: msg("tasks_filter_loop_rule"), icon: "InfinityIcon", options: rules, single: true })
+    out.push(FilterSection::{ id: comma_app_state::inbox_by_loop_rule, label: msg("tasks_filter_loop_rule"), icon: "ZapIcon", options: rules, single: true })
   }
   out
 }

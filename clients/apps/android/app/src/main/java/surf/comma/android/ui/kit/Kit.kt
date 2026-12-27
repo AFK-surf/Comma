@@ -124,7 +124,7 @@ fun View.tactile(scale: Float = 0.96f, target: View = this) {
     setOnTouchListener { v, event -> press(v, event); false }
 }
 
-private fun tactilePress(scale: Float, target: View): (View, MotionEvent) -> Unit {
+internal fun tactilePress(scale: Float, target: View): (View, MotionEvent) -> Unit {
     val x = DesignSpring(target, DynamicAnimation.SCALE_X, DesignMotion.springScale)
     val y = DesignSpring(target, DynamicAnimation.SCALE_Y, DesignMotion.springScale)
     return { v, event ->

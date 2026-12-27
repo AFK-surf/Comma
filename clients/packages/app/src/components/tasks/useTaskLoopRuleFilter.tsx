@@ -4,7 +4,7 @@ import {
 } from "@comma/core/task-loop-filter";
 import type { CommaLocale } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
-import { InfinityIcon } from "@comma/ui/components/icons";
+import { ZapIcon } from "@comma/ui/components/icons";
 import type {
   TaskFilterOption,
   TaskFilterSection,
@@ -44,7 +44,7 @@ export function useTaskLoopRuleFilter(
     }
     return {
       id: "loopRule",
-      icon: <InfinityIcon />,
+      icon: <ZapIcon />,
       label: messages.tasks_filter_loop_rule(),
       options: [
         { id: ALL_TASKS, label: messages.tasks_all(), count: taskCount },

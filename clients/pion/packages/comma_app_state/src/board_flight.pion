@@ -1,0 +1,163 @@
+// A chat picture on its way onto its Task's whiteboard: the one state both ends of the way read.
+//
+// The chat knows where the picture is drawn, the whiteboard where its card goes, and neither is made by the other: the
+// sidebar may be closed, the board not read yet, the picture still being pinned. So the way is said here, over both:
+// `open_or_focus_media_in_board` begins it with where the picture was drawn at the press, whatever brings the card into
+// the board's document names it (`board_media_here`), and the window's overlay (comma_app whiteboard_flight.pion) draws
+// it and ends it. While a card is on its way the board does not draw it, and it is not selected: there is never a
+// second card, nor a frame round an empty place. However the way ends, the card is the board's own from then on.
+
+import "comma_board"
+import "signals"
+
+///|
+/// Where a picture is drawn in the window (points) as it is opened in the whiteboard, before the sidebar takes its room.
+#derive(Eq)
+pub struct FlightSource {
+  pub x : Double
+  pub y : Double
+  pub w : Double
+  pub h : Double
+  pub corner : Double
+  // The picture drawn there, by its media key: read and decoded already ("" none, a video's).
+  pub picture : String
+  // Its own size, for its proportions (0: as where it is drawn).
+  pub picture_w : Double
+  pub picture_h : Double
+}
+
+///|
+/// One picture's way from the chat to its card on board `board_id`.
+#derive(Eq)
+pub struct BoardFlight {
+  // Which way it is: what comes late of one before it (a timer, an answer) is not taken for its own.
+  pub seq : Int
+  pub board_id : String
+  // The conversation the sidebar stands beside, and whether it was open as it set off.
+  pub host : String
+  pub sidebar_was_open : Bool
+  pub source : FlightSource
+  // The picture asked for, by its media key: whichever way its card comes (there already, by its path, pinned, uploaded),
+  // it is told by this.
+  pub media_key : String
+  // Its card once the document has it ("" not yet).
+  pub node_id : String
+}
+
+///|
+/// The way under way as it is now, followed by nothing.
+pub fn AppModel::board_flight_now(self : AppModel) -> Option[BoardFlight] {
+  signals::untracked(fn() { self.more.whiteboard.flight.get() })
+}
+
+///|
+/// Whether card `node_id` of `board_id` is still on its way: drawn over the window, not on the board. Followed by nothing.
+pub fn AppModel::board_flight_holds(self : AppModel, board_id : String, node_id : String) -> Bool {
+  match self.board_flight_now() {
+    Some(f) => f.node_id != "" && f.node_id == node_id && f.board_id == board_id
+    None => false
+  }
+}
+
+///|
+/// Whether the way still has where to go: the sidebar open beside the same conversation, its board the tab shown, its
+/// card (once there) still on it. Followed.
+pub fn AppModel::board_flight_has_way(self : AppModel, f : BoardFlight) -> Bool {
+  if !self.right_sidebar_open.get() || self.sidebar.host.get() != f.host {
+    return false
+  }
+  if self.sidebar_view().active() != SideTab::Board(BoardTab::{ board_id: f.board_id, title: "" }).id() {
+    return false
+  }
+  if f.node_id == "" {
+    return true
+  }
+  match self.more.whiteboard.slots.get(f.board_id) {
+    Some(slot) => {
+      let _ = slot.chrome_rev.get()
+      slot.engine.find_node(f.node_id) is Some(_)
+    }
+    None => false
+  }
+}
+
+// The way begun, once its board's tab is asked for; the one before it, if any, ends where it is.
+fn AppModel::begin_board_flight(
+  self : AppModel,
+  board_id : String,
+  source : FlightSource,
+  sidebar_was_open : Bool,
+  media_key : String,
+) -> Unit {
+  self.end_board_flight()
+  let wb = self.more.whiteboard
+  wb.flight.set(Some(BoardFlight::{
+    seq: wb.next_seq(),
+    board_id,
+    host: signals::untracked(fn() { self.sidebar.host.get() }),
+    sidebar_was_open,
+    source,
+    media_key,
+    node_id: "",
+  }))
+}
+
+///|
+/// Ends the way (the one numbered `seq`, or whichever is under way): its card is the board's, selected unless something
+/// else was meanwhile.
+pub fn AppModel::end_board_flight(self : AppModel, seq~ : Int = 0) -> Unit {
+  match self.board_flight_now() {
+    Some(f) if seq == 0 || f.seq == seq => {
+      self.more.whiteboard.flight.set(None)
+      match self.more.whiteboard.slots.get(f.board_id) {
+        Some(slot) if slot.engine.find_node(f.node_id) is Some(_) => {
+          if slot.engine.selected.length() == 0 {
+            slot.engine.selected = [f.node_id]
+          }
+          slot.bump_chrome()
+        }
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+}
+
+// Ends a way whose card will not come: picture `media_key`'s refused (its pin, its upload), or with none named whichever
+// goes to the board (its reading failed).
+fn AppModel::fail_board_flight(self : AppModel, board_id : String, media_key? : String) -> Unit {
+  match self.board_flight_now() {
+    Some(f) if f.board_id == board_id && f.node_id == "" && media_key.unwrap_or(f.media_key) == f.media_key => self.end_board_flight(seq=f.seq)
+    _ => ()
+  }
+}
+
+// The card of the chat's picture `media_key` is on its board, there already or just put: it is brought into view, drawn
+// from that picture till the board has read its own asset, and where that picture goes if it is on its way.
+fn AppModel::board_media_here(self : AppModel, board_id : String, node_id : String, media_key : String) -> Unit {
+  let slot = self.board_slot(board_id)
+  let n = match slot.engine.find_node(node_id) {
+    Some(n) => n
+    // (not put: the board is full, its path refused)
+    None => {
+      self.fail_board_flight(board_id, media_key~)
+      return
+    }
+  }
+  slot.bring_into_view.set(node_id)
+  if media_key != "" && !n.is_video() {
+    slot.stand_ins.set(n.asset.file_path, media_key)
+  }
+  match self.board_flight_now() {
+    Some(f) if f.board_id == board_id && f.node_id == "" && f.media_key == media_key => {
+      // (the very picture that flies: a thumbnail where the chat draws one)
+      if f.source.picture != "" && !n.is_video() {
+        slot.stand_ins.set(n.asset.file_path, f.source.picture)
+      }
+      slot.engine.selected = []
+      self.more.whiteboard.flight.set(Some(BoardFlight::{ ..f, node_id }))
+      slot.bump_chrome()
+    }
+    _ => ()
+  }
+}

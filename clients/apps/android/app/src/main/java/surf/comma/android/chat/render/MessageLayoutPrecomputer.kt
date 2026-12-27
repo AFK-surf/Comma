@@ -360,15 +360,18 @@ class MessageLayoutPrecomputer(
                     message.cardPayload == TimelineBlockKinds.LIVE_STATUS_SKELETON || message.replyPreviewText != null))
                 (BubbleTail.DEPTH_DP * density).toInt() else 0) +
                 ((preceding?.message?.cardKind?.let(ChatCardRendererRegistry::forKind)?.bottomSlackDp() ?: 0f) * density).toInt()
-            val key = buildKey(message, previousRole, viewportWidthPx, fontScale, darkTheme, palette) + ":gap$precedingTail"
+            val gutter = if (message.speaker != null) (SPEAKER_GUTTER_DP * density).toInt() else 0
+            val drawn = message.cardKind?.let { cardHeights?.drawnHeightPx(message, viewportWidthPx - gutter, (sideMarginDp * density).toInt()) }
+            val key = buildKey(message, previousRole, viewportWidthPx, fontScale, darkTheme, palette) +
+                (if (drawn == null) "" else ":drawn$drawn") + ":gap$precedingTail"
             // A row whose tail came or went is still unchanged underneath; the tail is put back below.
             val unchanged = previousById[message.id]?.takeIf { it.cacheKey.removeSuffix(TAIL_KEY) == key }
             val cached = unchanged ?: cache.get(key)
-            val gutter = if (message.speaker != null) (SPEAKER_GUTTER_DP * density).toInt() else 0
             val prepared = (cached ?: create(
                 message = message,
                 previousRole = previousRole,
                 precedingTail = precedingTail,
+                drawnHeightPx = drawn,
                 cacheKey = key,
                 viewportWidthPx = viewportWidthPx - gutter,
                 density = density,
@@ -432,6 +435,7 @@ class MessageLayoutPrecomputer(
         message: ChatMessage,
         previousRole: ChatRole?,
         precedingTail: Int,
+        drawnHeightPx: Int?,
         cacheKey: String,
         viewportWidthPx: Int,
         density: Float,
@@ -470,7 +474,7 @@ class MessageLayoutPrecomputer(
                 bubbleHeightPx = 0,
                 bubbleTopPx = topMargin,
                 cellHeightPx = topMargin + (
-                    cardHeights?.bodyHeightPx(message, viewportWidthPx, dp(sideMarginDp)) ?: dp(
+                    drawnHeightPx ?: cardHeights?.bodyHeightPx(message, viewportWidthPx, dp(sideMarginDp)) ?: dp(
                         // 卡片比行窄 CARD_SIDE_INSET_DP；比例是按卡片自己的宽度算的。
                         nativeCardRenderer.bodyHeightDp(
                             message,

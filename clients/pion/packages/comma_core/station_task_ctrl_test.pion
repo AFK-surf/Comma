@@ -422,6 +422,38 @@ test "station task: ended, accepted and archived at once, its status is the newe
   debug_assert(stc_status(h, STC_REVIEW) == "cancelled", "refused: cancelled, not at review")
 }
 
+test "P-557 station task: an archive refused (409) while an end is under way, the end taken after stands, after a restart too" {
+  let done = Some("{\"status\":\"done\"}")
+  let archive = Some("{\"requireFinished\":true}")
+  let h = stc_host()
+  h.cmd(CoreCmd::SetTaskStatus(STC_REVIEW, "completed"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+  linked(h)
+  stc_say(h, stc_ask(h, "POST", "/threads/43/archive", archive), 409, "{}")
+  debug_assert(stc_status(h, STC_REVIEW) == "active", "at work, its station said: " + stc_status(h, STC_REVIEW))
+  stc_say(h, stc_ask(h, "PUT", "/threads/43/status", done), 200, "{\"status\":\"done\"}")
+  debug_assert(stc_status(h, STC_REVIEW) == "completed" && h.core.task_edit(STC_REVIEW).status == "", "ended: " + stc_status(h, STC_REVIEW))
+  debug_assert(stc_both(h, STC_REVIEW) == " completed |  completed", "after a restart too: " + stc_both(h, STC_REVIEW))
+  // (the end refused too: at work, as the archive's refusal said)
+  let h = stc_host()
+  h.cmd(CoreCmd::SetTaskStatus(STC_REVIEW, "completed"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+  linked(h)
+  stc_say(h, stc_ask(h, "POST", "/threads/43/archive", archive), 409, "{}")
+  stc_say(h, stc_ask(h, "PUT", "/threads/43/status", done), 500, "{}")
+  debug_assert(stc_both(h, STC_REVIEW) == " active |  active", "both refused: " + stc_both(h, STC_REVIEW))
+  // (a newer revision read between says what stands: the end, asked before it, changes nothing)
+  let h = stc_host()
+  h.cmd(CoreCmd::SetTaskStatus(STC_REVIEW, "completed"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+  linked(h)
+  stc_say(h, stc_ask(h, "POST", "/threads/43/archive", archive), 409, "{}")
+  debug_assert(h.stream_push("/v1/comma/groups/g_1/conversations/events?with=station_tasks", "data: {\"type\":\"station_tasks_invalidated\",\"group_id\":\"g_1\"}\n\n"), "changed")
+  debug_assert(h.respond("GET", STC_LIST, 200, stc_tasks([stc_row("mac-mini-1", "43", "cancelled", "[]", 9)])), "read again")
+  stc_say(h, stc_ask(h, "PUT", "/threads/43/status", done), 200, "{\"status\":\"done\"}")
+  debug_assert(stc_status(h, STC_REVIEW) == "cancelled", "the newer revision stands: " + stc_status(h, STC_REVIEW))
+}
+
 fn stc_feed_page(status : String, more : String) -> String {
   "{\"entries\":[" + tf_entry("e1", STC_REVIEW, status, 1720000000, more~) + "],\"has_more\":false}"
 }

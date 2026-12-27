@@ -57,3 +57,25 @@ test "P2-196 Drive tabs: + opens a web page beside the file's tab, which stays; 
   let last = m.dispatch(AppAction::PreviewFile(None))
   debug_assert(dt_ids(m).length() == 0 && !m.right_sidebar_open.get() && dt_forgot(last) == ["f-brief"], "the sidebar closed, a.md let go")
 }
+
+test "Drive tabs: a file gone from the listing keeps its name for its tab, till the tab is closed" {
+  let m = AppModel::new(route=Route::Place(Nav::Drive))
+  let name = match find_file(m.files.get(), "f-brief") { Some(f) => f.name; None => "" }
+  let _ = m.dispatch(AppAction::PreviewFile(Some("f-brief")))
+  // (deleted on another computer: the next listing is without it)
+  let _ = m.dispatch(AppAction::DriveLoaded(m.drive_spaces.get(), []))
+  debug_assert(dt_ids(m) == ["drive:f-brief"] && name != "" && m.drive_tab_name("f-brief") == name, "its tab, by its name: " + m.drive_tab_name("f-brief"))
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab("drive:f-brief")))
+  debug_assert(m.drive_tab_name("f-brief") == "", "closed: let go of")
+}
+
+test "Drive tabs: a file renamed while its tab is open, then gone from the listing, keeps its new name, not the one it opened by" {
+  let m = AppModel::new(route=Route::Place(Nav::Drive))
+  let _ = m.dispatch(AppAction::PreviewFile(Some("f-brief")))
+  let files = m.files.get()
+  let renamed : Array[DriveFile] = []
+  for f in files { renamed.push(if f.id == "f-brief" { DriveFile::{ ..f, name: "renamed.md" } } else { f }) }
+  let _ = m.dispatch(AppAction::DriveLoaded(m.drive_spaces.get(), renamed))
+  let _ = m.dispatch(AppAction::DriveLoaded(m.drive_spaces.get(), []))
+  debug_assert(m.drive_tab_name("f-brief") == "renamed.md", "as last listed: " + m.drive_tab_name("f-brief"))
+}

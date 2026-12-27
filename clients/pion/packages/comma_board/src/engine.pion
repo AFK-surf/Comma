@@ -181,6 +181,9 @@ pub struct BoardEngine {
   pub undo_stack : Array[UndoCommand]
   pub redo_stack : Array[UndoCommand]
   pub grid : SpatialGrid
+  pub mut hlc : HlcClock
+  pub mut server_offset_ms : Int64
+  pub mut has_server_offset : Bool
 }
 
 ///|
@@ -213,13 +216,63 @@ pub fn BoardEngine::new(doc : BoardDoc, revision~ : String = "") -> BoardEngine 
     undo_stack: [],
     redo_stack: [],
     grid,
+    hlc: HlcClock::new("local"),
+    server_offset_ms: 0L,
+    has_server_offset: false,
   }
+}
+
+///|
+pub fn BoardEngine::set_hlc_actor(self : BoardEngine, actor_id : String) -> Unit {
+  if actor_id != "" {
+    self.hlc = HlcClock::{ ..self.hlc, actor_id }
+  }
+}
+
+///|
+/// Injects the calibrated server clock offset (`server_now_ms - local_now_ms`) into `BoardEngine`
+/// so `stamp_transition` passes `server_now_ms` into `HlcClock::next` (enforcing the +5000ms bad-clock clamp).
+pub fn BoardEngine::set_server_offset_ms(self : BoardEngine, offset_ms : Int64) -> Unit {
+  self.server_offset_ms = offset_ms
+  self.has_server_offset = true
+}
+
+///|
+/// Deterministic safe short tag `[a-zA-Z0-9_-]` derived from an actor/session ID (prefix + 8-hex FNV-1a)
+/// so node IDs and op request IDs never collide across peers even at the same millisecond and sequence.
+pub fn actor_id_tag(actor_id : String) -> String {
+  let raw = if actor_id != "" { actor_id } else { "local" }
+  let sb = StringBuilder::new()
+  let mut kept = 0
+  for i in 0..<raw.length() {
+    if kept >= 8 { break }
+    let c = raw.code_unit_at(i)
+    let ok = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F || c == 0x2D
+    if ok {
+      sb.write_string(raw.slice(i, i + 1).to_string())
+      kept += 1
+    }
+  }
+  let mut h : Int64 = 2166136261L
+  for i in 0..<raw.length() {
+    h = (h ^ raw.code_unit_at(i).to_int64()) * 16777619L
+    h = h & 0xFFFFFFFFL
+  }
+  let hex_digits = "0123456789abcdef"
+  if kept > 0 {
+    sb.write_char('_')
+  }
+  for shift in [28, 24, 20, 16, 12, 8, 4, 0] {
+    let nib = ((h >> shift) & 0xFL).to_int()
+    sb.write_string(hex_digits.slice(nib, nib + 1).to_string())
+  }
+  sb.to_string()
 }
 
 ///|
 pub fn BoardEngine::next_node_id(self : BoardEngine, now_ms : Int64) -> String {
   self.id_seq += 1
-  "n_" + now_ms.to_string() + "_" + self.id_seq.to_string()
+  "n_" + now_ms.to_string() + "_" + actor_id_tag(self.hlc.actor_id) + "_" + self.id_seq.to_string()
 }
 
 ///|
@@ -338,6 +391,15 @@ pub fn BoardEngine::animate_camera_with_duration(
 /// Starts an analytical 220ms critically-damped camera spring to `(to_x, to_y, to_zoom)`.
 pub fn BoardEngine::animate_camera(self : BoardEngine, to_x : Double, to_y : Double, to_zoom : Double, now_ms : Double) -> Unit {
   self.animate_camera_with_duration(to_x, to_y, to_zoom, now_ms, spring_duration_ms)
+}
+
+///|
+/// The camera as it will be once its spring, if one is under way, has settled: where to aim what moves by itself.
+pub fn BoardEngine::settled_camera(self : BoardEngine) -> BoardCamera {
+  match self.spring {
+    Some(sp) => BoardCamera::{ x: sp.to_x, y: sp.to_y, zoom: sp.to_zoom }
+    None => self.doc.camera
+  }
 }
 
 ///|
@@ -772,6 +834,10 @@ pub fn image_in_rect(crop : BoardCrop, screen_w : Double, screen_h : Double) -> 
 }
 
 ///|
+/// The long side (world units) of the card a chat picture or video becomes on its board.
+pub let media_card_side : Double = 360.0
+
+///|
 /// 4-tier LOD `max_px` selection for `View::image`: `256 / 1024 / 2048 / 0` (0 = full decode up to 8192).
 pub fn lod_max_px(screen_w : Double, screen_h : Double, dpr : Double) -> Int {
   let phys = max_d(screen_w, screen_h) * max_d(dpr, 1.0)
@@ -915,7 +981,32 @@ fn apply_node_deltas(current : Array[BoardNode], deltas : Array[NodeDelta], reve
       }
       Some(replacement) => {
         if found >= 0 {
-          nodes[found] = replacement
+          match (d.before, d.after) {
+            (Some(bn), Some(an)) => {
+              let from_n = if reverse { an } else { bn }
+              let to_n = if reverse { bn } else { an }
+              let cur = nodes[found]
+              nodes[found] = BoardNode::{
+                ..cur,
+                kind: if from_n.kind != to_n.kind { to_n.kind } else { cur.kind },
+                title: if from_n.title != to_n.title { to_n.title } else { cur.title },
+                x: if from_n.x != to_n.x { to_n.x } else { cur.x },
+                y: if from_n.y != to_n.y { to_n.y } else { cur.y },
+                w: if from_n.w != to_n.w { to_n.w } else { cur.w },
+                h: if from_n.h != to_n.h { to_n.h } else { cur.h },
+                natural_w: if from_n.natural_w != to_n.natural_w { to_n.natural_w } else { cur.natural_w },
+                natural_h: if from_n.natural_h != to_n.natural_h { to_n.natural_h } else { cur.natural_h },
+                z_index: if from_n.z_index != to_n.z_index { to_n.z_index } else { cur.z_index },
+                locked: if from_n.locked != to_n.locked { to_n.locked } else { cur.locked },
+                asset: if from_n.asset != to_n.asset { to_n.asset } else { cur.asset },
+                crop: if from_n.crop != to_n.crop { to_n.crop } else { cur.crop },
+                video: if from_n.video != to_n.video { to_n.video } else { cur.video },
+                lineage: if from_n.lineage != to_n.lineage { to_n.lineage } else { cur.lineage },
+                pending_task: if from_n.pending_task != to_n.pending_task { to_n.pending_task } else { cur.pending_task },
+              }
+            }
+            _ => nodes[found] = replacement
+          }
         } else {
           nodes.push(replacement)
         }
@@ -938,8 +1029,57 @@ fn filter_existing_selection(sel : Array[String], nodes : Array[BoardNode]) -> A
   out
 }
 
+fn BoardEngine::stamp_transition(
+  self : BoardEngine,
+  prev_nodes : Array[BoardNode],
+  next_nodes : Array[BoardNode],
+  now_ms : Int64,
+) -> (Array[BoardNode], Array[(String, BoardTombstone)]) {
+  let prev_map : Map[String, BoardNode] = Map::new()
+  for n in prev_nodes {
+    prev_map.set(n.id, n)
+  }
+  let next_map : Map[String, Bool] = Map::new()
+  for n in next_nodes {
+    next_map.set(n.id, true)
+  }
+  let server_now = if self.has_server_offset { Some(now_ms + self.server_offset_ms) } else { None }
+  let hlc = self.hlc.next(now_ms, server_now_ms=server_now)
+  let stamped : Array[BoardNode] = []
+  for n in next_nodes {
+    match prev_map.get(n.id) {
+      None => stamped.push(stamp_node_field_hlcs(None, n, hlc))
+      Some(bn) => if bn == n { stamped.push(n) } else { stamped.push(stamp_node_field_hlcs(Some(bn), n, hlc)) }
+    }
+  }
+  let tomb_map : Map[String, BoardTombstone] = Map::new()
+  for kv in self.doc.tombstones {
+    if now_ms > 0L && kv.1.deleted_at_ms > 0L && now_ms - kv.1.deleted_at_ms > board_tombstone_ttl_ms {
+      continue
+    }
+    if !next_map.contains(kv.0) {
+      tomb_map.set(kv.0, kv.1)
+    }
+  }
+  for bn in prev_nodes {
+    if !next_map.contains(bn.id) {
+      tomb_map.set(bn.id, BoardTombstone::{ hlc, deleted_at_ms: now_ms })
+    }
+  }
+  let next_tombs : Array[(String, BoardTombstone)] = []
+  for k in tomb_map.keys() {
+    match tomb_map.get(k) {
+      Some(tb) => next_tombs.push((k, tb))
+      None => ()
+    }
+  }
+  sort_tombstones(next_tombs)
+  (stamped, next_tombs)
+}
+
 fn BoardEngine::commit_change(self : BoardEngine, next_nodes : Array[BoardNode], next_sel : Array[String], now_ms : Int64) -> Unit {
-  let deltas = compute_node_deltas(self.doc.nodes, next_nodes)
+  let (stamped_nodes, next_tombs) = self.stamp_transition(self.doc.nodes, next_nodes, now_ms)
+  let deltas = compute_node_deltas(self.doc.nodes, stamped_nodes)
   let cmd = UndoCommand::{
     deltas,
     before_selection: self.selected.copy(),
@@ -955,7 +1095,7 @@ fn BoardEngine::commit_change(self : BoardEngine, next_nodes : Array[BoardNode],
     for s in trimmed { self.undo_stack.push(s) }
   }
   self.redo_stack.clear()
-  self.doc = BoardDoc::{ ..self.doc, nodes: next_nodes, updated_at_ms: now_ms }
+  self.doc = BoardDoc::{ ..self.doc, nodes: stamped_nodes, tombstones: next_tombs, updated_at_ms: now_ms }
   self.selected = next_sel
   self.dirty = true
   self.rebuild_grid()
@@ -969,8 +1109,9 @@ pub fn BoardEngine::undo(self : BoardEngine, now_ms : Int64) -> Bool {
   match self.undo_stack.pop() {
     Some(entry) => {
       self.redo_stack.push(entry)
-      let next_nodes = apply_node_deltas(self.doc.nodes, entry.deltas, true)
-      self.doc = BoardDoc::{ ..self.doc, nodes: next_nodes, updated_at_ms: now_ms }
+      let raw_next = apply_node_deltas(self.doc.nodes, entry.deltas, true)
+      let (next_nodes, next_tombs) = self.stamp_transition(self.doc.nodes, raw_next, now_ms)
+      self.doc = BoardDoc::{ ..self.doc, nodes: next_nodes, tombstones: next_tombs, updated_at_ms: now_ms }
       self.selected = filter_existing_selection(entry.before_selection, next_nodes)
       self.dirty = true
       self.mode = TransientMode::Idle
@@ -991,8 +1132,9 @@ pub fn BoardEngine::redo(self : BoardEngine, now_ms : Int64) -> Bool {
   match self.redo_stack.pop() {
     Some(entry) => {
       self.undo_stack.push(entry)
-      let next_nodes = apply_node_deltas(self.doc.nodes, entry.deltas, false)
-      self.doc = BoardDoc::{ ..self.doc, nodes: next_nodes, updated_at_ms: now_ms }
+      let raw_next = apply_node_deltas(self.doc.nodes, entry.deltas, false)
+      let (next_nodes, next_tombs) = self.stamp_transition(self.doc.nodes, raw_next, now_ms)
+      self.doc = BoardDoc::{ ..self.doc, nodes: next_nodes, tombstones: next_tombs, updated_at_ms: now_ms }
       self.selected = filter_existing_selection(entry.after_selection, next_nodes)
       self.dirty = true
       self.mode = TransientMode::Idle
@@ -1597,7 +1739,8 @@ pub fn BoardEngine::resolve_pending_task(
     }
   }
   if matched {
-    self.doc = BoardDoc::{ ..self.doc, nodes: next_nodes, updated_at_ms: now_ms }
+    let (stamped_nodes, next_tombs) = self.stamp_transition(self.doc.nodes, next_nodes, now_ms)
+    self.doc = BoardDoc::{ ..self.doc, nodes: stamped_nodes, tombstones: next_tombs, updated_at_ms: now_ms }
     self.dirty = true
     self.rebuild_grid()
     for rid in revealed_ids {
@@ -1635,7 +1778,8 @@ pub fn BoardEngine::reset_pending_task(
     }
   }
   if matched {
-    self.doc = BoardDoc::{ ..self.doc, nodes: next_nodes, updated_at_ms: now_ms }
+    let (stamped_nodes, next_tombs) = self.stamp_transition(self.doc.nodes, next_nodes, now_ms)
+    self.doc = BoardDoc::{ ..self.doc, nodes: stamped_nodes, tombstones: next_tombs, updated_at_ms: now_ms }
     self.dirty = true
     self.rebuild_grid()
   }
@@ -1688,7 +1832,8 @@ pub fn BoardEngine::update_node_natural_size(
     }
   }
   if matched {
-    self.doc = BoardDoc::{ ..self.doc, nodes: next_nodes, updated_at_ms: now_ms }
+    let (stamped_nodes, next_tombs) = self.stamp_transition(self.doc.nodes, next_nodes, now_ms)
+    self.doc = BoardDoc::{ ..self.doc, nodes: stamped_nodes, tombstones: next_tombs, updated_at_ms: now_ms }
     self.dirty = true
     self.rebuild_grid()
   }
@@ -1953,11 +2098,14 @@ pub fn BoardEngine::add_dropped_placeholder(
     video: if kind == "video" { Some(BoardVideoMeta::new(0)) } else { None },
     lineage: BoardLineage::empty(),
     pending_task: Some(PendingTask::{ task_id, action: "drop_upload", status: "running", prompt: None, error: None }),
+    hlc: "",
+    field_hlcs: [],
     updated_at_ms: now_ms,
   }
   let next_nodes = self.doc.nodes.copy()
   next_nodes.push(node)
-  self.doc = BoardDoc::{ ..self.doc, nodes: next_nodes, updated_at_ms: now_ms }
+  let (stamped_nodes, next_tombs) = self.stamp_transition(self.doc.nodes, next_nodes, now_ms)
+  self.doc = BoardDoc::{ ..self.doc, nodes: stamped_nodes, tombstones: next_tombs, updated_at_ms: now_ms }
   self.dirty = true
   self.rebuild_grid()
   (id, task_id)
@@ -2029,7 +2177,8 @@ pub fn BoardEngine::resolve_dropped_placeholder(
     }
   }
   if matched {
-    self.doc = BoardDoc::{ ..self.doc, nodes: next_nodes, updated_at_ms: now_ms }
+    let (stamped_nodes, next_tombs) = self.stamp_transition(self.doc.nodes, next_nodes, now_ms)
+    self.doc = BoardDoc::{ ..self.doc, nodes: stamped_nodes, tombstones: next_tombs, updated_at_ms: now_ms }
     self.dirty = true
     self.rebuild_grid()
     if revealed {

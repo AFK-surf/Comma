@@ -55,7 +55,8 @@ pub fn ControlSize::metrics(self : ControlSize, flat~ : Bool = false) -> Control
 /// `lead`: made in the leading icon's place instead, taking presses (InputBase's `iconClassName="pointer-events-auto"`);
 /// `lines` > 1 a text area of that many lines keeping `py-2`; `min_height`: optional floor above the control size height;
 /// `read_only`: keeps normal readable surface and selectable text while blocking edits, IME composition, submissions, and
-/// Cut/Paste menu items; `placeholder_by`: reactive placeholder replacing `placeholder`; Enter gives its words to
+/// Cut/Paste menu items; `placeholder_by` / `label_by`: reactive placeholder and name replacing `placeholder` and `label`;
+/// Enter gives its words to
 /// `submitted` (single line); with none, in a `dialog_node`'s body, Enter runs the dialog's return-keycap action as it
 /// would outside the field. That tie is made as the input is made in the dialog's own build: an input made later in a
 /// `show` of the body's has none, and gives `submitted` itself. `secret`: its words shown as dots and kept off the
@@ -70,6 +71,7 @@ pub fn input_node(
   placeholder~ : String = "",
   placeholder_by? : () -> String,
   label~ : String = "",
+  label_by? : () -> String,
   size~ : ControlSize = ControlSize::ControlMd,
   min_height~ : Double = 0.0,
   leading? : comma_icons::Icon,
@@ -204,6 +206,7 @@ pub fn input_node(
         placeholder=placeholder,
         placeholder_by?=placeholder_by,
         label=label,
+        label_by?=label_by,
         min_lines=lines,
         max_lines=if lines > 1 { lines * 4 } else { 1 },
         enter_sends=lines == 1,
@@ -273,7 +276,15 @@ pub fn input_node(
     Some(t) => {
       if autofocus {
         match in_dialog {
-          Some(d) if d.opening => d.first = Some(t)
+          Some(d) if d.opening => {
+            // Electron's autoFocus leaves the caret where it is (at the end by default).
+            // Place it explicitly so opening the layer won't select all. Keep a selection such as Drive's rename.
+            if lines == 1 {
+              let (anchor, caret) = signals::untracked(fn() { field.selection() })
+              if anchor == caret { field.set_selection(caret, caret) }
+            }
+            d.first = Some(t)
+          }
           _ => { let _ = t.ask_focus() }
         }
       }

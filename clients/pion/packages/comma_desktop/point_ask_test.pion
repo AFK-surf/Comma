@@ -969,3 +969,10 @@ test "B10 bridge selection coexists with Quick CUA while a user selection exclud
   h.shutdown()
   t.dispose()
 }
+
+test "point_ask: the system's screenshots and recordings show its windows" {
+  let r = (0.0, 0.0, 400.0, 300.0)
+  for spec in [point_ask_overlay_spec(r), point_ask_panel_spec(r), pa_win_spec(point_ask_panel_what, "point-ask-panel", r, hidden=true)] {
+    qc_assert_capture(spec, true)
+  }
+}

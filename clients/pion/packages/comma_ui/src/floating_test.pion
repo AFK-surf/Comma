@@ -521,6 +521,48 @@ test "menu of several choices (PeoplePicker's `selectionMode=\"multiple\"`): a r
   t.dispose()
 }
 
+// (what the boxes that cut round `(x, y, w, h)` leave over and under it, the least of them)
+fn room_in_cuts(t : ui::Tester, r : (Double, Double, Double, Double)) -> (Double, Double) {
+  let mut over = 1000.0
+  let mut under = 1000.0
+  for d in t.drawn() {
+    if d.clips && d.x <= r.0 && d.x + d.w >= r.0 + r.2 && d.y <= r.1 + 0.01 && d.y + d.h >= r.1 + r.3 - 0.01 {
+      if r.1 - d.y < over { over = r.1 - d.y }
+      if d.y + d.h - r.1 - r.3 < under { under = d.y + d.h - r.1 - r.3 }
+    }
+  }
+  (over, under)
+}
+
+test "dialog: a focus ring is whole on the last control over the footer and on the first in the head, nothing moved for it" {
+  let ring = focus_ring_width() - 0.01
+  let open = signals::signal(true)
+  let t = layered(fn(_p : view::View, layer : Layer) {
+    dialog_node(layer, open, fn() { "Switch model" }, body=fn(b : view::View) {
+      let _ = button_node(b, fn() { "Pick a model" }, fn() { () })
+    }, actions=fn(f : view::View) {
+      let _ = dialog_action_node(f, fn() { "Cancel" }, fn() { open.set(false) })
+    })
+  })
+  t.run_shown(600.0)
+  let last = rect_of(t, view::Role::Button, "Pick a model")
+  let (_, under) = room_in_cuts(t, last)
+  debug_assert(under < 1000.0 && under >= ring, "under the last control: \{under}")
+  let foot = rect_of(t, view::Role::Button, "Cancel")
+  debug_assert((foot.1 - last.1 - last.3 - comma_tokens::space_2xl).abs() < 0.01, "`gap-2xl` over the footer still: \{foot.1 - last.1 - last.3}")
+  t.dispose()
+  // (a chip in its head, `dialogComposeTitle`'s "keeps its focus ring")
+  let t = layered(fn(_p : view::View, layer : Layer) {
+    dialog_node(layer, open, fn() { "New issue" }, compose=fn(h : view::View) {
+      let _ = button_node(h, fn() { "Team" }, fn() { () }, size=Size::Small)
+    })
+  })
+  t.run_shown(600.0)
+  let (over, _) = room_in_cuts(t, rect_of(t, view::Role::Button, "Team"))
+  debug_assert(over < 1000.0 && over >= ring, "over the head's chip: \{over}")
+  t.dispose()
+}
+
 test "dialog: a footer too long for one line wraps, every action inside the panel" {
   let open = signals::signal(true)
   let t = layered(fn(_p : view::View, layer : Layer) {

@@ -1,0 +1,1509 @@
+// Pure deterministic AI-Native whiteboard collaboration & Multi-AI Cursor engine (`comma_board`).
+// Zero UI framework dependencies, zero IO, 100% deterministic (SSOT Contract v3):
+// - 8-color OKLCH worker palette (`PAL` light/fill + `PALD` dark ring accent, §3.1)
+// - Rounded asymmetric cursor arrow geometry anchored strictly at `(0, 0)` (§5.1)
+// - Hybrid Logical Clock (HLC) generator with server-time clamp (+5s)
+// - WebSocket ephemeral frame codec (`hello` with `activities`, `ai_activity`, `live`, `rev`, `ping`, `pong`)
+// - Monotonic `ai_activity` state machine (`queued` -> `reading` -> `working` -> `done`/`failed`/`canceled`),
+//   late-join snapshot alignment, `expires_at_ms` auto-fade, and 24-cursor cap
+// - Closed-form 240Hz critically damped spring `S(s, omega=18)` (0 overshoot, identical across 60/120/240Hz)
+// - Deterministic virtual placeholder fallback (`place_derived_node`) for Chat-driven AI ops
+// - 7-slot deterministic label avoidance evaluated ONLY at resting endpoints (smooth interpolation in flight)
+// - Concurrent drag clash (`live` + dashed ghost + 1500ms stale guard) & strict `has_active_anim == false` (`idle_2s == 0`)
+
+import "dmath"
+import "json"
+
+// --- §3.1 Worker OKLCH 8-Color Palette (Light Fill `PAL` + Dark Ring Accent `PALD`, 0xRRGGBBAA) ----------------------
+
+///|
+/// Light / solid pill fill palette (`PAL[0..7]`):
+/// 0: image_model, 1: upscale, 2: video_model, 3: remove_bg, 4..7: fallback/extra.
+pub let collab_peer_palette : Array[Int64] = [
+  0x6948EAFFL, // 0: #6948EA (image_model)
+  0xAE4703FFL, // 1: #AE4703 (upscale)
+  0x077280FFL, // 2: #077280 (video_model)
+  0xD3259CFFL, // 3: #D3259C (remove_bg)
+  0x227702FFL, // 4: #227702
+  0xDB0249FFL, // 5: #DB0249
+  0x8A7304FFL, // 6: #8A7304
+  0xA738D1FFL, // 7: #A738D1
+]
+
+///|
+/// Dark theme progress ring & provenance line accent palette (`PALD[0..7]`).
+pub let collab_dark_ring_palette : Array[Int64] = [
+  0x9F87FFFFL, // 0: #9F87FF
+  0xE98348FFL, // 1: #E98348
+  0x3FAFBFFFL, // 2: #3FAFBF
+  0xFF6BCBFFL, // 3: #FF6BCB
+  0x5FB73FFFL, // 4: #5FB73F
+  0xFF6277FFL, // 5: #FF6277
+  0xC6AC45FFL, // 6: #C6AC45
+  0xDC78FFFFL, // 7: #DC78FF
+]
+
+///|
+pub fn collab_peer_color(color_index : Int) -> Int64 {
+  let n = collab_peer_palette.length()
+  let idx = ((color_index % n) + n) % n
+  collab_peer_palette[idx]
+}
+
+///|
+pub fn collab_dark_ring_color(color_index : Int) -> Int64 {
+  let n = collab_dark_ring_palette.length()
+  let idx = ((color_index % n) + n) % n
+  collab_dark_ring_palette[idx]
+}
+
+///|
+pub fn ai_default_color_index(worker_kind : String) -> Int {
+  match worker_kind {
+    "image_model" => 0
+    "upscale" => 1
+    "video_model" => 2
+    "remove_bg" => 3
+    _ => 0
+  }
+}
+
+// --- §5.1 Rounded Cursor Arrow Geometry (Tip Anchored Strictly at `(0, 0)`) ------------------------------------------
+
+let deg_to_rad : Double = 0.017453292519943295
+
+fn pt_polar(r : Double, deg : Double) -> (Double, Double) {
+  let a = deg * deg_to_rad
+  (r * dmath::cos(a), r * dmath::sin(a))
+}
+
+///|
+/// Exact 4 unrounded vertices of the asymmetric cursor arrow shifted so the rounded tip sits strictly at `(0, 0)`:
+/// `th = 55deg`, `al = 22deg`, `P = [[0,0], pt(21.6, 77deg), pt(13.4, 55deg), pt(21.6, 33deg)]`
+/// shifted by `-pt(0.7 / sin(22deg) - 0.7, 55deg)`.
+pub fn figma_cursor_base_vertices() -> Array[(Double, Double)] {
+  let shift_r = 0.7 / dmath::sin(22.0 * deg_to_rad) - 0.7
+  let (sx, sy) = pt_polar(shift_r, 55.0)
+  let raw = [
+    (0.0, 0.0),
+    pt_polar(21.6, 77.0),
+    pt_polar(13.4, 55.0),
+    pt_polar(21.6, 33.0),
+  ]
+  let out : Array[(Double, Double)] = []
+  for p in raw {
+    out.push((p.0 - sx, p.1 - sy))
+  }
+  out
+}
+
+///|
+/// Samples the closed cursor polygon with per-corner fillets `R = [0.7, 2.0, 1.2, 2.0]`,
+/// scaled by `scale` and translated by `(ox, oy)` so the tip stays anchored at `(ox, oy)`.
+pub fn figma_cursor_polygon(ox : Double, oy : Double, scale~ : Double = 1.0) -> Array[Double] {
+  let verts = figma_cursor_base_vertices()
+  let radii = [0.7, 2.0, 1.2, 2.0]
+  let n = verts.length()
+  let out : Array[Double] = []
+  let steps = 4
+  for i in 0..<n {
+    let prev = verts[(i + n - 1) % n]
+    let cur = verts[i]
+    let next = verts[(i + 1) % n]
+    let r = radii[i]
+    let dx1 = prev.0 - cur.0
+    let dy1 = prev.1 - cur.1
+    let l1 = dmath::sqrt(dx1 * dx1 + dy1 * dy1)
+    let dx2 = next.0 - cur.0
+    let dy2 = next.1 - cur.1
+    let l2 = dmath::sqrt(dx2 * dx2 + dy2 * dy2)
+    if l1 <= 1.0e-6 || l2 <= 1.0e-6 || r <= 0.0 {
+      out.push(ox + cur.0 * scale)
+      out.push(oy + cur.1 * scale)
+      continue
+    }
+    let u1x = dx1 / l1
+    let u1y = dy1 / l1
+    let u2x = dx2 / l2
+    let u2y = dy2 / l2
+    let dot = clamp_d(u1x * u2x + u1y * u2y, -0.9999, 0.9999)
+    let half_angle = dmath::acos(dot) * 0.5
+    let tan_h = dmath::tan(half_angle)
+    let dist = if tan_h > 1.0e-6 { min_d(r / tan_h, min_d(l1, l2) * 0.45) } else { 0.0 }
+    let p1x = cur.0 + u1x * dist
+    let p1y = cur.1 + u1y * dist
+    let p2x = cur.0 + u2x * dist
+    let p2y = cur.1 + u2y * dist
+    for s in 0..<(steps + 1) {
+      let t = s.to_double() / steps.to_double()
+      let inv = 1.0 - t
+      let qx = inv * inv * p1x + 2.0 * inv * t * cur.0 + t * t * p2x
+      let qy = inv * inv * p1y + 2.0 * inv * t * cur.1 + t * t * p2y
+      out.push(ox + qx * scale)
+      out.push(oy + qy * scale)
+    }
+  }
+  out
+}
+
+// --- Hybrid Logical Clock (HLC) --------------------------------------------------------------------------------------
+
+///|
+pub let hlc_max_drift_ms : Int64 = 5000L
+
+///|
+pub struct HlcClock {
+  pub actor_id : String
+  pub mut last_ms : Int64
+  pub mut counter : Int
+}
+
+///|
+pub fn HlcClock::new(actor_id : String) -> HlcClock {
+  HlcClock::{ actor_id: if actor_id != "" { actor_id } else { "local" }, last_ms: 0L, counter: 0 }
+}
+
+///|
+/// Generates a strictly monotonic HLC string `"<13-digit-ms>:<4-digit-counter>:<actor_id>"`,
+/// clamping wall clock to `server_now_ms + 5000` when server time is known.
+pub fn HlcClock::next(self : HlcClock, wall_ms : Int64, server_now_ms~ : Option[Int64] = None) -> String {
+  let clamped = match server_now_ms {
+    Some(s) if s > 0L && wall_ms > s + hlc_max_drift_ms => s + hlc_max_drift_ms
+    _ => wall_ms
+  }
+  let ms = if clamped < 0L { 0L } else { clamped }
+  if ms > self.last_ms {
+    self.last_ms = ms
+    self.counter = 0
+  } else {
+    self.counter += 1
+    if self.counter > 9999 {
+      self.last_ms += 1L
+      self.counter = 0
+    }
+  }
+  format_hlc(self.last_ms, self.counter, self.actor_id)
+}
+
+fn parse_hlc_prefix(hlc : String) -> Option[(Int64, Int)] {
+  let parts : Array[String] = []
+  for p in hlc.split(":") {
+    parts.push(p.to_string())
+  }
+  if parts.length() < 2 {
+    return None
+  }
+  let ms = parse_dec_i64(parts[0])
+  let cnt = parse_dec_i64(parts[1]).to_int()
+  if ms < 0L || cnt < 0 { None } else { Some((ms, cnt)) }
+}
+
+fn parse_dec_i64(s : String) -> Int64 {
+  if s.length() == 0 {
+    return -1L
+  }
+  let mut acc = 0L
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 0x30 || c > 0x39 {
+      return -1L
+    }
+    acc = acc * 10L + (c - 0x30).to_int64()
+  }
+  acc
+}
+
+///|
+/// Advances local HLC upon observing a remote HLC string (preserving causality and clamping to server time + 5s).
+pub fn HlcClock::observe(self : HlcClock, remote_hlc : String, wall_ms : Int64, server_now_ms~ : Option[Int64] = None) -> Unit {
+  let clamped_wall = match server_now_ms {
+    Some(s) if s > 0L && wall_ms > s + hlc_max_drift_ms => s + hlc_max_drift_ms
+    _ => wall_ms
+  }
+  match parse_hlc_prefix(remote_hlc) {
+    Some((r_ms, r_cnt)) => {
+      let eff_r = match server_now_ms {
+        Some(s) if s > 0L && r_ms > s + hlc_max_drift_ms => s + hlc_max_drift_ms
+        _ => r_ms
+      }
+      let best_ms = if clamped_wall >= self.last_ms && clamped_wall >= eff_r {
+        clamped_wall
+      } else if self.last_ms >= eff_r {
+        self.last_ms
+      } else {
+        eff_r
+      }
+      if best_ms == self.last_ms && best_ms == eff_r {
+        self.counter = (if self.counter > r_cnt { self.counter } else { r_cnt }) + 1
+      } else if best_ms == self.last_ms {
+        self.counter += 1
+      } else if best_ms == eff_r {
+        self.counter = r_cnt + 1
+      } else {
+        self.counter = 0
+      }
+      self.last_ms = best_ms
+    }
+    None => ()
+  }
+}
+
+// --- Critically Damped Springs (Closed-Form + Analytical Step, §5.4) -------------------------------------------------
+
+///|
+/// Closed-form critically damped spring (§5.4): identical trajectory across 60/120/144/240Hz.
+/// `S(s, omega) = s <= 0 ? 0 : reduced_motion ? 1 : 1 - (1 + omega * s) * exp(-omega * s)`
+pub fn ai_spring_s(s : Double, omega : Double, reduced_motion : Bool) -> Double {
+  if s <= 0.0 {
+    0.0
+  } else if reduced_motion {
+    1.0
+  } else {
+    let v = 1.0 - (1.0 + omega * s) * dmath::exp(-omega * s)
+    clamp_d(v, 0.0, 1.0)
+  }
+}
+
+///|
+/// Exact analytical critically-damped spring step (`zeta = 1.0`) for frequency `omega` (rad/s) over `dt_s`.
+pub fn critically_damped_step(pos : Double, vel : Double, target : Double, omega : Double, dt_s : Double) -> (Double, Double) {
+  if dt_s <= 0.0 || omega <= 0.0 {
+    return (pos, vel)
+  }
+  let dt = min_d(dt_s, 0.05)
+  let e = dmath::exp(-omega * dt)
+  let delta = pos - target
+  let temp = vel + omega * delta
+  let next_pos = target + (delta + temp * dt) * e
+  let next_vel = (vel - temp * omega * dt) * e
+  (next_pos, next_vel)
+}
+
+fn ease_out_quad(t : Double) -> Double {
+  let u = clamp_d(t, 0.0, 1.0)
+  let inv = 1.0 - u
+  1.0 - inv * inv
+}
+
+// --- §4 Wire Protocol Types & Codec (`hello.activities`, `ai_activity`, `live`, `rev`, `ping`, `pong`) ---------------
+
+///|
+/// Local actor identity from `realtime-ticket` (`user_id` drives self vs other AI pill styling; `can_write` gates writes).
+#derive(Eq)
+pub struct CollabPeerInfo {
+  pub conn_id : String
+  pub user_id : String
+  pub display_name : String
+  pub avatar_url : String
+  pub color_index : Int
+  pub role : String
+  pub is_guest : Bool
+  pub can_write : Bool
+}
+
+///|
+pub fn CollabPeerInfo::empty() -> CollabPeerInfo {
+  CollabPeerInfo::{
+    conn_id: "",
+    user_id: "",
+    display_name: "",
+    avatar_url: "",
+    color_index: 0,
+    role: "member",
+    is_guest: false,
+    can_write: true,
+  }
+}
+
+///|
+#derive(Eq)
+pub struct AiWorkerInfo {
+  pub kind : String // "image_model" | "video_model" | "remove_bg" | "upscale" | ...
+  pub label : String
+}
+
+///|
+#derive(Eq)
+pub struct AiRequesterInfo {
+  pub user_id : String
+  pub name : String
+  pub avatar_url : String
+}
+
+///|
+#derive(Eq)
+pub enum AiPhase {
+  Queued
+  Reading
+  Working
+  Done
+  Failed
+  Canceled
+}
+
+///|
+pub fn AiPhase::from_str(s : String) -> Option[AiPhase] {
+  match s {
+    "queued" => Some(AiPhase::Queued)
+    "reading" => Some(AiPhase::Reading)
+    "working" => Some(AiPhase::Working)
+    "done" => Some(AiPhase::Done)
+    "failed" => Some(AiPhase::Failed)
+    "canceled" | "cancelled" => Some(AiPhase::Canceled)
+    _ => None
+  }
+}
+
+///|
+pub fn AiPhase::rank(self : AiPhase) -> Int {
+  match self {
+    AiPhase::Queued => 0
+    AiPhase::Reading => 1
+    AiPhase::Working => 2
+    AiPhase::Done | AiPhase::Failed | AiPhase::Canceled => 3
+  }
+}
+
+///|
+pub fn AiPhase::is_terminal(self : AiPhase) -> Bool {
+  match self {
+    AiPhase::Done | AiPhase::Failed | AiPhase::Canceled => true
+    _ => false
+  }
+}
+
+///|
+#derive(Eq)
+pub struct AiActivityFrame {
+  pub id : String
+  pub seq : Int
+  pub phase : AiPhase
+  pub source_node_id : String
+  pub node_id : String
+  pub lane : Int
+  pub color_index : Int
+  pub worker : AiWorkerInfo
+  pub action_label : String
+  pub requester : Option[AiRequesterInfo]
+  pub started_at_ms : Int64
+  pub expires_at_ms : Int64
+}
+
+///|
+#derive(Eq)
+pub struct LiveOp {
+  pub id : String
+  pub x : Double
+  pub y : Double
+  pub w : Double
+  pub h : Double
+  pub ts : Option[Int]
+  pub te : Option[Int]
+}
+
+///|
+#derive(Eq)
+pub enum CollabServerMsg {
+  Hello(String, Int64, String, Array[AiActivityFrame]) // conn_id, server_now_ms, revision, activities
+  AiActivity(AiActivityFrame)
+  Live(String, Array[LiveOp])
+  Rev(String, String, String, String) // prev_rev, rev, actor_id, conn_id
+  Pong(Int64) // server_now_ms
+}
+
+fn c_str(v : json::Json, k : String, dflt : String) -> String {
+  match v.get(k) {
+    Some(json::Json::Str(s)) => s
+    _ => dflt
+  }
+}
+
+fn c_num(v : json::Json, k : String, dflt : Double) -> Double {
+  match v.get(k) {
+    Some(json::Json::Float(f)) => if is_finite(f) { f } else { dflt }
+    Some(json::Json::Int(n)) => n.to_double()
+    _ => dflt
+  }
+}
+
+fn c_i64(v : json::Json, k : String, dflt : Int64) -> Int64 {
+  match v.get(k) {
+    Some(json::Json::Int(n)) => n
+    Some(json::Json::Float(f)) => if is_finite(f) { f.to_int64() } else { dflt }
+    _ => dflt
+  }
+}
+
+fn c_int(v : json::Json, k : String, dflt : Int) -> Int {
+  c_i64(v, k, dflt.to_int64()).to_int()
+}
+
+fn c_opt_int(v : json::Json, k : String) -> Option[Int] {
+  match v.get(k) {
+    Some(json::Json::Int(n)) => Some(n.to_int())
+    Some(json::Json::Float(f)) => if is_finite(f) { Some(f.to_int()) } else { None }
+    _ => None
+  }
+}
+
+///|
+pub fn decode_ai_activity(v : json::Json) -> Option[AiActivityFrame] {
+  match v {
+    json::Json::Object(_) => {
+      let id = c_str(v, "id", "")
+      if id == "" {
+        return None
+      }
+      let phase = match AiPhase::from_str(c_str(v, "phase", "")) {
+        Some(p) => p
+        None => return None
+      }
+      let (w_kind, w_label) = match v.get("worker") {
+        Some(w) => (c_str(w, "kind", "image_model"), c_str(w, "label", ""))
+        None => ("image_model", "")
+      }
+      let requester = match v.get("requester") {
+        Some(r) =>
+          match r {
+            json::Json::Object(_) => {
+              let uid = c_str(r, "user_id", "")
+              let name = c_str(r, "name", "")
+              let avatar_url = c_str(r, "avatar_url", "")
+              if uid == "" && name == "" {
+                None
+              } else {
+                Some(AiRequesterInfo::{ user_id: uid, name, avatar_url })
+              }
+            }
+            _ => None
+          }
+        None => None
+      }
+      let lane_raw = c_int(v, "lane", 0)
+      let lane = if lane_raw < 0 { 0 } else { lane_raw }
+      let color_index = match v.get("color_index") {
+        Some(json::Json::Int(n)) => n.to_int()
+        Some(json::Json::Float(f)) => if is_finite(f) { f.to_int() } else { ai_default_color_index(w_kind) }
+        _ => ai_default_color_index(w_kind)
+      }
+      Some(AiActivityFrame::{
+        id,
+        seq: c_int(v, "seq", 0),
+        phase,
+        source_node_id: c_str(v, "source_node_id", ""),
+        node_id: c_str(v, "node_id", ""),
+        lane,
+        color_index,
+        worker: AiWorkerInfo::{ kind: w_kind, label: w_label },
+        action_label: c_str(v, "action_label", ""),
+        requester,
+        started_at_ms: c_i64(v, "started_at_ms", 0L),
+        expires_at_ms: c_i64(v, "expires_at_ms", 0L),
+      })
+    }
+    _ => None
+  }
+}
+
+///|
+pub fn decode_server_frame(raw : String) -> Result[CollabServerMsg, String] {
+  let v = match json::parse(raw) {
+    Ok(j) => j
+    Err(_) => return Err("invalid collab frame json")
+  }
+  let t = c_str(v, "t", "")
+  match t {
+    "hello" => {
+      let conn_id = c_str(v, "conn_id", "")
+      let server_now_ms = c_i64(v, "server_now_ms", 0L)
+      let revision = c_str(v, "revision", "")
+      let activities : Array[AiActivityFrame] = []
+      match v.get("activities") {
+        Some(json::Json::Array(xs)) => {
+          for item in xs {
+            match decode_ai_activity(item) {
+              Some(a) => activities.push(a)
+              None => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      Ok(CollabServerMsg::Hello(conn_id, server_now_ms, revision, activities))
+    }
+    "ai_activity" => {
+      match decode_ai_activity(v) {
+        Some(a) => Ok(CollabServerMsg::AiActivity(a))
+        None => Err("invalid ai_activity frame")
+      }
+    }
+    "live" => {
+      let conn_id = c_str(v, "conn_id", "")
+      if conn_id == "" { return Err("live missing conn_id") }
+      let ops : Array[LiveOp] = []
+      match v.get("ops") {
+        Some(json::Json::Array(xs)) => {
+          for item in xs {
+            let id = c_str(item, "id", "")
+            if id != "" {
+              ops.push(LiveOp::{
+                id,
+                x: c_num(item, "x", 0.0),
+                y: c_num(item, "y", 0.0),
+                w: c_num(item, "w", 0.0),
+                h: c_num(item, "h", 0.0),
+                ts: c_opt_int(item, "ts"),
+                te: c_opt_int(item, "te"),
+              })
+            }
+          }
+        }
+        _ => ()
+      }
+      Ok(CollabServerMsg::Live(conn_id, ops))
+    }
+    "rev" => {
+      let prev_rev = c_str(v, "prev_rev", "")
+      let rev = c_str(v, "rev", "")
+      let actor_id = c_str(v, "actor_id", "")
+      let conn_id = c_str(v, "conn_id", "")
+      if rev == "" { Err("rev missing revision") } else { Ok(CollabServerMsg::Rev(prev_rev, rev, actor_id, conn_id)) }
+    }
+    "pong" => Ok(CollabServerMsg::Pong(c_i64(v, "server_now_ms", 0L)))
+    _ => Err("unknown collab message type: " + t)
+  }
+}
+
+///|
+pub fn encode_live_frame(ops : Array[LiveOp]) -> String {
+  let arr : Array[json::Json] = []
+  for op in ops {
+    let f : Array[(String, json::Json)] = [
+      ("id", json::Json::Str(op.id)),
+      ("x", json::Json::Float(op.x)),
+      ("y", json::Json::Float(op.y)),
+      ("w", json::Json::Float(op.w)),
+      ("h", json::Json::Float(op.h)),
+    ]
+    match op.ts { Some(ts) => f.push(("ts", json::Json::Int(ts.to_int64()))); None => () }
+    match op.te { Some(te) => f.push(("te", json::Json::Int(te.to_int64()))); None => () }
+    arr.push(json::Json::obj(f))
+  }
+  match json::stringify(json::Json::obj([
+    ("t", json::Json::Str("live")),
+    ("ops", json::Json::Array(arr)),
+  ])) {
+    Ok(s) => s
+    Err(_) => "{}"
+  }
+}
+
+///|
+pub fn encode_ping_frame() -> String {
+  "{\"t\":\"ping\"}"
+}
+
+// --- Connection, Motion & Timing Constants (§5.4) --------------------------------------------------------------------
+
+///|
+pub let collab_close_revoked : Int = 4004
+
+///|
+pub let collab_close_silence : Int = 4008
+
+///|
+pub let collab_close_lifetime : Int = 4010
+
+///|
+pub let collab_send_interval_ms : Int64 = 33L // max 30Hz for `live`
+
+///|
+pub let collab_live_spring_omega : Double = 30.0
+
+///|
+pub let collab_live_settle_omega : Double = 16.0
+
+///|
+pub let collab_live_stale_ms : Int64 = 1500L
+
+///|
+pub let collab_max_cursors : Int = 24
+
+///|
+pub let ai_cursor_fade_in_ms : Double = 180.0
+
+///|
+pub let ai_reading_min_dwell_ms : Int64 = 900L
+
+///|
+pub let ai_flight_omega : Double = 18.0
+
+///|
+pub let ai_flight_stagger_ms : Int64 = 150L
+
+///|
+pub let ai_ring_deg_per_s : Double = 300.0
+
+///|
+pub let ai_done_close_ms : Double = 220.0
+
+///|
+pub let ai_done_hold_ms : Double = 400.0
+
+///|
+pub let ai_done_fade_ms : Double = 320.0
+
+///|
+pub let ai_done_total_ms : Int64 = 940L // 220 + 400 + 320
+
+///|
+pub let ai_abort_fade_ms : Int64 = 320L
+
+///|
+pub let ai_prov_fade_in_ms : Double = 250.0
+
+///|
+pub let ai_prov_fade_out_ms : Double = 280.0
+
+///|
+#derive(Eq)
+pub enum CollabConnState {
+  Disconnected
+  Connecting
+  Connected
+  Reconnecting(Int, Int64) // attempt, next_retry_ms
+  ReadOnlyEnded
+}
+
+///|
+pub fn collab_backoff_ms(attempt : Int) -> Int64 {
+  let step = if attempt <= 1 { 0 } else if attempt >= 6 { 5 } else { attempt - 1 }
+  let mut ms = 500L
+  for _ in 0..<step {
+    ms = ms * 2L
+  }
+  if ms > 15000L { 15000L } else { ms }
+}
+
+// --- Multi-AI Cursor State Machine (§5.2 - §5.4) ---------------------------------------------------------------------
+
+///|
+pub struct AiCursorState {
+  pub mut frame : AiActivityFrame
+  pub born_ms : Int64
+  pub late_join : Bool
+  pub mut reading_started_ms : Int64
+  pub mut flight_start_ms : Int64
+  pub mut working_entered_ms : Int64
+  pub mut terminal_ms : Int64
+  pub mut expired : Bool
+}
+
+///|
+pub fn AiCursorState::new(frame : AiActivityFrame, now_ms : Int64, late_join~ : Bool = false) -> AiCursorState {
+  let working_now = frame.phase == AiPhase::Working || frame.phase.is_terminal()
+  let reading_started_ms = if frame.phase == AiPhase::Reading || frame.phase == AiPhase::Queued { now_ms } else { 0L }
+  let flight_start_ms = if late_join || frame.source_node_id == "" || !working_now { 0L } else { now_ms }
+  let working_entered_ms = if working_now { now_ms } else { 0L }
+  let terminal_ms = if frame.phase.is_terminal() { now_ms } else { 0L }
+  AiCursorState::{
+    frame,
+    born_ms: now_ms,
+    late_join,
+    reading_started_ms,
+    flight_start_ms,
+    working_entered_ms,
+    terminal_ms,
+    expired: false,
+  }
+}
+
+///|
+pub fn AiCursorState::is_self(self : AiCursorState, my_user_id : String) -> Bool {
+  match self.frame.requester {
+    Some(r) => my_user_id != "" && r.user_id == my_user_id
+    None => false
+  }
+}
+
+///|
+/// Updates state with a newer `AiActivityFrame`. Enforces strict monotonicity (`seq > known_seq` and non-decreasing phase).
+pub fn AiCursorState::apply_update(self : AiCursorState, next : AiActivityFrame, now_ms : Int64) -> Bool {
+  if next.seq <= self.frame.seq || next.phase.rank() < self.frame.phase.rank() {
+    return false
+  }
+  let prev_phase = self.frame.phase
+  self.frame = next
+  if next.phase == AiPhase::Reading && self.reading_started_ms <= 0L {
+    self.reading_started_ms = now_ms
+  }
+  if next.phase == AiPhase::Working && prev_phase != AiPhase::Working {
+    if self.late_join || next.source_node_id == "" {
+      self.flight_start_ms = 0L
+      self.working_entered_ms = now_ms
+    } else {
+      // Respect >= 900ms reading dwell before takeoff, plus 150ms lane stagger for simultaneous takeoffs.
+      let min_depart = if self.reading_started_ms > 0L {
+        self.reading_started_ms + ai_reading_min_dwell_ms
+      } else {
+        now_ms
+      }
+      let base_depart = if now_ms > min_depart { now_ms } else { min_depart }
+      let stagger = next.lane.to_int64() * ai_flight_stagger_ms
+      self.flight_start_ms = base_depart + stagger
+      self.working_entered_ms = self.flight_start_ms
+    }
+  }
+  if next.phase.is_terminal() && self.terminal_ms <= 0L {
+    self.terminal_ms = now_ms
+    if self.working_entered_ms <= 0L {
+      self.working_entered_ms = now_ms
+    }
+  }
+  true
+}
+
+///|
+/// Closed-form flight progress `f in [0, 1]` from `reading` anchor to `working` anchor (`S(s, omega=18)`).
+pub fn AiCursorState::flight_progress(self : AiCursorState, now_ms : Int64, reduced_motion : Bool) -> Double {
+  if self.late_join || self.frame.source_node_id == "" {
+    return 1.0
+  }
+  if self.frame.phase == AiPhase::Queued || self.frame.phase == AiPhase::Reading {
+    return 0.0
+  }
+  if self.flight_start_ms <= 0L {
+    return 1.0
+  }
+  let elapsed_s = (now_ms - self.flight_start_ms).to_double() * 0.001
+  ai_spring_s(elapsed_s, ai_flight_omega, reduced_motion)
+}
+
+///|
+/// Cursor + pill opacity: 180ms ease-out fade-in; `Done` closes 220ms -> holds 400ms -> fades 320ms;
+/// `Failed`/`Canceled`/expired immediately fades 320ms.
+pub fn AiCursorState::cursor_opacity(self : AiCursorState, now_ms : Int64) -> Double {
+  let fade_in = ease_out_quad((now_ms - self.born_ms).to_double() / ai_cursor_fade_in_ms)
+  if self.terminal_ms <= 0L {
+    return fade_in
+  }
+  let dt = (now_ms - self.terminal_ms).to_double()
+  if self.frame.phase == AiPhase::Done && !self.expired {
+    let hold_end = ai_done_close_ms + ai_done_hold_ms
+    if dt <= hold_end {
+      fade_in
+    } else {
+      let fade_out = 1.0 - clamp_d((dt - hold_end) / ai_done_fade_ms, 0.0, 1.0)
+      fade_in * fade_out
+    }
+  } else {
+    let fade_out = 1.0 - clamp_d(dt / ai_done_fade_ms, 0.0, 1.0)
+    fade_in * fade_out
+  }
+}
+
+///|
+/// Provenance dashed line opacity: 0 before working; fades in 250ms while working; fades out 280ms on terminal/expiry.
+pub fn AiCursorState::provenance_opacity(self : AiCursorState, now_ms : Int64) -> Double {
+  if self.frame.source_node_id == "" || self.working_entered_ms <= 0L {
+    return 0.0
+  }
+  if now_ms < self.working_entered_ms {
+    return 0.0
+  }
+  let fade_in = clamp_d((now_ms - self.working_entered_ms).to_double() / ai_prov_fade_in_ms, 0.0, 1.0)
+  if self.terminal_ms <= 0L {
+    fade_in
+  } else {
+    let fade_out = 1.0 - clamp_d((now_ms - self.terminal_ms).to_double() / ai_prov_fade_out_ms, 0.0, 1.0)
+    fade_in * fade_out
+  }
+}
+
+///|
+/// Progress ring arc fraction (`0.0` in `queued`, `0.25` in `reading`/`working`, `0.25 -> 1.0` over 220ms in `done`).
+pub fn AiCursorState::ring_arc_fraction(self : AiCursorState, now_ms : Int64, reduced_motion : Bool) -> Double {
+  if self.expired {
+    return 0.25
+  }
+  match self.frame.phase {
+    AiPhase::Queued => 0.0
+    AiPhase::Reading | AiPhase::Working | AiPhase::Failed | AiPhase::Canceled => 0.25
+    AiPhase::Done => {
+      if reduced_motion || self.terminal_ms <= 0L {
+        1.0
+      } else {
+        let p = ease_out_quad((now_ms - self.terminal_ms).to_double() / ai_done_close_ms)
+        0.25 + 0.75 * p
+      }
+    }
+  }
+}
+
+///|
+/// Progress ring start angle in degrees (`300 deg/s`, static `-90 deg` under `reduced_motion` or `queued`).
+pub fn AiCursorState::ring_angle_deg(self : AiCursorState, now_ms : Int64, reduced_motion : Bool) -> Double {
+  if reduced_motion || self.frame.phase == AiPhase::Queued {
+    return -90.0
+  }
+  let ref_ms = if self.frame.phase == AiPhase::Done && !self.expired && self.terminal_ms > 0L {
+    self.terminal_ms
+  } else {
+    now_ms
+  }
+  let elapsed_s = max_d(0.0, (ref_ms - self.born_ms).to_double() * 0.001)
+  let raw = -90.0 + elapsed_s * ai_ring_deg_per_s
+  raw - (raw / 360.0).floor() * 360.0
+}
+
+///|
+/// True once the fade-out tail has fully elapsed and this AI cursor can be pruned (`idle_2s == 0`).
+pub fn AiCursorState::is_prunable(self : AiCursorState, now_ms : Int64) -> Bool {
+  if self.terminal_ms <= 0L {
+    return false
+  }
+  let tail = if self.frame.phase == AiPhase::Done && !self.expired { ai_done_total_ms } else { ai_abort_fade_ms }
+  now_ms >= self.terminal_ms + tail
+}
+
+// --- Virtual Skeleton Placeholder Fallback (§5.4) --------------------------------------------------------------------
+
+///|
+#derive(Eq)
+pub struct VirtualPlaceholderRect {
+  pub activity_id : String
+  pub source_node_id : String
+  pub x : Double
+  pub y : Double
+  pub w : Double
+  pub h : Double
+  pub color_index : Int
+}
+
+// --- Deterministic Anchors & 7-Slot Label Avoidance (§5.3) -----------------------------------------------------------
+
+///|
+/// Reading anchor on `source_node` screen rect `(sx, sy, sw, sh)` by `lane`:
+/// `lane % 3` -> `0: (0.07, 0.09)`, `1: (0.22, 0.37)`, `2: (0.12, 0.65)`.
+/// For `lane >= 3`, shifts right by `floor(lane / 3) * 24pt` (clamped inside card).
+pub fn ai_reading_anchor(sx : Double, sy : Double, sw : Double, sh : Double, lane : Int) -> (Double, Double) {
+  let l = if lane < 0 { 0 } else { lane }
+  let (fx, fy) = match l % 3 {
+    0 => (0.07, 0.09)
+    1 => (0.22, 0.37)
+    _ => (0.12, 0.65)
+  }
+  let extra_x = (l / 3).to_double() * 24.0
+  let rx = clamp_d(sx + fx * sw + extra_x, sx + 4.0, sx + max_d(4.0, sw - 12.0))
+  let ry = sy + fy * sh
+  (rx, ry)
+}
+
+///|
+/// Working anchor on target card screen rect `(tx, ty, tw, th)` for pill width `pill_w`:
+/// optically centers the whole cursor+pill inside the target card (`tipX = centerX - (12 + pillW)/2`, `tipY = centerY - 20.5`).
+pub fn ai_working_anchor(tx : Double, ty : Double, tw : Double, th : Double, pill_w : Double) -> (Double, Double) {
+  let cx = tx + tw * 0.5
+  let cy = ty + th * 0.5
+  (cx - (12.0 + pill_w) * 0.5, cy - 20.5)
+}
+
+///|
+#derive(Eq)
+pub struct AiSlotInput {
+  pub id : String
+  pub started_at_ms : Int64
+  pub tip_x : Double
+  pub tip_y : Double
+  pub pill_w : Double
+  pub pill_h : Double
+}
+
+///|
+#derive(Eq)
+pub struct AiSlotOffset {
+  pub id : String
+  pub dx : Double // final pill_x - tip_x
+  pub dy : Double // final pill_y - tip_y
+  pub slot_index : Int
+}
+
+fn boxes_overlap(ax : Double, ay : Double, aw : Double, ah : Double, bx : Double, by : Double, bw : Double, bh : Double) -> Bool {
+  ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by
+}
+
+///|
+/// §5.3 7-Slot Deterministic Label Avoidance:
+/// Candidates `[[12, 17], [12, 45], [-4, 17], [12, -32], [-4, -32], [12, 73], [-4, 45]]`
+/// (negative `dx` right-aligns: `pill_x = tip_x + dx - pill_w`).
+/// Ordered deterministically by `(started_at_ms, id)`.
+/// Cost per slot `k`: `k` + `300` if outside `[0..vw, 0..vh]` + `200` per overlapping placed pill (`+2pt` margin)
+/// + `100` per overlapping other cursor tip (`[x-1..x+17, y-1..y+20]`).
+pub fn layout_ai_cursor_slots(
+  items : Array[AiSlotInput],
+  vw : Double,
+  vh : Double,
+) -> Array[AiSlotOffset] {
+  let sorted = items.copy()
+  let n = sorted.length()
+  for i in 1..<n {
+    let key = sorted[i]
+    let mut j = i - 1
+    while j >= 0 && (
+      sorted[j].started_at_ms > key.started_at_ms ||
+      (sorted[j].started_at_ms == key.started_at_ms && str_cmp(sorted[j].id, key.id) > 0)
+    ) {
+      sorted[j + 1] = sorted[j]
+      j -= 1
+    }
+    sorted[j + 1] = key
+  }
+
+  let candidates : Array[(Double, Double)] = [
+    (12.0, 17.0),
+    (12.0, 45.0),
+    (-4.0, 17.0),
+    (12.0, -32.0),
+    (-4.0, -32.0),
+    (12.0, 73.0),
+    (-4.0, 45.0),
+  ]
+
+  let placed_boxes : Array[(Double, Double, Double, Double)] = []
+  let out : Array[AiSlotOffset] = []
+  for idx_i, item in sorted {
+    let mut best_k = 0
+    let mut best_dx = candidates[0].0
+    let mut best_dy = candidates[0].1
+    let mut best_cost = 1.0e18
+    for k, cand in candidates {
+      let eff_dx = if cand.0 < 0.0 { cand.0 - item.pill_w } else { cand.0 }
+      let eff_dy = cand.1
+      let px = item.tip_x + eff_dx
+      let py = item.tip_y + eff_dy
+      let mut cost = k.to_double()
+      if vw > 0.0 && vh > 0.0 {
+        if px < 0.0 || py < 0.0 || px + item.pill_w > vw || py + item.pill_h > vh {
+          cost += 300.0
+        }
+      }
+      for pb in placed_boxes {
+        if boxes_overlap(px - 2.0, py - 2.0, item.pill_w + 4.0, item.pill_h + 4.0, pb.0, pb.1, pb.2, pb.3) {
+          cost += 200.0
+        }
+      }
+      for idx_j, other in sorted {
+        if idx_j != idx_i {
+          if boxes_overlap(px, py, item.pill_w, item.pill_h, other.tip_x - 1.0, other.tip_y - 1.0, 18.0, 21.0) {
+            cost += 100.0
+          }
+        }
+      }
+      if cost < best_cost {
+        best_cost = cost
+        best_k = k
+        best_dx = eff_dx
+        best_dy = eff_dy
+        if cost == k.to_double() {
+          break
+        }
+      }
+    }
+    placed_boxes.push((item.tip_x + best_dx, item.tip_y + best_dy, item.pill_w, item.pill_h))
+    out.push(AiSlotOffset::{ id: item.id, dx: best_dx, dy: best_dy, slot_index: best_k })
+  }
+  out
+}
+
+// --- Live Concurrent Drag Transform (Kept from v2) -------------------------------------------------------------------
+
+///|
+pub struct RemoteLiveTransform {
+  pub conn_id : String
+  pub color_index : Int
+  pub display_name : String
+  pub node_id : String
+  pub mut target_x : Double
+  pub mut target_y : Double
+  pub mut target_w : Double
+  pub mut target_h : Double
+  pub mut cur_x : Double
+  pub mut cur_y : Double
+  pub mut cur_w : Double
+  pub mut cur_h : Double
+  pub mut vx : Double
+  pub mut vy : Double
+  pub mut updated_ms : Int64
+  pub mut is_ghost : Bool
+  pub mut settling : Bool
+}
+
+// --- CollabSession (AI-Native Whiteboard Realtime Session) -----------------------------------------------------------
+
+///|
+pub struct CollabSession {
+  pub mut conn_state : CollabConnState
+  pub mut local_conn_id : String
+  pub mut local_actor : CollabPeerInfo
+  pub mut server_offset_ms : Int64
+  pub mut last_rev : String
+  pub mut last_live_sent_ms : Int64
+  pub mut last_now_ms : Int64
+  pub mut local_vw : Double
+  pub mut local_vh : Double
+  pub ai_activities : Map[String, AiCursorState]
+  pub mut ai_activities_ver : Int
+  mut virt_cache_key : (Int64, Int, Int)
+  mut virt_cache_val : Array[VirtualPlaceholderRect]
+  pub live_ops : Array[RemoteLiveTransform]
+  pub hlc : HlcClock
+}
+
+///|
+pub fn CollabSession::new(local_actor : CollabPeerInfo) -> CollabSession {
+  CollabSession::{
+    conn_state: CollabConnState::Disconnected,
+    local_conn_id: local_actor.conn_id,
+    local_actor,
+    server_offset_ms: 0L,
+    last_rev: "",
+    last_live_sent_ms: -1000L,
+    last_now_ms: 0L,
+    local_vw: 0.0,
+    local_vh: 0.0,
+    ai_activities: Map::new(),
+    ai_activities_ver: 0,
+    virt_cache_key: (-1L, -1, -1),
+    virt_cache_val: [],
+    live_ops: [],
+    hlc: HlcClock::new(if local_actor.user_id != "" { local_actor.user_id } else { "local" }),
+  }
+}
+
+///|
+/// Applies decoded `realtime-ticket` metadata (`conn_id`, `server_now_ms`, `actor`, `can_write`) to the session.
+pub fn CollabSession::apply_ticket_actor(
+  self : CollabSession,
+  conn_id : String,
+  server_now_ms : Int64,
+  actor : CollabPeerInfo,
+  local_now_ms : Int64,
+) -> Unit {
+  if conn_id != "" {
+    self.local_conn_id = conn_id
+  }
+  self.local_actor = CollabPeerInfo::{ ..actor, conn_id: if conn_id != "" { conn_id } else { actor.conn_id } }
+  if server_now_ms > 0L {
+    self.server_offset_ms = server_now_ms - local_now_ms
+  }
+}
+
+///|
+pub fn CollabSession::is_ended(self : CollabSession) -> Bool {
+  self.conn_state == CollabConnState::ReadOnlyEnded
+}
+
+///|
+pub fn CollabSession::is_read_only(self : CollabSession) -> Bool {
+  self.conn_state == CollabConnState::ReadOnlyEnded || !self.local_actor.can_write
+}
+
+///|
+pub fn CollabSession::can_send_live(self : CollabSession, now_ms : Int64) -> Bool {
+  self.conn_state == CollabConnState::Connected &&
+  self.local_actor.can_write &&
+  now_ms - self.last_live_sent_ms >= collab_send_interval_ms
+}
+
+///|
+pub fn CollabSession::mark_live_sent(self : CollabSession, now_ms : Int64) -> Unit {
+  self.last_live_sent_ms = now_ms
+}
+
+///|
+/// Handles WebSocket close codes (`4004` -> read-only ended; `4008`/`4010`/drop -> exponential backoff reconnect).
+pub fn CollabSession::on_ws_close(self : CollabSession, code : Int, now_ms : Int64) -> CollabConnState {
+  if code == collab_close_revoked {
+    if self.ai_activities.length() > 0 {
+      self.ai_activities.clear()
+      self.ai_activities_ver += 1
+    }
+    self.live_ops.clear()
+    self.conn_state = CollabConnState::ReadOnlyEnded
+    return self.conn_state
+  }
+  let next_attempt = match self.conn_state {
+    CollabConnState::Reconnecting(a, _) => a + 1
+    _ => 1
+  }
+  let wait = collab_backoff_ms(next_attempt)
+  self.conn_state = CollabConnState::Reconnecting(next_attempt, now_ms + wait)
+  self.conn_state
+}
+
+///|
+/// Applies a decoded server message (`hello`, `ai_activity`, `live`, `rev`, `pong`).
+/// Returns `Some(new_rev)` when a remote `rev` broadcast requires fetching the board.
+pub fn CollabSession::on_server_msg(
+  self : CollabSession,
+  msg : CollabServerMsg,
+  now_ms : Int64,
+  local_dragging_ids~ : Array[String] = [],
+) -> Option[String] {
+  if now_ms > self.last_now_ms {
+    self.last_now_ms = now_ms
+  }
+  match msg {
+    CollabServerMsg::Hello(conn_id, server_now_ms, revision, activities) => {
+      if conn_id != "" {
+        self.local_conn_id = conn_id
+      }
+      if server_now_ms > 0L {
+        self.server_offset_ms = server_now_ms - now_ms
+      }
+      let prev_rev = self.last_rev
+      let rev_changed = revision != "" && prev_rev != "" && revision != prev_rev
+      if revision != "" {
+        self.last_rev = revision
+      }
+      self.conn_state = CollabConnState::Connected
+      // Reconcile against `hello.activities`: keep already-tracked ones updated, insert new ones with `late_join=true`
+      // (snaps directly onto target card without replaying reading/flight!), and drop stale ones missing from snapshot.
+      let present : Map[String, Bool] = Map::new()
+      let mut activities_changed = false
+      for a in activities {
+        if server_now_ms > 0L && a.expires_at_ms > 0L && a.expires_at_ms <= server_now_ms {
+          continue
+        }
+        present.set(a.id, true)
+        match self.ai_activities.get(a.id) {
+          Some(existing) => {
+            if existing.apply_update(a, now_ms) {
+              activities_changed = true
+            }
+          }
+          None => {
+            self.ai_activities.set(a.id, AiCursorState::new(a, now_ms, late_join=true))
+            activities_changed = true
+          }
+        }
+      }
+      let to_remove : Array[String] = []
+      for k in self.ai_activities.keys() {
+        if !present.contains(k) {
+          to_remove.push(k)
+        }
+      }
+      for k in to_remove {
+        self.ai_activities.remove(k)
+        activities_changed = true
+      }
+      if activities_changed {
+        self.ai_activities_ver += 1
+      }
+      if rev_changed { Some(revision) } else { None }
+    }
+    CollabServerMsg::AiActivity(a) => {
+      match self.ai_activities.get(a.id) {
+        Some(existing) => {
+          if existing.apply_update(a, now_ms) {
+            self.ai_activities_ver += 1
+          }
+        }
+        None => {
+          if !a.phase.is_terminal() {
+            self.ai_activities.set(a.id, AiCursorState::new(a, now_ms, late_join=false))
+            self.ai_activities_ver += 1
+          }
+        }
+      }
+      None
+    }
+    CollabServerMsg::Live(conn_id, ops) => {
+      if conn_id == self.local_conn_id {
+        return None
+      }
+      if ops.length() == 0 {
+        for lt in self.live_ops {
+          if lt.conn_id == conn_id {
+            lt.settling = true
+          }
+        }
+        return None
+      }
+      for op in ops {
+        let mut found = false
+        for lt in self.live_ops {
+          if lt.conn_id == conn_id && lt.node_id == op.id {
+            lt.target_x = op.x
+            lt.target_y = op.y
+            lt.target_w = op.w
+            lt.target_h = op.h
+            lt.updated_ms = now_ms
+            lt.settling = false
+            found = true
+            break
+          }
+        }
+        if !found {
+          let mut held_by_other = local_dragging_ids.contains(op.id)
+          if !held_by_other {
+            for existing in self.live_ops {
+              if existing.node_id == op.id && !existing.is_ghost && !existing.settling && existing.conn_id != conn_id {
+                held_by_other = true
+                break
+              }
+            }
+          }
+          self.live_ops.push(RemoteLiveTransform::{
+            conn_id,
+            color_index: 0,
+            display_name: "",
+            node_id: op.id,
+            target_x: op.x,
+            target_y: op.y,
+            target_w: op.w,
+            target_h: op.h,
+            cur_x: op.x,
+            cur_y: op.y,
+            cur_w: op.w,
+            cur_h: op.h,
+            vx: 0.0,
+            vy: 0.0,
+            updated_ms: now_ms,
+            is_ghost: held_by_other,
+            settling: false,
+          })
+        }
+      }
+      None
+    }
+    CollabServerMsg::Rev(_prev_rev, rev, _actor_id, conn_id) => {
+      if conn_id == self.local_conn_id || rev == self.last_rev {
+        None
+      } else {
+        self.last_rev = rev
+        Some(rev)
+      }
+    }
+    CollabServerMsg::Pong(server_now_ms) => {
+      if server_now_ms > 0L {
+        self.server_offset_ms = server_now_ms - now_ms
+      }
+      None
+    }
+  }
+}
+
+///|
+/// Returns up to `collab_max_cursors` (24) most recently started AI cursors,
+/// then ordered deterministically by `(started_at_ms, id)` for 7-slot avoidance.
+pub fn CollabSession::visible_ai_cursors(self : CollabSession) -> Array[AiCursorState] {
+  let all : Array[AiCursorState] = []
+  for k in self.ai_activities.keys() {
+    match self.ai_activities.get(k) {
+      Some(st) => all.push(st)
+      None => ()
+    }
+  }
+  // Pick 24 most recently started if > 24.
+  if all.length() > collab_max_cursors {
+    let an = all.length()
+    for i in 1..<an {
+      let key = all[i]
+      let mut j = i - 1
+      while j >= 0 && (
+        all[j].frame.started_at_ms < key.frame.started_at_ms ||
+        (all[j].frame.started_at_ms == key.frame.started_at_ms && str_cmp(all[j].frame.id, key.frame.id) < 0)
+      ) {
+        all[j + 1] = all[j]
+        j -= 1
+      }
+      all[j + 1] = key
+    }
+    let capped : Array[AiCursorState] = []
+    for i in 0..<collab_max_cursors {
+      capped.push(all[i])
+    }
+    all.clear()
+    for item in capped { all.push(item) }
+  }
+  // Sort deterministically ascending by `(started_at_ms, id)`.
+  let n = all.length()
+  for i in 1..<n {
+    let key = all[i]
+    let mut j = i - 1
+    while j >= 0 && (
+      all[j].frame.started_at_ms > key.frame.started_at_ms ||
+      (all[j].frame.started_at_ms == key.frame.started_at_ms && str_cmp(all[j].frame.id, key.frame.id) > 0)
+    ) {
+      all[j + 1] = all[j]
+      j -= 1
+    }
+    all[j + 1] = key
+  }
+  all
+}
+
+///|
+/// Computes deterministic in-memory virtual skeleton placeholder rects for Chat-triggered AI activities
+/// whose `node_id` is empty or not yet present in `doc.nodes` (§5.4).
+/// Capped upfront to `collab_max_cursors` (24) via `visible_ai_cursors()` and O(1) cached across 240Hz `.Paint` frames.
+pub fn CollabSession::virtual_placeholders(self : CollabSession, doc : BoardDoc) -> Array[VirtualPlaceholderRect] {
+  let cache_key = (doc.updated_at_ms, doc.nodes.length(), self.ai_activities_ver)
+  if self.virt_cache_key == cache_key {
+    return self.virt_cache_val
+  }
+  let ordered = self.visible_ai_cursors()
+  let nodes_so_far = doc.nodes.copy()
+  let out : Array[VirtualPlaceholderRect] = []
+  for st in ordered {
+    if st.frame.phase == AiPhase::Failed || st.frame.phase == AiPhase::Canceled {
+      continue
+    }
+    let nid = st.frame.node_id
+    let mut exists = false
+    if nid != "" {
+      for n in doc.nodes {
+        if n.id == nid { exists = true; break }
+      }
+    }
+    if exists {
+      continue
+    }
+    let mut src_opt : Option[BoardNode] = None
+    if st.frame.source_node_id != "" {
+      for n in doc.nodes {
+        if n.id == st.frame.source_node_id { src_opt = Some(n); break }
+      }
+    }
+    let (vx, vy, vw, vh) = match src_opt {
+      Some(src) => {
+        let w = src.w
+        let h = if st.frame.worker.kind == "video_model" {
+          (w * 9.0 / 16.0).round()
+        } else {
+          src.h
+        }
+        let (px, py) = place_derived_node(src, w, h, nodes_so_far)
+        (px, py, w, h)
+      }
+      None => {
+        let w = 400.0
+        let h = 300.0
+        let (px, py) = place_standalone_node(w, h, nodes_so_far)
+        (px, py, w, h)
+      }
+    }
+    let synth = BoardNode::new_image("__virt_" + st.frame.id, "", vx, vy, vw, vh, vw.to_int(), vh.to_int(), 1, BoardAsset::empty(), 0L)
+    nodes_so_far.push(synth)
+    out.push(VirtualPlaceholderRect::{
+      activity_id: st.frame.id,
+      source_node_id: st.frame.source_node_id,
+      x: vx,
+      y: vy,
+      w: vw,
+      h: vh,
+      color_index: st.frame.color_index,
+    })
+  }
+  self.virt_cache_key = cache_key
+  self.virt_cache_val = out
+  out
+}
+
+///|
+/// Advances `expires_at_ms` expiry, prunes finished AI cursor tails, and steps `live_ops` springs.
+/// Returns `(still_animating, pruned_any)`. When `still_animating == false`, frame ticker stops completely (`idle_2s == 0`).
+pub fn CollabSession::tick(
+  self : CollabSession,
+  now_ms : Int64,
+  dt_s : Double,
+  doc : BoardDoc,
+) -> (Bool, Bool) {
+  if now_ms > self.last_now_ms {
+    self.last_now_ms = now_ms
+  }
+  let mut any_active = false
+  let mut pruned_any = false
+  let est_server_now = now_ms + self.server_offset_ms
+
+  // 1. Check AI cursor expiry & prune completed fade-outs.
+  let to_prune : Array[String] = []
+  for k in self.ai_activities.keys() {
+    match self.ai_activities.get(k) {
+      Some(st) => {
+        if !st.expired && st.terminal_ms <= 0L && st.frame.expires_at_ms > 0L && est_server_now >= st.frame.expires_at_ms {
+          st.expired = true
+          st.terminal_ms = now_ms
+        }
+        if st.is_prunable(now_ms) {
+          to_prune.push(k)
+        } else {
+          any_active = true
+        }
+      }
+      None => ()
+    }
+  }
+  for k in to_prune {
+    self.ai_activities.remove(k)
+    pruned_any = true
+  }
+  if pruned_any {
+    self.ai_activities_ver += 1
+  }
+
+  // 2. Advance live drag transforms & expire stale streams (> 1500ms silence -> settle with omega = 16).
+  let keep_live : Array[RemoteLiveTransform] = []
+  for lt in self.live_ops {
+    if !lt.settling && now_ms - lt.updated_ms >= collab_live_stale_ms {
+      lt.settling = true
+    }
+    if lt.settling {
+      let mut committed_opt : Option[BoardNode] = None
+      for n in doc.nodes {
+        if n.id == lt.node_id { committed_opt = Some(n); break }
+      }
+      match committed_opt {
+        Some(cn) => {
+          let (nx, nvx) = critically_damped_step(lt.cur_x, lt.vx, cn.x, collab_live_settle_omega, dt_s)
+          let (ny, nvy) = critically_damped_step(lt.cur_y, lt.vy, cn.y, collab_live_settle_omega, dt_s)
+          lt.cur_x = nx
+          lt.vx = nvx
+          lt.cur_y = ny
+          lt.vy = nvy
+          lt.cur_w = cn.w
+          lt.cur_h = cn.h
+          if abs_d(cn.x - lt.cur_x) < 0.1 && abs_d(cn.y - lt.cur_y) < 0.1 && abs_d(lt.vx) < 0.5 && abs_d(lt.vy) < 0.5 {
+            continue
+          }
+          any_active = true
+          keep_live.push(lt)
+        }
+        None => ()
+      }
+    } else {
+      let (nx, nvx) = critically_damped_step(lt.cur_x, lt.vx, lt.target_x, collab_live_spring_omega, dt_s)
+      let (ny, nvy) = critically_damped_step(lt.cur_y, lt.vy, lt.target_y, collab_live_spring_omega, dt_s)
+      lt.cur_x = nx
+      lt.vx = nvx
+      lt.cur_y = ny
+      lt.vy = nvy
+      lt.cur_w = lt.target_w
+      lt.cur_h = lt.target_h
+      any_active = true
+      keep_live.push(lt)
+    }
+  }
+  self.live_ops.clear()
+  for lt in keep_live { self.live_ops.push(lt) }
+
+  (any_active, pruned_any)
+}
+
+///|
+/// Pure `has_active_anim` check for zero-idle hibernation (`idle_2s == 0`).
+pub fn CollabSession::has_active_anim(self : CollabSession, _now_ms : Int64) -> Bool {
+  self.live_ops.length() > 0 || self.ai_activities.length() > 0
+}

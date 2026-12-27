@@ -6,6 +6,7 @@
 import "comma_app_state"
 import "comma_tokens"
 import "comma_ui"
+import "signals"
 import "ui"
 import "view"
 
@@ -114,6 +115,83 @@ test "The New task window's `···` cannot be pressed while a request is being 
   t.run_for(100.0)
   debug_assert(m.new_task.get() is Some(d) && d.stage == comma_app_state::NewTaskStage::NewTaskStarting, "being sent")
   debug_assert(more().disabled, "being sent: it cannot be pressed")
+  set_new_task_source(None)
+  t.dispose()
+}
+
+// (whether a glyph turns in the button named `label`)
+fn cwg_turns(t : ui::Tester, label : String) -> Bool {
+  let r = t.get(view::Role::Button, label~).rect
+  for d in t.drawn() {
+    if d.image is Some(_) && d.turn != 0.0 && d.x >= r.0 && d.x < r.0 + r.2 && d.y >= r.1 && d.y < r.1 + r.3 { return true }
+  }
+  false
+}
+
+test "The New task window stays as it was sent while its Task is being made: its model, its words and its files held, Create turning, and nothing closes it; refused, all may be done again" {
+  let (m, t) = cwg_app(code=false)
+  m.act(comma_app_state::AppAction::NewTaskKind(""))
+  m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "", family: "", efforts: [], explicit: false, default: true },
+  ]))
+  let file = comma_app_state::Attachment::{ id: 7, thread: comma_app_state::new_task_thread, name: "plan.md", size: 2048L, stage: comma_app_state::AttachStage::Attached("up/plan.md") }
+  m.ui.attachments.set([file])
+  t.run_for(600.0)
+  let words = fn() { t.get(view::Role::TextField, label=msg("station_task_first_message")) }
+  let model = task_model_words(m)
+  let make = msg("station_task_create")
+  let title = msg("station_task_new")
+  let files = fn() { signals::untracked(fn() { m.ui.attachments.get() }).length() }
+  let up = fn() { t.query(view::Role::Dialog, label=title) is Some(_) && m.new_task.get() is Some(_) }
+  // (its × shows under the pointer)
+  let take_off = fn() {
+    t.run_for(400.0)
+    let r = t.get(view::Role::Button, label=msg("ui_ai_remove_attachment", args=[("name", "plan.md")])).rect
+    t.move_to(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+    t.run_for(400.0)
+    t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  }
+  t.click(view::Role::TextField, label=msg("station_task_first_message"))
+  t.type_text("Run the tests")
+  t.run_for(100.0)
+  debug_assert(words().value == "Run the tests" && !t.get(view::Role::Button, label=model).disabled && !cwg_turns(t, make), "before")
+  let key = match m.new_task.get() { Some(d) => d.key; None => "" }
+  t.click(view::Role::Button, label=make)
+  t.run_for(100.0)
+  debug_assert(m.new_task.get() is Some(d) && d.stage == comma_app_state::NewTaskStage::NewTaskStarting, "being made")
+  debug_assert(t.get(view::Role::Button, label=model).disabled, "its model cannot be pressed")
+  debug_assert(cwg_turns(t, make), "Create turns")
+  t.click(view::Role::TextField, label=msg("station_task_first_message"))
+  t.type_text(" again")
+  t.run_for(100.0)
+  debug_assert(words().value == "Run the tests", "its words are read only: " + words().value)
+  take_off()
+  t.run_for(100.0)
+  debug_assert(files() == 1, "its file goes with it")
+  t.key(ui::key_escape)
+  t.key_release(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(up(), "Escape leaves it")
+  // (the scrim, then the X)
+  for i, _n in t.all(view::Role::Button, label=msg("common_close")) {
+    let r = t.all(view::Role::Button, label=msg("common_close"))[i].rect
+    let w = cwg_window(t, title)
+    if r.2 > w.2 { t.tap(r.0 + 4.0, r.1 + 4.0) } else { t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0) }
+    t.run_for(400.0)
+    debug_assert(up(), "close \{i} leaves it")
+  }
+  m.act(comma_app_state::AppAction::NewTaskFailed(key, "Out of credits"))
+  t.run_for(200.0)
+  debug_assert(!t.get(view::Role::Button, label=model).disabled && !cwg_turns(t, make), "refused: its model and Create again")
+  t.click(view::Role::TextField, label=msg("station_task_first_message"))
+  t.type_text("!")
+  take_off()
+  t.run_for(400.0)
+  debug_assert(words().value.length() == 14 && files() == 0, "its words and files again: \{words().value} \{files()}")
+  t.key(ui::key_escape)
+  t.key_release(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(m.new_task.get() is None, "closed")
   set_new_task_source(None)
   t.dispose()
 }

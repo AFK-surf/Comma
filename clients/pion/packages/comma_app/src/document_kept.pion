@@ -176,13 +176,15 @@ fn pictures_said(node : comma_app_state::MdNode) -> comma_app_state::MdNode {
   }
 }
 
+// (`.markdown-stream-inline-code`: as code in a line of the page read is, on each of its lines)
+fn kept_code_run(code : String, size : Double) -> text::Run {
+  let c = comma_ui::colors()
+  text::span(code, mono=true, scale=0.92, color=c.markdown_text_inline_code, bg=c.markdown_bg_inline_code, ground=Some(read_code_ground(size * 0.92)))
+}
+
 fn kept_code(parent : view::View, code : String, role : comma_tokens::TypeRole) -> Unit {
   let _ = parent.box(fn(w : view::View) -> Unit {
-    let _ = w.words_runs(view::Live::Is([text::code(code)]), look=comma_ui::words_in(role, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().markdown_text_primary }))
-    .runs_look(view::Live::By(fn() {
-      let c = comma_ui::colors()
-      view::RunsLook::{ link: c.markdown_text_link, pressed: c.markdown_text_link, code_ink: c.markdown_text_inline_code, code_ground: c.markdown_bg_inline_code, code_scale: 0.92, words: false, cjk: None, code_cjk: None }
-    }))
+    let _ = w.words_runs(view::Live::By(fn() { [kept_code_run(code, role.size)] }), look=comma_ui::words_in(role, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().markdown_text_primary }))
   })
 }
 

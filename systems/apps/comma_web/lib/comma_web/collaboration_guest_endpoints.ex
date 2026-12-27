@@ -397,11 +397,13 @@ defmodule CommaWeb.CollaborationGuestEndpoints do
     )
   end
 
-  ## Guest-authenticated task whiteboard endpoints (strictly pinned to board_id == task_id)
+  ## Guest-authenticated task whiteboard endpoints (strictly pinned to canonical wb_<task_id>)
 
   def get_whiteboard(conn) do
     with_open_guest_whiteboard(conn, fn %{collaborator: collab, workspace: ws} ->
-      case Comma.Whiteboards.get(ws, collab.conversation_id) do
+      board_id = Comma.Whiteboards.canonical_task_board_id(collab.conversation_id)
+
+      case Comma.Whiteboards.get(ws, board_id) do
         {:ok, %{"board" => board, "revision" => revision}} ->
           conn
           |> put_resp_header("etag", ~s("#{revision}"))
@@ -415,6 +417,7 @@ defmodule CommaWeb.CollaborationGuestEndpoints do
 
   def put_whiteboard(conn) do
     with_open_guest_whiteboard(conn, fn %{collaborator: collab, workspace: ws} ->
+      board_id = Comma.Whiteboards.canonical_task_board_id(collab.conversation_id)
       params = body(conn)
       if_match = conn |> get_req_header("if-match") |> List.first()
 
@@ -422,16 +425,23 @@ defmodule CommaWeb.CollaborationGuestEndpoints do
         blank_to_nil(params["conn_id"]) ||
           blank_to_nil(conn |> get_req_header("x-whiteboard-conn-id") |> List.first())
 
-      case Comma.Whiteboards.put(ws, collab.conversation_id, params["board"],
-             if_match: if_match,
-             actor_id: "guest:" <> collab.id,
-             conn_id: conn_id
-           ) do
-        {:ok, %{"board" => saved, "revision" => revision}} ->
-          conn
-          |> put_resp_header("etag", ~s("#{revision}"))
-          |> send_public_json(200, %{"board" => saved, "revision" => revision})
-
+      with :ok <-
+             CommaWeb.Whiteboards.validate_collaborator_asset_paths(
+               ws,
+               board_id,
+               collab.conversation_id,
+               params["board"]
+             ),
+           {:ok, %{"board" => saved, "revision" => revision}} <-
+             Comma.Whiteboards.put(ws, board_id, params["board"],
+               if_match: if_match,
+               actor_id: "guest:" <> collab.id,
+               conn_id: conn_id
+             ) do
+        conn
+        |> put_resp_header("etag", ~s("#{revision}"))
+        |> send_public_json(200, %{"board" => saved, "revision" => revision})
+      else
         {:error, reason} ->
           guest_whiteboard_error(conn, reason)
       end
@@ -444,10 +454,11 @@ defmodule CommaWeb.CollaborationGuestEndpoints do
                                           workspace: ws,
                                           session: guest_session
                                         } ->
+      board_id = Comma.Whiteboards.canonical_task_board_id(collab.conversation_id)
       guest_user_id = "guest:" <> collab.id
 
       revision =
-        case Comma.Whiteboards.get(ws, collab.conversation_id) do
+        case Comma.Whiteboards.get(ws, board_id) do
           {:ok, %{"revision" => rev}} -> rev
           _ -> nil
         end
@@ -456,12 +467,6 @@ defmodule CommaWeb.CollaborationGuestEndpoints do
         "user_id" => guest_user_id,
         "display_name" => CollaborationGuests.sender_display_name(collab),
         "avatar_url" => nil,
-        "color_index" =>
-          CommaWeb.WhiteboardRealtimeSocket.assign_color_index(
-            collab.group_id,
-            collab.conversation_id,
-            guest_user_id
-          ),
         "role" => "guest",
         "is_guest" => true,
         "can_write" => true
@@ -469,7 +474,8 @@ defmodule CommaWeb.CollaborationGuestEndpoints do
 
       case CommaWeb.WhiteboardRealtimeSocket.mint_ticket(conn, %{
              group_id: collab.group_id,
-             board_id: collab.conversation_id,
+             board_id: board_id,
+             task_id: collab.conversation_id,
              auth_kind: "guest",
              workspace_id: collab.workspace_id,
              collaborator_id: collab.id,
@@ -495,10 +501,11 @@ defmodule CommaWeb.CollaborationGuestEndpoints do
     with_guest(conn,
       allow_query_token?: true,
       fun: fn %{collaborator: collab, workspace: ws} ->
+        board_id = Comma.Whiteboards.canonical_task_board_id(collab.conversation_id)
         path = "/uploads/" <> to_string(name)
 
         with :ok <- Comma.Collaborations.open_task(ws, collab.conversation_id),
-             {:ok, %{"board" => board}} <- Comma.Whiteboards.get(ws, collab.conversation_id),
+             {:ok, %{"board" => board}} <- Comma.Whiteboards.get(ws, board_id),
              true <- Comma.Whiteboards.board_references_upload_path?(board, path),
              {:ok, upload} <- Comma.GroupFiles.open_upload(ws, name),
              {:ok, conn} <-
@@ -506,6 +513,41 @@ defmodule CommaWeb.CollaborationGuestEndpoints do
                |> put_public_headers()
                |> CommaWeb.AttachmentDownload.send(upload) do
           conn
+        else
+          false ->
+            send_public_json(conn, 404, %{"error" => "not_found"})
+
+          {:error, {:conflict, "task_closed"}} ->
+            send_public_json(conn, 404, %{"error" => "not_found"})
+
+          {:error, :not_found} ->
+            send_public_json(conn, 404, %{"error" => "not_found"})
+
+          {:error, _reason} ->
+            send_public_json(conn, 503, %{"error" => "temporarily_unavailable"})
+        end
+      end
+    )
+  end
+
+  def whiteboard_avatar(conn, user_id, avatar_id) do
+    with_guest(conn,
+      allow_query_token?: true,
+      fun: fn %{collaborator: collab, workspace: ws} ->
+        with :ok <- Comma.Collaborations.open_task(ws, collab.conversation_id),
+             true <-
+               CommaWeb.Whiteboards.target_user_belongs_to_whiteboard?(
+                 ws,
+                 collab.group_id,
+                 collab.conversation_id,
+                 user_id
+               ),
+             {:ok, content_type, body} <- Comma.ProfileAvatar.fetch(user_id, avatar_id) do
+          conn
+          |> put_public_headers()
+          |> put_resp_header("cache-control", "private, max-age=31536000, immutable")
+          |> put_resp_content_type(content_type)
+          |> send_resp(200, body)
         else
           false ->
             send_public_json(conn, 404, %{"error" => "not_found"})
@@ -564,6 +606,9 @@ defmodule CommaWeb.CollaborationGuestEndpoints do
 
   defp guest_whiteboard_error(conn, :file_too_large),
     do: send_public_json(conn, 413, %{"error" => "file_too_large"})
+
+  defp guest_whiteboard_error(conn, :forbidden),
+    do: send_public_json(conn, 403, %{"error" => "forbidden"})
 
   defp guest_whiteboard_error(conn, :not_found),
     do: send_public_json(conn, 404, %{"error" => "not_found"})

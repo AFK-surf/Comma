@@ -1,0 +1,722 @@
+// Chat image-generation loading skeleton and 1150ms refraction reveal (chat-image-skeleton-contract.md).
+//
+// Reuses 100% of the whiteboard's GPU infrastructure (`whiteboard_skeleton.pion`: `WbSkelKit`, `wb_skeleton_gpu_layer`,
+// `wb_reveal_gpu_layer`, and the single portable WGSL/MSL/GLSL shader + seamless normal map). Always on in Chat
+// (independent of `whiteboardEnabled`).
+//
+// Epistemic Silence vs Ontological Transition:
+// - Historical messages mounted on load, thread switch, or scroll-back render directly with 0 animation.
+// - Only a live `image.generate` run mounts the 4:3 (320×240pt, narrower on narrow columns) loading skeleton right
+//   under the activity bubble.
+// - As soon as a newly arrived assistant message after the generation watermark carries an image, the loading skeleton
+//   unmounts immediately (never two cards at once) and the new image plays the 1150ms normal-map refraction reveal,
+//   unmounting the overlay on completion so `laid == 0` and `idle_2s == 0`.
+
+import "comma_app_state"
+import "comma_board"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Fade-in duration (ms) for the live chat image-generation skeleton card (instant under reduced motion).
+pub let chat_image_skel_fade_in_ms : Double = 220.0
+
+///|
+/// Extracts all currently active `image.generate` generation keys in `thread` across both
+/// multi-participant `TaskLine.people` and single-participant `ChatLive` (fallback `"__default__"`).
+/// Returns an empty array when the turn has ended failed, errored, stopped, or is hidden as a Home loop wake.
+pub fn chat_active_image_gen_keys(
+  m : comma_app_state::AppModel,
+  thread : String,
+  messages : Array[comma_app_state::Message],
+) -> Array[String] {
+  let out : Array[String] = []
+  if thread == "" {
+    return out
+  }
+  let (_, ended_failed) = scan_slot_messages(messages)
+  if ended_failed {
+    return out
+  }
+  // 1. Multi-participant TaskLine workers running `image.generate` concurrently.
+  match task_line_in(m, thread) {
+    Some(tl) =>
+      match tl.people {
+        Some(people) => {
+          for person in people {
+            let st = person.status
+            let hide = thread == "home" && st.loop_wake
+            if st.state == "active" && !hide && !st.waiting && st.working.length() == 0 && st.tool_name == "image.generate" {
+              let key = if st.participant_id != "" {
+                st.participant_id
+              } else if person.name != "" {
+                person.name
+              } else {
+                "__default__"
+              }
+              if !out.contains(key) {
+                out.push(key)
+              }
+            }
+          }
+        }
+        None => ()
+      }
+    None => ()
+  }
+  // 2. Primary ChatLive status / activity fallback.
+  let live = chat_live_of(m, thread)
+  let ps = match live { Some(l) => l.status; None => None }
+  let act = match live { Some(l) => l.activity; None => None }
+  let ps_err = match ps { Some(p) if p.state == "error" => true; _ => false }
+  let act_fail = match act { Some(a) if a.status == "failed" => true; _ => false }
+  if !ps_err && !act_fail {
+    let (state, loop_wake) = match ps { Some(p) => (p.state, p.loop_wake); None => ("", false) }
+    let hide_loop_wake = thread == "home" && loop_wake
+    let router_active = state == "active" && !hide_loop_wake
+    let answers_other = router_active && (match ps { Some(p) => p.working.length() > 0; None => false })
+    let waiting = router_active && (match ps { Some(p) => p.waiting; None => false })
+    let live_activity = match act {
+      Some(a) => !answers_other && !waiting && a.status == "running" && state != "stopped" && !hide_loop_wake
+      None => false
+    }
+    let act_gen = match act {
+      Some(a) => live_activity && a.phase == "execution" && a.tool == "image.generate"
+      None => false
+    }
+    let ps_gen = match ps {
+      Some(p) => router_active && !answers_other && !waiting && p.tool_name == "image.generate"
+      None => false
+    }
+    if act_gen || ps_gen {
+      let key = match ps {
+        Some(p) if p.participant_id != "" => p.participant_id
+        _ => "__default__"
+      }
+      if !out.contains(key) {
+        out.push(key)
+      }
+    }
+  }
+  out
+}
+
+///|
+/// Returns true iff `thread` currently has a live `image.generate` tool execution running (contract §1.1):
+/// - any active multi-participant worker running `image.generate`, OR
+/// - `live_activity && act.phase == "execution" && act.tool == "image.generate"`, OR
+/// - `router_active && !answers_other && !waiting && ps.tool_name == "image.generate"`.
+/// Returns false when the turn has ended failed, errored, stopped, or is hidden as a Home loop wake.
+pub fn chat_image_generating(
+  m : comma_app_state::AppModel,
+  thread : String,
+  messages : Array[comma_app_state::Message],
+) -> Bool {
+  chat_active_image_gen_keys(m, thread, messages).length() > 0
+}
+
+// Whether `thread` is still in an active turn (used to bridge the brief moment between `image.generate` tool end and
+// the assistant's image message landing, while still clearing cleanly when the turn settles idle or fails).
+fn chat_turn_active(m : comma_app_state::AppModel, thread : String, messages : Array[comma_app_state::Message]) -> Bool {
+  let (_, ended_failed) = scan_slot_messages(messages)
+  if ended_failed {
+    return false
+  }
+  let live = chat_live_of(m, thread)
+  let ps = match live { Some(l) => l.status; None => None }
+  let act = match live { Some(l) => l.activity; None => None }
+  match ps {
+    Some(p) if p.state == "error" || p.state == "stopped" => return false
+    _ => ()
+  }
+  match act {
+    Some(a) if a.status == "failed" => return false
+    _ => ()
+  }
+  let (state, loop_wake) = match ps { Some(p) => (p.state, p.loop_wake); None => ("", false) }
+  let hide_loop_wake = thread == "home" && loop_wake
+  let router_active = state == "active" && !hide_loop_wake
+  let live_activity = match act {
+    Some(a) => a.status == "running" && !hide_loop_wake
+    None => false
+  }
+  router_active || live_activity
+}
+
+// Number of image attachments (or 1 for an inline Markdown image) on an assistant message, 0 otherwise.
+fn assistant_message_image_count(m : comma_app_state::AppModel, msg : comma_app_state::Message) -> Int {
+  if mine(msg) || msg.id == "" {
+    return 0
+  }
+  let mut n = 0
+  for f in m.files_of(msg.id) {
+    if comma_app_state::chat_file_previews_as_image(f) {
+      n = n + 1
+    }
+  }
+  if n > 0 {
+    return n
+  }
+  for p in msg.parts {
+    match p {
+      comma_app_state::Part::Markdown(src) if src.contains("![") => return 1
+      _ => ()
+    }
+  }
+  0
+}
+
+///|
+/// Per-thread tracker owning the single shared `WbSkelKit` and the live `image.generate` -> 1150ms reveal lifecycle.
+/// Scoped to `thread_scroller`'s `frame` view via `chat_image_skel_ctx`, so switching threads or unmounting the chat
+/// tears down all state and GPU handles cleanly with zero cross-thread leakage.
+pub struct ChatImageSkelTracker {
+  pub thread : String
+  frame : view::View
+  pub kit : WbSkelKit
+  live_gen_seen : signals::Ref[Bool]
+  seen_before : Map[String, Bool]
+  watermark_max_at_ms : signals::Ref[Int64]
+  watermark_tail_id : signals::Ref[String]
+  seen_gen_keys : Map[String, Bool]
+  seen_name_to_key : Map[String, String]
+  delivered_gen_keys : Map[String, Bool]
+  delivered_msg_ids : Map[String, Bool]
+  pub skeleton_suppressed : signals::Signal[Bool]
+  reveal_pending : Map[String, Bool]
+  reveal_expected : Map[String, Int]
+  reveal_done_count : Map[String, Int]
+  reveal_slot_done : Map[String, Bool]
+  reveal_slot_start : Map[String, Double]
+  reveal_done : Map[String, Bool]
+  pub reveal_ver : signals::Signal[Int]
+  pub active_reveals : signals::Signal[Int]
+}
+
+let chat_image_skel_ctx : ui::Context[Option[ChatImageSkelTracker]] = ui::Context::new(fn() { None })
+
+///|
+/// Attaches a `ChatImageSkelTracker` to `frame` for `thread` and provides it to descendant chat views.
+pub fn ChatImageSkelTracker::attach(
+  frame : view::View,
+  m : comma_app_state::AppModel,
+  thread : String,
+  messages : () -> Array[comma_app_state::Message],
+) -> ChatImageSkelTracker {
+  let tracker = ChatImageSkelTracker::{
+    thread,
+    frame,
+    kit: WbSkelKit::new(frame),
+    live_gen_seen: signals::ref_new(false),
+    seen_before: Map::new(),
+    watermark_max_at_ms: signals::ref_new(0L),
+    watermark_tail_id: signals::ref_new(""),
+    seen_gen_keys: Map::new(),
+    seen_name_to_key: Map::new(),
+    delivered_gen_keys: Map::new(),
+    delivered_msg_ids: Map::new(),
+    skeleton_suppressed: signals::signal(false),
+    reveal_pending: Map::new(),
+    reveal_expected: Map::new(),
+    reveal_done_count: Map::new(),
+    reveal_slot_done: Map::new(),
+    reveal_slot_start: Map::new(),
+    reveal_done: Map::new(),
+    reveal_ver: signals::signal(0),
+    active_reveals: signals::signal(0),
+  }
+  chat_image_skel_ctx.provide_is(frame, Some(tracker))
+
+  let record_watermark = fn(msgs : Array[comma_app_state::Message]) {
+    tracker.seen_before.clear()
+    let mut max_at = 0L
+    let mut tail_id = ""
+    for msg in msgs {
+      if msg.at_ms > max_at {
+        max_at = msg.at_ms
+      }
+      if msg.id != "" {
+        tracker.seen_before.set(msg.id, true)
+        tail_id = msg.id
+      }
+    }
+    tracker.watermark_max_at_ms.v = max_at
+    tracker.watermark_tail_id.v = tail_id
+  }
+
+  let resolve_sender_gen_key = fn(msg_from : String, active_keys : Array[String]) -> Option[String] {
+    if msg_from != "" {
+      if active_keys.contains(msg_from) {
+        return Some(msg_from)
+      }
+      match tracker.seen_name_to_key.get(msg_from) {
+        Some(k) => return Some(k)
+        None => ()
+      }
+      match task_line_in(m, thread) {
+        Some(tl) =>
+          match tl.people {
+            Some(people) => {
+              for person in people {
+                if person.name == msg_from || person.status.participant_id == msg_from {
+                  let k = if person.status.participant_id != "" { person.status.participant_id } else { person.name }
+                  return Some(k)
+                }
+              }
+            }
+            None => ()
+          }
+        None => ()
+      }
+      // Single-worker run (e.g. ChatLive where participant_id is "p-home" and msg.from is display name "Comma"):
+      // safe to attribute to the sole active key only when this run never had multiple parallel workers.
+      if active_keys.length() == 1 && tracker.seen_gen_keys.length() <= 1 {
+        return Some(active_keys[0])
+      }
+      return Some(msg_from)
+    }
+    if active_keys.length() == 1 && tracker.seen_gen_keys.length() <= 1 {
+      return Some(active_keys[0])
+    }
+    None
+  }
+
+  let sync = fn() {
+    let msgs = messages()
+    let active_keys = chat_active_image_gen_keys(m, thread, msgs)
+    let generating = active_keys.length() > 0
+    if generating {
+      if !tracker.live_gen_seen.v {
+        record_watermark(msgs)
+        tracker.live_gen_seen.v = true
+        tracker.seen_gen_keys.clear()
+        tracker.seen_name_to_key.clear()
+        tracker.delivered_gen_keys.clear()
+        tracker.delivered_msg_ids.clear()
+        if tracker.skeleton_suppressed.untracked() {
+          tracker.skeleton_suppressed.set(false)
+        }
+      }
+      for k in active_keys {
+        tracker.seen_gen_keys.set(k, true)
+      }
+      match task_line_in(m, thread) {
+        Some(tl) =>
+          match tl.people {
+            Some(people) => {
+              for person in people {
+                let k = if person.status.participant_id != "" { person.status.participant_id } else { person.name }
+                if k != "" {
+                  if person.name != "" { tracker.seen_name_to_key.set(person.name, k) }
+                  if person.status.participant_id != "" { tracker.seen_name_to_key.set(person.status.participant_id, k) }
+                }
+              }
+            }
+            None => ()
+          }
+        None => ()
+      }
+    }
+    if tracker.live_gen_seen.v {
+      let mut tail_idx = -1
+      let wt_id = tracker.watermark_tail_id.v
+      if wt_id != "" {
+        for i, msg in msgs {
+          if msg.id == wt_id {
+            tail_idx = i
+          }
+        }
+      }
+      let wt_max_at = tracker.watermark_max_at_ms.v
+      let mut newly_arrived = false
+      for i, msg in msgs {
+        let after_tail = tail_idx < 0 || i > tail_idx
+        let not_older = wt_max_at <= 0L || msg.at_ms <= 0L || msg.at_ms >= wt_max_at
+        let img_count = if msg.id != "" &&
+          after_tail &&
+          not_older &&
+          !tracker.seen_before.contains(msg.id) &&
+          !tracker.reveal_done.contains(msg.id) {
+          assistant_message_image_count(m, msg)
+        } else {
+          0
+        }
+        if img_count > 0 {
+          newly_arrived = true
+          if !tracker.delivered_msg_ids.contains(msg.id) {
+            tracker.delivered_msg_ids.set(msg.id, true)
+            match resolve_sender_gen_key(msg.from, active_keys) {
+              Some(k) => tracker.delivered_gen_keys.set(k, true)
+              None => ()
+            }
+          }
+          // In deck mode (>3 images), only the front card (`s == 0`) mounts an overlay; hidden back cards do not.
+          let expected = if img_count > 3 { 1 } else { img_count }
+          if !tracker.reveal_pending.contains(msg.id) {
+            tracker.reveal_pending.set(msg.id, true)
+            tracker.reveal_expected.set(msg.id, expected)
+            tracker.reveal_done_count.set(msg.id, 0)
+            tracker.reveal_ver.set(tracker.reveal_ver.untracked() + 1)
+          } else {
+            tracker.reveal_expected.set(msg.id, expected)
+          }
+        }
+      }
+      let mut has_undelivered_active = false
+      for k in active_keys {
+        if !tracker.delivered_gen_keys.contains(k) {
+          has_undelivered_active = true
+          break
+        }
+      }
+      if has_undelivered_active {
+        // Another parallel worker is still generating and has not delivered yet: keep skeleton visible and live_gen_seen open.
+        if tracker.skeleton_suppressed.untracked() {
+          tracker.skeleton_suppressed.set(false)
+        }
+      } else if newly_arrived || tracker.delivered_msg_ids.length() > 0 {
+        // Single worker or last active worker delivered: immediately unmount the loading skeleton (zero double cards).
+        if !tracker.skeleton_suppressed.untracked() {
+          tracker.skeleton_suppressed.set(true)
+        }
+        if !generating {
+          tracker.live_gen_seen.v = false
+          tracker.seen_gen_keys.clear()
+          tracker.seen_name_to_key.clear()
+          tracker.delivered_gen_keys.clear()
+          tracker.delivered_msg_ids.clear()
+        }
+      } else if !generating && !chat_turn_active(m, thread, msgs) {
+        // Generation failed, aborted, or turn settled idle with no image: clean up with zero residue.
+        tracker.live_gen_seen.v = false
+        tracker.seen_gen_keys.clear()
+        tracker.seen_name_to_key.clear()
+        tracker.delivered_gen_keys.clear()
+        tracker.delivered_msg_ids.clear()
+        if tracker.skeleton_suppressed.untracked() {
+          tracker.skeleton_suppressed.set(false)
+        }
+      }
+    }
+  }
+
+  frame.reacts(fn() {
+    let msgs = messages()
+    let active_keys = chat_active_image_gen_keys(m, thread, msgs)
+    let active = chat_turn_active(m, thread, msgs)
+    let files_n = m.more.chat_files.get().length()
+    (active_keys.join(","), active, msgs.length(), files_n)
+  }, fn(_ : (String, Bool, Int, Int)) {
+    sync()
+  }, at_start=true)
+
+  tracker
+}
+
+fn chat_image_slot_key(msg_id : String, index : Int) -> String {
+  "\{msg_id}:\{index}"
+}
+
+///|
+/// Whether `(msg_id, index)` is pending its one-shot loading bridge / 1150ms refraction reveal in `v`'s thread tracker.
+pub fn chat_image_slot_pending(v : view::View, msg_id : String, index : Int) -> Bool {
+  if msg_id == "" {
+    return false
+  }
+  match chat_image_skel_ctx.untracked(v) {
+    Some(t) => t.should_reveal_slot(msg_id, index)
+    None => false
+  }
+}
+
+///|
+/// Whether `(msg_id, index)` is still pending its one-shot loading bridge / 1150ms refraction reveal.
+pub fn ChatImageSkelTracker::should_reveal_slot(self : ChatImageSkelTracker, msg_id : String, index : Int) -> Bool {
+  if msg_id == "" {
+    return false
+  }
+  let _ = self.reveal_ver.get()
+  self.reveal_pending.contains(msg_id) &&
+  !self.reveal_done.contains(msg_id) &&
+  !self.reveal_slot_done.contains(chat_image_slot_key(msg_id, index))
+}
+
+///|
+/// Marks slot `(msg_id, index)` as revealed so `switch_by` rebuilds or scroll-back never replay it.
+/// Only clears `reveal_pending` for `msg_id` once all expected visible slots for `msg_id` have finished.
+pub fn ChatImageSkelTracker::mark_slot_revealed(self : ChatImageSkelTracker, msg_id : String, index : Int) -> Unit {
+  if msg_id == "" {
+    return
+  }
+  let slot_key = chat_image_slot_key(msg_id, index)
+  self.reveal_slot_start.remove(slot_key)
+  if self.reveal_slot_done.contains(slot_key) {
+    return
+  }
+  self.reveal_slot_done.set(slot_key, true)
+  let done_n = self.reveal_done_count.get(msg_id).unwrap_or(0) + 1
+  self.reveal_done_count.set(msg_id, done_n)
+  let expected = self.reveal_expected.get(msg_id).unwrap_or(1)
+  if done_n >= expected {
+    let removed = self.reveal_pending.contains(msg_id)
+    self.reveal_pending.remove(msg_id)
+    self.reveal_expected.remove(msg_id)
+    self.reveal_done_count.remove(msg_id)
+    self.reveal_done.set(msg_id, true)
+    if removed {
+      self.reveal_ver.set(self.reveal_ver.untracked() + 1)
+    }
+  }
+}
+
+///|
+/// Computes the 4:3 skeleton card geometry (`320 × 240pt`, shrinking proportionally on narrow columns).
+pub fn chat_image_skeleton_size(room_w : Double) -> (Double, Double) {
+  let w = if room_w > 0.0 && room_w < comma_ui::image_single_most {
+    room_w
+  } else {
+    comma_ui::image_single_most
+  }
+  (w, w * 3.0 / 4.0)
+}
+
+fn chat_view_on_screen(v : view::View, frame : view::View) -> Bool {
+  if !v.alive() || !frame.alive() {
+    return false
+  }
+  let r = v.rect()
+  if r.2 < wb_skel_min_screen || r.3 < wb_skel_min_screen {
+    return false
+  }
+  let fr = frame.rect()
+  if fr.2 <= 0.0 || fr.3 <= 0.0 {
+    return true
+  }
+  r.0 + r.2 > fr.0 && r.0 < fr.0 + fr.2 && r.1 + r.3 > fr.1 && r.1 < fr.1 + fr.3
+}
+
+///|
+/// Live `image.generate` skeleton card rendered right under the activity bubble (`space_md` column gap + `space_lg`
+/// top padding = `20pt` total from bubble body, leaving `13pt` clear breathing room below the `7pt` bubble tail,
+/// left-aligned with the assistant column). Unmounts immediately when generation stops, fails, or the new generated
+/// image message arrives.
+pub fn chat_image_skeleton_slot(
+  parent : view::View,
+  m : comma_app_state::AppModel,
+  thread : String,
+  messages : () -> Array[comma_app_state::Message],
+) -> Unit {
+  let tracker = match chat_image_skel_ctx.untracked(parent) {
+    Some(t) => t
+    None => return
+  }
+  let show_skel = fn() -> Bool {
+    chat_image_generating(m, thread, messages()) && !tracker.skeleton_suppressed.get()
+  }
+  parent.show(show_skel, at_once=true, fn(wrap : view::View) -> Unit {
+    let _ = wrap
+    .lines_up(view::Live::Is(Some(view::Along::Start)))
+    .min_width(view::Live::Is(Some(0.0)))
+    .max_width(view::Live::Is(None), within=true)
+    .padding(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, 0.0)))
+    let _ = wrap.by_room(fn(host : view::View, room : view::Room) -> Unit {
+      let size = fn() -> (Double, Double) { chat_image_skeleton_size(room.width()) }
+      let _ = host.box(fn(card : view::View) -> Unit {
+        let reduced = signals::untracked(fn() { ui::reduced_motion() })
+        let fade = comma_ui::Eased::new(if reduced { 1.0 } else { 0.0 })
+        if !reduced {
+          fade.go(card, 1.0, chat_image_skel_fade_in_ms, comma_tokens::ease_smooth_out)
+        }
+        let ground = fn() -> Int64 { comma_ui::colors().bg_quaternary }
+        let dark = fn() -> Bool { comma_ui::is_dark() }
+        let skel_gpu_ok = signals::signal(true)
+        let on_screen = fn() -> Bool { chat_view_on_screen(card, tracker.frame) }
+        let _ = card
+        .width(view::Live::By(fn() { Some(size().0) }))
+        .height(view::Live::By(fn() { Some(size().1) }))
+        .shrink(view::Live::Is(0.0))
+        .radius(view::Live::Is(comma_tokens::radius_xl))
+        .clips(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(ground))
+        .alpha(view::Live::By(fn() { fade.shown(card) }))
+        .says(view::Live::Is(Some(view::said(view::Role::Status, label="chat-image-generating"))))
+        // Reuse the whiteboard GPU normal-map + Comma Brand OKLCH shader 1:1 where custom shaders are supported.
+        card.show(fn() { wb_skel_gpu_able() && skel_gpu_ok.get() }, at_once=true, fn(gl : view::View) -> Unit {
+          let _ = gl.over(view::Live::Is(true)).points(view::Live::Is(false))
+          wb_skeleton_gpu_layer(gl, tracker.kit, "chat-gen:" + thread, size, ground, dark, on_screen, skel_gpu_ok)
+        })
+        // 0.5pt hairline border over the GPU surface (aligned with `image_group_node`).
+        let _ = card.box(fn(e : view::View) -> Unit {
+          let _ = e.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::Is(comma_tokens::radius_xl)).edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }))
+        })
+      })
+    })
+  })
+}
+
+///|
+/// Attaches either:
+/// 1. Seamless `wb_skeleton_gpu_layer` (`mode: 0`) bridge while `im.src == ""` (`MoreCmd::LoadMedia` bytes in flight),
+///    preventing any gray placeholder flash between skeleton unmount and image bytes arrival (`reduced_motion()` renders
+///    a static single frame with zero animation loop); OR
+/// 2. The 1150ms normal-map refraction reveal overlay (`wb_reveal_gpu_layer`) once `im.src != ""` arrives, tracked per
+///    slot (`msg_id:index`) so multi-image staggered arrival neither kills sibling reveals nor replays completed slots
+///    when `switch_by` rebuilds `image_group_node`.
+/// Zero nodes and zero timers for historical images, failed/uploading placeholders, or completed slots. Unmounts itself
+/// completely once `revealP >= 1.0` so `laid == 0` and `idle_2s == 0`.
+pub fn chat_image_reveal_overlay(
+  card : view::View,
+  reveal_key : String,
+  index : Int,
+  im : comma_ui::GroupImage,
+  cover : Bool,
+) -> Unit {
+  if reveal_key == "" || im.uploading {
+    return
+  }
+  let tracker = match chat_image_skel_ctx.untracked(card) {
+    Some(t) => t
+    None => return
+  }
+  if im.failed {
+    if signals::untracked(fn() { tracker.should_reveal_slot(reveal_key, index) }) {
+      tracker.mark_slot_revealed(reveal_key, index)
+    }
+    return
+  }
+  if !signals::untracked(fn() { tracker.should_reveal_slot(reveal_key, index) }) {
+    return
+  }
+  let slot_key = chat_image_slot_key(reveal_key, index)
+  let card_size = fn() -> (Double, Double) {
+    if cover {
+      (comma_ui::image_card_width, comma_ui::image_card_width * 4.0 / 3.0)
+    } else {
+      let (iw, ih) = im.sides().unwrap_or((0.0, 0.0))
+      let laid = card.laid_size_told().unwrap_or((comma_ui::image_single_most, 0.0))
+      let room_w = if laid.0 > 0.0 { laid.0 } else { comma_ui::image_single_most }
+      comma_ui::single_image_size(iw, ih, room_w)
+    }
+  }
+  // P1-A: Metadata arrived and loading skeleton unmounted, while image bytes (`MoreCmd::LoadMedia`) are still in
+  // flight (`im.src == ""`). Keep the normal-map + Comma Brand OKLCH skeleton seamlessly running inside `card` until
+  // `im.src != ""` replaces this card via `switch_by` and transitions into the 1150ms refraction reveal.
+  if im.src == "" {
+    let ground = fn() -> Int64 { comma_ui::colors().bg_quaternary }
+    let dark = fn() -> Bool { comma_ui::is_dark() }
+    let skel_gpu_ok = signals::signal(true)
+    let on_screen = fn() -> Bool { chat_view_on_screen(card, tracker.frame) }
+    let _ = card.box(fn(bridge : view::View) -> Unit {
+      let _ = bridge
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .says(view::Live::Is(Some(view::said(view::Role::Status, label="chat-image-loading:" + slot_key))))
+      bridge.show(fn() { wb_skel_gpu_able() && skel_gpu_ok.get() }, at_once=true, fn(gl : view::View) -> Unit {
+        let _ = gl.over(view::Live::Is(true)).points(view::Live::Is(false))
+        wb_skeleton_gpu_layer(gl, tracker.kit, "chat-load:" + slot_key, card_size, ground, dark, on_screen, skel_gpu_ok)
+      })
+    })
+    return
+  }
+  if signals::untracked(fn() { ui::reduced_motion() }) {
+    tracker.mark_slot_revealed(reveal_key, index)
+    return
+  }
+  let now0 = card.cause_at()
+  let initial_start = match tracker.reveal_slot_start.get(slot_key) {
+    Some(t0) => t0
+    None => {
+      tracker.reveal_slot_start.set(slot_key, now0)
+      now0
+    }
+  }
+  let remaining_ms = comma_board::reveal_anim_duration_ms - (now0 - initial_start)
+  if remaining_ms <= 0.0 {
+    tracker.mark_slot_revealed(reveal_key, index)
+    return
+  }
+  let active = signals::signal(true)
+  let counted = signals::ref_new(true)
+  tracker.active_reveals.set(tracker.active_reveals.untracked() + 1)
+  let release_count = fn() {
+    if counted.v {
+      counted.v = false
+      let n = tracker.active_reveals.untracked() - 1
+      tracker.active_reveals.set(if n > 0 { n } else { 0 })
+    }
+  }
+  let cancel_end : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let finish = fn() {
+    (cancel_end.v)()
+    cancel_end.v = fn() { () }
+    if active.untracked() {
+      active.set(false)
+    }
+    release_count()
+    tracker.mark_slot_revealed(reveal_key, index)
+  }
+  card.owns(fn() {
+    (cancel_end.v)()
+    cancel_end.v = fn() { () }
+    release_count()
+  })
+  // Deterministic end-of-reveal unmount guard (also guarantees completion in headless Tester where GPU layers are off).
+  cancel_end.v = ui::after(card, remaining_ms + 32.0, finish)
+  let start_ms : signals::Ref[Double] = signals::ref_new(initial_start)
+  let reveal_gpu = signals::signal(false)
+  card.show(fn() { active.get() }, at_once=true, fn(rl : view::View) -> Unit {
+    let _ = rl
+    .over(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label="chat-image-reveal:" + slot_key))))
+    if !wb_skel_gpu_able() {
+      return
+    }
+    let (w, h) = card_size()
+    let src = im.src
+    let face = fn(b : view::View) -> Unit {
+      let _ = b.box(fn(iv : view::View) -> Unit {
+        let _ = iv
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        .image(view::Live::Is(Some((src, "", 0))))
+        .image_fades(view::Live::Is(false))
+        if cover {
+          let _ = iv.image_covers(view::Live::Is(true))
+        } else {
+          let _ = iv.image_contains(view::Live::Is(true))
+        }
+      })
+    }
+    let ground = fn() -> Int64 { comma_ui::colors().bg_quaternary }
+    let dark = fn() -> Bool { comma_ui::is_dark() }
+    let on_screen = fn() -> Bool { chat_view_on_screen(card, tracker.frame) }
+    let progress = fn() -> Option[Double] {
+      let now = rl.cause_at()
+      let p = (now - start_ms.v) / comma_board::reveal_anim_duration_ms
+      if p >= 1.0 {
+        finish()
+        None
+      } else {
+        Some(p.max(0.0))
+      }
+    }
+    wb_reveal_gpu_layer(
+      rl,
+      tracker.kit,
+      "chat-reveal:" + slot_key,
+      w,
+      h,
+      1.0,
+      face,
+      progress,
+      ground,
+      dark,
+      on_screen,
+      reveal_gpu,
+    )
+  })
+}

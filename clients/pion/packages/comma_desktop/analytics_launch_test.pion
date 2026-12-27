@@ -138,19 +138,18 @@ test "launch: a record that cannot be written counts nothing" {
   debug_assert(ls_fs_read_text(p.new_dir) == Some("not a directory"), "the file in the way left as it was")
 }
 
-test "launch: earlier data that cannot be told there or not counts nothing, even with a record" {
-  // (POSIX: Windows has no mode bits that shut a directory or a file to its owner)
-  if desktop_os() == DesktopOs::Windows {
-    return
-  }
+test "launch: earlier data that cannot be told there or not counts nothing, even with a record" (w : World) {
   // (this app's record there, so the Electron app's is not read; its userData cannot be looked into)
   let p = al_place("untold")
   let _ = fs_mkdir_private(p.new_dir)
   let _ = fs_write_atomic(p.new_dir + "/analytics-launch.json", "{\"appVersion\":\"1.0.0\"}", mode_0600=true)
-  let _ = unsafe { comma_browser_chmod_path(p.old.as_cstr(), 0) }
+  // (its files there: Windows tells a name that is not there even in a folder it may not list)
+  let _ = fs_write_atomic(p.old + "/app-preferences.json", "{}", mode_0600=true)
+  debug_assert(px_shut(w, p.old), "shut")
   let untold = ls_fs_kind(p.old + "/app-preferences.json") == "unknown"
   let r = al_observe(p, "1.0.0")
-  let _ = unsafe { comma_browser_chmod_path(p.old.as_cstr(), 448) }
+  px_open(w, p.old)
+  debug_assert(untold || desktop_os() != DesktopOs::Windows, "not told")
   // (as root a mode of 0 stops nothing: then there is nothing to show)
   if untold {
     debug_assert(r is None, "not told: nothing counted")
@@ -158,9 +157,10 @@ test "launch: earlier data that cannot be told there or not counts nothing, even
   }
   // (the Electron app's record itself cannot be told there or not: unreadable)
   let q = al_place("untold-record")
-  let _ = unsafe { comma_browser_chmod_path(q.old.as_cstr(), 0) }
+  let _ = fs_write_atomic(q.old + "/analytics-launch.json", "{\"appVersion\":\"1.0.0\"}", mode_0600=true)
+  debug_assert(px_shut(w, q.old), "shut")
   let r2 = al_observe(q, "1.0.0")
-  let _ = unsafe { comma_browser_chmod_path(q.old.as_cstr(), 448) }
+  px_open(w, q.old)
   if untold {
     debug_assert(r2 is None && !ls_fs_exists(q.new_dir + "/analytics-launch.json"), "not counted, nothing written")
   }

@@ -860,7 +860,7 @@ fn Lex::own_inline(self : Lex, s : String, at : Int, ahead : Ahead) -> Option[(I
         return None
       }
       let e = self.find(s, at + 3, "\\)")
-      if e < 0 || !is_inline_tex(part(s, at + 2, e)) { None } else { Some((InTok::InMath(trim_all(part(s, at + 2, e))), e + 2)) }
+      if e < 0 || !is_inline_tex(part(s, at + 2, e)) { None } else { Some((InTok::InMath(trim_all(part(s, at + 2, e)), false), e + 2)) }
     }
     0x24 => {
       if c1 == 0x24 {
@@ -876,7 +876,7 @@ fn Lex::own_inline(self : Lex, s : String, at : Int, ahead : Ahead) -> Option[(I
           }
           i += 1
         }
-        return if i > at + 2 && str_at(s, i, "$$") { Some((InTok::InMath(trim_all(part(s, at + 2, i))), i + 2)) } else { None }
+        return if i > at + 2 && str_at(s, i, "$$") { Some((InTok::InMath(trim_all(part(s, at + 2, i)), true), i + 2)) } else { None }
       }
       let (first, _) = letter_at(s, at + 1)
       if first < 0 || is_space_letter(first) {
@@ -903,7 +903,7 @@ fn Lex::own_inline(self : Lex, s : String, at : Int, ahead : Ahead) -> Option[(I
           ends = !is_space_letter(cp)
         }
       }
-      if i >= s.length() || !ends || is_digit_byte(byte_at(s, i + 1)) || !is_inline_tex(part(s, at + 1, i)) { None } else { Some((InTok::InMath(part(s, at + 1, i)), i + 1)) }
+      if i >= s.length() || !ends || is_digit_byte(byte_at(s, i + 1)) || !is_inline_tex(part(s, at + 1, i)) { None } else { Some((InTok::InMath(part(s, at + 1, i), false), i + 1)) }
     }
     0x2A => {
       // (`**标签：**正文`: closing after a CJK mark and before a CJK letter)

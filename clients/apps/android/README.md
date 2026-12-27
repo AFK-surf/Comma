@@ -84,6 +84,8 @@ Limits: 10 s startup, 8 concurrent calls, 48 KiB chunks; photos re-encoded ≤ 2
 
 ## Dynamic UI
 
+The transcript shows a declarative widget as a picture that one hidden runtime draws (`DynamicUiPictures`): one card at a time, 64 MB in memory, 1,200 dp tall at most. A widget with its own script shows its summary. A tap opens the widget.
+
 One isolated runtime per opened widget (`dynamic-ui-host.js`), sandboxed opaque-origin frame with a bound `MessagePort`; messages ≤ 40,000 UTF-8 bytes rechecked by `DynamicUiFrame`. Proposals need Add to draft and a later send; links must be HTTPS without credentials and confirmed; state ≤ 32 KiB.
 
 ## Settings

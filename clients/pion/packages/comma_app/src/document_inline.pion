@@ -1,0 +1,212 @@
+// A line of the document's page as pieces (`text::Run`), where some of it is code or on a ground: code in words
+// (documentPreview.css `:not(pre) > code`; on the page read, styles.css `.markdown-stream-inline-code`), what is kept as
+// written (`.comma-document-raw-inline`), words on a ground of the document's (`mark[data-color]`), an equation drawn on
+// the page read. Their ink, weight and colours are `line_sets`'; here is what a set has no word for: the size, the room
+// at either side, the edge, and the shape a ground has where its line breaks in it.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "text"
+import "ui"
+import "utf16"
+
+// (how far a face reaches over and under its baseline, in ems: Geist Mono's and Inter's)
+let inline_code_reach : (Double, Double) = (1.005, 0.295)
+let inline_words_reach : (Double, Double) = (0.96875, 0.2412)
+
+// A ground behind words of `size` as a browser draws an inline box's: as high as their face (`reach`, over and under
+// the baseline each in whole points), `pad` at either side, an edge (`edged`) outside both; its line breaks within it,
+// and there it is cut straight, or (`whole`, `box-decoration-break: clone`) each part of it is a ground of its own.
+fn inline_ground(size~ : Double, reach~ : (Double, Double), pad~ : Double, corner~ : Double, edged~ : Bool = false, whole~ : Bool = false) -> text::Ground {
+  let edge = if edged { comma_tokens::border_width_0_5 } else { 0.0 }
+  let high = (reach.0 * size).round() + (reach.1 * size).round() + 2.0 * edge
+  text::ground(
+    room=(pad + edge) / size,
+    height=high / size,
+    corner=corner / size,
+    edge_w=edge,
+    edge_color=if edged { comma_ui::colors().border_primary } else { 0L },
+    breaks=if whole { text::GroundBreak::Clone } else { text::GroundBreak::Slice },
+    align=text::GroundAlign::LineBox,
+    wrap=true,
+  )
+}
+
+// (code's on the page read, `own` its size)
+fn read_code_ground(own : Double) -> text::Ground {
+  inline_ground(size=own, reach=inline_code_reach, pad=comma_tokens::space_xs, corner=comma_tokens::radius_xs, edged=true, whole=true)
+}
+
+///|
+/// How big `k`, a word of a line, is to the line's own size where it is code or kept as written; none for other words.
+/// `read`: on the page read.
+fn inline_scale(k : comma_app_state::PmNode, read : Bool) -> Option[Double] {
+  if read && inline_equation(k) is Some(_) { return None }
+  if comma_app_state::pm_mark_in(k.marks, comma_app_state::PmMarkKind::PmCodeWords) is Some(_) {
+    Some(if read { 0.92 } else { 0.9 })
+  } else if k.kind == comma_app_state::PmKind::PmKept {
+    Some(0.9)
+  } else {
+    None
+  }
+}
+
+// (the equation `k` is, and whether `$$` was round it: its TeX by its words, which a version being typed in has without
+// the writer's mark. The page read alone draws it; the page written in has its source)
+fn inline_equation(k : comma_app_state::PmNode) -> Option[(String, Bool)] {
+  let n = k.word.length()
+  if k.kind != comma_app_state::PmKind::PmKept || k.held.length() != 1 || n <= 2 {
+    return None
+  }
+  match k.held[0] {
+    comma_app_state::MdNode::MdMath(_, display) => Some((k.word.slice(1, n - 1).to_string(), display))
+    _ => None
+  }
+}
+
+// (the pieces of an equation in words of `size` on a line of `line` (`comma_ui::equation_runs`), together as long as the
+// line's words have it, its `$`s too: those are in the drawing, or beside it with no width where the TeX is not drawn)
+fn equation_pieces(tex : String, display : Bool, size : Double, line : Double) -> Array[text::Run] {
+  let mark = text::span("$", drawing=Some(text::InlineDrawing::{ width: 0.0, height: 0.0, baseline: 0.0, paths: [], words: [] }))
+  let made = comma_ui::equation_runs(tex, comma_tokens::TypeRole::{ ..comma_tokens::type_small, size, line }, display~)
+  let runs : Array[text::Run] = []
+  let mut last = 0
+  for i, r in made { if r.text != "" { last = i } }
+  for i, r in made {
+    let drawn = r.drawing is Some(_)
+    if i == 0 && !drawn { runs.push(mark) }
+    runs.push(if drawn { text::Run::{ ..r, text: (if i == 0 { "$" } else { "" }) + r.text + (if i == last { "$" } else { "" }) } } else { r })
+    if i == last && !drawn { runs.push(mark) }
+  }
+  runs
+}
+
+///|
+/// Whether any of a line is code, kept as written or on a ground of the document's, so that it is laid out in pieces.
+fn line_boxed(n : comma_app_state::PmNode) -> Bool {
+  for k in n.kids {
+    if inline_scale(k, false) is Some(_) || on_ground(k) { return true }
+  }
+  false
+}
+
+// (whether `k` is on a ground the document gives it)
+fn on_ground(k : comma_app_state::PmNode) -> Bool {
+  match comma_app_state::pm_mark_in(k.marks, comma_app_state::PmMarkKind::PmGround) { Some(m) => m.value != ""; None => false }
+}
+
+// (a ground over another, as one is painted on the other)
+fn painted_over(top : Int64, under : Int64) -> Int64 {
+  if under == 0L || (top & 0xFFL) == 0xFFL {
+    return top
+  }
+  if top == 0L {
+    return under
+  }
+  let a = (top & 0xFFL).to_double() / 255.0
+  let b = (under & 0xFFL).to_double() / 255.0 * (1.0 - a)
+  let all = a + b
+  if all <= 0.0 {
+    return 0L
+  }
+  let ch = fn(shift : Int) -> Int64 {
+    ((((top >> shift) & 0xFFL).to_double() * a + ((under >> shift) & 0xFFL).to_double() * b) / all).round().to_int64()
+  }
+  (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | (all * 255.0).round().to_int64()
+}
+
+// (a mark over whole letters: one that begins or ends within a letter of two units has all of it)
+fn mark_whole(all : String, m : ui::WordsSet) -> ui::WordsSet {
+  let within = fn(at : Int) -> Bool { at > 0 && at < utf16::len(all) && utf16::len(utf16::slice(all, at - 1, at + 1)) == 2 && utf16::len(utf16::slice(all, at - 1, at)) == 0 }
+  ui::WordsSet::{ ..m, from: if within(m.from) { m.from - 1 } else { m.from }, to: if within(m.to) { m.to + 1 } else { m.to } }
+}
+
+///|
+/// A line's words in pieces, end to end: `sets` are its looks (`line_sets`, one at most to each of its words, in their
+/// order), `marks` what is drawn over them (`passage_marks`), `size` and `line` the line's own. Code is one piece,
+/// marked whole where any of it is: cut, each part would have its own room and the letters would move. Words beside
+/// each other on one ground of the document's are on it together, but on the page written in (`parted`), whose editor has
+/// a ground within every other mark: there it ends where any of those does (DocumentEditor.tsx's `ground`). Other words are cut where a mark over them begins and
+/// ends, and a line breaks in every piece where it would with none.
+fn line_runs(n : comma_app_state::PmNode, sets : Array[ui::WordsSet], marks : Array[ui::WordsSet], size~ : Double, line~ : Double, read~ : Bool, parted~ : Bool = false) -> Array[text::Run] {
+  let all = canvas_words(n)
+  let over : Array[ui::WordsSet] = []
+  for m in marks { over.push(mark_whole(all, m)) }
+  let runs : Array[text::Run] = []
+  let mut at = 0
+  let mut next = 0
+  let mut on = 0
+  for i, k in n.kids {
+    if parted && i > 0 && n.kids[i - 1].marks != k.marks { on += 1 }
+    let to = at + (match k.kind { comma_app_state::PmKind::PmBreak => 1; _ => utf16::len(k.word) })
+    if to == at { continue }
+    let look = if next < sets.length() && sets[next].from == at { next += 1; Some(sets[next - 1]) } else { None }
+    let code = inline_scale(k, read)
+    let equation = if code is None { inline_equation(k) } else { None }
+    // (other words are cut where a mark over them begins and ends)
+    let cuts : Array[Int] = [at]
+    if code is None && equation is None {
+      for m in over {
+        if m.from > at && m.from < to && !cuts.contains(m.from) { cuts.push(m.from) }
+        if m.to > at && m.to < to && !cuts.contains(m.to) { cuts.push(m.to) }
+      }
+      cuts.sort()
+    }
+    for c, a in cuts {
+      let z = if c + 1 < cuts.length() { cuts[c + 1] } else { to }
+      let mut weight = 0
+      let mut style = 0
+      let mut color = 0L
+      let mut ground = 0L
+      let mut strike = false
+      let mut marked = false
+      let put = fn(s : ui::WordsSet) {
+        if s.weight != 0 { weight = s.weight }
+        style = style | s.style
+        if s.color != 0L { color = s.color }
+        ground = painted_over(s.ground, ground)
+        strike = strike || s.strike
+      }
+      match look { Some(s) => put(s); None => () }
+      for m in over {
+        if m.from < z && m.to > a {
+          put(m)
+          marked = true
+        }
+      }
+      let words = utf16::slice(all, a, z)
+      let run = text::span(words, weight~, italic=(style & hostapi::style_italic) != 0, mono=(style & hostapi::style_mono) != 0, color~, bg=ground, strike~, underline=(style & ui::words_set_underline) != 0)
+      match code {
+        Some(scale) => {
+          let own = size * scale
+          let written = comma_app_state::pm_mark_in(k.marks, comma_app_state::PmMarkKind::PmCodeWords) is Some(_)
+          runs.push(text::Run::{ ..run, scale, ground: Some(inline_ground(size=own, reach=inline_code_reach, pad=comma_tokens::space_xs, corner=comma_tokens::radius_xs, edged=written, whole=written && read)) })
+        }
+        None => {
+          // (`link`: what tells Invar that pieces beside each other are on one ground; their ink said, not a link's)
+          let (link, ink, base) = if ground == 0L {
+            ("", color, None)
+          } else if !marked {
+            ("ground\{on}", if color == 0L { comma_ui::colors().markdown_text_primary } else { color }, Some(inline_ground(size~, reach=inline_words_reach, pad=if on_ground(k) { comma_tokens::space_xxs } else { 0.0 }, corner=comma_tokens::radius_xxs)))
+          } else {
+            ("", color, Some(text::ground(height=line / size, breaks=text::GroundBreak::Slice, align=text::GroundAlign::LineBox, wrap=true)))
+          }
+          match equation {
+            // (`.math-inline` is an `inline-block`: the ink, weight and slant round it are its own too, a line under or
+            // through them is not)
+            Some((tex, display)) => {
+              for r in equation_pieces(tex, display, size, line) {
+                runs.push(text::Run::{ ..r, weight, italic: run.italic, color: if r.color != 0L { r.color } else { ink }, bg: ground, link, ground: base })
+              }
+            }
+            None => runs.push(text::Run::{ ..run, link, color: ink, ground: base })
+          }
+        }
+      }
+    }
+    at = to
+  }
+  runs
+}

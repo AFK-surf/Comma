@@ -82,6 +82,9 @@ pub struct MoreHost {
   // whether it was stopped and its local WAV is waited for, the session generation it started under, its presence key
   // in the meeting lane (`manual:<at>:<n>`), and how far its save is (the status last told).
   mut meeting : Bool
+  // Path reserved, waiting only for the device journal. A detached worker still belongs to its former account.
+  mut starting : Bool
+  mut detached : Option[(String, String)]
   mut stopping : Bool
   mut meeting_session : Int
   mut meeting_key : String
@@ -112,6 +115,14 @@ pub struct MoreHost {
   mut pending_account : String
   mut host_epoch : Int
   mut recover_epoch : Int
+  mut recover_seq : Int
+  mut recover_until : Int64
+  mut recover_paths : Array[String]
+  mut recover_inspecting : Bool
+  // One inspection per path (at most the journal's 32 rows): tag -> recorder key, path, deadline.
+  mut inspect_seq : Int
+  inspections : Map[String, (String, String, Int64)]
+  read_errors : Map[String, String]
   mut lane_rev : Int
   mut recovering : Bool
   mut utility_hooked : Bool
@@ -193,6 +204,8 @@ pub fn MoreHost::new(bridge : comma_bridge::Bridge, desk? : DeskHost, audio? : A
     grab_for: None,
     grabs: 0,
     meeting: false,
+    starting: false,
+    detached: None,
     stopping: false,
     meeting_session: -1,
     meeting_key: "",
@@ -214,6 +227,13 @@ pub fn MoreHost::new(bridge : comma_bridge::Bridge, desk? : DeskHost, audio? : A
     pending_account: "",
     host_epoch: 0,
     recover_epoch: -1,
+    recover_seq: 0,
+    recover_until: -1L,
+    recover_paths: [],
+    recover_inspecting: false,
+    inspect_seq: 0,
+    inspections: Map::new(),
+    read_errors: Map::new(),
     lane_rev: -1,
     recovering: false,
     utility_hooked: false,
@@ -282,16 +302,8 @@ pub fn MoreHost::check_session_isolation(self : MoreHost) -> Unit {
     self.lane(comma_core::MeetingCmd::Retry(false, "", false))
     return
   }
-  // Signed out, or another account: cancel active recording immediately.
-  if self.meeting || self.stopping {
-    match self.audio {
-      Some(a) => a.cancel()
-      None => ()
-    }
-    self.meeting = false
-    self.stopping = false
-    self.meeting_session = -1
-  }
+  // A stop in progress still finishes under its original account.
+  self.detach_meeting()
   self.pending_session = cur
   self.pending_account = account
   self.host_epoch = self.host_epoch + 1
@@ -308,6 +320,11 @@ pub fn MoreHost::check_session_isolation(self : MoreHost) -> Unit {
   self.opening = known
   self.recovering = false
   self.recover_epoch = -1
+  self.recover_until = -1L
+  self.recover_paths = []
+  self.recover_inspecting = false
+  self.inspections.clear()
+  self.read_errors.clear()
   self.meeting_key = ""
   self.saving = MeetingSave::NotSaving
   self.told_status = ""
@@ -469,7 +486,7 @@ pub fn MoreHost::effect(self : MoreHost, c : comma_app_state::MoreCmd) -> Unit {
       match self.audio {
         Some(a) => {
           if on { a.pause() } else { a.resume() }
-          if self.meeting && self.meeting_key != "" {
+          if self.meeting && !self.starting && !self.stopping && self.meeting_key != "" {
             self.lane(comma_core::MeetingCmd::Change(self.meeting_key, if on { "paused" } else { "recording" }, ""))
           }
         }
@@ -494,10 +511,7 @@ pub fn MoreHost::effect(self : MoreHost, c : comma_app_state::MoreCmd) -> Unit {
         if pending_path != "" {
           match self.audio {
             Some(a) => {
-              self.hook_utility()
-              self.saving = MeetingSave::Inspecting
-              a.inspect("finalize:" + self.host_epoch.to_string() + ":" + self.meeting_key, [pending_path])
-              self.follow_meeting()
+              self.inspect_one(a, self.meeting_key, pending_path)
             }
             None => {
               self.saving = MeetingSave::NotSaving
@@ -512,9 +526,14 @@ pub fn MoreHost::effect(self : MoreHost, c : comma_app_state::MoreCmd) -> Unit {
       }
     }
     comma_app_state::MoreCmd::DiscardMeeting => {
+      if self.stopping { return }
       if self.meeting {
         match self.audio {
-          Some(a) => a.cancel()
+          Some(a) =>
+            if self.starting {
+              self.starting = false
+              a.release_start()
+            } else { a.cancel() }
           None => ()
         }
         if self.meeting_key != "" {
@@ -660,14 +679,12 @@ fn MoreHost::start_recording_for(self : MoreHost, detected_key : String, detecte
           self.entered_offer_key = ""
           (detected_key, detected_app)
         }
-        // (enter the Task first if not already entered on offer, so `recording/<date>/` matches `e.archive_date` 1:1)
-        if self.bridge.ports.core.meeting_occurrence(key) == "" {
-          self.lane(comma_core::MeetingCmd::Enter(key, app_name, offset, self.zh()))
-        }
+        // The capture and its workspace are one command, even behind an earlier device write.
         let saved_day = self.bridge.ports.core.meeting_archive_date(key)
         let day = if saved_day != "" { saved_day } else { comma_protocol::meeting_archive_date(now, offset) }
         self.follow_earlier()
-        if a.start(device=a.selected_mic, dictation=false, sub_dir="recording/" + day, capture_system=true) {
+        if a.prepare(false, "recording/" + day) {
+          self.starting = true
           self.meeting = true
           self.stopping = false
           self.meeting_session = self.session_gen()
@@ -677,11 +694,12 @@ fn MoreHost::start_recording_for(self : MoreHost, detected_key : String, detecte
           self.interrupted_reason = ""
           self.kept_in_drive = None
           self.policy.mark_recording(key, app_name, is_manual)
-          self.lane(comma_core::MeetingCmd::Change(self.meeting_key, "recording", a.active_path))
           if !self.idle_hooked {
             self.idle_hooked = true
-            a.on_idle(fn() { self.tick() })
+            a.on_idle(fn() { self.recording_idle(a) })
           }
+          self.lane(comma_core::MeetingCmd::Capture(key, app_name, offset, self.zh(), a.active_path))
+          if self.starting { self.follow_meeting() }
         } else {
           self.lane(comma_core::MeetingCmd::Change(key, "dismiss", ""))
           self.policy.mark_stopped()
@@ -691,6 +709,85 @@ fn MoreHost::start_recording_for(self : MoreHost, detected_key : String, detecte
     }
     None => self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("microphone")))
   }
+}
+
+// The audio worker sees the reserved path once, only after its owner is recoverable from disk.
+fn MoreHost::launch_capture(self : MoreHost) -> Unit {
+  if !self.starting || self.session_gen() != self.meeting_session { return }
+  let a = match self.audio { Some(a) => a; None => return }
+  let path = a.active_path
+  let core = self.bridge.ports.core
+  let why = match core.meeting_capture_ready(self.meeting_key, path) {
+    Ok(false) => return
+    Ok(true) => {
+      self.starting = false
+      if a.ctl.load() >= 2 {
+        a.heard(AudioEv::NoAudio)
+        return
+      }
+      if a.launch(a.selected_mic, true) {
+        if a.ctl.load() == 1 { self.lane(comma_core::MeetingCmd::Change(self.meeting_key, "paused", "")) }
+        return
+      }
+      "microphone"
+    }
+    Err(why) => why
+  }
+  self.starting = false
+  self.meeting = false
+  self.stopping = false
+  self.meeting_session = -1
+  self.meeting_key = ""
+  self.policy.mark_stopped()
+  a.release_start()
+  self.lane(comma_core::MeetingCmd::Cancelled(self.pending_account, path))
+  self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError(why)))
+  if why != "microphone" {
+    self.recording_warning(why)
+  }
+}
+
+fn MoreHost::recording_warning(self : MoreHost, why : String) -> Unit {
+  self.bridge.model.say(why, tone=comma_app_state::NoticeTone::NoticeFailed,
+    actions=[("settings_meeting_recovery_open_folder", comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenRecordingsFolder)))])
+}
+
+fn MoreHost::detach_meeting(self : MoreHost) -> Unit {
+  if !self.meeting && !self.stopping { return }
+  self.meeting = false
+  self.stopping = false
+  self.meeting_session = -1
+  match self.audio {
+    Some(a) => {
+      let path = a.active_path
+      if self.starting {
+        self.starting = false
+        a.release_start()
+        (self.bridge.ports.dispatch)(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Cancelled(self.pending_account, path)))
+      } else if path != "" {
+        self.detached = Some((self.pending_account, path))
+        a.detached = true
+        a.cancel()
+      }
+    }
+    None => ()
+  }
+}
+
+fn MoreHost::recording_idle(self : MoreHost, a : AudioHost) -> Unit {
+  self.check_session_isolation()
+  if self.detached is Some((account, path)) {
+    self.detached = None
+    a.detached = false
+    if a.last_said == "cancelled" || a.last_said == "no audio" || a.last_said == "denied" ||
+      a.last_said == "unavailable" || a.last_said.starts_with("failed:") {
+      self.lane(comma_core::MeetingCmd::Cancelled(account, path))
+    } else if account == self.pending_account && account != "" {
+      // A rapid sign-in skipped the active path. Inspect just this file once the handle is closed.
+      self.inspect_one(a, "", path)
+    }
+  }
+  self.tick()
 }
 
 ///|
@@ -992,6 +1089,7 @@ fn MoreHost::follow_meeting(self : MoreHost) -> Unit {
 pub fn MoreHost::sync_lane(self : MoreHost) -> Unit {
   let core = self.bridge.ports.core
   self.hook_utility()
+  if self.starting { self.launch_capture() }
   // (the outputs an archive job read: written next to the recording, each once)
   self.remove_spent()
   for wr in core.meeting_take_writes() {
@@ -1033,6 +1131,17 @@ pub fn MoreHost::sync_lane(self : MoreHost) -> Unit {
       uploaded_parts: p.uploaded_parts,
       total_parts: p.total_parts,
       task_id,
+    })
+  }
+  // A failed local check is retryable even before a final exists. It never offers another account's file.
+  for e in core.meeting_entries() {
+    if e.account != core.meeting_account() || e.final_.is_some() || e.capture_path == "" { continue }
+    let error = match self.read_errors.get(e.capture_path) { Some(why) => why; None => continue }
+    let ws = match e.workspace { Some((id, _)) => id; None => "" }
+    items.push(comma_app_state::MeetingPendingSync::{
+      id: e.occurrence_id, title: e.name, file_name: base_name(e.capture_path), local_path: e.capture_path, cloud_path: "",
+      workspace_id: ws, workspace_name: "", workspace_kind: "", status: "error", archive: "", error,
+      uploaded_parts: 0, total_parts: 0, task_id: "",
     })
   }
   self.act(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingPendingSyncs(items)))
@@ -1119,83 +1228,29 @@ fn MoreHost::hook_utility(self : MoreHost) -> Unit {
 // A repair, an inspection or a write the utility/probe thread ended.
 // Stale async replies from a previous session (`host_epoch` mismatch or signed out) are dropped.
 fn MoreHost::utility_done(self : MoreHost, ev : AudioEv) -> Unit {
-  let recover_tag = "recover:" + self.host_epoch.to_string()
-  let finalize_prefix = "finalize:" + self.host_epoch.to_string() + ":"
   match ev {
     AudioEv::Repaired(_, _, ep) =>
-      if ep == self.host_epoch && self.recovering && self.recover_epoch == self.host_epoch && self.session_gen() >= 0 {
-        // (never the meeting recording now: its file still grows, and it is finalized when it stops)
-        let live = match self.audio {
-          Some(a) => if signals::untracked(fn() { a.phase.get() }) == RecPhase::RecIdle { "" } else { a.active_path }
-          None => ""
-        }
-        let paths : Array[String] = []
-        for kp in self.bridge.ports.core.meeting_interrupted() {
-          if !(self.meeting && kp.0 == self.meeting_key) && kp.1 != live {
-            paths.push(kp.1)
-          }
-        }
-        match self.audio {
-          Some(a) => if paths.length() > 0 { a.inspect(recover_tag, paths) } else { self.settle_lane() }
-          None => self.settle_lane()
-        }
+      if self.recovering && !self.recover_inspecting && ep == self.recover_seq && self.recover_epoch == self.host_epoch &&
+        self.pending_session >= 0 && self.session_gen() == self.pending_session {
+        self.recover_inspecting = true
+        if self.recover_paths.length() == 0 { return self.settle_lane() }
+        let tag = "recover:" + self.recover_seq.to_string()
+        if self.audio is Some(a) && a.inspect(tag, self.recover_paths) { return }
+        self.recovery_failed()
       }
-    AudioEv::Inspected(tag, files) =>
-      if tag == recover_tag {
-        if self.recovering && self.recover_epoch == self.host_epoch && self.session_gen() >= 0 {
-          let smart = self.smart_summary()
-          let deferred : Array[String] = []
-          for f in files.to_array() {
-            let (path, outcome) = f
-            match outcome {
-              WavInspect::Valid(size, rate, ch, data) => {
-                let ms = data * 1000L / (rate.to_int64() * ch.to_int64() * 2L)
-                self.keep_recording("", path, true, size, ms, ch, rate, smart)
-                // (still being kept: not closed as one that left nothing)
-                if self.keeps(path) {
-                  deferred.push(path)
-                }
-              }
-              WavInspect::ConfirmedEmpty =>
-                self.lane(comma_core::MeetingCmd::Recover(path, base_name(path), 0L, 0L, 0, 0, smart, "", ""))
-              // (transient read failure: keep the entry and its capture_path intact; settle skips it)
-              WavInspect::ReadFailed(_) => deferred.push(path)
-            }
-          }
-          self.settle_lane(deferred~)
-        }
-      } else if tag.starts_with(finalize_prefix) {
-        if self.session_gen() < 0 {
-          return
-        }
-        let key = tag.slice(finalize_prefix.length(), tag.length())
-        for f in files.to_array() {
-          let (path, outcome) = f
-          // (one with sound is still on its way to the lane until its file is kept: `finalize_kept`)
-          if key == self.meeting_key && self.saving == MeetingSave::Inspecting && !(outcome is WavInspect::Valid(_, _, _, _)) {
-            self.saving = MeetingSave::Syncing
-          }
-          match outcome {
-            WavInspect::Valid(size, rate, ch, data) => {
-              let ms = data * 1000L / (rate.to_int64() * ch.to_int64() * 2L)
-              self.keep_recording(key, path, false, size, ms, ch, rate, self.smart_summary())
-            }
-            WavInspect::ConfirmedEmpty => {
-              self.lane(comma_core::MeetingCmd::Change(key, "discard", ""))
-              if key == self.meeting_key {
-                self.saving = MeetingSave::NotSaving
-                self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("no_audio")))
-              }
-            }
-            // (transient read failure: never discard or clear capture_path; Retry or next launch can recover it)
-            WavInspect::ReadFailed(_) =>
-              if key == self.meeting_key {
-                self.saving = MeetingSave::NotSaving
-                self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("local_read")))
-              }
-          }
-        }
+    AudioEv::Inspected(tag, files) => {
+      if self.pending_session < 0 || self.session_gen() != self.pending_session { return }
+      if self.recovering && self.recover_inspecting && self.recover_epoch == self.host_epoch &&
+        tag == "recover:" + self.recover_seq.to_string() {
+        let paths = self.recover_paths
+        self.recover_inspecting = false
+        for path in paths { self.inspected("", path, files) }
+        self.settle_lane()
+      } else if self.inspections.get(tag) is Some((key, path, _)) {
+        self.inspections.remove(tag)
+        self.inspected(key, path, files)
       }
+    }
     AudioEv::Wrote(id, ok) => {
       match (self.drive_writes.get(id), self.drive) {
         (Some((space, rel, size)), Some(d)) => if ok { (d.took)(space, rel, base_name(rel), size) }
@@ -1390,26 +1445,109 @@ pub fn MoreHost::poll_presence(self : MoreHost) -> Unit {
   }
 }
 
-// (a restart's recovery ended: stale meetings closed, never the one recorded here last, whose file may still be on
-// its way to its Task (recorder.ts `#liveManualKey`), the account's saved commands sent again; undecided ReadFailed
-// entries are kept untouched for a later retry)
-fn MoreHost::settle_lane(self : MoreHost, deferred~ : Array[String] = []) -> Unit {
+// The active account has one restart scan and at most one check per journal path. A missing worker reply
+// must release the recorder. No deadline applies to a human answer or the later file conversion.
+let MEETING_INSPECT_MS : Int64 = 30000L
+
+fn MoreHost::inspect_one(self : MoreHost, a : AudioHost, key : String, path : String) -> Unit {
+  self.hook_utility()
+  if key != "" { self.saving = MeetingSave::Inspecting }
+  for tag in self.inspections.keys() {
+    if self.inspections.get(tag) is Some((_, pending, _)) && pending == path { return }
+  }
+  self.inspect_seq = self.inspect_seq + 1
+  let tag = "finalize:" + self.host_epoch.to_string() + ":" + self.inspect_seq.to_string()
+  self.inspections.set(tag, (key, path, (self.mono_ms)() + MEETING_INSPECT_MS))
+  ui::wake_after(MEETING_INSPECT_MS.to_double())
+  if !a.inspect(tag, [path]) {
+    self.inspections.remove(tag)
+    self.read_failed(key, path)
+  }
+  self.follow_meeting()
+}
+
+fn MoreHost::read_failed(self : MoreHost, key : String, path : String) -> Unit {
+  let why = "Could not verify the recording. Check the local file and retry."
+  self.read_errors.set(path, why)
+  self.lane_rev = -1
+  if key != "" && key == self.meeting_key && !self.meeting {
+    self.saving = MeetingSave::NotSaving
+    self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("local_read")))
+  }
+  self.sync_lane()
+}
+
+fn MoreHost::inspected(self : MoreHost, key : String, path : String, files : ImmArray[(String, WavInspect)]) -> Unit {
+  let mut outcome = WavInspect::ReadFailed("missing_reply")
+  for f in files.to_array() { if f.0 == path { outcome = f.1; break } }
+  self.read_errors.remove(path)
+  self.lane_rev = -1
+  let smart = self.smart_summary()
+  match outcome {
+    WavInspect::Valid(size, rate, ch, data) => {
+      let ms = data * 1000L / (rate.to_int64() * ch.to_int64() * 2L)
+      self.keep_recording(key, path, key == "", size, ms, ch, rate, smart)
+    }
+    WavInspect::ConfirmedEmpty => {
+      if key == "" {
+        self.lane(comma_core::MeetingCmd::Recover(path, base_name(path), 0L, 0L, 0, 0, smart, "", ""))
+      } else {
+        self.lane(comma_core::MeetingCmd::Change(key, "discard", ""))
+        if key == self.meeting_key {
+          self.saving = MeetingSave::NotSaving
+          self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("no_audio")))
+        }
+      }
+    }
+    WavInspect::ReadFailed(_) => self.read_failed(key, path)
+  }
+}
+
+fn MoreHost::check_inspections(self : MoreHost, now : Int64) -> Unit {
+  if self.recovering && now >= self.recover_until { self.recovery_failed() }
+  for tag in self.inspections.keys() {
+    if self.inspections.get(tag) is Some((key, path, until)) && now >= until {
+      self.inspections.remove(tag)
+      self.read_failed(key, path)
+    }
+  }
+}
+
+fn MoreHost::recovery_failed(self : MoreHost) -> Unit {
+  for path in self.recover_paths { self.read_failed("", path) }
+  self.recording_warning("Recording recovery did not finish. Open the recordings folder or retry in Settings.")
+  self.settle_lane()
+}
+
+fn MoreHost::settle_lane(self : MoreHost) -> Unit {
   self.recovering = false
   self.recover_epoch = -1
-  self.lane(comma_core::MeetingCmd::Settle(self.meeting_key, true, deferred.to_imm()))
+  self.recover_until = -1L
+  self.recover_paths = []
+  self.recover_inspecting = false
+  self.lane(comma_core::MeetingCmd::Settle(self.meeting_key, true, ImmArray::new()))
   self.lane(comma_core::MeetingCmd::Retry(false, "", false))
 }
 
 ///|
-/// At a sign-in: the recordings folder repaired (a WAV a crash left with no size in its header), then each meeting the
-/// journal says was being recorded inspected and queued (`Recover`), then the rest settled and sent again.
+/// At sign-in, repair and inspect only the interrupted files known at this point. A detached live recording
+/// is checked separately when it reaches idle. A later recording is never part of this scan.
 pub fn MoreHost::recover_meetings(self : MoreHost) -> Unit {
   self.hook_utility()
   match self.audio {
     Some(a) => {
       self.recovering = true
       self.recover_epoch = self.host_epoch
-      a.repair_recordings(notify=false, epoch=self.host_epoch)
+      self.recover_seq = self.recover_seq + 1
+      self.recover_paths = []
+      self.recover_inspecting = false
+      for kp in self.bridge.ports.core.meeting_interrupted() {
+        if kp.1 != a.active_path && !(kp.0 == self.meeting_key && (self.meeting || self.saving == MeetingSave::Inspecting)) &&
+          !self.keeps(kp.1) { self.recover_paths.push(kp.1) }
+      }
+      self.recover_until = (self.mono_ms)() + MEETING_INSPECT_MS
+      ui::wake_after(MEETING_INSPECT_MS.to_double())
+      if !a.try_repair(false, self.recover_seq) { self.recovery_failed() }
     }
     None => self.settle_lane()
   }
@@ -1449,13 +1587,29 @@ fn MoreHost::look_ask(self : MoreHost) -> Unit {
 }
 
 fn MoreHost::retry_pending_sync(self : MoreHost, id : String, rebind : Bool) -> Unit {
+  let core = self.bridge.ports.core
+  for e in core.meeting_entries() {
+    if e.account == self.pending_account && e.occurrence_id == id && e.final_.is_none() && self.read_errors.contains(e.capture_path) {
+      if rebind { return self.recording_warning("Check the recording in its original workspace before moving it.") }
+      if self.audio is Some(a) {
+        let key = if core.meeting_occurrence(self.meeting_key) == id { self.meeting_key } else { "" }
+        self.inspect_one(a, key, e.capture_path)
+      }
+      return
+    }
+  }
   // (an item whose recording is uploading now takes no second Retry)
-  for p in self.bridge.ports.core.meeting_pending() {
-    if p.occurrence_id == id && p.status == "uploading" {
+  for p in core.meeting_pending() {
+    if !rebind && p.occurrence_id == id && p.status == "uploading" {
       return
     }
   }
   self.lane(comma_core::MeetingCmd::Retry(true, id, rebind))
+  if rebind {
+    for p in core.meeting_pending() {
+      if p.occurrence_id == id && p.error != "" { self.recording_warning(p.error) }
+    }
+  }
   self.follow_meeting()
 }
 
@@ -1463,6 +1617,9 @@ fn MoreHost::discard_pending_sync(self : MoreHost, id : String) -> Unit {
   // (the recorder's own meeting taken off the queue: it waits on nothing any more, never left saving)
   let own = self.meeting_key != "" && !self.meeting && self.bridge.ports.core.meeting_occurrence(self.meeting_key) == id
   if own {
+    for tag in self.inspections.keys() {
+      if self.inspections.get(tag) is Some((key, _, _)) && key == self.meeting_key { self.inspections.remove(tag) }
+    }
     self.meeting_key = ""
     self.saving = MeetingSave::NotSaving
     self.told_status = ""
@@ -1783,14 +1940,7 @@ fn MoreHost::tick_meeting(self : MoreHost) -> Unit {
   if self.meeting {
     let sgen = self.meeting_session
     if sgen < 0 || self.session_gen() != sgen {
-      // Session ended or changed while recording was active: discard without uploading into another session.
-      match self.audio {
-        Some(a) => a.cancel()
-        None => ()
-      }
-      self.meeting = false
-      self.stopping = false
-      self.meeting_session = -1
+      self.detach_meeting()
       self.meeting_key = ""
       self.saving = MeetingSave::NotSaving
       self.policy.mark_stopped()
@@ -1820,10 +1970,10 @@ fn MoreHost::tick_meeting(self : MoreHost) -> Unit {
             self.act(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingLocalPath(a.last_path)))
             self.ended.set(a.last_path, signals::untracked(fn() { self.bridge.model.clock.get() }))
             self.told_status = ""
-            self.hook_utility()
-            self.saving = MeetingSave::Inspecting
-            a.inspect("finalize:" + self.host_epoch.to_string() + ":" + self.meeting_key, [a.last_path])
-            self.follow_meeting()
+            self.inspect_one(a, self.meeting_key, a.last_path)
+          } else if a.last_said == "repair_failed" {
+            self.act(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingLocalPath(a.last_path)))
+            self.read_failed(self.meeting_key, a.last_path)
           } else {
             if self.meeting_key != "" {
               self.lane(comma_core::MeetingCmd::Change(self.meeting_key, "discard", ""))
@@ -1878,6 +2028,7 @@ pub fn Shell::follow_meetings(self : Shell) -> Unit {
 // One frame of it, at `now_ms` on the monotonic clock.
 fn MoreHost::follow_frame(self : MoreHost, now_ms : Int64) -> Unit {
   self.check_session_isolation()
+  self.check_inspections(now_ms)
   self.sync_lane()
   if self.keeping.length() > 0 {
     self.look_keeping(now_ms)

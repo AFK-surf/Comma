@@ -22,6 +22,7 @@ import {
 import type { InlineMediaType } from "../../../../runtime-files/inlineMedia";
 import { useFileStream } from "../../../../runtime-files/useFileStream";
 import { MediaMenuContext } from "../../../file-preview/useMediaContextMenu";
+import { ThreadWhiteboardOpenContext } from "../threadContexts";
 import { WHITEBOARD_MEDIA_DRAG_MIME } from "../../../whiteboard/mediaDrop";
 import { useDriveObjectUrl } from "../../../drive/useDriveObjectUrl";
 import type { ChatRegistryAttempt } from "../../ChatProvider";
@@ -62,6 +63,7 @@ export function MessageInlineVideo({
   const locale = useCommaLocale();
   const call = useCall();
   const openMediaMenu = useContext(MediaMenuContext);
+  const openInWhiteboard = useContext(ThreadWhiteboardOpenContext);
   const key = conversationFileSourceKey(source);
   const fileSource = useMemo(() => conversationFileSource(source), [source]);
   const stream = useFileStream(active ? fileSource : undefined, mediaType);
@@ -208,6 +210,22 @@ export function MessageInlineVideo({
                     attachment: source,
                   });
                 },
+              }
+            : {})}
+          {...(openInWhiteboard
+            ? {
+                onOpenWhiteboard: () =>
+                  openInWhiteboard({
+                    kind: "video",
+                    groupId: source.groupId,
+                    conversationId: source.conversationId,
+                    messageId: source.messageId,
+                    attachmentIndex: source.attachmentIndex,
+                    fileName: source.fileName,
+                    mimeType: mediaType,
+                    ...(source.size !== undefined ? { size: source.size } : {}),
+                    ...(resolveBytes ? { resolve: resolveBytes } : {}),
+                  }),
               }
             : {})}
           {...(download ? { download } : {})}

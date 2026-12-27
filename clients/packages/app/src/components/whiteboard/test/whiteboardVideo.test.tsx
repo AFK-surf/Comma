@@ -38,15 +38,17 @@ import {
 import { VideoEditorBar } from "../VideoEditorBar";
 import type { WhiteboardClient } from "../whiteboardApi";
 import { WhiteboardPanel } from "../WhiteboardPanel";
+import { enqueueIncomingWhiteboardImage } from "../whiteboardStore";
 
 const sends: { conversationId: string; text: string }[] = [];
 
 vi.mock("@comma/core-client", () => ({
   useCall: () => vi.fn(),
+  useTopic: () => ({ value: undefined }),
 }));
 
-vi.mock("../../chat/ChatProvider", () => ({
-  useChatRegistry: () => ({
+vi.mock("../../chat/ChatProvider", () => {
+  const getRegistry = () => ({
     retain: (_w: string, _g: string, convId: string) => ({
       channel: {
         getSnapshot: () => ({ messages: [], status: "ready" }),
@@ -57,8 +59,12 @@ vi.mock("../../chat/ChatProvider", () => ({
       },
       release: () => {},
     }),
-  }),
-}));
+  });
+  return {
+    useChatRegistry: getRegistry,
+    useOptionalChatRegistry: getRegistry,
+  };
+});
 
 const BASE_TS = 1_798_259_900_000;
 
@@ -558,6 +564,12 @@ describe("Whiteboard Video Nodes, Drag-and-Drop & Dedicated Video Toolbar (v6 §
       duration_ms: 4650,
     }));
 
+    const runImageOp = vi.fn(async () => ({
+      file_path: "/uploads/eeeeeeeeeeeeeeeeeeeeee-quick-edit.png",
+      mime_type: "image/png",
+      name: "quick-edit.png",
+    }));
+
     const wbClient: WhiteboardClient = {
       getWhiteboard: vi.fn(async () => ({
         kind: "ok" as const,
@@ -574,7 +586,7 @@ describe("Whiteboard Video Nodes, Drag-and-Drop & Dedicated Video Toolbar (v6 §
         path.endsWith(".png") ? posterBlob : videoBlob
       ),
       exportVideo,
-      runImageOp: vi.fn(),
+      runImageOp,
     };
 
     render(
@@ -684,25 +696,24 @@ describe("Whiteboard Video Nodes, Drag-and-Drop & Dedicated Video Toolbar (v6 §
     expect(screen.getByTestId("whiteboard-dock")).toBeTruthy();
     expect(screen.getByTestId("whiteboard-video-toolbar")).toBeTruthy();
 
-    // Quick edit on the edited video sends the clip as it shows (one export) into the Task
+    // P1-6: Quick edit on a video runs silently on the current frame / poster via image-ops (zero Chat message)
     await user.click(screen.getByTestId("whiteboard-action-quick-edit"));
     const form = await screen.findByTestId("whiteboard-quick-edit-form");
     fireEvent.change(form.querySelector("input")!, { target: { value: "加胶片颗粒" } });
     fireEvent.submit(form);
-    await waitFor(() => expect(sends).toHaveLength(1));
-    expect(exportVideo).toHaveBeenCalledWith("ws_1", "wb_vid_ui", {
-      task_conversation_id: "cnv1_vid",
-      source_file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-IMG_4821.mov",
-      source_title: "IMG_4821",
-      trim_start_ms: 3100,
-      trim_end_ms: 12_400,
-      muted: true,
-      playback_rate: 2,
-      format: "mp4",
-    });
-    expect(sends[0]?.text).toContain('kind="video"');
-    expect(sends[0]?.text).toContain('source_file_path="/uploads/exported-clip.mp4"');
-    expect(sends[0]?.text).not.toContain("trim=");
+    await waitFor(() =>
+      expect(runImageOp).toHaveBeenCalledWith(
+        "ws_1",
+        "wb_vid_ui",
+        expect.objectContaining({
+          action: "quick_edit",
+          source_node_id: "n_vid_1",
+          prompt: "加胶片颗粒",
+        }),
+        expect.any(AbortSignal)
+      )
+    );
+    expect(sends).toHaveLength(0);
 
     // Re-select video node & Extract frame -> adds real kind="image" node beside video
     await user.click(screen.getByRole("button", { name: "上一项" }));
@@ -1542,5 +1553,77 @@ describe("Whiteboard Video Nodes, Drag-and-Drop & Dedicated Video Toolbar (v6 §
         vi.unstubAllGlobals();
       }
     }
+  });
+
+  it("P1-3: preserves kind=video, durationMs, and posterPath when opening a Chat video in Whiteboard", async () => {
+    const board = createEmptyBoard({
+      id: "wb_incoming_vid",
+      title: "Incoming Video",
+      conversationId: "cnv1_inc_vid",
+      nowMs: BASE_TS,
+    });
+    const saved: { doc: WhiteboardDocument | null } = { doc: null };
+    const wbClient: WhiteboardClient = {
+      getWhiteboard: vi.fn(async () => ({
+        kind: "ok" as const,
+        board,
+        revision: "rev_1",
+      })),
+      putWhiteboard: vi.fn(async (_g, b) => {
+        saved.doc = b;
+        return { kind: "ok" as const, board: b, revision: "rev_2" };
+      }),
+      pinMessageAttachment: vi.fn(),
+      uploadGroupFile: vi.fn(),
+      fetchGroupFileBlob: vi.fn(async () => null),
+      runImageOp: vi.fn(),
+    };
+
+    render(
+      <CommaI18nProvider locale="zh-CN">
+        <CommaAuthContext.Provider value={createFakeAuth()}>
+          <DraftSelectionsProvider>
+            <WhiteboardPanel
+              workspaceId="ws_1"
+              groupId="grp_1"
+              conversationId="cnv1_inc_vid"
+              boardId="wb_incoming_vid"
+              whiteboardClient={wbClient}
+            />
+          </DraftSelectionsProvider>
+        </CommaAuthContext.Provider>
+      </CommaI18nProvider>
+    );
+
+    await screen.findByTestId("whiteboard-empty-state");
+
+    enqueueIncomingWhiteboardImage({
+      id: "inc-vid-1",
+      kind: "video",
+      groupId: "grp_1",
+      conversationId: "cnv1_inc_vid",
+      boardId: "wb_incoming_vid",
+      title: "promo",
+      asset: {
+        file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-promo.mp4",
+        mime_type: "video/mp4",
+        source_conversation_id: "cnv1_inc_vid",
+        source_message_id: "m_vid_1",
+        source_attachment_index: 0,
+      },
+      naturalWidth: 1280,
+      naturalHeight: 720,
+      durationMs: 8500,
+      posterPath: "/uploads/bbbbbbbbbbbbbbbbbbbbbb-promo-poster.png",
+    });
+
+    await screen.findByTestId("whiteboard-video-toolbar");
+    await waitFor(() => expect(saved.doc?.nodes).toHaveLength(1));
+    const added = saved.doc!.nodes[0]!;
+    expect(added.kind).toBe("video");
+    expect(added.video?.duration_ms).toBe(8500);
+    expect(added.video?.poster_path).toBe(
+      "/uploads/bbbbbbbbbbbbbbbbbbbbbb-promo-poster.png"
+    );
   });
 });

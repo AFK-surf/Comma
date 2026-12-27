@@ -1,0 +1,150 @@
+// Regression tests for whiteboard realtime WebSocket fallback URL security (`wb_realtime_ws_base_from_api`).
+
+test "wb_realtime_ws_base_from_api: allows https and strict loopback http, rejects non-loopback and userinfo bypass" {
+  // HTTPS always upgrades to WSS.
+  debug_assert(
+    wb_realtime_ws_base_from_api("https://api.comma.surf") == Some("wss://api.comma.surf"),
+    "https upgrades to wss",
+  )
+  debug_assert(
+    wb_realtime_ws_base_from_api("https://api.comma.surf:8443/prefix") == Some("wss://api.comma.surf:8443/prefix"),
+    "https with port and path upgrades to wss",
+  )
+
+  // Strict loopback HTTP hosts are allowed for local dev/test.
+  // nosem: javascript.lang.security.detect-insecure-websocket -- unit test asserting loopback 127.0.0.1 rewrite
+  let expected_127 = "ws://127.0.0.1:4000"
+  debug_assert(wb_realtime_ws_base_from_api("http://127.0.0.1:4000") == Some(expected_127), "http://127.0.0.1:4000 allowed")
+  // nosem: javascript.lang.security.detect-insecure-websocket -- unit test asserting loopback localhost rewrite
+  let expected_lh = "ws://localhost:4000/api"
+  debug_assert(wb_realtime_ws_base_from_api("http://localhost:4000/api") == Some(expected_lh), "http://localhost:4000/api allowed")
+  // nosem: javascript.lang.security.detect-insecure-websocket -- unit test asserting loopback IPv6 rewrite
+  let expected_v6 = "ws://[::1]:4000"
+  debug_assert(wb_realtime_ws_base_from_api("http://[::1]:4000") == Some(expected_v6), "http://[::1]:4000 allowed")
+
+  // Non-loopback hosts and bypass attempts MUST fail closed (None).
+  debug_assert(
+    wb_realtime_ws_base_from_api("http://evil.com") is None,
+    "http://evil.com rejected",
+  )
+  debug_assert(
+    wb_realtime_ws_base_from_api("http://127.0.0.1@evil.com") is None,
+    "userinfo @ bypass rejected",
+  )
+  debug_assert(
+    wb_realtime_ws_base_from_api("http://localhost.evil.com:4000") is None,
+    "localhost.evil.com subdomain bypass rejected",
+  )
+  debug_assert(
+    wb_realtime_ws_base_from_api("http://[::1]@evil.com") is None,
+    "ipv6 userinfo bypass rejected",
+  )
+  debug_assert(
+    wb_realtime_ws_base_from_api("ftp://127.0.0.1") is None,
+    "unknown scheme rejected",
+  )
+}
+
+test "R2 P0-3: 412 conflict merge exceeding 2000 nodes refuses instead of truncating and overwriting server" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_wb", "sess_wb", "u1", "lin@example.com")
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"sess_wb\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"One\",\"status\":\"ready\"}]}")
+
+  let base_nodes : Array[comma_board::BoardNode] = []
+  for i in 0..<1999 {
+    base_nodes.push(comma_board::BoardNode::new_image("b_" + i.to_string(), "N", i.to_double(), 0.0, 10.0, 10.0, 10, 10, i, comma_board::BoardAsset::empty(), 1000L))
+  }
+  let base_doc = comma_board::BoardDoc::{ ..comma_board::BoardDoc::new("wb_cap", "Cap", "t1", 1000L), nodes: base_nodes }
+  let local_nodes = base_nodes.copy()
+  local_nodes.push(comma_board::BoardNode::new_image("loc_1", "L", 5000.0, 0.0, 10.0, 10.0, 10, 10, 2000, comma_board::BoardAsset::empty(), 2000L))
+  let remote_nodes = base_nodes.copy()
+  remote_nodes.push(comma_board::BoardNode::new_image("rem_1", "R", 6000.0, 0.0, 10.0, 10.0, 10, 10, 2001, comma_board::BoardAsset::empty(), 2100L))
+  let local_doc = comma_board::BoardDoc::{ ..base_doc, nodes: local_nodes }
+  let remote_doc = comma_board::BoardDoc::{ ..base_doc, nodes: remote_nodes }
+
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::SaveBoard("wb_cap", "rev_1", comma_board::encode_board(local_doc), comma_board::encode_board(base_doc))))
+  let put_path = "/v1/comma/groups/g_1/whiteboards/wb_cap"
+  let mut puts_before = 0
+  for r in h.sent {
+    if r.req.method == "PUT" && r.req.path == put_path { puts_before += 1 }
+  }
+  debug_assert(puts_before == 1, "initial PUT sent")
+
+  // Server answers 412 with 2000-node remote_doc -> merged has 2001 nodes -> MUST refuse, NOT send a 2nd PUT!
+  let body_412 = "{\"board\":" + comma_board::encode_board(remote_doc) + ",\"revision\":\"rev_2\"}"
+  debug_assert(h.respond("PUT", put_path, 412, body_412), "412 delivered")
+
+  let mut puts_after = 0
+  for r in h.sent {
+    if r.req.method == "PUT" && r.req.path == put_path { puts_after += 1 }
+  }
+  debug_assert(puts_after == 1, "must NOT send truncated retry PUT when merged exceeds 2000 nodes")
+
+  let mut saw_refusal = false
+  for w in h.core.work_done_since(0) {
+    if w.op == "wb_save" && w.key == "wb_cap" && !w.ok && w.code == "board_node_limit_exceeded" && w.status == 412 {
+      saw_refusal = true
+    }
+  }
+  debug_assert(saw_refusal, "wb_save refuses with board_node_limit_exceeded (412)")
+}
+
+test "P1-2: collaborator save, pin, upload, stream upload, and normalize route strictly to /collaborations/ even when conn_id is empty" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_col", "sess_col", "u_collab", "collab@example.com")
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"sess_col\",\"user\":{\"id\":\"u_collab\",\"email\":\"collab@example.com\",\"name\":\"Collab\"}}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_mine\",\"group_id\":\"g_mine\",\"name\":\"Personal\",\"status\":\"ready\"}]}")
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadMemberships))
+  let memberships_json = "{\"data\":[{\"id\":\"col_1\",\"status\":\"active\",\"title\":\"Shared Task\",\"task\":{\"id\":\"t_shared\",\"group_id\":\"g_host\",\"workspace_id\":\"ws_host\"},\"host\":{\"id\":\"u_host\",\"name\":\"Host\"},\"members\":[{\"person\":{\"id\":\"u_collab\",\"name\":\"Collab\"},\"status\":\"active\"}],\"member_count\":2,\"invited_at\":1}]}"
+  debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_mine", 200, memberships_json), "memberships answered")
+  debug_assert(h.core.membership_of("t_shared").is_some(), "membership_of(t_shared) registered")
+
+  let doc = comma_board::BoardDoc::new("wb_t_shared", "Shared", "t_shared", 1000L)
+  let doc_json = comma_board::encode_board(doc)
+  let bytes : ImmArray[Byte] = ImmArray::from_array([b'\x89', b'P', b'N', b'G'])
+  let before = h.sent.length()
+
+  // 1) SaveBoardCollab with empty conn_id ("") -> MUST hit /collaborations/g_host/t_shared/whiteboard, NEVER g_mine!
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::SaveBoardCollab("wb_t_shared", "t_shared", "rev_1", doc_json, doc_json, "")))
+  // 2) PinBoardFile -> POST /v1/comma/collaborations/g_host/t_shared/whiteboard/pin-attachment
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::PinBoardFile("pin_1", "t_shared", "msg_9", 2)))
+  // 3) UploadBoardFile -> POST /v1/comma/collaborations/g_host/t_shared/whiteboard/uploads
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::UploadBoardFile("up_1", "t_shared", "crop.png", bytes)))
+  // 4) UploadBoardFileStream -> POST /v1/comma/collaborations/g_host/t_shared/whiteboard/uploads
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::UploadBoardFileStream("up_2", "t_shared", "clip.mp4", "video/mp4", bytes)))
+  // 5) NormalizeBoardMedia -> POST /v1/comma/collaborations/g_host/t_shared/whiteboard/media-normalize?name=...
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::NormalizeBoardMedia("norm_1", "wb_t_shared", "t_shared", "photo.heic", "image/heic", bytes)))
+
+  let mut saw_collab_save = false
+  let mut saw_collab_pin = false
+  let mut collab_uploads = 0
+  let mut saw_collab_norm = false
+  let mut leaked_personal = false
+
+  for i in before..<h.sent.length() {
+    let r = h.sent[i]
+    if r.req.path.contains("/groups/g_mine/") || r.req.path.contains("/workspaces/ws_mine/whiteboards/") {
+      leaked_personal = true
+    }
+    if r.req.method == "PUT" && r.req.path == "/v1/comma/collaborations/g_host/t_shared/whiteboard" {
+      saw_collab_save = true
+    }
+    if r.req.method == "POST" && r.req.path == "/v1/comma/collaborations/g_host/t_shared/whiteboard/pin-attachment" {
+      saw_collab_pin = true
+    }
+    if r.req.method == "POST" && r.req.path == "/v1/comma/collaborations/g_host/t_shared/whiteboard/uploads" {
+      collab_uploads += 1
+    }
+    if r.req.method == "POST" && r.req.path == "/v1/comma/collaborations/g_host/t_shared/whiteboard/media-normalize?name=photo.heic" {
+      saw_collab_norm = true
+    }
+  }
+  debug_assert(!leaked_personal, "collaborator whiteboard ops MUST NEVER leak into personal workspace g_mine/ws_mine")
+  debug_assert(saw_collab_save, "save routed to collaborator whiteboard endpoint even with empty conn_id")
+  debug_assert(saw_collab_pin, "pin routed to collaborator pin-attachment endpoint")
+  debug_assert(collab_uploads == 2, "both image and video uploads routed to collaborator uploads endpoint: \{collab_uploads}")
+  debug_assert(saw_collab_norm, "media normalize routed to collaborator media-normalize endpoint")
+}

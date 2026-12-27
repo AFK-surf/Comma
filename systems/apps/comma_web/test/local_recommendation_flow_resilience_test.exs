@@ -60,8 +60,128 @@ defmodule CommaWeb.LocalRecommendationFlowResilienceTest do
 
   setup do: setup_local_recommendation_flow!()
 
-  test "personal Proactive Decide gates pass settlement: \"record\" under a zero-balance meter" do
-    {user, workspace, profile, _token} = generation_fixture!()
+  @home_languages [
+    {:chinese, "en", "先处理哪件事", "zh-CN"},
+    {:english, "zh-CN", "Please start here", "en"},
+    {:noise, "zh-CN", "https://example.com\nconst x = 1", "zh-CN"},
+    {:no_history, "en", nil, "en"},
+    {:shared, "en", "先处理哪件事", "en"}
+  ]
+
+  for {scenario, account, text, expected} <- [{:empty, "en", "先处理哪件事", "zh-CN"} | @home_languages] do
+    @tag home_language: {scenario, account, text, expected}
+    test "Routine language for #{scenario}", %{home_language: {scenario, account, text, expected}} do
+      {user, workspace, profile, _token, _connection} = member_fixture!()
+      set_language!(user, workspace, scenario, account, text)
+
+      issue = %{
+        "id" => "release",
+        "title" => "Decide whether to ship today",
+        "url" => "https://linear.app/team/issue/release",
+        "assignee" => %{"id" => "viewer"},
+        "state" => %{"type" => "started"}
+      }
+
+      member_response(if scenario == :empty, do: [], else: [issue])
+      :ok = RecommendationRuntime.reconcile_profile(profile.id)
+      {:ok, profile} = Recommendations.get_runtime_profile(workspace["id"], user["id"])
+
+      {:ok, %{run: run}} =
+        Recommendations.begin_schedule_occurrence(profile.id, profile.schedule_id, 1)
+
+      assert :ok = RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => run["id"]}})
+      assert {:ok, %{"snapshot" => snapshot}} = Recommendations.get(user, %{}, workspace["id"])
+
+      requests = DraftLLM.requests() ++ DraftLLM.brief_requests()
+
+      languages =
+        for {messages, _, _} <- requests,
+            do: Jason.decode!(List.last(messages).content)["outputLanguage"]
+
+      title = if expected == "zh-CN", do: "你的事项简报", else: "Your briefing"
+      assert languages == if(scenario == :empty, do: [], else: [expected, expected])
+      assert String.starts_with?(hd(snapshot["summary"])["text"], title)
+
+      assert_enqueued(
+        worker: CommaWeb.ProactiveMorningBrief,
+        args: %{run_id: run["id"], locale: expected}
+      )
+    end
+  end
+
+  @tag :home_language
+  test "a Settings refresh uses the new app language and the next scheduled briefing uses Home" do
+    {user, workspace, profile, _token, _connection} = member_fixture!()
+    set_language!(user, workspace, :chinese, "zh-CN", "先处理哪件事")
+    member_response([])
+    :ok = RecommendationRuntime.reconcile_profile(profile.id)
+    {:ok, profile} = Recommendations.get_runtime_profile(workspace["id"], user["id"])
+
+    assert {:ok, %{"locale" => "en"}} =
+             Comma.ProfileAvatar.update(user["id"], %{"locale" => "en"})
+
+    assert [refresh] = all_enqueued(worker: Comma.Workers.RecommendationLanguageRefresh)
+    assert :ok = Comma.Workers.RecommendationLanguageRefresh.perform(refresh)
+    assert [generation] = all_enqueued(worker: RecommendationGenerate)
+    assert :ok = RecommendationGenerate.perform(generation)
+    assert {:ok, %{"snapshot" => refreshed}} = Recommendations.get(user, %{}, workspace["id"])
+    assert String.starts_with?(hd(refreshed["summary"])["text"], "Your briefing")
+
+    {:ok, %{run: run}} =
+      Recommendations.begin_schedule_occurrence(profile.id, profile.schedule_id, 1)
+
+    assert :ok = RecommendationGenerate.perform(%Oban.Job{args: %{"run_id" => run["id"]}})
+    assert {:ok, %{"snapshot" => scheduled}} = Recommendations.get(user, %{}, workspace["id"])
+    assert String.starts_with?(hd(scheduled["summary"])["text"], "你的事项简报")
+  end
+
+  for {scenario, account, text, expected} <- @home_languages do
+    @tag home_language: {scenario, account, text, expected}
+    test "OTP fast pass language for #{scenario}", %{
+      home_language: {scenario, account, text, expected}
+    } do
+      {user, workspace, profile, _token} = generation_fixture!()
+      set_language!(user, workspace, scenario, account, text)
+      check_otp_and_digest!(user, workspace, profile)
+      group = workspace["default_group_id"]
+      {:ok, _, _, home} = CommaWeb.HomeMail.context(user, %{}, group)
+      {:ok, messages} = SalixIM.Conversations.list_group_conversation_messages(group, home)
+      code = Enum.find(messages, &(&1["metadata"]["proactive_pool"] == "code"))
+      [block] = code["content"]
+      label = if expected == "zh-CN", do: "原邮件", else: "Original email"
+      assert block["text"] =~ "[#{label}]("
+      assert block["text"] =~ if(expected == "zh-CN", do: "验证码", else: "verification code")
+      assert code["metadata"]["proactive_locale"] == expected
+      note = Enum.find(messages, &(&1["metadata"]["event_type"] == "proactive_code_notified"))
+      assert Jason.decode!(note["agent_input"][:content])["locale"] == expected
+    end
+  end
+
+  defp set_language!(user, workspace, scenario, account, text) do
+    {:ok, _} = Comma.Accounts.update_user(user["id"], %{"locale" => account})
+
+    if text do
+      assert {:ok, _} =
+               SalixIM.RouterConversationInput.append_user_message(
+                 workspace["default_group_id"],
+                 %{"content" => text, "user_id" => user["id"]}
+               )
+    end
+
+    if scenario == :shared do
+      {:ok, member} =
+        Comma.Accounts.create_user(%{"email" => "member-#{user["id"]}@comma.test"})
+
+      Comma.Repo.insert!(%Comma.Data.WorkspaceMembership{
+        workspace_id: workspace["id"],
+        user_id: member["id"],
+        role: "member",
+        status: "active"
+      })
+    end
+  end
+
+  defp check_otp_and_digest!(user, workspace, profile) do
     {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
     gmail_source = Enum.find(profile.sources, &(&1["toolkit"] == "gmail"))
     mail_source_id = gmail_source["connectionId"]
@@ -168,6 +288,12 @@ defmodule CommaWeb.LocalRecommendationFlowResilienceTest do
           do: cand["title"]
 
     assert screen_titles == []
+    fresh_ts
+  end
+
+  test "personal Proactive Decide gates pass settlement: \"record\" under a zero-balance meter" do
+    {user, workspace, profile, _token} = generation_fixture!()
+    fresh_ts = check_otp_and_digest!(user, workspace, profile)
 
     decide_ctx = %{
       tenant_id: workspace["salix_tenant_id"],

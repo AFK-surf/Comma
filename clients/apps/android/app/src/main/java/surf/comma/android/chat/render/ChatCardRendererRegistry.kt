@@ -47,9 +47,19 @@ internal interface ChatCardRenderer {
 fun interface ChatCardHeights {
     fun bodyHeightPx(message: ChatMessage, rowWidthPx: Int, sideMarginPx: Int): Int?
 
+    /** The height of a card drawn since its message came, read once on every layout; null leaves [bodyHeightPx]. */
+    fun drawnHeightPx(message: ChatMessage, rowWidthPx: Int, sideMarginPx: Int): Int? = null
+
     /** These heights, and [other]'s for the cards these do not measure. */
-    fun then(other: ChatCardHeights): ChatCardHeights = ChatCardHeights { message, rowWidthPx, sideMarginPx ->
-        bodyHeightPx(message, rowWidthPx, sideMarginPx) ?: other.bodyHeightPx(message, rowWidthPx, sideMarginPx)
+    fun then(other: ChatCardHeights): ChatCardHeights {
+        val first = this
+        return object : ChatCardHeights {
+            override fun bodyHeightPx(message: ChatMessage, rowWidthPx: Int, sideMarginPx: Int): Int? =
+                first.bodyHeightPx(message, rowWidthPx, sideMarginPx) ?: other.bodyHeightPx(message, rowWidthPx, sideMarginPx)
+
+            override fun drawnHeightPx(message: ChatMessage, rowWidthPx: Int, sideMarginPx: Int): Int? =
+                first.drawnHeightPx(message, rowWidthPx, sideMarginPx) ?: other.drawnHeightPx(message, rowWidthPx, sideMarginPx)
+        }
     }
 }
 

@@ -1,0 +1,499 @@
+// A chat picture flying onto its Task's whiteboard (whiteboard_flight.pion, comma_app_state board_flight.pion), in the
+// whole window, by the press a person makes: what is drawn in each frame of the way.
+// - The sidebar open, the sidebar closed, the board not read yet, the picture's pin late or refused.
+// - One card at every moment: the flight's or the board's, changing places where it is, with the picture always drawn.
+// - Another picture pressed on the way, the way's place gone (sidebar, tab), motion reduced, no place to fly from.
+// - Nothing laid out on the way, no frame asked for after it.
+
+import "comma_app_state"
+import "comma_board"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+let wbf_task : String = "task_fly"
+
+fn wbf_path(message : String) -> String {
+  "/uploads/aaaaaaaaaaaaaaaaaaaaaa-" + message + ".png"
+}
+
+fn wbf_board() -> String {
+  comma_app_state::default_conversation_board_id(wbf_task)
+}
+
+// A Task whose agent answered with one generated 4:3 picture per message of `messages`, `hosted` ones with a path of
+// their own already, the others still to be pinned; what it asks its host for.
+fn wbf_model(messages : Array[String], hosted~ : Bool = true) -> (comma_app_state::AppModel, Array[comma_app_state::WorkCmd]) {
+  let said : Array[comma_app_state::Message] = [cis_chat_base()[0]]
+  for id in messages {
+    said.push(cis_assistant_img_msg(id, "Here it is."))
+  }
+  let m = cas_task_model(wbf_task, said)
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("whiteboardEnabled", "true"))))
+  let files : Array[comma_app_state::ChatFile] = []
+  for id in messages {
+    files.push(comma_app_state::ChatFile::{ message: id, index: 0, name: id + ".png", mime: "image/png", kind: "image", path: if hosted { wbf_path(id) } else { "" }, size: 4096L, local: false, hosted: false })
+  }
+  ctc_fed(m, comma_app_state::MoreFeed::ChatFiles(files))
+  for id in messages {
+    cis_deliver_media(m, id, 0)
+  }
+  let cmds : Array[comma_app_state::WorkCmd] = []
+  let _ = m.on_effect(fn(fx : comma_app_state::Effect) {
+    match fx {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(cmd)) => cmds.push(cmd)
+      _ => ()
+    }
+  })
+  (m, cmds)
+}
+
+fn wbf_window(m : comma_app_state::AppModel) -> ui::Tester {
+  let (t, _) = cas_tester(m)
+  t.check_looks(false)
+  t
+}
+
+fn wbf_ended(m : comma_app_state::AppModel, op : String, key : String, ok : Bool, status : Int, says : Array[(String, String)]) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{ op, task: "", key, ok, code: "", status, says, words: "" })))))
+}
+
+// The Task's board read, with `nodes` on it.
+fn wbf_board_read(m : comma_app_state::AppModel, nodes : Array[comma_board::BoardNode]) -> Unit {
+  let doc = comma_board::BoardDoc::{ ..comma_board::BoardDoc::new(wbf_board(), "Whiteboard", wbf_task, 1000L), nodes }
+  wbf_ended(m, "wb_load", wbf_board(), true, 200, [("board", comma_board::encode_board(doc)), ("revision", "rev_v1")])
+}
+
+// Its board open beside it and read, before anything is pressed.
+fn wbf_board_open(m : comma_app_state::AppModel, t : ui::Tester, nodes : Array[comma_board::BoardNode]) -> Unit {
+  m.open_board(wbf_board(), "Whiteboard", conversation_id=wbf_task)
+  wbf_board_read(m, nodes)
+  t.run_shown(600.0)
+}
+
+fn wbf_slot(m : comma_app_state::AppModel) -> comma_app_state::BoardSlot {
+  m.board_slot(wbf_board())
+}
+
+// The pictures that can be seen (the chat's, the flight's, the board's), glyph-sized images left out.
+fn wbf_pictures(t : ui::Tester) -> Array[(Double, Double, Double, Double)] {
+  let out : Array[(Double, Double, Double, Double)] = []
+  for d in t.drawn_images() {
+    if d[2] > 40.0 && d[3] > 40.0 && d[8] > 0.01 {
+      out.push((d[0], d[1], d[2], d[3]))
+    }
+  }
+  out
+}
+
+fn wbf_near(a : (Double, Double, Double, Double), b : (Double, Double, Double, Double), by~ : Double = 0.75) -> Bool {
+  (a.0 - b.0).abs() < by && (a.1 - b.1).abs() < by && (a.2 - b.2).abs() < by && (a.3 - b.3).abs() < by
+}
+
+// The way under way.
+fn wbf_way(m : comma_app_state::AppModel) -> comma_app_state::BoardFlight {
+  match m.board_flight_now() {
+    Some(f) => f
+    None => {
+      debug_assert(false, "a way is under way")
+      let source = comma_app_state::FlightSource::{ x: 0.0, y: 0.0, w: 0.0, h: 0.0, corner: 0.0, picture: "", picture_w: 0.0, picture_h: 0.0 }
+      comma_app_state::BoardFlight::{ seq: 0, board_id: "", host: "", sidebar_was_open: false, source, media_key: "", node_id: "" }
+    }
+  }
+}
+
+fn wbf_flies(t : ui::Tester) -> Bool {
+  t.all(view::Role::Group, label="whiteboard-flight").length() > 0
+}
+
+// The one drawn last: over the window, the flight's; with none, the board's.
+fn wbf_top(t : ui::Tester) -> (Double, Double, Double, Double) {
+  let all = wbf_pictures(t)
+  debug_assert(all.length() > 0, "a picture is drawn")
+  all[all.length() - 1]
+}
+
+// Where the board draws the card of message `id` (points of the window); None with no such card.
+fn wbf_card(m : comma_app_state::AppModel, t : ui::Tester, id : String) -> Option[(Double, Double, Double, Double)] {
+  let eng = wbf_slot(m).engine
+  let canvas = t.get(view::Role::Group, label="whiteboard-canvas:" + wbf_board()).rect
+  for n in eng.doc.nodes {
+    if n.asset.source_message_id == id || n.asset.file_path == wbf_path(id) {
+      let (sx, sy) = eng.world_to_screen(n.x, n.y)
+      let zoom = eng.doc.camera.zoom
+      return Some((canvas.0 + sx, canvas.1 + sy, n.w * zoom, n.h * zoom))
+    }
+  }
+  None
+}
+
+// Presses "Edit in whiteboard" on the last picture of the chat (`nth` from the end), and where that picture was drawn.
+fn wbf_press(t : ui::Tester, nth~ : Int = 0) -> (Double, Double, Double, Double) {
+  let pills = t.all(view::Role::Button, label=msg("whiteboard_edit_entry"))
+  debug_assert(pills.length() > nth, "the picture has its whiteboard entry: \{pills.length()}")
+  let r = pills[pills.length() - 1 - nth].rect
+  let (px, py) = (r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
+  let mut from : Option[(Double, Double, Double, Double)] = None
+  for p in wbf_pictures(t) {
+    if px > p.0 && px < p.0 + p.2 && py > p.1 && py < p.1 + p.3 {
+      from = Some(p)
+    }
+  }
+  t.tap_once(px, py)
+  match from {
+    Some(p) => p
+    None => {
+      debug_assert(false, "the entry is on a picture")
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+}
+
+// The way frame by frame till it is over: how many frames it took. In each of them the picture is drawn over the
+// window, the board draws no card for it, and it is nowhere near a jump from where it was the frame before.
+fn wbf_follow(m : comma_app_state::AppModel, t : ui::Tester, id : String, most~ : Int = 120) -> Int {
+  let mut last = wbf_top(t)
+  let mut n = 0
+  while wbf_flies(t) && n < most {
+    t.frame()
+    n += 1
+    let now = wbf_top(t)
+    let step = ((now.0 - last.0) * (now.0 - last.0) + (now.1 - last.1) * (now.1 - last.1)).sqrt()
+    debug_assert(step < 260.0, "frame \{n} jumps by \{step}")
+    if wbf_flies(t) {
+      debug_assert(wbf_slot(m).engine.selected.length() == 0, "nothing selected on the way")
+      match wbf_card(m, t, id) {
+        Some(card) => {
+          let mut there = 0
+          for p in wbf_pictures(t) {
+            if wbf_near(p, card) { there += 1 }
+          }
+          debug_assert(there <= 1, "one card at its place in frame \{n}, got \{there}")
+        }
+        None => ()
+      }
+    }
+    last = now
+  }
+  debug_assert(!wbf_flies(t), "the way is over within \{most} frames")
+  n
+}
+
+// It is the board's now: its picture drawn at its card, once, the card selected, and the window at rest.
+fn wbf_landed(m : comma_app_state::AppModel, t : ui::Tester, id : String) -> Unit {
+  debug_assert(m.board_flight_now() is None, "no way left in the model")
+  let card = match wbf_card(m, t, id) {
+    Some(c) => c
+    None => {
+      debug_assert(false, "its card is on the board")
+      return
+    }
+  }
+  let mut there = 0
+  for p in wbf_pictures(t) {
+    if wbf_near(p, card) { there += 1 }
+  }
+  debug_assert(there == 1, "its picture is drawn at its card, once: \{there}")
+  debug_assert(wbf_slot(m).engine.selected.length() == 1, "its card is selected")
+}
+
+fn wbf_at_rest(t : ui::Tester) -> Unit {
+  t.run_shown(1500.0)
+  t.tree_frames_from_now()
+  t.run_shown(2000.0)
+  debug_assert(t.tree_frames().length() == 0, "no frame in 2 s at rest: \{t.tree_frames().length()}")
+  debug_assert(t.idle_said() is None, "nothing asks for a frame: \{t.idle_said().unwrap_or("")}")
+}
+
+test "whiteboard flight: sidebar open, the picture leaves its place in the chat and becomes the board's card where it lands" {
+  let (m, _) = wbf_model(["a-1"])
+  let t = wbf_window(m)
+  wbf_board_open(m, t, [])
+  let from = wbf_press(t)
+  debug_assert(wbf_flies(t), "it flies")
+  debug_assert(wbf_way(m).sidebar_was_open, "from beside an open sidebar")
+  let first = wbf_top(t)
+  debug_assert(wbf_near(first, from, by=3.0), "it starts where the chat draws it: \{cas_r(first)} from \{cas_r(from)}")
+  let mut last = wbf_top(t)
+  let mut frames = 0
+  while wbf_flies(t) && frames < 60 {
+    last = wbf_top(t)
+    t.frame()
+    frames += 1
+  }
+  debug_assert(frames >= 20 && frames <= 34, "about 400 ms: \{frames} frames")
+  // (the frame it lands in: the board's card is where the flight's was)
+  wbf_landed(m, t, "a-1")
+  debug_assert(wbf_near(wbf_card(m, t, "a-1").unwrap_or((0.0, 0.0, 0.0, 0.0)), last, by=2.0), "it lands where its card is: \{cas_r(last)}")
+  // (the board's own reading of it comes: drawn from the chat's till that is decoded, never empty between)
+  ctc_fed(m, comma_app_state::MoreFeed::Media("file:" + wbf_path("a-1"), comma_app_state::MediaState::MediaHere(cis_png(640, 480), "image/png")))
+  for _ in 0..<12 {
+    t.frame()
+    wbf_landed(m, t, "a-1")
+  }
+  wbf_at_rest(t)
+  t.dispose()
+}
+
+// The picture opened with no pointer on it (a pointer's own feedback on the chat's card lays that card out), from where
+// the chat draws it.
+fn wbf_open(m : comma_app_state::AppModel, t : ui::Tester, id : String) -> Unit {
+  let (x, y, w, h) = wbf_top(t)
+  let source = comma_app_state::FlightSource::{ x, y, w, h, corner: 12.0, picture: "att:" + id + ":0", picture_w: 640.0, picture_h: 480.0 }
+  let _ = m.open_or_focus_media_in_board(wbf_task, id + ".png", wbf_path(id), "att:" + id + ":0", "image/png", 640, 480, id, 0, false, 0, 1000L, source~)
+}
+
+test "whiteboard flight: nothing is laid out while it flies, the sidebar open or coming in" {
+  for way in 0..<2 {
+    let (m, _) = wbf_model(["a-1"])
+    let slot = m.board_slot(wbf_board(), title="Whiteboard", conversation_id=wbf_task)
+    slot.load_state = comma_app_state::BoardLoadState::Loaded
+    let t = wbf_window(m)
+    if way == 0 { wbf_board_open(m, t, []) }
+    wbf_open(m, t, "a-1")
+    // (the frame of the press lays the board out with its new card, and, where it was closed, the narrower chat)
+    t.frame()
+    t.frame()
+    t.tree_frames_from_now()
+    let mut said = ""
+    let mut on_the_way = 0
+    let mut frames = 0
+    while wbf_flies(t) && frames < 60 {
+      on_the_way = wb_laid_total(t)
+      t.frame()
+      frames += 1
+      said = said + " \{wb_laid_total(t)}"
+    }
+    // (the frame it lands in is the board's: its card's toolbar comes with it selected)
+    debug_assert(frames >= 18 && on_the_way == 0, "way \{way}, laid so far by frame:\{said}")
+    t.dispose()
+  }
+}
+
+test "whiteboard flight: sidebar closed, it holds its place while the chat narrows, then lands on the board that slid in" {
+  let (m, _) = wbf_model(["a-1"])
+  let slot = m.board_slot(wbf_board(), title="Whiteboard", conversation_id=wbf_task)
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let t = wbf_window(m)
+  let from = wbf_press(t)
+  debug_assert(wbf_flies(t) && !wbf_way(m).sidebar_was_open, "it flies from beside a closed sidebar")
+  // (the chat has narrowed by now and drawn its own picture elsewhere)
+  debug_assert(wbf_near(wbf_top(t), from, by=3.0), "it has not jumped with the chat: \{cas_r(wbf_top(t))} from \{cas_r(from)}")
+  t.frame()
+  t.frame()
+  debug_assert(wbf_near(wbf_top(t), from, by=3.0), "lifted first")
+  let n = wbf_follow(m, t, "a-1")
+  debug_assert(n >= 20 && n <= 36, "about 450 ms: \{n} frames")
+  wbf_landed(m, t, "a-1")
+  wbf_at_rest(t)
+  t.dispose()
+}
+
+test "whiteboard flight: a board not read yet, the way turns to its card as that comes, and waits for it over the board" {
+  // (read on the way)
+  let (m, _) = wbf_model(["a-1"])
+  let t = wbf_window(m)
+  let _ = wbf_press(t)
+  t.run_shown(200.0)
+  debug_assert(wbf_flies(t) && wbf_way(m).node_id == "", "on its way to no card yet")
+  wbf_board_read(m, [wb_test_node("n_old", "Old", 0.0, 0.0, 300.0, 200.0)])
+  t.frame()
+  debug_assert(wbf_way(m).node_id != "", "its card is known")
+  let _ = wbf_follow(m, t, "a-1")
+  wbf_landed(m, t, "a-1")
+  debug_assert(wbf_slot(m).engine.doc.nodes.length() == 2, "one card more")
+  wbf_at_rest(t)
+  t.dispose()
+
+  // (read only once it is over the board)
+  let (m2, _) = wbf_model(["a-1"])
+  let t2 = wbf_window(m2)
+  let _ = wbf_press(t2)
+  t2.run_shown(700.0)
+  debug_assert(wbf_flies(t2), "it waits over the board")
+  wbf_board_read(m2, [])
+  t2.frame()
+  let _ = wbf_follow(m2, t2, "a-1")
+  wbf_landed(m2, t2, "a-1")
+  t2.dispose()
+}
+
+test "whiteboard flight: a card that does not come lets the way go, and is on the board when it does" {
+  let (m, _) = wbf_model(["a-1"])
+  let t = wbf_window(m)
+  let _ = wbf_press(t)
+  t.run_shown(1500.0)
+  debug_assert(!wbf_flies(t) && m.board_flight_now() is None, "it did not wait for ever")
+  wbf_board_read(m, [])
+  t.run_shown(600.0)
+  debug_assert(!wbf_flies(t), "nothing flies late")
+  debug_assert(wbf_slot(m).engine.doc.nodes.length() == 1 && wbf_slot(m).engine.selected.length() == 1, "its card is there, selected")
+  t.dispose()
+
+  // (its board's reading failed: at once)
+  let (m2, _) = wbf_model(["a-1"])
+  let t2 = wbf_window(m2)
+  let _ = wbf_press(t2)
+  t2.run_shown(100.0)
+  wbf_ended(m2, "wb_load", wbf_board(), false, 500, [])
+  t2.frame()
+  debug_assert(!wbf_flies(t2) && m2.board_flight_now() is None, "a board that cannot be read ends it")
+  t2.dispose()
+}
+
+test "whiteboard flight: a picture still to be pinned flies to the card its pin brings; pressed again it is pinned once" {
+  let (m, cmds) = wbf_model(["a-1"], hosted=false)
+  let t = wbf_window(m)
+  wbf_board_open(m, t, [])
+  let _ = wbf_press(t)
+  t.run_shown(100.0)
+  let _ = wbf_press(t)
+  t.run_shown(100.0)
+  let pins : Array[String] = []
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::PinBoardFile(key, _, "a-1", 0) => pins.push(key)
+      _ => ()
+    }
+  }
+  debug_assert(pins.length() == 1, "one pin: \{pins.length()}")
+  wbf_ended(m, "wb_pin", pins[0], true, 200, [("path", wbf_path("a-1"))])
+  t.frame()
+  debug_assert(wbf_flies(t), "still on its way")
+  let _ = wbf_follow(m, t, "a-1")
+  wbf_landed(m, t, "a-1")
+  debug_assert(wbf_slot(m).engine.doc.nodes.length() == 1, "one card")
+  t.dispose()
+
+  let (m2, cmds2) = wbf_model(["a-1"], hosted=false)
+  let t2 = wbf_window(m2)
+  wbf_board_open(m2, t2, [])
+  let _ = wbf_press(t2)
+  t2.run_shown(100.0)
+  for c in cmds2 {
+    match c {
+      comma_app_state::WorkCmd::PinBoardFile(key, _, _, _) => wbf_ended(m2, "wb_pin", key, false, 500, [])
+      _ => ()
+    }
+  }
+  t2.frame()
+  debug_assert(!wbf_flies(t2) && m2.board_flight_now() is None, "a refused pin ends it")
+  t2.dispose()
+}
+
+test "whiteboard flight: a picture of the answer's words is uploaded once, and its card found again by it" {
+  let (m, cmds) = wbf_model([])
+  let t = wbf_window(m)
+  wbf_board_open(m, t, [])
+  ctc_fed(m, comma_app_state::MoreFeed::Media("web:https://example.com/plot.png", comma_app_state::MediaState::MediaHere(cis_png(640, 480), "image/png")))
+  ui::add_image(mem_key("web:https://example.com/plot.png"), cis_png(640, 480))
+  let press = fn() {
+    let source = comma_app_state::FlightSource::{ x: 300.0, y: 300.0, w: 320.0, h: 240.0, corner: 12.0, picture: "web:https://example.com/plot.png", picture_w: 640.0, picture_h: 480.0 }
+    let _ = m.open_or_focus_media_in_board(wbf_task, "plot.png", "", "web:https://example.com/plot.png", "image/png", 640, 480, "", -1, false, 0, 1000L, source~)
+  }
+  press()
+  t.run_shown(50.0)
+  press()
+  t.run_shown(50.0)
+  let ups : Array[String] = []
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::UploadBoardFile(key, _, _, _) => ups.push(key)
+      _ => ()
+    }
+  }
+  debug_assert(ups.length() == 1, "one upload: \{ups.length()}")
+  wbf_ended(m, "wb_upload", ups[0], true, 200, [("path", wbf_path("plot"))])
+  t.frame()
+  debug_assert(wbf_way(m).node_id != "", "its card is the upload's")
+  let _ = wbf_follow(m, t, "plot")
+  wbf_landed(m, t, "plot")
+  press()
+  t.frame()
+  let _ = wbf_follow(m, t, "plot")
+  wbf_landed(m, t, "plot")
+  debug_assert(wbf_slot(m).engine.doc.nodes.length() == 1, "one card, however often it is pressed")
+  t.dispose()
+}
+
+test "whiteboard flight: a picture on the board already flies to that card, brought into view as it comes" {
+  let (m, _) = wbf_model(["a-1"])
+  let t = wbf_window(m)
+  let far = wb_test_node("n_far", "Far", 4000.0, 3000.0, 360.0, 270.0)
+  wbf_board_open(m, t, [comma_board::BoardNode::{ ..far, asset: comma_board::BoardAsset::{ ..far.asset, file_path: wbf_path("a-1"), source_message_id: "a-1" } }])
+  let _ = wbf_press(t)
+  debug_assert(wbf_flies(t), "it flies")
+  let _ = wbf_follow(m, t, "a-1")
+  wbf_landed(m, t, "a-1")
+  debug_assert(wbf_slot(m).engine.doc.nodes.length() == 1, "no second card")
+  let canvas = t.get(view::Role::Group, label="whiteboard-canvas:" + wbf_board()).rect
+  let card = wbf_card(m, t, "a-1").unwrap_or((0.0, 0.0, 0.0, 0.0))
+  debug_assert(card.0 >= canvas.0 && card.0 + card.2 <= canvas.0 + canvas.2 && card.1 >= canvas.1 && card.1 + card.3 <= canvas.1 + canvas.3, "the camera has it whole in view: \{cas_r(card)} in \{cas_r(canvas)}")
+  wbf_at_rest(t)
+  t.dispose()
+}
+
+test "whiteboard flight: another picture pressed on the way takes its place, the first one's card on the board at once" {
+  let (m, _) = wbf_model(["a-1", "a-2"])
+  let t = wbf_window(m)
+  wbf_board_open(m, t, [])
+  let _ = wbf_press(t, nth=1)
+  let first = wbf_way(m)
+  t.run_shown(120.0)
+  let _ = wbf_press(t)
+  let second = wbf_way(m)
+  debug_assert(second.seq != first.seq && second.media_key == "att:a-2:0", "the second's way")
+  debug_assert(t.all(view::Role::Group, label="whiteboard-flight").length() == 1, "one flight at a time")
+  debug_assert(!m.board_flight_holds(wbf_board(), first.node_id), "the first is the board's")
+  let _ = wbf_follow(m, t, "a-2")
+  wbf_landed(m, t, "a-2")
+  debug_assert(wbf_slot(m).engine.doc.nodes.length() == 2, "both are there")
+  debug_assert(wbf_slot(m).engine.selected == [second.node_id], "the last one pressed is selected")
+  wbf_at_rest(t)
+  t.dispose()
+}
+
+test "whiteboard flight: the sidebar closed or another tab shown on the way ends it, its card left on the board" {
+  for way in 0..<2 {
+    let (m, _) = wbf_model(["a-1"])
+    let t = wbf_window(m)
+    wbf_board_open(m, t, [])
+    let _ = wbf_press(t)
+    t.run_shown(120.0)
+    debug_assert(wbf_flies(t), "on its way")
+    if way == 0 {
+      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab(comma_app_state::SideTab::Board(comma_app_state::BoardTab::{ board_id: wbf_board(), title: "Whiteboard" }).id())))
+    } else {
+      m.open_board("wb_other", "Other", conversation_id="other")
+    }
+    t.frame()
+    t.frame()
+    debug_assert(!wbf_flies(t) && m.board_flight_now() is None, "over at once (\{way})")
+    debug_assert(wbf_slot(m).engine.doc.nodes.length() == 1, "its card is on the board (\{way})")
+    t.dispose()
+  }
+}
+
+test "whiteboard flight: motion reduced, or no place to fly from: the card is there at once, selected" {
+  let (m, _) = wbf_model(["a-1"])
+  let t = wbf_window(m)
+  ui::set_reduced_motion(Some(true))
+  wbf_board_open(m, t, [])
+  let _ = wbf_press(t)
+  debug_assert(!wbf_flies(t) && m.board_flight_now() is None, "nothing flies")
+  t.frame()
+  wbf_landed(m, t, "a-1")
+  t.dispose()
+  ui::set_reduced_motion(None)
+
+  let (m2, _) = wbf_model(["a-1"])
+  let t2 = wbf_window(m2)
+  wbf_board_open(m2, t2, [])
+  let _ = m2.open_or_focus_media_in_board(wbf_task, "a-1.png", wbf_path("a-1"), "att:a-1:0", "image/png", 640, 480, "a-1", 0, false, 0, 1000L)
+  t2.frame()
+  debug_assert(!wbf_flies(t2) && m2.board_flight_now() is None, "nothing flies")
+  debug_assert(wbf_slot(m2).engine.selected.length() == 1, "its card is selected at once")
+  t2.dispose()
+}

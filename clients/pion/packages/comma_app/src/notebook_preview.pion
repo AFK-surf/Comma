@@ -439,7 +439,7 @@ fn notebook_markdown(parent : view::View, m : comma_app_state::AppModel, words :
   let (shown, cut) = notebook_kept(words)
   let _ = parent.box(fn(md : view::View) -> Unit {
     let _ = md.min_width(view::Live::Is(Some(0.0)))
-    md_blocks(md, markdown::parse_document(shown, comma_ui::markdown_options()).blocks, model=m)
+    md_blocks(md, comma_ui::markdown_math_blocks(shown), model=m)
   })
   if cut {
     text_cut_note(parent)

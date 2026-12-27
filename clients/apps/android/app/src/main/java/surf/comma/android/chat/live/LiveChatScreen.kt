@@ -519,7 +519,8 @@ class LiveChatScreen(
                 awaitLaidOut()
                 // A StateFlow collector that is still rendering skips to the newest state.
                 combine(repository.state, callLogVersion, questionImages.shown, repository.requests,
-                    combine(tasks.known, suggestions, namesRead, localSettings.map { it.routerThreads }.distinctUntilChanged()) { _, _, _, _ -> }
+                    combine(tasks.known, suggestions, namesRead, localSettings.map { it.routerThreads }.distinctUntilChanged(),
+                        surf.comma.android.dynamicui.DynamicUiPictures.get().version) { _, _, _, _, _ -> }
                 ) { state, _, _, _, _ -> state }.collect(::render)
             }
         }

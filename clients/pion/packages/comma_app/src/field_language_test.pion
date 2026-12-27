@@ -1,0 +1,98 @@
+// The language switched while a page is up: every text field's name and the words in it while it is empty follow, as the
+// page made anew in that language has them; what is typed is kept. (React renders them again; a field here is made once,
+// so what it says of itself is read as it changes: `label_by`, `placeholder_by`.)
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+// (each text field shown: its name, then its placeholder where that says more, as a screen reader has them)
+fn fl_fields(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for role in [view::Role::TextField, view::Role::Combobox] {
+    for n in t.all(role) {
+      out.push(n.label + (if n.description != "" { " | " + n.description } else { "" }))
+    }
+  }
+  out
+}
+
+// (what `make` shows, made in English and switched to Chinese, against it made in Chinese: how many fields it has, and
+// what differs)
+fn fl_compared(make : () -> ui::Tester) -> (Int, String) {
+  set_locale(comma_i18n::Locale::En)
+  let t = make()
+  t.run_for(300.0)
+  let en = fl_fields(t)
+  set_locale(comma_i18n::Locale::ZhCn)
+  t.run_for(300.0)
+  let switched = fl_fields(t)
+  t.dispose()
+  let fresh = make()
+  fresh.run_for(300.0)
+  let zh = fl_fields(fresh)
+  fresh.dispose()
+  set_locale(comma_i18n::Locale::En)
+  (en.length(), if switched != zh || en == zh { "switched " + switched.join("; ") + " / made in Chinese " + zh.join("; ") } else { "" })
+}
+
+test "language switched: the fields of every category of Settings, its search among them, follow" {
+  let wrong : Array[String] = []
+  for g in comma_app_state::settings_groups(condensed=true, proactivity=true) {
+    for tab in g.1 {
+      let (n, said) = fl_compared(fn() { opened(tab, reset_locale=false).1 })
+      debug_assert(n > 0, "\{tab.id()}: the search shown")
+      if said != "" { wrong.push(tab.id() + ": " + said) }
+    }
+  }
+  debug_assert(wrong.length() == 0, wrong.join("\n"))
+}
+
+// (Settings lies over the page the person was on, which stays as it was made)
+test "language switched: the fields of every page Settings can lie over follow" {
+  let nav = [comma_app_state::Nav::Inbox, comma_app_state::Nav::People, comma_app_state::Nav::Drive, comma_app_state::Nav::Apps, comma_app_state::Nav::Plugins]
+  let mut most = 0
+  let wrong : Array[String] = []
+  let routes : Array[(String, comma_app_state::Route)] = [
+    ("Home", comma_app_state::Route::Home),
+    ("a Task", comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4"))),
+    ("Tasks", comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)),
+    ("Tasks as a list", comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None)),
+    ("Tasks' feed", comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None)),
+  ]
+  for n in nav { routes.push((n.message_key(), comma_app_state::Route::Place(n))) }
+  for r in routes {
+    let (n, said) = fl_compared(fn() { page(comma_app_state::AppModel::new(route=r.1), reset_locale=false) })
+    if n > most { most = n }
+    if n > 0 && said != "" { wrong.push(r.0 + ": " + said) }
+  }
+  debug_assert(most > 0, "fields shown")
+  debug_assert(wrong.length() == 0, wrong.join("\n"))
+}
+
+test "language switched: the search of the installed plugins' own page follows" {
+  let (n, said) = fl_compared(fn() {
+    let t = page(comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins)), reset_locale=false)
+    t.run_for(300.0)
+    t.click(view::Role::Button, label=msg("plugins_view_all_installed"))
+    t
+  })
+  debug_assert(n > 0 && said == "", said)
+}
+
+test "language switched: what is typed in a composer is kept, and the caret in it" {
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = compact_composer(root, field, fn(_s : String) { () }) }, w=600.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(200.0)
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("half said")
+  set_locale(comma_i18n::Locale::ZhCn)
+  t.run_for(200.0)
+  let kept = field.text()
+  let focused = match t.focused() { Some(f) => f.label == msg("chat_composer_placeholder") && f.value == "half said"; None => false }
+  set_locale(comma_i18n::Locale::En)
+  debug_assert(kept == "half said" && focused, "the words and the caret kept: \{kept}")
+  t.dispose()
+}

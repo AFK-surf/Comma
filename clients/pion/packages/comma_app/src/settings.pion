@@ -2738,7 +2738,7 @@ fn settings_rail(side : view::View, m : comma_app_state::AppModel) -> Unit {
   let _ = side.gap(view::Live::Is(comma_tokens::space_xl))
   // (the search finds the settings as it is typed: SettingsPage.tsx `searchGroups`)
   let search = ui::Field::new(text=signals::untracked(fn() { m.settings_query.get() }))
-  let _ = comma_ui::input_node(side, search, placeholder=msg("settings_search_placeholder"), label=msg("settings_search"), size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"))
+  let _ = comma_ui::input_node(side, search, placeholder_by=fn() { msg("settings_search_placeholder") }, label_by=fn() { msg("settings_search") }, size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"))
   side.reacts(fn() { search.text() }, fn(q : String) -> Unit {
     if q != signals::untracked(fn() { m.settings_query.get() }) {
       // (typed again: no row is jumped to any more)

@@ -47,6 +47,8 @@ class DynamicUiTest {
         for (type in listOf("height", "init", "core.call"))
             assertNull(event(JSONObject().put("type", type).put("value", "x")))
         assertNull(event(JSONObject().put("type", "request").put("value", 7)))
+        assertEquals(DynamicUiFrame.Event(DynamicUiEvent.Height(320.0)), event(JSONObject().put("type", "height").put("value", 320)))
+        assertNull(event(JSONObject().put("type", "height").put("value", 0)))
         assertNull(event(JSONObject().put("type", "request").put("value", "x".repeat(4001))))
     }
 

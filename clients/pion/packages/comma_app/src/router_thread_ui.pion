@@ -144,6 +144,9 @@ pub fn thread_reply_bar_node(parent : view::View, m : comma_app_state::AppModel,
     // (Home's open thread: its bars are Home's)
     let active = fn() { match m.rt.open.get() { Some(o) => o.root == id; None => false } }
     let label = fn() { thread_bar_label(bar(), streaming(), m.clock.get()) }
+    // Keep the bar in Tab order when scrolled away, but not when cut off by Home's drawer.
+    let visible = signals::signal(true)
+    let _ = slot.presses(view::Live::By(fn() { visible.get() || !m.folds.get().tasks || m.rt_shown() == None }))
     let b = plain_button(slot, label, fn() {
       m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open(id, comma_app_state::ThreadIntent::ThreadBrowse, "")))
     }, fn(btn : view::View) {
@@ -205,6 +208,7 @@ pub fn thread_reply_bar_node(parent : view::View, m : comma_app_state::AppModel,
         }
       })
     }, hover_ground=false)
+    let _ = b.on_visibility(fn(seen, _) { visible.set(seen) })
     // (the pointer on it: its thread read ahead, so it opens at once)
     b.reacts(fn() { comma_ui::lit(b, fn() { true }) }, fn(on : Bool) -> Unit {
       if on {

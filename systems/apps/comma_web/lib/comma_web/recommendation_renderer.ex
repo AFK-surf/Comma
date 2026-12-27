@@ -1202,7 +1202,7 @@ defmodule CommaWeb.RecommendationRenderer do
   end
 
   defp request(workspace, profile, run, collection, context, llm_opts, billing) do
-    locale = Comma.Accounts.locale(profile.user_id)
+    locale = context[:locale] || Comma.Accounts.locale(profile.user_id)
 
     {member_portrait, open_obligations} =
       if CommaWeb.ProactiveNotebook.private?(workspace, profile.user_id) do

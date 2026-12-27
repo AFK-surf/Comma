@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { cardEngine } from "../cards";
 import { dynamicUiLevel } from "../level";
 import { runtimeBootstrap } from "../runtime";
@@ -18,7 +18,12 @@ afterEach(() => {
 
 const start = (
   view: Record<string, unknown>,
-  options: { state?: Record<string, unknown>; copy?: Record<string, string> } = {}
+  options: {
+    state?: Record<string, unknown>;
+    copy?: Record<string, string>;
+    picture?: boolean;
+    program?: { html: string; script: string };
+  } = {}
 ) => {
   const sent: Sent[] = [];
   const dispose = runtimeBootstrap("", cardEngine, dynamicUiLevel);
@@ -35,12 +40,19 @@ const start = (
     data: {
       value: {
         type: "comma-ui:init",
-        payload: { version: 4, view, state: options.state ?? {}, summary: "s" },
+        payload: {
+          version: 4,
+          view,
+          state: options.state ?? {},
+          summary: "s",
+          ...options.program,
+        },
         state: {},
         theme: { scheme: "light" },
         locale: "en-US",
         timeZone: "UTC",
         copy: options.copy ?? {},
+        ...(options.picture ? { picture: true } : {}),
       },
     },
   });
@@ -124,6 +136,22 @@ describe("the frame runtime's declarative views", () => {
     // half the most's height, and only the peak is solid.
     expect(heights[0]! * 2).toBeLessThan(heights[4]!);
     expect(root.querySelectorAll(".dv-bar:not(.dv-bar-quiet)")).toHaveLength(1);
+  });
+
+  it("tells a host that keeps a picture when the drawing has settled, and no other host", async () => {
+    const view = { type: "text", text: "Hi" };
+    const live = start(view);
+    const pictured = start(view, { picture: true });
+    await vi.waitFor(() =>
+      expect(pictured.sent.map((m) => m.type)).toEqual(["height", "ready", "settled"])
+    );
+    expect(live.sent.map((m) => m.type)).toEqual(["height", "ready"]);
+  });
+
+  it("runs no program for a picture", () => {
+    const program = { html: "<p>Timer</p>", script: "run()" };
+    const { sent } = start({}, { picture: true, program });
+    expect(sent).toEqual([{ type: "error", reason: "UI has no picture" }]);
   });
 
   it("marks only a line's latest point", () => {

@@ -487,6 +487,59 @@ it("clears uncommitted invalid address draft and alert when control returns to t
   expect(address).toHaveValue("example.com/path");
 });
 
+it("refreshes and calls onClosed once when the browser view reports it is already closed", async () => {
+  const binding = {
+    agent_id: "agent",
+    session_id: "session",
+    status: "ready",
+    control: "agent" as const,
+    busy: false,
+    updated_at: "2026-09-28T00:00:00.000000Z",
+  };
+  let view: Record<string, unknown> = {
+    tabs: [],
+    tab: "",
+    status: "loading",
+    controlling: false,
+    error: null,
+    pending: false,
+    frame: null,
+  };
+  const core = createScriptedCore({
+    values: (topic) => (topic.topic === "browserView" ? view : undefined),
+    calls: () => ({ closed: false }),
+  });
+  let refreshed = 0;
+  let closedCount = 0;
+  render(
+    core.wrap(
+      <AgentBrowserPanel
+        workspaceId="workspace"
+        id="browser-panel"
+        binding={binding}
+        onRefresh={() => {
+          refreshed += 1;
+        }}
+        onClosed={() => {
+          closedCount += 1;
+        }}
+      />
+    )
+  );
+  expect(refreshed).toBe(0);
+  expect(closedCount).toBe(0);
+
+  act(() => {
+    view = { ...view, status: "disconnected", closed: true };
+    core.changed("browserView");
+  });
+
+  await waitFor(() => {
+    expect(refreshed).toBe(1);
+    expect(closedCount).toBe(1);
+  });
+});
+
 it("sizes the floating window to its content: as wide as asked, narrower where the chat is too short", () => {
   const area = { width: 1400, height: 900, top: 44 };
   const shape = { chrome: 100, ratio: 16 / 9 };

@@ -46,7 +46,7 @@ defmodule SalixAgent.PluginCatalogContextTest do
     assert :none = ContextProviders.prepare_activation_delta(session, router_config())
   end
 
-  test "an uninstalled plugin tells the Router which requests its card answers" do
+  test "a plugin tells the Router which requests its card answers, installed or not" do
     lark = entry("lark", "Lark", "Messaging.")
     catalog([], [lark])
     session = adopt(%{}, first_delta())
@@ -57,12 +57,20 @@ defmodule SalixAgent.PluginCatalogContextTest do
     assert [message] = catalog_messages(delta)
     assert message.content =~ "someone wants lark-cli"
 
-    # Installed, it needs no card.
+    # Installed, its card still signs the owner in.
     session = adopt(session, delta)
-    catalog(["lark"], [])
+    installed = Map.put(lark, "install_when", "someone wants lark-cli")
+    catalog([installed], [])
     assert {:delta, delta} = ContextProviders.prepare_activation_delta(session, router_config())
     assert [message] = catalog_messages(delta)
-    refute message.content =~ "someone wants lark-cli"
+    assert message.content =~ "someone wants lark-cli"
+
+    # A Session that knew it installed gets the changed requests too.
+    session = adopt(session, delta)
+    catalog([Map.put(lark, "install_when", "someone wants a Lark bot")], [])
+    assert {:delta, delta} = ContextProviders.prepare_activation_delta(session, router_config())
+    assert [message] = catalog_messages(delta)
+    assert message.content =~ "someone wants a Lark bot"
   end
 
   test "reordering identical catalog entries keeps the digest stable and sends nothing" do
@@ -204,7 +212,7 @@ defmodule SalixAgent.PluginCatalogContextTest do
       :plugin_catalog_test_answer,
       {:ok,
        %{
-         "installed" => Enum.map(installed, &entry(&1, &1, "")),
+         "installed" => Enum.map(installed, &if(is_map(&1), do: &1, else: entry(&1, &1, ""))),
          "uninstalled" => uninstalled
        }}
     )

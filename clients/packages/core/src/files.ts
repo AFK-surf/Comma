@@ -132,6 +132,15 @@ export const fileSourceSchema = lazySchema(() =>
       .strict(),
     z
       .object({
+        source: z.literal("whiteboard-avatar"),
+        group: id,
+        board: id,
+        user: id,
+        revision: id,
+      })
+      .strict(),
+    z
+      .object({
         source: z.literal("link-preview-avatar"),
         ref: z.string().min(1).max(4096),
       })
@@ -816,6 +825,11 @@ export function fileRequest(
     return {
       method: "GET" as const,
       path: `${collaborationTaskPath({ groupId: source.group, conversationId: source.task })}${route`/members/${source.user}/avatar/${source.revision}`}`,
+    };
+  if (source.source === "whiteboard-avatar")
+    return {
+      method: "GET" as const,
+      path: route`/v1/comma/whiteboards/${source.group}/${source.board}/avatars/${source.user}/${source.revision}`,
     };
   if (source.source === "recipient-avatar") {
     const ws =

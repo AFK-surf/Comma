@@ -250,3 +250,23 @@ test "P2-390 Drive preview: 30 pictures previewed and closed in turn leave no pi
   set_file_reader(None)
   t.dispose()
 }
+
+test "Drive preview: the file deleted on another computer while its tab is open: the tab keeps its name, beside another too" {
+  let (m, _fx, t) = dpt_drive([dpt_md("p-a", "a.md", 9L, "# A"), dpt_md("p-b", "b.md", 9L, "# B")], rows_most=0)
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-a")))
+  t.run_for(500.0)
+  let left : Array[comma_app_state::DriveFile] = []
+  for f in m.files.get() {
+    if f.id != "p-a" {
+      left.push(f)
+    }
+  }
+  m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), left))
+  t.run_for(500.0)
+  // (old: a tab of no name, with nothing for a screen reader to say)
+  debug_assert(t.query(view::Role::Tab, label="a.md") is Some(_), "the tab still a.md")
+  m.act(comma_app_state::AppAction::PreviewFile(Some("p-b")))
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::Tab, label="a.md") is Some(_) && t.query(view::Role::Tab, label="b.md") is Some(_), "beside another's")
+  t.dispose()
+}

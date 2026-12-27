@@ -278,7 +278,6 @@ fn ss_fresh(w : World) -> SsRig {
 }
 
 test "P-512 Drive spaces: what other devices publish is listed with its files, not synced, read-only here" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = ss_fresh(w)
   debug_assert(ss_ids(r) == ["comma-drive", "docs", "notes", "team"], "every space, in the node's order: " + ss_ids(r).join(","))
   let team = ss_space(r, "team")
@@ -299,7 +298,6 @@ test "P-512 Drive spaces: what other devices publish is listed with its files, n
 }
 
 test "P-512 Drive spaces: a listing that fails, and one that never answers, leave the spaces shown and say the node failed" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = ss_fresh(w)
   let _ = fs_write(w, r.dir + "/no-list", "1")
   let _ = ss_run(w, r, SynchCmd::Refresh)
@@ -323,7 +321,6 @@ test "P-512 Drive spaces: a listing that fails, and one that never answers, leav
 }
 
 test "P-512 Drive spaces: one another device publishes turned on is copied into Comma Spaces, off let go; the node's word shown after" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = ss_fresh(w)
   let at = r.dir + "/Comma Spaces/team"
   let on = ss_run(w, r, SynchCmd::SetSpacesSynced([("team", true)].to_imm(), true, None))
@@ -349,7 +346,6 @@ test "P-512 Drive spaces: one another device publishes turned on is copied into 
 }
 
 test "P-512 Drive spaces: a copy refused, or the node silent, ends as the sync failing, the switch as it was" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = ss_fresh(w)
   let _ = fs_write(w, r.dir + "/refuse", "1")
   let _ = ss_run(w, r, SynchCmd::SetSpacesSynced([("team", true)].to_imm(), true, None))
@@ -372,7 +368,6 @@ test "P-512 Drive spaces: a copy refused, or the node silent, ends as the sync f
 }
 
 test "P-512 Drive spaces: an id another device chose never leads out of Comma Spaces nor reads as an option" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   for id in ["..", ".", ". .", "a/b", "a\\b", "C:x", ""] {
     debug_assert(space_checkout("/Users/lin/Comma Drive", id) is None, "refused: " + id)
   }
@@ -390,7 +385,6 @@ test "P-512 Drive spaces: an id another device chose never leads out of Comma Sp
 }
 
 test "P-512 Drive spaces: deleted, a copy here is let go and the space stays listed while its device publishes it; one only seen asks the node nothing" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = ss_fresh(w)
   let _ = ss_run(w, r, SynchCmd::SetSpacesSynced([("team", true)].to_imm(), true, None))
   let _ = ss_run(w, r, SynchCmd::RenameSpace("team", "Our team"))
@@ -413,12 +407,11 @@ test "P-512 Drive spaces: deleted, a copy here is let go and the space stays lis
 }
 
 test "P-512 Drive spaces: a name given here to another device's space is kept through a restart and while that device is not seen" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = ss_fresh(w)
   let _ = ss_run(w, r, SynchCmd::RenameSpace("team", "Our team"))
   debug_assert(ss_space(r, "team").name == "Our team", "named")
   let restart = fn() {
-    synch_worker_step(w, r.st, SynchCmd::Configure(r.dir, r.dir + "/root", r.dir + "/synch"), fn(_ev : SynchEv) { () })
+    synch_worker_step(w, r.st, SynchCmd::Configure(r.dir, r.dir + "/root", px_named(r.dir + "/synch")), fn(_ev : SynchEv) { () })
     r.st.own_origin = "key:own"
   }
   // (a launch before that device was seen again: the name still kept, whatever else is saved)
@@ -435,7 +428,6 @@ test "P-512 Drive spaces: a name given here to another device's space is kept th
 }
 
 test "P-512 Drive spaces: a folder published here whose switch was never turned takes nothing in by itself after a restart either, whatever was saved between" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = ss_fresh(w)
   // (the default space alone may)
   let takes = fn() -> Array[String] {
@@ -447,7 +439,7 @@ test "P-512 Drive spaces: a folder published here whose switch was never turned 
     out
   }
   let restart = fn() {
-    synch_worker_step(w, r.st, SynchCmd::Configure(r.dir, r.dir + "/root", r.dir + "/synch"), fn(_ev : SynchEv) { () })
+    synch_worker_step(w, r.st, SynchCmd::Configure(r.dir, r.dir + "/root", px_named(r.dir + "/synch")), fn(_ev : SynchEv) { () })
     let _ = ss_run(w, r, SynchCmd::Refresh)
   }
   debug_assert(takes() == ["comma-drive"], "first listed: " + takes().join(","))
@@ -471,7 +463,6 @@ test "P-512 Drive spaces: a folder published here whose switch was never turned 
 }
 
 test "P-512 Drive spaces: a copy is not put in the folder of another's copy, their ids told apart by case alone" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = ss_fresh(w)
   let _ = fs_write(w, r.dir + "/spaces", "Team|\ncomma-drive|" + r.dir + "/root\nteam|\n")
   let _ = ss_run(w, r, SynchCmd::Refresh)
@@ -487,7 +478,6 @@ test "P-512 Drive spaces: a copy is not put in the folder of another's copy, the
 }
 
 test "P-512 Drive spaces: a file kept offline is asked for by its name, never read as an option" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = ss_fresh(w)
   let _ = ss_run(w, r, SynchCmd::KeepOffline(["synch:-x:day.md", "synch:team:day.md"].to_imm(), true))
   let kept = fs_read(w, r.dir + "/cli.log").unwrap_or("")
@@ -498,7 +488,6 @@ test "P-512 Drive spaces: a file kept offline is asked for by its name, never re
 }
 
 test "P-512 Drive spaces: a folder published here that the settings say nothing of, turned off, is still off once read again" (w : World) {
-  if desktop_os() == DesktopOs::Windows { return }
   let r = ss_fresh(w)
   debug_assert(ss_space(r, "notes").synced, "synced before")
   let off = ss_run(w, r, SynchCmd::SetSpacesSynced([("notes", false)].to_imm(), true, None))

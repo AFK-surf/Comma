@@ -3314,6 +3314,730 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       reservation(c, c.item, %{"direct_home" => direct})
     end
 
+    defp check_item(c, code \\ false) do
+      Map.merge(c.item, %{
+        "decision" => "interrupt",
+        "urgency" => "high",
+        "role" => "act",
+        "reason" => "Action required",
+        "assessment" => %{"role" => "act", "cost" => "Review blocked", "code" => code}
+      })
+    end
+
+    defp dispose_check(c, item) do
+      {:ok, conv} = Conversations.get_group_conversation_record(c.ctx.group_id, c.home)
+
+      ProactiveCheck.Delivery.dispose(
+        c.workspace,
+        c.ctx,
+        c.home,
+        c.profile,
+        conv,
+        item,
+        "Review requested again.",
+        SystemsClock.system_time(:millisecond),
+        :free,
+        snapshot_tail_seq: conv["message_tail_seq"] || 0
+      )
+    end
+
+    defp history(c) do
+      {:ok, messages} = Conversations.list_group_conversation_messages(c.ctx.group_id, c.home)
+      {messages, fallback_jobs()}
+    end
+
+    defp advance_to_b(c, generation) do
+      other = Map.put(c.item, "sourceVersion", "observation-b")
+
+      b =
+        reservation(c, other, %{"generation" => generation, "direct_home" => c.cmd["direct_home"]})
+
+      assert {:ok, _} = send_command(c, b.cmd)
+      current_entry(c)
+    end
+
+    defp legacy_history(c) do
+      put_entries(c, %{})
+      a = direct_reservation(c)
+
+      entry =
+        a.entry
+        |> Map.delete("pending")
+        |> Map.merge(%{"generation" => 101, "request_id" => "before", "message_id" => "before"})
+
+      put_reservation(c, c.key, entry)
+      assert {:ok, _} = send_command(c, Map.put(a.cmd, "generation", 101))
+      {a, advance_to_b(a, 102)}
+    end
+
+    defp stuck_check(c, text \\ "Different review") do
+      {a, _} = legacy_history(c)
+      direct = Map.put(a.cmd["direct_home"], "content", [%{"type" => "text", "text" => text}])
+
+      pending =
+        reservation(c, c.item, %{
+          "generation" => 103,
+          "direct_home" => direct,
+          "assessment" => check_item(c)["assessment"],
+          "decision" => "interrupt"
+        })
+
+      put_reservation(c, c.key, pending.entry)
+      pending
+    end
+
+    defp reconcile(c, mode) do
+      ConversationServer.reconcile_pending_present(
+        {c.ctx.group_id, c.home, c.user["id"], c.ctx.agent_id},
+        c.entry,
+        mode
+      )
+    end
+
+    defp append_reserved_home(c) do
+      direct = c.cmd["direct_home"]
+
+      assert {:ok, msg} =
+               ConversationServer.append_group_conversation_agent_message(
+                 c.ctx.group_id,
+                 c.home,
+                 c.ctx.agent_id,
+                 %{
+                   "client_request_id" => "proactive-direct:" <> c.cmd["request_id"],
+                   "metadata" =>
+                     Map.merge(direct["metadata"], %{
+                       "mail_source" => c.key,
+                       "proactive_owner" => c.user["id"],
+                       "proactive_automatic" => true
+                     }),
+                   "delivery_filter" => %{"participant_ids" => []},
+                   "content" => direct["content"]
+                 }
+               )
+
+      msg
+    end
+
+    for stage <- [:probe, :pending, :earlier] do
+      @tag :receipt_r2
+      test "a failed duplicate close keeps the #{stage} witness eligible for retry", c do
+        {a, x} = copies(c)
+
+        if unquote(stage == :probe) do
+          legacy_history(a)
+        else
+          pending = stuck_check(a)
+
+          if unquote(stage == :earlier),
+            do: assert({:error, {:already_presented, _}} = reconcile(pending, :retry))
+        end
+
+        put_entries(c, %{a.key => current_entry(a), x.key => x.entry})
+        before = history(c)
+
+        assert {:error, _} =
+                 fail_commit(
+                   c,
+                   fn -> consume_copies(c) end,
+                   unquote(if stage == :pending, do: 2, else: 1)
+                 )
+
+        assert current_entry(x)["pending"]
+        assert outcome(a) == nil
+        assert outcome(x) == nil
+        assert {:ok, _} = consume_copies(c)
+        assert outcome(x) == "duplicate"
+        assert outcome(a) == "routed_earlier"
+        assert history(c) == before
+      end
+    end
+
+    @tag :receipt_r2
+    test "a stale duplicate cannot consume the source that proves coverage", c do
+      {a, x} = copies(c)
+      a = stuck_check(a)
+      Repo.update!(Ecto.Changeset.change(x.item["record"], fingerprint: "version-c"))
+      before = history(c)
+      recover_views(c, [a.item, x.item])
+      assert outcome(a) == nil
+      assert outcome(x) == nil
+      assert history(c) == before
+    end
+
+    @tag :receipt_r2
+    test "a recovered witness closes a fresh copy before it leaves the pending queue", c do
+      {a, x} = copies(c)
+      a = stuck_check(a)
+      assert {:error, {:already_presented, _}} = reconcile(a, :retry)
+      before = history(c)
+      assert {_, [], [], _} = recover_views(c, [a.item, x.item])
+      assert outcome(x) == "duplicate"
+      assert outcome(a) == "routed_earlier"
+      assert history(c) == before
+    end
+
+    for path <- [:direct, :router] do
+      @tag :receipt_r2
+      test "a new version finishes a complete current #{path} receipt without replay", c do
+        put_entries(c, %{})
+        c = if unquote(path) == :direct, do: direct_reservation(c), else: c
+        assert {:ok, _} = send_command(c, c.cmd)
+        sent = current_entry(c)
+        put_reservation(c, c.key, c.entry)
+        before = history(c)
+        record = Repo.update!(Ecto.Changeset.change(c.item["record"], fingerprint: "version-c"))
+
+        item =
+          Map.merge(check_item(c), %{"sourceVersion" => record.fingerprint, "record" => record})
+
+        assert {[], [], [^item], conv} = recover_views(c, [item])
+        entry = MailInteraction.raw_entry(conv, c.key)
+        assert is_nil(entry["pending"])
+        assert entry["presented_seq"] == sent["presented_seq"]
+        assert entry["home_message_id"] == sent["home_message_id"]
+        assert is_nil(entry["covered_by"])
+        assert outcome(c) == nil
+        assert history(c) == before
+        assert {:ok, :routed} = dispose_check(c, item)
+        assert current_entry(c)["message_id"] == "version-c"
+      end
+    end
+
+    defp partial_after_router(c) do
+      put_entries(c, %{})
+      direct = direct_reservation(c).cmd["direct_home"]
+      assert {:ok, _} = send_command(c, c.cmd)
+      advance_to_b(c, 1)
+      a = reservation(c, c.item, %{"generation" => 2, "direct_home" => direct})
+      put_reservation(c, c.key, a.entry)
+      {a, append_reserved_home(a)}
+    end
+
+    defp partial_home(c) do
+      put_entries(c, %{})
+      a = direct_reservation(c)
+      put_reservation(c, c.key, a.entry)
+      {a, append_reserved_home(a)}
+    end
+
+    for kind <- ["resolved", "duplicate"], prior <- [false, true] do
+      @tag :receipt_r3
+      test "a #{kind} close repairs Home context first (earlier Router #{prior})", c do
+        {a, msg} = if unquote(prior), do: partial_after_router(c), else: partial_home(c)
+        {before, []} = history(a)
+        kind = unquote(kind)
+        generation = a.entry["generation"] + 1
+
+        assert {:ok, %{"state" => "handled", "generation" => ^generation}} =
+                 reconcile(a, %{"kind" => kind})
+
+        closed = current_entry(a)
+        assert closed["resolution"]["kind"] == kind
+        assert closed["pending"] == nil
+        assert closed["home_message_id"] == nil
+        {messages, []} = history(a)
+        assert Enum.drop(messages, -1) == before
+        assert List.last(messages)["metadata"]["home_message_id"] == msg["message_id"]
+
+        other = Map.put(a.item, "sourceVersion", "observation-c")
+        next = reservation(a, other, %{"generation" => generation})
+        assert {:ok, _} = send_command(a, next.cmd)
+        after_c = history(a)
+
+        assert {:error, {:already_presented, _}} =
+                 send_command(a, Map.put(a.cmd, "generation", generation + 1))
+
+        assert history(a) == after_c
+      end
+    end
+
+    @tag :receipt_r3
+    test "a failed context write or close keeps the reservation until both succeed", c do
+      {a, msg} = partial_after_router(c)
+      before = history(a)
+      close = fn -> reconcile(a, %{"kind" => "duplicate"}) end
+      assert {:error, :unavailable} = fail_commit(a, close, :context)
+      assert current_entry(a) == a.entry
+      assert history(a) == before
+
+      assert {:error, :unavailable} = fail_commit(a, close)
+      assert current_entry(a) == a.entry
+      {messages, []} = history(a)
+      assert Enum.drop(messages, -1) == elem(before, 0)
+      assert List.last(messages)["metadata"]["home_message_id"] == msg["message_id"]
+
+      assert {:ok, %{"state" => "handled"}} = fail_commit(a, close, :context)
+      assert current_entry(a)["pending"] == nil
+      assert history(a) == {messages, []}
+    end
+
+    @tag :receipt_r3
+    test "a close cannot repair a partial Home without the direct command", c do
+      append_direct(c)
+      before = history(c)
+      assert {:error, :delivery_state_unknown} = reconcile(c, %{"kind" => "resolved"})
+      assert current_entry(c) == c.entry
+      assert history(c) == before
+    end
+
+    @tag :receipt_r2
+    test "a historical Router receipt cannot mask an incomplete current Home context", c do
+      {a, msg} = partial_after_router(c)
+      before = history(c)
+      assert {:ok, true} = reconcile(a, :probe)
+      assert {:ok, false} = reconcile(a, :cover_only)
+      assert current_entry(a) == a.entry
+      assert history(c) == before
+      assert {:ok, _} = consume_copies(c)
+      {messages, []} = history(c)
+      assert Enum.drop(messages, -1) == elem(before, 0)
+      assert List.last(messages)["metadata"]["home_message_id"] == msg["message_id"]
+      assert current_entry(a)["covered_by"]["generation"] == 1
+      assert current_entry(a)["pending"] == nil
+      assert outcome(a) == "routed_earlier"
+    end
+
+    @tag :receipt_r2
+    test "a failed context repair keeps both the original reservation and the source", c do
+      {a, _} = partial_after_router(c)
+      before = history(c)
+      assert {:error, :unavailable} = fail_commit(a, fn -> reconcile(a, :retry) end, :context)
+      assert current_entry(a) == a.entry
+      assert outcome(a) == nil
+      assert history(c) == before
+      assert {:error, {:already_presented, _}} = reconcile(a, :retry)
+      assert current_entry(a)["pending"] == nil
+    end
+
+    @tag :receipt_r2
+    test "a legacy recovery worker leaves historical coverage for a compatible worker", c do
+      a = stuck_check(c)
+      before = history(c)
+
+      assert {:error, :delivery_state_unknown} =
+               send_command(a, %{internal_pending_present: {a.entry, :retry}})
+
+      assert current_entry(a) == a.entry
+      assert {:error, {:already_presented, _}} = reconcile(a, :retry)
+      assert history(c) == before
+    end
+
+    @tag :receipt_r1
+    test "a grouped historical check settles only its primary source", c do
+      [a, x] =
+        insert_pending_items!(Repo.reload!(c.profile), "github", [
+          {c.item["url"], %{"title" => "Review"}},
+          {c.item["url"] <> "#issuecomment-7", %{"title" => "New comment"}}
+        ])
+
+      put_entries(c, %{})
+      c = reservation(c, a)
+      legacy_history(c)
+      item = Map.put(check_item(c), "members", [c.item, x])
+      assert {:ok, :quiet} = dispose_check(c, item)
+      assert outcome(c) == "routed_earlier"
+      assert outcome(%{c | item: x}) == nil
+    end
+
+    for path <- [:router, :direct] do
+      @tag :receipt_r1
+      test "complete #{path} history survives eviction and a generation reset", c do
+        put_entries(c, %{})
+        first = if unquote(path) == :direct, do: direct_reservation(c), else: c
+        assert {:ok, _} = send_command(c, first.cmd)
+        put_entries(c, %{})
+        before = history(c)
+        assert {:ok, :quiet} = dispose_check(c, check_item(c))
+        assert outcome(c) == "routed_earlier"
+        assert current_entry(c) == nil
+        assert history(c) == before
+      end
+    end
+
+    defp recover_views(c, items) do
+      {:ok, conv} = Conversations.get_group_conversation_record(c.ctx.group_id, c.home)
+
+      ProactiveCheck.Delivery.recover_pending_present(
+        c.workspace,
+        c.ctx,
+        c.home,
+        c.profile,
+        conv,
+        items
+      )
+    end
+
+    @tag :receipt_r1
+    test "a newer source can deliver after recovery without replaying or settling the old check",
+         c do
+      c = stuck_check(c)
+      before = history(c)
+      record = Repo.update!(Ecto.Changeset.change(c.item["record"], fingerprint: "version-c"))
+
+      item =
+        Map.merge(check_item(c), %{"sourceVersion" => record.fingerprint, "record" => record})
+
+      assert {[], [], [^item], conv} = recover_views(c, [item])
+
+      assert %{"generation" => 104, "covered_by" => %{"generation" => 102}} =
+               MailInteraction.raw_entry(conv, c.key)
+
+      assert outcome(c) == nil
+      assert history(c) == before
+      assert {:ok, :routed} = dispose_check(c, item)
+      assert current_entry(c)["message_id"] == "version-c"
+    end
+
+    @tag :receipt_r1
+    test "a newer source never replays an unsent reservation", c do
+      item = Map.put(c.item, "sourceVersion", "version-c")
+      assert {[], [], [^item], _} = recover_views(c, [item])
+      assert current_entry(c) == c.entry
+      assert deliveries(c) == []
+    end
+
+    for first <- [true, false] do
+      @tag :receipt_r1
+      test "a historical handoff suppresses another mailbox copy (first #{first})", c do
+        {a, x} = copies(c)
+        legacy_history(a)
+        before = history(c)
+        {:ok, conv} = Conversations.get_group_conversation_record(c.ctx.group_id, c.home)
+        order = if unquote(first), do: [a, x], else: [x, a]
+
+        screened =
+          for copy <- order do
+            item = Map.put(check_item(copy), "arrivedAt", a.item["arrivedAt"])
+            {item, {:ok, {:handoff, item, "Review requested."}}}
+          end
+
+        assert {:ok, :quiet} =
+                 ProactiveCheck.route_screened(
+                   c.workspace,
+                   c.ctx,
+                   c.home,
+                   Repo.reload!(c.profile),
+                   conv,
+                   screened,
+                   SystemsClock.system_time(:millisecond)
+                 )
+
+        assert outcome(a) == "routed_earlier"
+        assert outcome(x) == "duplicate"
+        assert history(c) == before
+      end
+    end
+
+    @tag :receipt_r1
+    test "a historical observation blocks replay of another mailbox reservation", c do
+      {a, x} = copies(c)
+      {_, b} = legacy_history(a)
+      put_entries(c, %{a.key => b, x.key => x.entry})
+      before = history(c)
+      recover_views(c, [x.item, a.item])
+      assert history(c) == before
+      assert outcome(a) == "routed_earlier"
+      assert outcome(x) == "duplicate"
+      assert current_entry(x)["pending"] == nil
+    end
+
+    @tag :receipt_r1
+    test "eviction cannot turn a partial Home append into coverage", c do
+      append_direct(c)
+      put_entries(c, %{})
+      assert {:error, :delivery_state_unknown} = dispose_check(c, check_item(c))
+      assert outcome(c) == nil
+      assert current_entry(c) == nil
+    end
+
+    @tag :receipt_r1
+    test "a lost coverage reply still blocks a fresh copy on the next pass", c do
+      {a, x} = copies(c)
+      a = stuck_check(a)
+      assert {:error, {:already_presented, _}} = reconcile(a, :retry)
+      before = history(c)
+      {recovered, [], _, conv} = recover_views(c, [a.item, x.item])
+      item = check_item(x)
+
+      assert {:ok, :quiet} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 Repo.reload!(c.profile),
+                 conv,
+                 [{item, {:ok, {:handoff, item, "Review requested."}}}],
+                 SystemsClock.system_time(:millisecond),
+                 3,
+                 recovered: recovered
+               )
+
+      assert outcome(x) == "duplicate"
+      assert history(c) == before
+    end
+
+    @tag :receipt_r1
+    test "complete Router and Home receipts for one observation settle together", c do
+      assert {:ok, _} = send_command(c, c.cmd)
+      put_entries(c, %{})
+      a = direct_reservation(c)
+      # Reproduce a second writer with the same wire identity and a different command.
+      cmd =
+        a.cmd
+        |> Map.update!("request_id", &String.replace_prefix(&1, "check:", ""))
+        |> put_in(["direct_home", "client_request_prefix"], "proactive-direct:check:")
+
+      assert {:ok, _} = send_command(c, cmd)
+      advance_to_b(a, 1)
+
+      pending =
+        reservation(c, c.item, %{"generation" => 2, "direct_home" => a.cmd["direct_home"]})
+
+      put_reservation(c, c.key, pending.entry)
+      before = history(c)
+      assert {:error, {:already_presented, _}} = reconcile(pending, :retry)
+      assert current_entry(c)["pending"] == nil
+      assert history(c) == before
+    end
+
+    for {action, state} <- [{"handled", "handled"}, {"snooze", "snoozed"}] do
+      @tag :receipt_r1
+      test "historical recovery lets the owner action #{action} proceed", c do
+        c = stuck_check(c)
+        before = deliveries(c)
+
+        assert {:ok, %{"generation" => 105, "state" => unquote(state)}} =
+                 HomeMail.action(c.user, %{}, c.ctx.group_id, %{
+                   "key" => c.key,
+                   "generation" => 104,
+                   "action" => unquote(action),
+                   "request_id" => "owner-action",
+                   "run_at" => SystemsClock.system_time(:millisecond) + 300_000
+                 })
+
+        assert deliveries(c) == before
+        assert fallback_jobs() == []
+      end
+    end
+
+    @tag :historical_check
+    test "a returning observation settles without replacing B or sending another notification",
+         c do
+      {_, b} = legacy_history(c)
+      before = history(c)
+      assert {:ok, :quiet} = dispose_check(c, check_item(c))
+      assert outcome(c) == "routed_earlier"
+      assert current_entry(c) == b
+      assert history(c) == before
+    end
+
+    @tag :historical_check
+    test "an earlier Router event covers the same check across delivery modes", c do
+      assert {:ok, _} = send_command(c, c.cmd)
+      b = advance_to_b(c, 1)
+      before = history(c)
+      assert {:ok, :quiet} = dispose_check(c, check_item(c))
+      assert outcome(c) == "routed_earlier"
+      assert current_entry(c) == b
+      assert history(c) == before
+    end
+
+    @tag :historical_check
+    test "a later copy with complete historical delivery wins the probe before an unsent copy",
+         c do
+      [unsent, covered] = ordered_copies(c)
+      covered = stuck_check(covered)
+      put_entries(c, %{unsent.key => unsent.entry, covered.key => covered.entry})
+      before = history(c)
+      assert {:ok, _} = consume_copies(c)
+      assert outcome(covered) == "routed_earlier"
+      assert outcome(unsent) == "duplicate"
+      assert current_entry(unsent)["pending"] == nil
+      assert history(c) == before
+    end
+
+    @tag :historical_check
+    test "coverage cannot bypass another reservation or clear a changed snapshot", c do
+      c = stuck_check(c)
+      before = history(c)
+      changed = put_in(c.entry, ["changed_at"], c.entry["changed_at"] + 1)
+      put_reservation(c, c.key, changed)
+      assert {:error, :mail_source_changed} = reconcile(c, :retry)
+      assert {:error, :mail_operation_pending} = send_command(c, Map.delete(c.cmd, "direct_home"))
+      assert current_entry(c) == changed
+      assert history(c) == before
+    end
+
+    @tag :historical_check
+    test "a failed coverage commit leaves the reservation and source available for retry", c do
+      c = stuck_check(c)
+      before = history(c)
+      assert {:error, :unavailable} = fail_commit(c, fn -> reconcile(c, :retry) end)
+      assert current_entry(c) == c.entry
+      assert outcome(c) == nil
+      assert {:ok, _} = consume_copies(c)
+      assert outcome(c) == "routed_earlier"
+      assert history(c) == before
+    end
+
+    @tag :historical_check
+    test "a context for a different observation cannot prove coverage", c do
+      c = stuck_check(c)
+      before = history(c)
+
+      changed =
+        c.entry
+        |> Map.put("message_id", "another")
+        |> put_in(["pending", "command", "message_id"], "another")
+
+      put_reservation(c, c.key, changed)
+
+      for mode <- [:probe, :retry, %{"kind" => "duplicate"}] do
+        assert {:error, :delivery_state_unknown} = reconcile(%{c | entry: changed}, mode)
+      end
+
+      assert current_entry(c) == changed
+      assert history(c) == before
+    end
+
+    for code <- [true, false] do
+      @tag :historical_check
+      test "direct delivery freezes its generation and recognizes its context (code #{code})",
+           c do
+        put_entries(c, %{})
+        item = check_item(c, unquote(code))
+        assert {:ok, :routed} = dispose_check(c, item)
+        assert [message] = deliveries(c)
+        prefix = if unquote(code), do: "proactive-code:", else: "proactive-direct:"
+        assert message["client_request_id"] == prefix <> c.cmd["request_id"]
+        assert message["metadata"]["generation"] == 1
+        b = advance_to_b(c, 1)
+        before = history(c)
+        Repo.update!(Ecto.Changeset.change(Repo.reload!(c.item["record"]), attention: nil))
+        assert {:ok, :quiet} = dispose_check(c, item)
+        assert outcome(c) == "routed_earlier"
+        assert current_entry(c) == b
+        assert history(c) == before
+      end
+    end
+
+    for text <- ["Different review", "Review requested"] do
+      @tag :historical_check
+      test "a stuck legacy reservation settles from complete history with #{text}", c do
+        c = stuck_check(c, unquote(text))
+        before = history(c)
+        assert {:ok, true} = reconcile(c, :probe)
+        assert current_entry(c) == c.entry
+        assert {:ok, _} = consume_copies(c)
+        assert outcome(c) == "routed_earlier"
+        entry = current_entry(c)
+        assert %{"generation" => 104, "covered_by" => %{"generation" => 102}} = entry
+
+        assert Map.take(entry, ~w(request_id last_command assessment)) ==
+                 Map.take(c.entry, ~w(request_id last_command assessment))
+
+        assert entry["assessment"]["cost"] == "Review blocked"
+
+        for field <- ~w(pending home_message_id presented_seq advised_text),
+            do: assert(is_nil(entry[field]))
+
+        refute Map.has_key?(MailInteraction.public(entry), "covered_by")
+        assert {:error, :mail_source_changed} = reconcile(c, :retry)
+        assert history(c) == before
+      end
+    end
+
+    @tag :historical_check
+    test "a lost coverage reply settles on the next check and leaves a new version deliverable",
+         c do
+      c = stuck_check(c)
+      before = history(c)
+      assert {:error, {:already_presented, _}} = reconcile(c, :retry)
+      assert {:error, {:already_presented, _}} = send_command(c, c.cmd)
+      assert outcome(c) == nil
+      assert {:ok, _} = consume_copies(c)
+      assert outcome(c) == "routed_earlier"
+      assert history(c) == before
+
+      record =
+        Repo.update!(
+          Ecto.Changeset.change(Repo.reload!(c.item["record"]),
+            fingerprint: "observation-c",
+            attention: nil
+          )
+        )
+
+      assert {:ok, :quiet} = dispose_check(c, check_item(c))
+      assert outcome(c) == nil
+
+      item =
+        Map.merge(check_item(c), %{"sourceVersion" => record.fingerprint, "record" => record})
+
+      assert {:ok, :routed} = dispose_check(c, item)
+      assert %{"generation" => 105, "message_id" => "observation-c"} = current_entry(c)
+      assert current_entry(c)["covered_by"] == nil
+      assert length(deliveries(c)) == 3
+    end
+
+    for kind <- ["resolved", "duplicate"] do
+      @tag :historical_check
+      test "a #{kind} close cancels a covered pending check", c do
+        c = stuck_check(c)
+        before = history(c)
+
+        assert {:ok, %{"state" => "handled", "generation" => 105}} =
+                 reconcile(c, %{"kind" => unquote(kind)})
+
+        assert current_entry(c)["pending"] == nil
+        assert current_entry(c)["home_message_id"] == nil
+        assert history(c) == before
+      end
+    end
+
+    for generation <- [nil, 1] do
+      @tag :historical_check
+      test "a Home append before context requires the original fingerprint (generation #{inspect(generation)})",
+           c do
+        put_entries(c, %{})
+        original = direct_reservation(c)
+        direct = original.cmd["direct_home"]
+
+        direct =
+          if unquote(generation) == 1,
+            do: put_in(direct, ["metadata", "generation"], 1),
+            else: direct
+
+        c = reservation(c, c.item, %{"direct_home" => direct})
+        put_reservation(c, c.key, c.entry)
+
+        msg = append_reserved_home(c)
+
+        changed =
+          put_in(c.entry, ["pending", "command", "direct_home", "content"], [
+            %{"type" => "text", "text" => "Changed"}
+          ])
+
+        put_reservation(c, c.key, changed)
+
+        for mode <- [:probe, :retry, %{"kind" => "resolved"}] do
+          assert {:error, :delivery_state_unknown} = reconcile(%{c | entry: changed}, mode)
+        end
+
+        assert current_entry(c) == changed
+        put_reservation(c, c.key, c.entry)
+        assert {:ok, _} = reconcile(c, :retry)
+        assert current_entry(c)["home_message_id"] == msg["message_id"]
+        assert current_entry(c)["pending"] == nil
+        {messages, _} = history(c)
+        assert [_, _] = messages
+        assert length(deliveries(c)) == 1
+        assert List.last(messages)["metadata"]["home_message_id"] == msg["message_id"]
+        put_reservation(c, c.key, c.entry)
+        assert {:ok, _} = reconcile(c, :retry)
+        assert {^messages, _} = history(c)
+      end
+    end
+
     defp deliveries(c) do
       {:ok, messages} = Conversations.list_group_conversation_messages(c.ctx.group_id, c.home)
 
@@ -3328,10 +4052,10 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       do: ProactiveCheck.consume(c.workspace, c.ctx, c.home, Repo.reload!(c.profile))
 
     # Forward the owner's calls unchanged except for the first final write after append.
-    defp fail_commit(c, run) do
+    defp fail_commit(c, run, failure \\ 1) do
       {:ok, actor} = SalixIM.ConversationPlacement.ensure_started(c.ctx.group_id, c.home)
       store = :sys.get_state(actor).store_pid
-      proxy = SystemsRuntime.Proc.spawn_link(fn -> forward_store(store, true) end)
+      proxy = SystemsRuntime.Proc.spawn_link(fn -> forward_store(store, failure) end)
       :sys.replace_state(actor, &%{&1 | store_pid: proxy})
 
       try do
@@ -3342,18 +4066,27 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       end
     end
 
-    defp forward_store(store, fail?) do
+    defp forward_store(store, failure) do
       receive do
         :stop ->
           :ok
 
-        {:"$gen_call", from, {:update, _}} when fail? ->
+        {:"$gen_call", _, {:update, _}} = request when failure == 2 ->
+          SystemsRuntime.Proc.send(store, request)
+          forward_store(store, 1)
+
+        {:"$gen_call", from, {:update, _}} when failure == 1 ->
           SystemsRuntime.Server.reply(from, {:error, :unavailable})
-          forward_store(store, false)
+          forward_store(store, nil)
+
+        {:"$gen_call", from, {:append_message, %{"actor_type" => "system"}, _}}
+        when failure == :context ->
+          SystemsRuntime.Server.reply(from, {:error, :unavailable})
+          forward_store(store, nil)
 
         request ->
           SystemsRuntime.Proc.send(store, request)
-          forward_store(store, fail?)
+          forward_store(store, failure)
       end
     end
 

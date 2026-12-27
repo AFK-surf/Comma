@@ -148,10 +148,12 @@ defmodule CommaWeb.RecommendationRuntime do
              Recommendations.record_source_evidence(run_id, collection.facts, collection.failures),
            # A dismissed item is no reference, so the model cannot select it.
            evidence = undismissed(profile, run.source_evidence, collection.facts),
+           locale = routine_locale(workspace, profile.user_id, run),
            context =
              collection
              |> MemberSourceIngest.context(evidence)
-             |> CommaWeb.ProactiveRoutine.prioritize_candidates(workspace),
+             |> CommaWeb.ProactiveRoutine.prioritize_candidates(workspace)
+             |> Map.put(:locale, locale),
            remaining = RecommendationGenerate.remaining_ms(run),
            true <- remaining > 0,
            {:ok, draft, metadata} <-
@@ -165,7 +167,6 @@ defmodule CommaWeb.RecommendationRuntime do
              ),
            {draft, briefs, metadata} =
              author_cards(workspace, profile, run, context, draft, evidence, metadata),
-           locale = Comma.Accounts.locale(profile.user_id),
            {:ok, snapshot} <-
              RecommendationDraft.compile(
                draft,
@@ -368,6 +369,31 @@ defmodule CommaWeb.RecommendationRuntime do
   defp current_subject?(workspace, user_id, source, subject),
     do:
       CommaWeb.RecommendationMemberIdentity.resolve(workspace, user_id, source) == {:ok, subject}
+
+  defp routine_locale(workspace, user_id, run) do
+    locale = Comma.Accounts.locale(user_id)
+
+    case run do
+      %{trigger: "agent_tool", source_message_id: "locale:" <> _} -> locale
+      _ -> home_locale(workspace, user_id, locale)
+    end
+  end
+
+  defp home_locale(workspace, user_id, fallback) do
+    group_id = workspace["default_group_id"]
+
+    with true <- CommaWeb.ProactiveOwner.personal_workspace_owner?(workspace, user_id),
+         {:ok, group} <- SalixIM.GroupDirectory.get_group(group_id, workspace["salix_tenant_id"]),
+         {:ok, home} <- SalixIM.ConversationIds.group_router(group) do
+      CommaWeb.ProactiveOwnerContext.resolve_home_locale(group_id, home, [], fallback)
+    else
+      _ -> fallback
+    end
+  rescue
+    _ -> fallback
+  catch
+    :exit, _ -> fallback
+  end
 
   defp render(workspace, profile, run, collection, context, remaining) do
     if Comma.RecommendationMemberSelection.candidates(context) == [] do

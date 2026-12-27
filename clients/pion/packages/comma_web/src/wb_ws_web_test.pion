@@ -1,0 +1,133 @@
+// Unit tests for Browser Whiteboard Realtime WebSocket wiring (`wb_ws_web.pion`):
+// covers Open/Send/Frame/Close full lifecycle via an injectable `WebWbWsPort`,
+// URL trust validation, close reason scrubbing, unavailable port immediate fallback,
+// late event suppression after close, and `WebApp` integration without `"unsupported"` spin.
+
+import "comma_core"
+
+fn recording_wb_ws_port(log : Array[String]) -> WebWbWsPort {
+  WebWbWsPort::{
+    open: fn(id : Int, url : String, protocol : String) -> Bool {
+      log.push("open:" + id.to_string() + ":" + url + ":" + protocol)
+      true
+    },
+    send: fn(id : Int, text : String) -> Bool {
+      log.push("send:" + id.to_string() + ":" + text)
+      true
+    },
+    close: fn(id : Int) {
+      log.push("close:" + id.to_string())
+    },
+  }
+}
+
+fn unavailable_wb_ws_port() -> WebWbWsPort {
+  WebWbWsPort::{
+    open: fn(_id : Int, _url : String, _protocol : String) -> Bool { false },
+    send: fn(_id : Int, _text : String) -> Bool { false },
+    close: fn(_id : Int) { () },
+  }
+}
+
+test "wb ws URL validation allows trusted wss and loopback dev ws, rejects untrusted" {
+  debug_assert(is_trusted_wb_ws_url("wss://salix.comma.surf/v1/comma/whiteboard-realtime?ticket=tk1"), "prod wss allowed")
+  debug_assert(is_trusted_wb_ws_url("wss://salix-staging.comma.surf/v1/comma/whiteboard-realtime?ticket=tk1"), "staging wss allowed")
+  debug_assert(is_trusted_wb_ws_url("wss://custom.example.test/v1/comma/whiteboard-realtime", api_origin="https://custom.example.test"), "api origin wss allowed")
+  debug_assert(is_trusted_wb_ws_url("ws://127.0.0.1:4000/v1/comma/whiteboard-realtime?ticket=t", page_origin="http://127.0.0.1:8080"), "loopback ws allowed on loopback page")
+  debug_assert(!is_trusted_wb_ws_url("ws://127.0.0.1:4000/v1/comma/whiteboard-realtime", api_origin="https://salix-staging.comma.surf", page_origin="https://app-staging.comma.surf"), "loopback ws rejected on https")
+  debug_assert(!is_trusted_wb_ws_url("wss://evil.example.com/v1/comma/whiteboard-realtime", api_origin="https://salix-staging.comma.surf", page_origin="https://app-staging.comma.surf"), "evil wss rejected")
+  debug_assert(!is_trusted_wb_ws_url("http://salix.comma.surf/v1/comma/whiteboard-realtime"), "http scheme rejected")
+  debug_assert(!is_trusted_wb_ws_url(""), "empty rejected")
+}
+
+test "scrub_wb_ws_reason strips URL and ticket query" {
+  let url = "wss://salix-staging.comma.surf/v1/comma/whiteboard-realtime?ticket=secret_123"
+  let scrubbed = scrub_wb_ws_reason("failed connecting to " + url, url)
+  debug_assert(!scrubbed.contains("secret_123"), "ticket stripped")
+  debug_assert(!scrubbed.contains("?ticket="), "query stripped")
+}
+
+test "WebWbWsState open/send/frame/close full lifecycle and late-event suppression" {
+  let log : Array[String] = []
+  let st = WebWbWsState::new(recording_wb_ws_port(log))
+  let url = "wss://salix-staging.comma.surf/v1/comma/whiteboard-realtime?ticket=tk_abc"
+
+  // Open succeeds asynchronously -> None immediate input, active registered.
+  let open_res = st.open(7, url, "https://salix-staging.comma.surf", "https://app-staging.comma.surf")
+  debug_assert(open_res is None, "open succeeded asynchronously")
+  debug_assert(log.length() == 1 && log[0] == "open:7:" + url + ":whiteboard.realtime", "open invoked with subprotocol")
+
+  // Inbound opened event passes through.
+  match st.on_message("{\"kind\":\"opened\",\"id\":7}") {
+    Some(comma_core::Input::WhiteboardWsOpened(id)) => debug_assert(id == 7, "opened id matches")
+    _ => debug_assert(false, "expected WhiteboardWsOpened")
+  }
+
+  // Send forwards text frame while active.
+  st.send(7, "{\"type\":\"ping\"}")
+  debug_assert(log.length() == 2 && log[1] == "send:7:{\"type\":\"ping\"}", "send forwarded")
+
+  // Inbound text frame passes through.
+  match st.on_message("{\"kind\":\"frame\",\"id\":7,\"text\":\"{\\\"type\\\":\\\"pong\\\",\\\"server_now_ms\\\":12345}\"}") {
+    Some(comma_core::Input::WhiteboardWsFrame(id, txt)) => {
+      debug_assert(id == 7, "frame id matches")
+      debug_assert(txt.contains("pong"), "frame payload preserved")
+    }
+    _ => debug_assert(false, "expected WhiteboardWsFrame")
+  }
+
+  // Inbound closed event removes active entry and scrubs ticket from reason.
+  match st.on_message("{\"kind\":\"closed\",\"id\":7,\"code\":1006,\"reason\":\"drop " + url + "\"}") {
+    Some(comma_core::Input::WhiteboardWsClosed(id, code, reason)) => {
+      debug_assert(id == 7 && code == 1006, "closed id and code match")
+      debug_assert(!reason.contains("tk_abc"), "ticket scrubbed from close reason")
+    }
+    _ => debug_assert(false, "expected WhiteboardWsClosed")
+  }
+
+  // Late frames and sends after close are dropped.
+  debug_assert(st.on_message("{\"kind\":\"frame\",\"id\":7,\"text\":\"late\"}") is None, "late frame dropped")
+  st.send(7, "late_send")
+  debug_assert(log.length() == 2, "send after close ignored")
+
+  // Explicit close invokes port.close and suppresses late events.
+  debug_assert(st.open(8, url, "https://salix-staging.comma.surf", "https://app-staging.comma.surf") is None, "second open ok")
+  st.close(8)
+  debug_assert(log[log.length() - 1] == "close:8", "port.close invoked")
+  debug_assert(st.on_message("{\"kind\":\"opened\",\"id\":8}") is None, "late opened dropped after close")
+}
+
+test "WebWbWsState rejects untrusted URL and handles unavailable port immediately" {
+  let st = WebWbWsState::new(unavailable_wb_ws_port())
+  match st.open(1, "wss://evil.example.com/v1/comma/whiteboard-realtime", "https://salix-staging.comma.surf", "https://app-staging.comma.surf") {
+    Some(comma_core::Input::WhiteboardWsClosed(1, 0, reason)) => debug_assert(reason == "untrusted_ws_url", "untrusted rejected")
+    _ => debug_assert(false, "expected untrusted_ws_url close")
+  }
+  match st.open(2, "wss://salix-staging.comma.surf/v1/comma/whiteboard-realtime?ticket=t", "https://salix-staging.comma.surf", "https://app-staging.comma.surf") {
+    Some(comma_core::Input::WhiteboardWsClosed(2, 0, reason)) => debug_assert(reason == "unavailable", "unavailable port closes immediately")
+    _ => debug_assert(false, "expected unavailable close")
+  }
+}
+
+test "WebApp routes BoardWsConnect / BoardWsSend / BoardWsClose through WebWbWsPort without unsupported fallback" {
+  let log : Array[String] = []
+  let app = WebApp::new(
+    "https://salix-staging.comma.surf",
+    42L,
+    fn(_s) { () },
+    page_origin="https://app-staging.comma.surf",
+    wb_ws_port=Some(recording_wb_ws_port(log)),
+  )
+  let ws_url = "wss://salix-staging.comma.surf/v1/comma/whiteboard-realtime?ticket=tk_live"
+  // Directly exercise WebApp::run for WhiteboardWsOpen / Send / Close (replaces old "unsupported" stub).
+  app.run(comma_core::Effect::WhiteboardWsOpen(19, ws_url))
+  debug_assert(log.length() == 1 && log[0] == "open:19:" + ws_url + ":whiteboard.realtime", "WebApp opened WS via port")
+  debug_assert(app.inputs.length() == 0, "no synchronous unsupported close queued")
+
+  app.on_wb_ws_message("{\"kind\":\"opened\",\"id\":19}")
+  app.run(comma_core::Effect::WhiteboardWsSend(19, "{\"type\":\"ping\"}"))
+  debug_assert(log.length() == 2 && log[1] == "send:19:{\"type\":\"ping\"}", "WebApp forwarded send")
+  app.on_wb_ws_message("{\"kind\":\"frame\",\"id\":19,\"text\":\"{\\\"type\\\":\\\"pong\\\",\\\"server_now_ms\\\":9000}\"}")
+  app.run(comma_core::Effect::WhiteboardWsClose(19))
+  debug_assert(log.length() == 3 && log[2] == "close:19", "WebApp forwarded close")
+}

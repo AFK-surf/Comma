@@ -211,6 +211,21 @@ fn native_given_up(w : World, host : String, port : Int, after : Int, each_ms : 
   (native_ended_as(said, if after >= 0 { Some(at) } else { None }, ended, each_ms), if late > 0L { late } else { 0L })
 }
 
+// The handles open once the lookups nobody waits for have ended by themselves: a count that stopped falling, or is no more
+// than `most`, or the one there is when the time is up (`late`).
+fn native_settled(most : Int, handles : () -> Int, late : () -> Bool, pause : () -> Unit) -> Int {
+  let mut n = handles()
+  let mut still = 0
+  for _ in 0..<150 {
+    if n <= most || still >= 10 || late() { break }
+    pause()
+    let now = handles()
+    still = if now < n { 0 } else { still + 1 }
+    n = now
+  }
+  n
+}
+
 struct NativeCancels {
   tries : Int
   slowest_ms : Int64
@@ -266,19 +281,7 @@ fn native_cancels(
           }
         }
       }
-      // The lookups nobody waits for end by themselves: a count that stopped falling, or is no more than `most`.
-      let settled = fn(most : Int) -> Int {
-        let mut n = native_handles()
-        let mut still = 0
-        for _ in 0..<150 {
-          if n <= most || still >= 10 || late() { break }
-          sleep_ms(w, 100)
-          let now = native_handles()
-          still = if now < n { 0 } else { still + 1 }
-          n = now
-        }
-        n
-      }
+      let settled = fn(most : Int) -> Int { native_settled(most, native_handles, late, fn() -> Unit { sleep_ms(w, 100) }) }
       // (the same once first: what the system opens for good is open then, and only what each request leaves is counted)
       batch(false)
       held = settled(0)

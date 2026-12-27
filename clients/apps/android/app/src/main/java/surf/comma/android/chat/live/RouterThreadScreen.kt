@@ -171,6 +171,7 @@ internal class RouterThreadScreen(
             .then(TaskRefCardLayout(TaskTheme(activity), activity.getString(R.string.chat_task_ref), UiSansTypeface)
             .then(QuestionCardLayout(activity, interactive = cards != null))
             .then(AgentRequestCardLayout(activity))
+            .then(surf.comma.android.dynamicui.DynamicUiCardLayout(activity))
             .then(ThreadRepliesLayout(activity))),
         bubbles = true,
     )
@@ -323,13 +324,14 @@ internal class RouterThreadScreen(
                 val attachments = cards?.chat?.map { chat ->
                     if (sameRouterChat(chat.scope, scope)) chat.questionAttachments else emptyMap()
                 }?.distinctUntilChanged() ?: flowOf(emptyMap())
-                combine(threads.thread(scope, rootMessageId), images, requests, attachments) { detail, shown, all, attached ->
+                val pictures = surf.comma.android.dynamicui.DynamicUiPictures.get().version
+                combine(threads.thread(scope, rootMessageId), images, requests, attachments, pictures) { detail, shown, all, attached, drawn ->
                     // Requests read for another account, Workspace or conversation are not this thread's; of the Router
                     // conversation's requests, the thread shows those its own messages asked for.
                     val asked = detail.messages.mapTo(HashSet()) { it.messageId }.apply { detail.root?.let { add(it.messageId) } }
                     val own = all.takeIf { sameRouterChat(it.scope, scope) && it.conversationId == scope.conversationId }
                         ?.requests.orEmpty().filter { it.sourceMessageId in asked }
-                    detail to CardsShown(shown, own, attached)
+                    detail to CardsShown(shown, own, attached, drawn)
                 }.conflate().collect { (detail, cardsShown) ->
                     shownCards = cardsShown
                     render(detail)
@@ -524,6 +526,8 @@ internal class RouterThreadScreen(
         val images: QuestionImagesShown = QuestionImagesShown(),
         val requests: List<AgentRequest> = emptyList(),
         val attachments: Map<String, List<DraftAttachment>> = emptyMap(),
+        /** Grows with each generated card drawn, whose row then takes the card's height. */
+        val pictures: Int = 0,
     )
 
     private companion object {

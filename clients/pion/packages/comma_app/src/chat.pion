@@ -2192,6 +2192,8 @@ pub fn message_node(parent : view::View, m : comma_app_state::Message, tasks : A
             match msg_id {
               Some(_) =>
                 extras.switch_by(read_id, fn(es : view::View, id : String) -> Unit {
+                  // (as wide as their column, so a file card in place of a picture is cut to it (`max-width: 100%`))
+                  let _ = es.fills_across(view::Live::Is(true))
                   if id != "" {
                     message_files_node(es, mdl, id, mine=true, other~, section~)
                   }
@@ -2256,6 +2258,8 @@ pub fn message_node(parent : view::View, m : comma_app_state::Message, tasks : A
                   match msg_id {
                     Some(_) =>
                       extras.switch_by(read_id, fn(es : view::View, id : String) -> Unit {
+                        // (as wide as their column, so a file card in place of a picture is cut to it (`max-width: 100%`))
+                        let _ = es.fills_across(view::Live::Is(true))
                         if id != "" {
                           message_files_node(es, mdl, id, mine=true, other~, section~)
                         }
@@ -5790,6 +5794,12 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
       _ => None
     }
     match model {
+      Some(mdl) if tail => {
+        let _ = ChatImageSkelTracker::attach(frame, mdl, thread, messages)
+      }
+      _ => ()
+    }
+    match model {
       Some(mdl) => {
         frame.reacts(fn() { let out : Array[String] = []; for c in mdl.more.changes.get() { if c.0.starts_with("send:") && c.1.starts_with("failed:") { out.push(c.0.slice(5, c.0.length())) } }; out }, fn(ids : Array[String]) { failed.set(ids) })
         frame.reacts(fn() { let out : Array[String] = []; for f in mdl.more.chat_files.get() { if !out.contains(f.message) { out.push(f.message) } }; out }, fn(ids : Array[String]) { with_files.set(ids) })
@@ -7901,10 +7911,33 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
     // (scrolled within 240 of its top while the server has older messages and none is being read, the page before is
     // asked for (useConversationTurnWindow.ts `loadOlderThresholdPx`); come in over what is read, what is read stays put)
     let older : Option[(Double, () -> Bool, () -> Unit)] = match model {
-      Some(mdl) if thread != "" =>
-        Some((1.0, fn() {
-          (match chat_live_of(mdl, thread) { Some(l) => l.older; None => false }) && sc.drawn(frame.tree) <= older_threshold
-        }, fn() { mdl.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadOlder(thread)))) }))
+      Some(mdl) if thread != "" => {
+        // A failed read makes older available again at the same cursor. Ask once per cursor on this visit to
+        // the top. Watch the way out separately: near_top stops checking as soon as the list is far enough away.
+        let asked_from : signals::Signal[Option[String]] = signals::signal(None)
+        frame.reacts(fn() { asked_from.get().is_some() && sc.drawn(frame.tree) > older_threshold }, fn(away) {
+          if away { asked_from.set(None) }
+        })
+        // Home can show a different conversation in the same scroll view.
+        if thread == "home" {
+          frame.reacts(chain_scope, fn(_) { asked_from.set(None) }, at_start=false)
+        }
+        // The core can go straight on past a page with no visible messages. Remember the cursor it is
+        // reading then too, so a failure on that page does not ask for it a second time.
+        frame.reacts(fn() -> Option[String] {
+          guard asked_from.get() is Some(prev) && chat_live_of(mdl, thread) is Some(l) && !l.older && l.older_cursor != prev else { return None }
+          Some(l.older_cursor)
+        }, fn(from) { if from.is_some() { asked_from.set(from) } })
+        let wanted = fn() -> Option[String] {
+          guard chat_live_of(mdl, thread) is Some(l) && l.older && sc.drawn(frame.tree) <= older_threshold else { return None }
+          if asked_from.get() == Some(l.older_cursor) { None } else { Some(l.older_cursor) }
+        }
+        Some((1.0, fn() { wanted().is_some() }, fn() {
+          guard signals::untracked(wanted) is Some(from) else { return }
+          asked_from.set(Some(from))
+          mdl.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadOlder(thread))))
+        }))
+      }
       _ => None
     }
     // (the reply lines of the blocks in sight, drawn again as it scrolls; under the blocks, as `.comma-chat-reply-lines`
@@ -7952,6 +7985,7 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
               // Home's line stays over its proposals and chips, by its newest reply)
               if thread == "home" {
                 activity_slot(col, mdl, thread, messages, sc)
+                chat_image_skeleton_slot(col, mdl, thread, messages)
                 computer_use_inline_card(col, mdl, thread, inline?=cu)
                 // (the proposals no dated reply owns wait on the newest turn)
                 col.switch_by(fn() { proposals_at("") }, fn(s : view::View, ps : Array[comma_app_state::LabelProposalRow]) -> Unit {
@@ -7961,6 +7995,7 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
               } else {
                 suggestion_chips(col, mdl, thread)
                 activity_slot(col, mdl, thread, messages, sc)
+                chat_image_skeleton_slot(col, mdl, thread, messages)
                 computer_use_inline_card(col, mdl, thread, inline?=cu)
               }
             })
@@ -8162,7 +8197,9 @@ fn selection_quote_bar(frame : view::View, lane : view::View, m : comma_app_stat
 /// (its words its own, of no thread: an area of a PDF asked about). In an archived Task it is off (AiInput's `disabled`): its
 /// words still read, dimmed, nothing typed, pasted, dropped, dictated or sent. The screens' selections staged with their pictures go
 /// folded after its words (`compose_with_screen_notes`).
-pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) -> Unit, placeholder~ : String = msg("chat_composer_placeholder"), model? : comma_app_state::AppModel, thread~ : String = "home", keeps_draft~ : Bool = true, lead? : (view::View, () -> Option[comma_ui::Layer]) -> Unit, sends_empty~ : Bool = false, voice~ : Bool = true, dictates? : comma_app_state::AppModel, clears_on_send~ : Bool = true, attach~ : Bool = true, accepts? : (String) -> Bool, pending~ : () -> Bool = fn() { false }, on_shell? : (view::View) -> Unit) -> view::View {
+pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) -> Unit, placeholder? : String, model? : comma_app_state::AppModel, thread~ : String = "home", keeps_draft~ : Bool = true, lead? : (view::View, () -> Option[comma_ui::Layer]) -> Unit, sends_empty~ : Bool = false, voice~ : Bool = true, dictates? : comma_app_state::AppModel, clears_on_send~ : Bool = true, attach~ : Bool = true, accepts? : (String) -> Bool, pending~ : () -> Bool = fn() { false }, on_shell? : (view::View) -> Unit) -> view::View {
+  // (its own words, followed as the language is switched: it is made once)
+  let hint = fn() { match placeholder { Some(p) => p; None => msg("chat_composer_placeholder") } }
   let m = match model { Some(x) => x; None => detached_model() }
   let heard = match dictates { Some(x) => x; None => m }
   let hears = model.is_some() || dictates is Some(_)
@@ -8704,7 +8741,6 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
     inner,
     field,
     look=fn(s : String) { (s, wave.ink.get()) },
-    placeholder=placeholder,
     min_lines=1,
     // (`AI_INPUT_SMALL_TEXTAREA_MAX_HEIGHT_PX` is six lines; fewer in a window too short for them, Quick Chat's)
     max_lines_by=fn() {
@@ -8780,11 +8816,11 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
           } else if thread != "home" && m.is_together(thread) {
             together_placeholder(m, thread)
           } else {
-            placeholder
+            hint()
           }
       }
     },
-    label=placeholder,
+    label_by=hint,
     disabled=off,
     read_only_by=voice_busy,
   )
@@ -10629,6 +10665,8 @@ fn staged_image(key : String) -> String {
 // are none. A picture that is here opens the preview over all of them; closed, the words have the keyboard again.
 fn staged_row(shell : view::View, field : ui::Field, m : comma_app_state::AppModel, thread : String, layer : () -> Option[comma_ui::Layer], expand : (Int) -> Unit) -> Unit {
   let files = fn() { staged_files(m, thread) }
+  // (While the Task is being made, its files are those it goes with: none is taken away)
+  let sending = fn() { thread == comma_app_state::new_task_thread && m.new_task.get() is Some(d) && d.stage == comma_app_state::NewTaskStage::NewTaskStarting }
   // (a conversation's picture waiting to go has the media menu too (ConversationView.tsx's composer lies in its route):
   // New task's lies in none)
   let menus = if thread == comma_app_state::new_task_thread { None } else { Some(ChatMenus::new(m, thread, shell)) }
@@ -10718,7 +10756,7 @@ fn staged_row(shell : view::View, field : ui::Field, m : comma_app_state::AppMod
           }
           _ => ()
         }
-        staged_tile(v, m, f, preview, expand)
+        staged_tile(v, m, f, preview, expand, held=sending)
       }, at_once=true)
     }, label=msg("ui_ai_attachments"))
   })
@@ -10758,7 +10796,7 @@ fn upload_progress_text(sent : Int64, total : Int64) -> String {
 
 // (a file's tile in the row: a picture's 80 × 80 through its upload (MediaAttachmentTile), any other file's card
 // (FileAttachment), and its remove button over its corner)
-fn staged_tile(v : view::View, m : comma_app_state::AppModel, file : signals::Signal[StagedFile], preview : (String) -> Unit, expand : (Int) -> Unit) -> Unit {
+fn staged_tile(v : view::View, m : comma_app_state::AppModel, file : signals::Signal[StagedFile], preview : (String) -> Unit, expand : (Int) -> Unit, held~ : () -> Bool) -> Unit {
   let f = signals::untracked(fn() { file.get() })
   // (a staged text's card is a snippet's `w-60`)
   let _ = v.width(view::Live::Is(Some(if f.image { staged_tile_height } else if f.refusal != "" || f.snippet >= 0 || f.key.starts_with(comma_app_state::passage_prefix) { comma_ui::tw(60.0) } else { comma_ui::tw(40.0) }))).height(view::Live::Is(Some(staged_tile_height))).shrink(view::Live::Is(0.0))
@@ -10890,6 +10928,9 @@ fn staged_tile(v : view::View, m : comma_app_state::AppModel, file : signals::Si
     let _ = x.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_sm), Some(comma_tokens::space_sm), None)).alpha(view::Live::By(fn() { seen.shown(x) }))
     opens_no_menu(x)
     let _ = plain_button(x, fn() { msg("ui_ai_remove_attachment", args=[("name", f.name)]) }, fn() {
+      if signals::untracked(held) {
+        return
+      }
       for p in signals::untracked(fn() { preparing_files.get() }) {
         if p.key == f.key {
           report_preparing_outcome(f.key, PreparingOutcome::Failed)
@@ -11197,7 +11238,7 @@ fn mem_key(key : String) -> String {
 /// `onCopy`): a lone one has its Copy toolbar and the preview its Copy, each putting the whole picture on the clipboard
 /// and saying so (`copyWithFeedback`: "Copied", or "Couldn’t copy"). Each has its own size (`natural`), read of its
 /// bytes as they come, never as a frame is drawn.
-pub fn chat_pictures_node(parent : view::View, pics : Array[(Option[String], String)], model? : comma_app_state::AppModel, start~ : Bool = true, copyable~ : Bool = false, natural~ : (Bytes) -> (Double, Double) = picture_natural, generated~ : Bool = false) -> view::View {
+pub fn chat_pictures_node(parent : view::View, pics : Array[(Option[String], String)], model? : comma_app_state::AppModel, start~ : Bool = true, copyable~ : Bool = false, natural~ : (Bytes) -> (Double, Double) = picture_natural, generated~ : Bool = false, reveal_key~ : String = "") -> view::View {
   // (the bridge reads each picture the open thread shows: `Bridge::wire_reads`)
   let state_of = fn(k : Option[String]) -> Option[comma_app_state::MediaState] {
     match (k, model) {
@@ -11226,8 +11267,19 @@ pub fn chat_pictures_node(parent : view::View, pics : Array[(Option[String], Str
     for i, p in pics {
       let im = match state_of(p.0) {
         Some(comma_app_state::MediaState::MediaHere(bytes, _)) => here(p.0.unwrap_or(""), p.1, bytes, sizes[i])
-        Some(comma_app_state::MediaState::MediaAsked) => comma_ui::group_image("", p.1, uploading=true)
-        _ => comma_ui::group_image("", p.1, failed=true)
+        Some(comma_app_state::MediaState::MediaAsked) =>
+          if chat_image_slot_pending(parent, reveal_key, i) {
+            comma_ui::group_image("", p.1)
+          } else {
+            comma_ui::group_image("", p.1, uploading=true)
+          }
+        None =>
+          if chat_image_slot_pending(parent, reveal_key, i) {
+            comma_ui::group_image("", p.1)
+          } else {
+            comma_ui::group_image("", p.1, failed=true)
+          }
+        Some(comma_app_state::MediaState::MediaRefused(_)) => comma_ui::group_image("", p.1, failed=true)
       }
       out.push(im)
     }
@@ -11318,7 +11370,74 @@ pub fn chat_pictures_node(parent : view::View, pics : Array[(Option[String], Str
       }
       None => ()
     }
+    // (the cards drawn now, by their place among `pics`: where a picture opened in the whiteboard flies from)
+    let flights = board_flights.untracked(fig)
+    let drawn : Map[Int, view::View] = Map::new()
+    // The whiteboard's entry over the pictures `shown` gives (the cards, or the preview's, which leave out those not
+    // here), each at `place_of` it among `pics`. One whose own card is not drawn (deep in the deck) flies from the card
+    // that is.
+    let whiteboard_entry = fn(c : ChatMenus, shown : () -> Array[comma_ui::GroupImage], place_of : (Int) -> Int) -> comma_ui::WhiteboardEntry {
+      let at = fn(i : Int) -> Option[(comma_ui::GroupImage, ChatMedia)] {
+        let ims = signals::untracked(shown)
+        if i < 0 || i >= ims.length() { return None }
+        match of_src(c.model, ims[i].src) {
+          Some(x) if c.opens_in_whiteboard(x) => Some((ims[i], x))
+          _ => None
+        }
+      }
+      comma_ui::WhiteboardEntry::{
+        label: fn() { msg("whiteboard_edit_entry") },
+        tip: fn() { msg("whiteboard_edit_entry") },
+        eligible: fn(i : Int) -> Bool { at(i) is Some(_) },
+        open: fn(i : Int) -> Unit {
+          match at(i) {
+            Some((im, x)) => {
+              let (msg_id, att_idx, mime, fpath) = match x.file {
+                Some(f) => (f.message, f.index, if f.mime != "" { f.mime } else { "image/png" }, f.path)
+                None => ("", -1, "image/png", "")
+              }
+              let place = place_of(i)
+              let key = if place >= 0 && place < pics.length() { pics[place].0.unwrap_or("") } else { x.key }
+              let sides = signals::untracked(fn() { im.sides() }).unwrap_or((0.0, 0.0))
+              // (its card has its proportions from the start; a thumbnail's size is not its own: read with the original)
+              let (nw, nh) = match x.bytes {
+                Some(b) => wb_decode_image_dims(b).unwrap_or((0, 0))
+                None => if comma_app_state::is_thumbnail(key) { (0, 0) } else { (sides.0.to_int(), sides.1.to_int()) }
+              }
+              let now = signals::untracked(fn() { c.model.ask_now() })
+              let mut card = drawn.get(place)
+              for k in drawn.keys() {
+                if card is None { card = drawn.get(k) }
+              }
+              let source = flight_source(flights, card, key, sides, comma_tokens::radius_xl)
+              let _ = c.model.open_or_focus_media_in_board(
+                c.thread,
+                x.name,
+                fpath,
+                x.key,
+                mime,
+                nw,
+                nh,
+                msg_id,
+                att_idx,
+                false,
+                0,
+                now,
+                default_title=msg("whiteboard_default_title"),
+                source?=source,
+              )
+            }
+            None => ()
+          }
+        },
+      }
+    }
+    let wb_entry : Option[comma_ui::WhiteboardEntry] = match menus {
+      Some(c) => Some(whiteboard_entry(c, images, fn(i : Int) { i }))
+      None => None
+    }
     fig.switch_by(images, fn(g : view::View, ims : Array[comma_ui::GroupImage]) -> Unit {
+      drawn.clear()
       let _ = comma_ui::image_group_node(g, ims, open=fn(i : Int) {
         // (the preview shows only the pictures here: the pressed one's place among them)
         if i < ims.length() && !ims[i].failed && !ims[i].uploading {
@@ -11340,7 +11459,10 @@ pub fn chat_pictures_node(parent : view::View, pics : Array[(Option[String], Str
             }
           _ => ()
         }
-      }, start~, copy?=copy, layer?=chat_layer())
+      }, start~, copy?=copy, whiteboard?=wb_entry, layer?=chat_layer(), overlay=fn(c : view::View, i : Int, im : comma_ui::GroupImage, cover : Bool) {
+        drawn.set(i, c)
+        chat_image_reveal_overlay(c, reveal_key, i, im, cover)
+      })
       // (what stands in for a picture not here: its words)
       for i, im in ims {
         if im.failed || im.uploading {
@@ -11377,7 +11499,19 @@ pub fn chat_pictures_node(parent : view::View, pics : Array[(Option[String], Str
           }
           out
         }
-        comma_ui::lightbox_node(layer, whole, open, index, title=msg("chat_image_group_preview"), copy?=copy, menu?=match menus { Some(c) => Some(c.preview_menu(fn(src : String) { of_src(c.model, src) })); None => None }, owner=fig)
+        let lb_wb_entry : Option[comma_ui::WhiteboardEntry] = match menus {
+          Some(c) => Some(whiteboard_entry(c, whole, fn(i : Int) {
+            let mut left = i
+            for k, im in signals::untracked(images) {
+              if im.failed || im.uploading { continue }
+              if left == 0 { return k }
+              left -= 1
+            }
+            -1
+          }))
+          None => None
+        }
+        comma_ui::lightbox_node(layer, whole, open, index, title=msg("chat_image_group_preview"), copy?=copy, whiteboard?=lb_wb_entry, menu?=match menus { Some(c) => Some(c.preview_menu(fn(src : String) { of_src(c.model, src) })); None => None }, owner=fig)
       }
       None => ()
     }
@@ -11490,7 +11624,37 @@ fn inline_video_node(parent : view::View, m : comma_app_state::AppModel, f : com
             }
             None => None
           }
+          let (video_wb, video_wb_visible) : (Option[() -> Unit], () -> Bool) = match chat_menus.untracked(p) {
+            Some(c) => {
+              let cm = chat_file_media(f)
+              let flights = board_flights.untracked(pv)
+              (Some(fn() {
+                let now = signals::untracked(fn() { m.ask_now() })
+                let dur_ms = (media.status().duration * 1000.0).to_int()
+                let _ = m.open_or_focus_media_in_board(
+                  c.thread,
+                  fname,
+                  f.path,
+                  key,
+                  mime,
+                  1280,
+                  720,
+                  f.message,
+                  f.index,
+                  true,
+                  if dur_ms > 0 { dur_ms } else { 0 },
+                  now,
+                  default_title=msg("whiteboard_default_title"),
+                  source?=flight_source(flights, Some(pv), "", (0.0, 0.0), comma_tokens::radius_xl),
+                )
+              }), fn() { c.opens_in_whiteboard(cm) })
+            }
+            None => (None, fn() { false })
+          }
           let _ = comma_ui::media_player_node(p, layer, media, kind=comma_ui::MediaKind::Video, label=fname, pip~, returning~, inline=true, menu?=menu,
+            whiteboard?=video_wb,
+            whiteboard_visible=video_wb_visible,
+            whiteboard_label=fn() { msg("whiteboard_edit_entry") },
             labels=fn() { pip_labels(fname, chat=true) },
             // A hidden page can float only if it has a way back. A closed router pauses below.
             seen=fn() { if (page.active)() { seen.get() } else { page.return_to_surface is None } },
@@ -11813,7 +11977,7 @@ pub fn message_files_node(parent : view::View, m : comma_app_state::AppModel, id
         let _ = image_comparisons_node(g, m, compared)
       }
       if pics.length() > 0 {
-        let _ = chat_pictures_node(g, pics, model=m, start=!end, copyable=true, generated=!mine && !other)
+        let _ = chat_pictures_node(g, pics, model=m, start=!end, copyable=true, generated=!mine && !other, reveal_key=if !mine && !other { id } else { "" })
       }
       for f in gone {
         let key = comma_app_state::chat_file_key(f)

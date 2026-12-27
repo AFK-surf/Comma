@@ -849,3 +849,77 @@ test "compute_video_editor_focus_camera: safe stage framing, narrow margins, zoo
   debug_assert(!eng.ensure_pair_in_view("s", "d", 800.0, 600.0, 1000.0), "default pad_bottom keeps camera still")
   debug_assert(eng.ensure_pair_in_view("s", "d", 800.0, 600.0, 1000.0, bottom_inset=156.0), "editor bottom_inset springs pair clear of bar")
 }
+
+test "P1-5: ticket server_offset_ms is unclamped, calibrates BoardEngine HLC, and 3-way merge title + de-overlap + virtual_placeholders converge with Electron" {
+  // 1) Ticket applies true unclamped server_offset_ms (e.g. client clock fast by 600_000ms -> offset -600_000ms).
+  let actor = CollabPeerInfo::{ ..CollabPeerInfo::empty(), conn_id: "c1", user_id: "u1", display_name: "Lin" }
+  let sess = CollabSession::new(actor)
+  sess.apply_ticket_actor("c1", 100000L, actor, 700000L)
+  debug_assert(sess.server_offset_ms == -600000L, "ticket preserves true unclamped server_offset_ms: \{sess.server_offset_ms}")
+
+  // 2) Injecting server_offset_ms into BoardEngine clamps bad local clock (+600_000ms ahead) to server_now + 5000ms.
+  let eng = BoardEngine::new(BoardDoc::new("b_hlc", "HLC", "t1", 1000L))
+  eng.set_hlc_actor("u1")
+  eng.set_server_offset_ms(sess.server_offset_ms)
+  let n0 = BoardNode::new_image("n0", "N0", 0.0, 0.0, 100.0, 100.0, 100, 100, 1, BoardAsset::empty(), 700000L)
+  let _ = eng.add_node(n0, select=false, 700000L)
+  let stamped_ms = match parse_hlc_prefix(eng.doc.nodes[0].hlc) {
+    Some((ms, _)) => ms
+    None => -1L
+  }
+  // server_now = 700000 - 600000 = 100000; bad local clock 700000 is clamped to <= 105000!
+  debug_assert(stamped_ms >= 100000L && stamped_ms <= 105000L, "HLC clamped bad local clock to server_now + 5000ms: \{stamped_ms}")
+
+  // 3) 3-way merge title is commutative (updated_at_ms LWW + lexicographical max tie-break).
+  let base = BoardDoc::new("b_m", "Base", "t1", 1000L)
+  let loc_tie = BoardDoc::{ ..base, title: "Alpha", updated_at_ms: 2000L }
+  let rem_tie = BoardDoc::{ ..base, title: "Zeta", updated_at_ms: 2000L }
+  debug_assert(merge_boards_at(base, loc_tie, rem_tie, 2000L).title == "Zeta", "equal updated_at_ms picks lexicographical max")
+  debug_assert(merge_boards_at(base, rem_tie, loc_tie, 2000L).title == "Zeta", "commutative title merge")
+  let loc_new = BoardDoc::{ ..base, title: "Alpha", updated_at_ms: 3000L }
+  debug_assert(merge_boards_at(base, loc_new, rem_tie, 3000L).title == "Alpha", "newer updated_at_ms wins")
+  debug_assert(merge_boards_at(base, rem_tie, loc_new, 3000L).title == "Alpha", "commutative newer updated_at_ms wins")
+
+  // 4) Concurrent new node de-overlap checks against ALL placed nodes (including base nodes) and uses place_standalone_node.
+  let existing = BoardNode::new_image("base_1", "B", 80.0, 120.0, 200.0, 150.0, 200, 150, 1, BoardAsset::empty(), 1000L)
+  let base_with = BoardDoc::{ ..base, nodes: [existing] }
+  let new_on_base = BoardNode::new_image("new_1", "New", 80.0, 120.0, 200.0, 150.0, 200, 150, 2, BoardAsset::empty(), 2000L)
+  let rem_far = BoardNode::new_image("rem_1", "Rem", 900.0, 120.0, 200.0, 150.0, 200, 150, 3, BoardAsset::empty(), 2100L)
+  let loc_add = BoardDoc::{ ..base_with, nodes: [existing, new_on_base], updated_at_ms: 2000L }
+  let rem_add = BoardDoc::{ ..base_with, nodes: [existing, rem_far], updated_at_ms: 2100L }
+  let merged_ov = merge_boards_at(base_with, loc_add, rem_add, 2100L)
+  debug_assert(merged_ov.nodes.length() == 3, "base + both concurrent new nodes kept")
+  let expected_pos = place_standalone_node(200.0, 150.0, [existing])
+  let mut got_pos = (0.0, 0.0)
+  for n in merged_ov.nodes {
+    if n.id == "new_1" { got_pos = (n.x, n.y) }
+  }
+  debug_assert(got_pos == expected_pos, "overlapping new node relocated via place_standalone_node against base nodes")
+
+  // 5) virtual_placeholders skips Failed & Canceled terminal phases and uses place_standalone_node for sourceless ops.
+  let mk_act = fn(id : String, phase : AiPhase) -> AiActivityFrame {
+    AiActivityFrame::{
+      id,
+      seq: 1,
+      phase,
+      worker: AiWorkerInfo::{ kind: "image_model", label: "Image" },
+      requester: None,
+      source_node_id: "",
+      node_id: "",
+      lane: 0,
+      action_label: "Generate",
+      color_index: 0,
+      started_at_ms: 1000L,
+      expires_at_ms: 90000L,
+    }
+  }
+  let s2 = CollabSession::new(actor)
+  s2.ai_activities.set("a_run", AiCursorState::new(mk_act("a_run", AiPhase::Working), 1000L))
+  s2.ai_activities.set("a_fail", AiCursorState::new(mk_act("a_fail", AiPhase::Failed), 1000L))
+  s2.ai_activities.set("a_cancel", AiCursorState::new(mk_act("a_cancel", AiPhase::Canceled), 1000L))
+  s2.ai_activities_ver += 1
+  let vrects = s2.virtual_placeholders(base_with)
+  debug_assert(vrects.length() == 1 && vrects[0].activity_id == "a_run", "Failed and Canceled skipped from virtual_placeholders")
+  let exp_v = place_standalone_node(400.0, 300.0, [existing])
+  debug_assert((vrects[0].x, vrects[0].y) == exp_v, "sourceless virtual placeholder uses place_standalone_node")
+}

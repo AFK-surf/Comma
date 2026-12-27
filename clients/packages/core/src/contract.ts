@@ -3783,6 +3783,14 @@ export type FileSource =
       user: string;
       revision: string;
     }
+  /** The avatar of an AI cursor requester on a Whiteboard. */
+  | {
+      source: "whiteboard-avatar";
+      group: string;
+      board: string;
+      user: string;
+      revision: string;
+    }
   /** The avatar of a person on a link preview or of a GitHub repository owner, by the reference the server signed (`avatarRef`). */
   | { source: "link-preview-avatar"; ref: string }
   /** A Team Workspace's org icon, at the `icon_hash` its overview names (`revision`). */
@@ -4012,6 +4020,7 @@ export interface BrowserViewValue {
   storageError?: string | null;
   error: BrowserViewError | null;
   pending: boolean;
+  closed?: boolean;
   frame: { seq: number; data: string; width: number; height: number } | null;
 }
 
@@ -9376,13 +9385,36 @@ export interface Calls {
   };
   /** Reads a Task's whiteboard document and its ETag revision. */
   "whiteboard.get": {
-    params: { groupId: string; boardId: string };
+    params: {
+      groupId: string;
+      boardId: string;
+      scope?: WhiteboardAccessScope;
+      taskId?: string;
+    };
     result: WhiteboardCoreGetResult;
   };
   /** Saves a Task's whiteboard document with ETag CAS (`If-Match`). */
   "whiteboard.put": {
-    params: { groupId: string; boardId: string; board: unknown; ifMatch: string };
+    params: {
+      groupId: string;
+      boardId: string;
+      board: unknown;
+      ifMatch: string;
+      connId?: string;
+      scope?: WhiteboardAccessScope;
+      taskId?: string;
+    };
     result: WhiteboardCorePutResult;
+  };
+  /** Mints a short-lived WebSocket realtime ticket for collaborative whiteboard sessions. */
+  "whiteboard.realtimeTicket": {
+    params: {
+      groupId: string;
+      boardId: string;
+      scope?: WhiteboardAccessScope;
+      taskId?: string;
+    };
+    result: WhiteboardRealtimeTicketResult;
   };
   /** Pins a message attachment into the group's workspace files for a whiteboard node. */
   "whiteboard.pinAttachment": {
@@ -9391,6 +9423,8 @@ export interface Calls {
       conversationId: string;
       messageId: string;
       attachmentIndex: number;
+      scope?: WhiteboardAccessScope;
+      taskId?: string;
     };
     result: WhiteboardPinnedFile;
   };
@@ -9401,6 +9435,8 @@ export interface Calls {
       fileName: string;
       bytes: Uint8Array;
       mimeType?: string;
+      scope?: WhiteboardAccessScope;
+      taskId?: string;
     };
     result: WhiteboardPinnedFile;
   };
@@ -9411,6 +9447,8 @@ export interface Calls {
       fileName: string;
       bytes: Uint8Array;
       mimeType?: string;
+      scope?: WhiteboardAccessScope;
+      taskId?: string;
     };
     result: WhiteboardPinnedFile;
   };
@@ -9424,6 +9462,8 @@ export interface Calls {
     params: {
       workspaceId: string;
       boardId: string;
+      groupId?: string;
+      scope?: WhiteboardAccessScope;
       task_conversation_id: string;
       source_file_path: string;
       source_title?: string;
@@ -9446,6 +9486,8 @@ export interface Calls {
     params: {
       workspaceId: string;
       boardId: string;
+      groupId?: string;
+      scope?: WhiteboardAccessScope;
       taskConversationId: string;
       fileName: string;
       bytes: Uint8Array;
@@ -9462,7 +9504,12 @@ export interface Calls {
   };
   /** Reads a group file's bytes for a whiteboard node; null when absent or unreadable. */
   "whiteboard.readFile": {
-    params: { groupId: string; filePath: string };
+    params: {
+      groupId: string;
+      filePath: string;
+      scope?: WhiteboardAccessScope;
+      taskId?: string;
+    };
     result: FileBytes | null;
   };
   /** Runs a direct Task-scoped image operation (`remove_bg` / `upscale`) on a whiteboard node. */
@@ -10406,6 +10453,30 @@ export type ImGuestClaimRedeemResult =
   | { status: "busy" }
   | { status: "unavailable" };
 
+export type WhiteboardAccessScope = "workspace" | "collaborator";
+
+export interface WhiteboardRealtimeActor {
+  user_id: string;
+  display_name: string;
+  avatar_url?: string | null;
+  color_index?: number;
+  role: string;
+  is_guest: boolean;
+  can_write: boolean;
+}
+
+export interface WhiteboardRealtimeTicket {
+  ticket: string;
+  ws_url: string;
+  conn_id: string;
+  server_now_ms: number;
+  actor: WhiteboardRealtimeActor;
+}
+
+export type WhiteboardRealtimeTicketResult =
+  | { kind: "ok"; ticket: WhiteboardRealtimeTicket }
+  | { kind: "error"; status?: number; message: string; nonRetryable?: boolean };
+
 export type WhiteboardCoreGetResult =
   | { kind: "ok"; board: unknown; revision: string }
   | { kind: "not_found" }
@@ -10422,17 +10493,33 @@ export interface WhiteboardPinnedFile {
   size: number;
 }
 
-export type WhiteboardImageOpAction = "remove_bg" | "upscale";
+export type WhiteboardImageOpAction =
+  | "remove_bg"
+  | "upscale"
+  | "quick_edit"
+  | "split_layers";
 
 export interface WhiteboardImageOpParams {
   workspaceId: string;
   boardId: string;
+  groupId?: string;
+  scope?: WhiteboardAccessScope;
   client_request_id: string;
   task_conversation_id: string;
   action: WhiteboardImageOpAction;
   source_node_id: string;
   source_file_path: string;
   source_title: string;
+  node_id?: string;
+  prompt?: string;
+}
+
+export interface WhiteboardImageOpLayer {
+  label?: string;
+  file_path: string;
+  mime_type: string;
+  name?: string;
+  size?: number;
 }
 
 export interface WhiteboardImageOpResult {
@@ -10443,4 +10530,5 @@ export interface WhiteboardImageOpResult {
   action?: WhiteboardImageOpAction;
   source_node_id?: string;
   task_conversation_id?: string;
+  layers?: WhiteboardImageOpLayer[];
 }

@@ -1,6 +1,5 @@
 import SwiftUI
 import WebKit
-import MapKit
 import Observation
 import CommaCore
 
@@ -17,10 +16,14 @@ import CommaCore
     private var saving = false
     init(store: CommaStore, workspace: Workspace, ui: PhoneDynamicUI) {
         scope = WorkspaceSettingsScope(store: store, workspace: workspace); self.ui = ui
-        feed = WorkspaceTopic(store: store, workspace: workspace, topic: "dynamicUi", parameters: ["group": workspace.groupID, "conversation": ui.conversation, "message": ui.message, "index": String(ui.index)])
+        feed = WorkspaceTopic(store: store, workspace: workspace, topic: "dynamicUi", parameters: Self.feedParameters(ui, workspace: workspace))
     }
-    var stateKey: String {
-        let parts = ["comma-ui:1", scope.store.configuration.baseURL.absoluteString, scope.store.session?.user.id ?? "", scope.workspace.id, ui.id]
+    static func feedParameters(_ ui: PhoneDynamicUI, workspace: Workspace) -> [String: Any] {
+        ["group": workspace.groupID, "conversation": ui.conversation, "message": ui.message, "index": String(ui.index)]
+    }
+    var stateKey: String { Self.stateKey(ui, store: scope.store, workspace: scope.workspace) }
+    static func stateKey(_ ui: PhoneDynamicUI, store: CommaStore, workspace: Workspace) -> String {
+        let parts = ["comma-ui:1", store.configuration.baseURL.absoluteString, store.session?.user.id ?? "", workspace.id, ui.id]
         let data = try? JSONSerialization.data(withJSONObject: parts, options: [.withoutEscapingSlashes])
         return data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
     }
@@ -51,7 +54,10 @@ import CommaCore
         guard !saving else { return }; saving = true; defer { saving = false }
         while scope.current, let (kind, text) = pending.first {
             pending[kind] = nil
-            do { _ = try await scope.call("dynamicUiState.save", ["key": stateKey, "kind": kind, "text": text], workspaceParameter: false) }
+            do {
+                _ = try await scope.call("dynamicUiState.save", ["key": stateKey, "kind": kind, "text": text], workspaceParameter: false)
+                DynamicUIPictures.shared.changed(stateKey)
+            }
             catch is CancellationError { return }
             catch { failure = error.localizedDescription; return }
         }
@@ -122,24 +128,15 @@ private struct PhoneDynamicUIHost: UIViewRepresentable {
     let dark: Bool
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> WKWebView {
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
-        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
-        configuration.mediaTypesRequiringUserActionForPlayback = .all
-        configuration.userContentController.add(context.coordinator, contentWorld: Coordinator.world, name: "dynamicUI")
-        if let url = Bundle.main.url(forResource: "dynamic-ui-host", withExtension: "js"), let source = try? String(contentsOf: url, encoding: .utf8) {
-            configuration.userContentController.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: Coordinator.world))
-        } else { model.failure = String(localized: "The interactive runtime is missing.") }
-        let view = WKWebView(frame: .zero, configuration: configuration)
-        view.isOpaque = false; view.backgroundColor = .clear; view.navigationDelegate = context.coordinator
-        context.coordinator.webView = view
-        view.loadHTMLString("<!doctype html><html><head><meta name='viewport' content='width=device-width, initial-scale=1'><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; script-src 'unsafe-inline' https:; worker-src blob:; style-src 'unsafe-inline' https:; img-src https: data:; font-src https:; frame-src blob:; connect-src 'none'; form-action 'none'; base-uri 'none'\"></head><body></body></html>", baseURL: nil)
-        return view
+        let view = DynamicUIRuntime.webView(handler: context.coordinator, delegate: context.coordinator)
+        if view == nil { model.failure = String(localized: "The interactive runtime is missing.") }
+        let shown = view ?? WKWebView()
+        context.coordinator.webView = shown
+        return shown
     }
     func updateUIView(_ view: WKWebView, context: Context) { }
-    static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) { coordinator.stop(); view.configuration.userContentController.removeScriptMessageHandler(forName: "dynamicUI", contentWorld: Coordinator.world) }
+    static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) { coordinator.stop(); view.configuration.userContentController.removeScriptMessageHandler(forName: DynamicUIRuntime.handler, contentWorld: DynamicUIRuntime.world) }
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
-        static let world = WKContentWorld.world(name: "CommaDynamicUIHost")
         let owner: PhoneDynamicUIHost
         weak var webView: WKWebView?
         var closed = false
@@ -150,15 +147,8 @@ private struct PhoneDynamicUIHost: UIViewRepresentable {
             guard !started, !closed else { return }; started = true
             Task {
                 do {
-                    let saved = owner.model.saved.object
-                    func decode(_ key: String) -> Any { saved?.text(key).flatMap { $0.data(using: .utf8) }.flatMap { try? JSONSerialization.jsonObject(with: $0, options: [.fragmentsAllowed]) } ?? NSNull() }
-                    var theme: [String: String] = ["scheme": owner.dark ? "dark" : "light"]
-                    for (key, value) in NativeWebTokens.values(dark: owner.dark) { theme[String(key.dropFirst("--comma-".count))] = value }
-                    theme["space"] = "\(GroupedSurface.margin)px"; theme["radius"] = "\(GroupedSurface.radius)px"
-                    let copy = ["recommended": String(localized: "Recommended"), "alternatives": String(localized: "Other options"), "high": String(localized: "High"), "low": String(localized: "Low"), "feelsLike": String(localized: "Feels like"), "humidity": String(localized: "Humidity"), "ongoing": String(localized: "Now"), "directions": String(localized: "Directions"), "range": String(localized: "Range"), "days": String(localized: "days"), "attribute": String(localized: "Attribute"), "option": String(localized: "Option"), "versus": "VS", "checklistProgress": String(localized: "{done} of {total} done"), "focus": String(localized: "Focus"), "rest": String(localized: "Break"), "paused": String(localized: "Paused"), "timeUp": String(localized: "Time’s up"), "timerCycle": String(localized: "Session {current} of {total}"), "arrivesBy": String(localized: "Arrives by {time}"), "orderHeadline": String(localized: "{status}, {arrival}"), "offline": String(localized: "Offline"), "upNext": String(localized: "Up next"), "partFailed": String(localized: "This part couldn’t be shown"), "diffRemoved": String(localized: "Removed"), "diffAdded": String(localized: "Added")]
-                    let initValue: [String: Any] = ["payload": owner.payload.value ?? NSNull(), "state": decode("state"), "cardState": decode("cards"), "seed": owner.model.ui.id,
-                                                   "theme": theme, "tokens": [:], "icons": [:], "copy": copy, "mapSnapshots": true, "mapCredit": "\u{F8FF} Maps", "locale": Locale.preferredLanguages.first ?? "en", "timeZone": TimeZone.current.identifier]
-                    _ = try await webView.callAsyncJavaScript("globalThis.host = commaDynamicUIIOS.install(); await host.start(init); return null;", arguments: ["init": initValue], in: nil, contentWorld: Self.world)
+                    let start = DynamicUIRuntime.start(payload: owner.payload, saved: owner.model.saved, seed: owner.model.ui.id, dark: owner.dark)
+                    _ = try await webView.callAsyncJavaScript("globalThis.host = commaDynamicUIIOS.install(); await host.start(init); return null;", arguments: ["init": start], in: nil, contentWorld: DynamicUIRuntime.world)
                 } catch { if !closed { owner.model.failure = error.localizedDescription } }
             }
         }
@@ -168,32 +158,16 @@ private struct PhoneDynamicUIHost: UIViewRepresentable {
             owner.model.receive(json)
         }
         private var snapshotsRunning = 0
-        /// Draws a map card's base with MapKit: the card names the area in Web Mercator pixels at zoom 0, the same
-        /// projection as `MKMapRect` at a larger scale, so the pins the card draws on top line up.
         private func snapshot(_ json: NSDictionary) {
-            let unit = MKMapSize.world.width / 256
-            guard snapshotsRunning < 8, let id = json.string("id"), id.count <= 16, let rect = (json["rect"] as? [NSNumber])?.map({ $0.doubleValue * unit }), rect.count == 4, rect.allSatisfy(\.isFinite),
-                  let width = (json["width"] as? NSNumber)?.doubleValue, let height = (json["height"] as? NSNumber)?.doubleValue, (1...1200).contains(width), (1...1200).contains(height) else { return }
-            let options = MKMapSnapshotter.Options()
-            options.mapRect = MKMapRect(x: rect[0], y: rect[1], width: rect[2], height: rect[3])
-            options.size = CGSize(width: width, height: height)
-            // A quiet base without places of its own, so the card's pins and route stand out.
-            let configuration = MKStandardMapConfiguration(emphasisStyle: .muted)
-            configuration.pointOfInterestFilter = .excludingAll
-            options.preferredConfiguration = configuration
-            options.traitCollection = UITraitCollection { traits in
-                traits.userInterfaceStyle = owner.dark ? .dark : .light
-                traits.displayScale = 3
-            }
+            guard snapshotsRunning < 8, let id = json.string("id"), id.count <= 16 else { return }
             snapshotsRunning += 1
-            let snapshotter = MKMapSnapshotter(options: options)
             Task {
                 defer { snapshotsRunning -= 1 }
-                guard let shot = try? await snapshotter.start(), !closed, let data = shot.image.jpegData(compressionQuality: 0.8) else { return }
-                _ = try? await webView?.callAsyncJavaScript("globalThis.host?.mapSnapshot(id, src); return null;", arguments: ["id": id, "src": "data:image/jpeg;base64," + data.base64EncodedString()], in: nil, contentWorld: Self.world)
+                guard let src = await DynamicUIRuntime.mapBase(json, dark: owner.dark), !closed else { return }
+                _ = try? await webView?.callAsyncJavaScript("globalThis.host?.mapSnapshot(id, src); return null;", arguments: ["id": id, "src": src], in: nil, contentWorld: DynamicUIRuntime.world)
             }
         }
-        func stop() { closed = true; webView?.callAsyncJavaScript("globalThis.host?.stop(); return null;", arguments: [:], in: nil, in: Self.world, completionHandler: nil); webView?.stopLoading() }
+        func stop() { closed = true; webView?.callAsyncJavaScript("globalThis.host?.stop(); return null;", arguments: [:], in: nil, in: DynamicUIRuntime.world, completionHandler: nil); webView?.stopLoading() }
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
             if initialNavigation, action.targetFrame?.isMainFrame == true, action.request.url?.absoluteString == "about:blank" {
                 initialNavigation = false; return .allow

@@ -9,6 +9,7 @@ import type {
   WhiteboardCoreGetResult,
   WhiteboardCorePutResult,
   WhiteboardImageOpResult,
+  WhiteboardRealtimeTicketResult,
 } from "./contract.ts";
 import type { Ctx } from "./ctx.ts";
 import { header } from "./host.ts";
@@ -18,9 +19,13 @@ const IMAGE_OP_TIMEOUT_MS = 120_000;
 
 const nonEmptyString = z.string().min(1);
 
+const scopeSchema = z.enum(["workspace", "collaborator"]).optional();
+
 const getSchema = z.object({
   groupId: nonEmptyString,
   boardId: nonEmptyString,
+  scope: scopeSchema,
+  taskId: nonEmptyString.optional(),
 });
 
 const putSchema = z.object({
@@ -28,13 +33,49 @@ const putSchema = z.object({
   boardId: nonEmptyString,
   board: z.unknown(),
   ifMatch: z.string(),
+  connId: z.string().optional(),
+  scope: scopeSchema,
+  taskId: nonEmptyString.optional(),
 });
+
+const realtimeTicketSchema = z.object({
+  groupId: nonEmptyString,
+  boardId: nonEmptyString,
+  scope: scopeSchema,
+  taskId: nonEmptyString.optional(),
+});
+
+const realtimeTicketResponseSchema = z
+  .object({
+    ticket: nonEmptyString,
+    ws_url: nonEmptyString,
+    conn_id: nonEmptyString,
+    server_now_ms: z.number(),
+    actor: z
+      .object({
+        user_id: nonEmptyString,
+        display_name: z
+          .string()
+          .nullable()
+          .optional()
+          .transform((v) => v ?? ""),
+        avatar_url: z.string().nullable().optional(),
+        color_index: z.number().int().nonnegative().optional(),
+        role: z.string(),
+        is_guest: z.boolean(),
+        can_write: z.boolean(),
+      })
+      .strip(),
+  })
+  .strip();
 
 const pinAttachmentSchema = z.object({
   groupId: nonEmptyString,
   conversationId: nonEmptyString,
   messageId: nonEmptyString,
   attachmentIndex: z.number().int().nonnegative(),
+  scope: scopeSchema,
+  taskId: nonEmptyString.optional(),
 });
 
 const uploadFileSchema = z.object({
@@ -42,6 +83,8 @@ const uploadFileSchema = z.object({
   fileName: nonEmptyString,
   bytes: z.instanceof(Uint8Array),
   mimeType: z.string().optional(),
+  scope: scopeSchema,
+  taskId: nonEmptyString.optional(),
 });
 
 const transcodeImageSchema = z.object({
@@ -53,6 +96,8 @@ const transcodeImageSchema = z.object({
 const exportVideoSchema = z.object({
   workspaceId: nonEmptyString,
   boardId: nonEmptyString,
+  groupId: nonEmptyString.optional(),
+  scope: scopeSchema,
   task_conversation_id: nonEmptyString,
   source_file_path: nonEmptyString,
   source_title: z.string().optional(),
@@ -76,6 +121,8 @@ const exportVideoResponseSchema = z
 const normalizeMediaSchema = z.object({
   workspaceId: nonEmptyString,
   boardId: nonEmptyString,
+  groupId: nonEmptyString.optional(),
+  scope: scopeSchema,
   taskConversationId: nonEmptyString,
   fileName: nonEmptyString,
   bytes: z.instanceof(Uint8Array),
@@ -96,18 +143,31 @@ const normalizeMediaResponseSchema = z
 const readFileSchema = z.object({
   groupId: nonEmptyString,
   filePath: z.string(),
+  scope: scopeSchema,
+  taskId: nonEmptyString.optional(),
 });
 
-const runImageOpSchema = z.object({
-  workspaceId: nonEmptyString,
-  boardId: nonEmptyString,
-  client_request_id: nonEmptyString,
-  task_conversation_id: nonEmptyString,
-  action: z.enum(["remove_bg", "upscale"]),
-  source_node_id: nonEmptyString,
-  source_file_path: nonEmptyString,
-  source_title: z.string(),
-});
+const runImageOpSchema = z
+  .object({
+    workspaceId: nonEmptyString,
+    boardId: nonEmptyString,
+    groupId: nonEmptyString.optional(),
+    scope: scopeSchema,
+    client_request_id: nonEmptyString,
+    task_conversation_id: nonEmptyString,
+    action: z.enum(["remove_bg", "upscale", "quick_edit", "split_layers"]),
+    source_node_id: nonEmptyString,
+    source_file_path: nonEmptyString,
+    source_title: z.string(),
+    node_id: z.string().min(1).max(128).optional(),
+    prompt: z.string().max(8000).optional(),
+  })
+  .refine(
+    (data) =>
+      data.action !== "quick_edit" ||
+      (typeof data.prompt === "string" && data.prompt.trim().length > 0),
+    { message: "prompt is required for quick_edit" }
+  );
 
 const pinnedFileSchema = z
   .object({
@@ -117,15 +177,26 @@ const pinnedFileSchema = z
   })
   .strip();
 
+const imageOpLayerSchema = z
+  .object({
+    label: z.string().optional(),
+    file_path: nonEmptyString,
+    mime_type: z.string(),
+    name: z.string().optional(),
+    size: z.number().optional(),
+  })
+  .strip();
+
 const imageOpResponseSchema = z
   .object({
     file_path: nonEmptyString,
     mime_type: z.string().optional(),
     name: z.string().optional(),
     size: z.number().optional(),
-    action: z.enum(["remove_bg", "upscale"]).optional(),
+    action: z.enum(["remove_bg", "upscale", "quick_edit", "split_layers"]).optional(),
     source_node_id: z.string().optional(),
     task_conversation_id: z.string().optional(),
+    layers: z.array(imageOpLayerSchema).optional(),
   })
   .strip();
 
@@ -159,6 +230,25 @@ function toCoreErrorResult(err: CoreError): {
   };
 }
 
+function extractUploadName(filePath: string): string | null {
+  const trimmed = filePath.trim();
+  const match = /^\/?uploads\/([^/?#]+)$/.exec(trimmed);
+  return match?.[1] ?? null;
+}
+
+function resolveBoardRoute(
+  groupId: string,
+  boardId: string,
+  scope?: "workspace" | "collaborator",
+  taskId?: string
+): string {
+  if (scope === "collaborator") {
+    const resolvedTaskId = taskId || boardId;
+    return route`/v1/comma/collaborations/${groupId}/${resolvedTaskId}/whiteboard`;
+  }
+  return route`/v1/comma/groups/${groupId}/whiteboards/${boardId}`;
+}
+
 export function registerWhiteboards(ctx: Ctx): void {
   ctx.kernel.calls({
     "whiteboard.get": {
@@ -167,18 +257,14 @@ export function registerWhiteboards(ctx: Ctx): void {
         const parsed = getSchema.safeParse(p);
         if (!parsed.success)
           throw CoreError.invalid("groupId and boardId are required");
-        const { groupId, boardId } = parsed.data;
+        const { groupId, boardId, scope, taskId } = parsed.data;
+        const boardPath = resolveBoardRoute(groupId, boardId, scope, taskId);
         return ctx.session.account().pipe(
           Effect.flatMap((account) =>
-            ctx.api.raw(
-              account,
-              "GET",
-              route`/v1/comma/groups/${groupId}/whiteboards/${boardId}`,
-              {
-                headers: [["accept", "application/json"]],
-                anyStatus: true,
-              }
-            )
+            ctx.api.raw(account, "GET", boardPath, {
+              headers: [["accept", "application/json"]],
+              anyStatus: true,
+            })
           ),
           Effect.map((response): WhiteboardCoreGetResult => {
             if (response.status === 404) return { kind: "not_found" };
@@ -220,7 +306,7 @@ export function registerWhiteboards(ctx: Ctx): void {
         const parsed = putSchema.safeParse(p);
         if (!parsed.success)
           throw CoreError.invalid("groupId, boardId, and ifMatch are required");
-        const { groupId, boardId, board, ifMatch } = parsed.data;
+        const { groupId, boardId, board, ifMatch, connId, scope, taskId } = parsed.data;
         const trimmedRev = ifMatch.trim();
         if (!trimmedRev) {
           return Effect.succeed({
@@ -229,22 +315,22 @@ export function registerWhiteboards(ctx: Ctx): void {
             message: "Missing If-Match revision",
           });
         }
+        const boardPath = resolveBoardRoute(groupId, boardId, scope, taskId);
+        const headers: [string, string][] = [
+          ["accept", "application/json"],
+          ["content-type", "application/json"],
+          ["if-match", `"${trimmedRev}"`],
+        ];
+        if (connId?.trim()) {
+          headers.push(["x-whiteboard-conn-id", connId.trim()]);
+        }
         return ctx.session.account().pipe(
           Effect.flatMap((account) =>
-            ctx.api.raw(
-              account,
-              "PUT",
-              route`/v1/comma/groups/${groupId}/whiteboards/${boardId}`,
-              {
-                headers: [
-                  ["accept", "application/json"],
-                  ["content-type", "application/json"],
-                  ["if-match", `"${trimmedRev}"`],
-                ],
-                body: utf8(JSON.stringify({ board })),
-                anyStatus: true,
-              }
-            )
+            ctx.api.raw(account, "PUT", boardPath, {
+              headers,
+              body: utf8(JSON.stringify({ board })),
+              anyStatus: true,
+            })
           ),
           Effect.map((response): WhiteboardCorePutResult => {
             if (response.status === 412) {
@@ -281,24 +367,95 @@ export function registerWhiteboards(ctx: Ctx): void {
         );
       },
     },
+    "whiteboard.realtimeTicket": {
+      cancellable: true,
+      run: (p) => {
+        const parsed = realtimeTicketSchema.safeParse(p);
+        if (!parsed.success)
+          throw CoreError.invalid("groupId and boardId are required");
+        const { groupId, boardId, scope, taskId } = parsed.data;
+        const ticketPath = `${resolveBoardRoute(groupId, boardId, scope, taskId)}/realtime-ticket`;
+        return ctx.session.account().pipe(
+          Effect.flatMap((account) =>
+            ctx.api.raw(account, "POST", ticketPath, {
+              headers: [
+                ["accept", "application/json"],
+                ["content-type", "application/json"],
+              ],
+              body: utf8("{}"),
+              anyStatus: true,
+            })
+          ),
+          Effect.map((response): WhiteboardRealtimeTicketResult => {
+            if (response.status < 200 || response.status >= 300) {
+              return {
+                kind: "error",
+                status: response.status,
+                message: `HTTP ${response.status}`,
+              };
+            }
+            const data = parseJsonObject(response.body);
+            const checked = realtimeTicketResponseSchema.safeParse(data);
+            if (!checked.success) {
+              return {
+                kind: "error",
+                status: response.status,
+                message: "Invalid realtime ticket response",
+                nonRetryable: true,
+              };
+            }
+            return {
+              kind: "ok",
+              ticket: {
+                ticket: checked.data.ticket,
+                ws_url: checked.data.ws_url,
+                conn_id: checked.data.conn_id,
+                server_now_ms: checked.data.server_now_ms,
+                actor: {
+                  user_id: checked.data.actor.user_id,
+                  display_name: checked.data.actor.display_name,
+                  ...(checked.data.actor.avatar_url !== undefined
+                    ? { avatar_url: checked.data.actor.avatar_url }
+                    : {}),
+                  ...(checked.data.actor.color_index !== undefined
+                    ? { color_index: checked.data.actor.color_index }
+                    : {}),
+                  role: checked.data.actor.role,
+                  is_guest: checked.data.actor.is_guest,
+                  can_write: checked.data.actor.can_write,
+                },
+              },
+            };
+          }),
+          Effect.catch((err: CoreError) => Effect.succeed(toCoreErrorResult(err)))
+        );
+      },
+    },
     "whiteboard.pinAttachment": {
       doing: true,
       run: (p) => {
         const parsed = pinAttachmentSchema.safeParse(p);
         if (!parsed.success)
           throw CoreError.invalid("valid attachment target is required");
-        const { groupId, conversationId, messageId, attachmentIndex } = parsed.data;
+        const { groupId, conversationId, messageId, attachmentIndex, scope, taskId } =
+          parsed.data;
+        const isCollab = scope === "collaborator";
+        const resolvedTaskId = taskId || conversationId;
+        const path = isCollab
+          ? route`/v1/comma/collaborations/${groupId}/${resolvedTaskId}/whiteboard/pin-attachment`
+          : route`/v1/comma/groups/${groupId}/conversations/${conversationId}/messages/${messageId}/attachments/${String(attachmentIndex)}/workspace-file`;
+        const body = isCollab
+          ? {
+              conversation_id: conversationId,
+              message_id: messageId,
+              attachment_index: attachmentIndex,
+            }
+          : {};
         return ctx.session
           .account()
           .pipe(
             Effect.flatMap((account) =>
-              ctx.api.request(
-                account,
-                "POST",
-                route`/v1/comma/groups/${groupId}/conversations/${conversationId}/messages/${messageId}/attachments/${String(attachmentIndex)}/workspace-file`,
-                pinnedFileSchema,
-                {}
-              )
+              ctx.api.request(account, "POST", path, pinnedFileSchema, body)
             )
           );
       },
@@ -309,7 +466,11 @@ export function registerWhiteboards(ctx: Ctx): void {
         const parsed = uploadFileSchema.safeParse(p);
         if (!parsed.success)
           throw CoreError.invalid("groupId, fileName, and bytes are required");
-        const { groupId, fileName, bytes, mimeType } = parsed.data;
+        const { groupId, fileName, bytes, mimeType, scope, taskId } = parsed.data;
+        const path =
+          scope === "collaborator" && taskId
+            ? route`/v1/comma/collaborations/${groupId}/${taskId}/whiteboard/uploads`
+            : route`/v1/comma/groups/${groupId}/files`;
         const timeoutMs =
           REQUEST_TIMEOUT_MS + Math.ceil(bytes.byteLength / 32_768) * 1_000;
         return ctx.session.account().pipe(
@@ -317,7 +478,7 @@ export function registerWhiteboards(ctx: Ctx): void {
             ctx.api.upload(
               account,
               "POST",
-              route`/v1/comma/groups/${groupId}/files`,
+              path,
               pinnedFileSchema,
               {
                 field: "file",
@@ -337,9 +498,28 @@ export function registerWhiteboards(ctx: Ctx): void {
         const parsed = uploadFileSchema.safeParse(p);
         if (!parsed.success)
           throw CoreError.invalid("groupId, fileName, and bytes are required");
-        const { groupId, fileName, bytes, mimeType } = parsed.data;
+        const { groupId, fileName, bytes, mimeType, scope, taskId } = parsed.data;
         const timeoutMs =
           REQUEST_TIMEOUT_MS + Math.ceil(bytes.byteLength / 32_768) * 1_000;
+        if (scope === "collaborator" && taskId) {
+          return ctx.session.account().pipe(
+            Effect.flatMap((account) =>
+              ctx.api.upload(
+                account,
+                "POST",
+                route`/v1/comma/collaborations/${groupId}/${taskId}/whiteboard/uploads`,
+                pinnedFileSchema,
+                {
+                  field: "file",
+                  name: fileName,
+                  type: mimeType || "application/octet-stream",
+                  bytes,
+                },
+                timeoutMs
+              )
+            )
+          );
+        }
         const query = new URLSearchParams({
           name: fileName,
           size: String(bytes.byteLength),
@@ -395,13 +575,17 @@ export function registerWhiteboards(ctx: Ctx): void {
         const parsed = exportVideoSchema.safeParse(p);
         if (!parsed.success)
           throw CoreError.invalid("valid video export params are required");
-        const { workspaceId, boardId, ...body } = parsed.data;
+        const { workspaceId, boardId, groupId, scope, ...body } = parsed.data;
+        const path =
+          scope === "collaborator" && groupId
+            ? route`/v1/comma/collaborations/${groupId}/${body.task_conversation_id}/whiteboard/video-export`
+            : route`/v1/comma/workspaces/${workspaceId}/whiteboards/${boardId}/video-export`;
         return ctx.session.account().pipe(
           Effect.flatMap((account) =>
             ctx.api.request(
               account,
               "POST",
-              route`/v1/comma/workspaces/${workspaceId}/whiteboards/${boardId}/video-export`,
+              path,
               exportVideoResponseSchema,
               { ...body, format: body.format ?? "mp4" },
               IMAGE_OP_TIMEOUT_MS
@@ -424,29 +608,36 @@ export function registerWhiteboards(ctx: Ctx): void {
         const parsed = normalizeMediaSchema.safeParse(p);
         if (!parsed.success)
           throw CoreError.invalid("valid media normalize params are required");
-        const { workspaceId, boardId, taskConversationId, fileName, bytes, mimeType } =
-          parsed.data;
+        const {
+          workspaceId,
+          boardId,
+          groupId,
+          scope,
+          taskConversationId,
+          fileName,
+          bytes,
+          mimeType,
+        } = parsed.data;
         const query = new URLSearchParams({
           task_conversation_id: taskConversationId,
           name: fileName,
         }).toString();
+        const basePath =
+          scope === "collaborator" && groupId
+            ? route`/v1/comma/collaborations/${groupId}/${taskConversationId}/whiteboard/media-normalize`
+            : route`/v1/comma/workspaces/${workspaceId}/whiteboards/${boardId}/media-normalize`;
         const timeoutMs =
           REQUEST_TIMEOUT_MS + Math.ceil(bytes.byteLength / 32_768) * 1_000;
         return ctx.session.account().pipe(
           Effect.flatMap((account) =>
-            ctx.api.raw(
-              account,
-              "POST",
-              `${route`/v1/comma/workspaces/${workspaceId}/whiteboards/${boardId}/media-normalize`}?${query}`,
-              {
-                headers: [
-                  ["accept", "application/json"],
-                  ["content-type", mimeType],
-                ],
-                body: bytes,
-                timeoutMs,
-              }
-            )
+            ctx.api.raw(account, "POST", `${basePath}?${query}`, {
+              headers: [
+                ["accept", "application/json"],
+                ["content-type", mimeType],
+              ],
+              body: bytes,
+              timeoutMs,
+            })
           ),
           Effect.map((response) => {
             const data = parseJsonObject(response.body);
@@ -471,16 +662,15 @@ export function registerWhiteboards(ctx: Ctx): void {
       run: (p) => {
         const parsed = readFileSchema.safeParse(p);
         if (!parsed.success) throw CoreError.invalid("groupId is required");
-        const { groupId, filePath } = parsed.data;
+        const { groupId, filePath, scope, taskId } = parsed.data;
         if (!filePath) return Effect.succeed(null);
+        const uploadName = extractUploadName(filePath);
+        const requestPath =
+          scope === "collaborator" && taskId && uploadName
+            ? route`/v1/comma/collaborations/${groupId}/${taskId}/whiteboard/uploads/${uploadName}`
+            : `${route`/v1/comma/groups/${groupId}/files`}?${new URLSearchParams({ path: filePath })}`;
         return ctx.session.account().pipe(
-          Effect.flatMap((account) =>
-            ctx.api.raw(
-              account,
-              "GET",
-              `${route`/v1/comma/groups/${groupId}/files`}?${new URLSearchParams({ path: filePath })}`
-            )
-          ),
+          Effect.flatMap((account) => ctx.api.raw(account, "GET", requestPath)),
           Effect.map((response) => ({
             bytes: response.body,
             type: header(response, "content-type") ?? "",
@@ -496,13 +686,17 @@ export function registerWhiteboards(ctx: Ctx): void {
         const parsed = runImageOpSchema.safeParse(p);
         if (!parsed.success)
           throw CoreError.invalid("valid image op params are required");
-        const { workspaceId, boardId, ...body } = parsed.data;
+        const { workspaceId, boardId, groupId, scope, ...body } = parsed.data;
+        const path =
+          scope === "collaborator" && groupId
+            ? route`/v1/comma/collaborations/${groupId}/${body.task_conversation_id}/whiteboard/image-ops`
+            : route`/v1/comma/workspaces/${workspaceId}/whiteboards/${boardId}/image-ops`;
         return ctx.session.account().pipe(
           Effect.flatMap((account) =>
             ctx.api.request(
               account,
               "POST",
-              route`/v1/comma/workspaces/${workspaceId}/whiteboards/${boardId}/image-ops`,
+              path,
               imageOpResponseSchema,
               body,
               IMAGE_OP_TIMEOUT_MS
@@ -520,6 +714,17 @@ export function registerWhiteboards(ctx: Ctx): void {
                 : {}),
               ...(data.task_conversation_id !== undefined
                 ? { task_conversation_id: data.task_conversation_id }
+                : {}),
+              ...(data.layers !== undefined
+                ? {
+                    layers: data.layers.map((layer) => ({
+                      file_path: layer.file_path,
+                      mime_type: layer.mime_type,
+                      ...(layer.label !== undefined ? { label: layer.label } : {}),
+                      ...(layer.name !== undefined ? { name: layer.name } : {}),
+                      ...(layer.size !== undefined ? { size: layer.size } : {}),
+                    })),
+                  }
                 : {}),
             })
           )

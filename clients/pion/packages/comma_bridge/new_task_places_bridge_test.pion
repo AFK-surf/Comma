@@ -6,6 +6,8 @@
 
 import "comma_app"
 import "comma_app_state"
+import "comma_core"
+import "ui"
 import "view"
 
 let ws_demo_path : String = "/v1/comma/workspaces/ws_demo"
@@ -58,6 +60,43 @@ test "New task places: the machines are read once per opening; with nothing kept
   debug_assert(roster_reads == 2 && np_count(r, "GET", ws_demo_path + "/devices?limit=50") == 2, "once more for the second opening: " + roster_reads.to_string())
   t.dispose()
   r.b.assert_current()
+}
+
+test "New task places: a Task for an own computer whose mesh never says how it opened: 30 s, then New task may be closed again" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [], mesh=false)
+  let m = r.b.model
+  hold.on = true
+  r.app.host.core.set_station_mesh(true)
+  let (t, _) = nt_window(r)
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(300.0)
+  nt_type(t, "Run the tests")
+  debug_assert(m.new_task.get() is Some(_), "New task is open")
+  let stage = fn() { match m.new_task.get() { Some(d) => Some(d.stage); None => None } }
+  let key = match m.new_task.get() { Some(d) => d.key; None => "" }
+  let escape = fn() {
+    t.key(ui::key_escape)
+    t.key_release(ui::key_escape)
+    t.run_shown(400.0)
+  }
+  m.new_task.set(match m.new_task.get() { Some(d) => Some(comma_app_state::NewTaskDraft::{ ..d, stage: comma_app_state::NewTaskStage::NewTaskStarting }); None => None })
+  debug_assert(stage() == Some(comma_app_state::NewTaskStage::NewTaskStarting), "being made")
+  r.app.host.cmd(comma_core::CoreCmd::StartStationTask(key, "", "Run the tests", "st_lab", "claude", "", "", "", ""))
+  debug_assert(r.app.host.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u_1\"},\"workspaces\":[],\"relay_urls\":[\"https://relay.example.com\"]}"), "stations/me")
+  debug_assert(r.app.host.mesh_opens.length() == 1, "the endpoint asked for")
+  r.app.host.advance(29000L)
+  r.b.sync()
+  t.run_shown(200.0)
+  escape()
+  debug_assert(stage() == Some(comma_app_state::NewTaskStage::NewTaskStarting), "being made: Escape leaves it")
+  r.app.host.advance(1000L)
+  r.b.sync()
+  t.run_shown(200.0)
+  debug_assert(stage() is Some(s) && s != comma_app_state::NewTaskStage::NewTaskStarting, "given up")
+  escape()
+  debug_assert(m.new_task.get() is None, "closed")
+  t.dispose()
 }
 
 test "New task places: Code reads the repositories, the chosen one's branches; coding.start carries the runtime and its default branch" {

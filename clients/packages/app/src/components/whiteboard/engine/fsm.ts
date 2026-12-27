@@ -19,15 +19,20 @@ import {
   zoomWheelAtPoint,
   type CameraSpring,
 } from "./camera";
+import { HlcClock, recordTombstones } from "./collab";
 import {
   cloneBoard,
   cloneNode,
+  copyNodeField,
   createWhiteboardId,
+  MERGEABLE_NODE_FIELDS,
   MIN_CROP_SPAN,
   MIN_NODE_SIZE,
   nextZIndex,
+  nodeFieldEqual,
   normalizeCanvasBackground,
   normalizeCrop,
+  stampNodeMutation,
   type WhiteboardBackground,
   type WhiteboardCamera,
   type WhiteboardCanvasSettings,
@@ -113,6 +118,7 @@ export interface WhiteboardEngineHooks {
   onRenderNeeded?: () => void;
   onDocumentCommitted?: (doc: WhiteboardDocument) => void;
   onUiStateChanged?: () => void;
+  hlcClock?: HlcClock | undefined;
 }
 
 export const BIRTH_ANIM_DURATION_MS = 280;
@@ -177,13 +183,42 @@ export class WhiteboardEngine {
   private redoStack: WhiteboardUndoCommand[] = [];
   private lastDuplicateDelta: { dx: number; dy: number } | null = null;
   private idSeq = 1;
+  private hlcClock: HlcClock;
   private readonly hooks: WhiteboardEngineHooks;
 
   constructor(initialDoc: WhiteboardDocument, hooks: WhiteboardEngineHooks = {}) {
     this.doc = cloneBoard(initialDoc);
     this.camera = { ...this.doc.camera };
     this.hooks = hooks;
+    this.hlcClock = hooks.hlcClock ?? new HlcClock("local");
+    this.observeDocumentHlcs(this.doc);
     this.grid.rebuild(this.doc.nodes);
+  }
+
+  getHlcClock(): HlcClock {
+    return this.hlcClock;
+  }
+
+  setHlcClock(clock: HlcClock): void {
+    this.hlcClock = clock;
+    this.observeDocumentHlcs(this.doc);
+  }
+
+  private observeDocumentHlcs(doc: WhiteboardDocument): void {
+    const now = doc.updated_at_ms || 0;
+    for (const node of doc.nodes) {
+      if (node.hlc) this.hlcClock.observe(node.hlc, now);
+      if (node.field_hlcs) {
+        for (const fh of Object.values(node.field_hlcs)) {
+          this.hlcClock.observe(fh, now);
+        }
+      }
+    }
+    if (doc.tombstones) {
+      for (const tomb of Object.values(doc.tombstones)) {
+        this.hlcClock.observe(tomb.hlc, now);
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -429,6 +464,7 @@ export class WhiteboardEngine {
     this.doc = cloneBoard(nextDoc);
     this.camera = cam;
     this.doc.camera = { ...cam };
+    this.observeDocumentHlcs(this.doc);
     this.grid.rebuild(this.doc.nodes);
     // Prune selection and transient animations of deleted nodes
     const validIds = new Set(this.doc.nodes.map((n) => n.id));
@@ -459,6 +495,17 @@ export class WhiteboardEngine {
       height
     );
     this.doc.camera = { ...this.camera };
+    // A spring under way ends at the same place of the resized viewport, not of
+    // the old one: a sidebar that opens while the camera moves resizes it.
+    if (this.activeSpring) {
+      const shift = (camera: WhiteboardCamera) =>
+        lockCenterOnResize(camera, this.viewportW, width, this.viewportH, height);
+      this.activeSpring = {
+        ...this.activeSpring,
+        from: shift(this.activeSpring.from),
+        to: shift(this.activeSpring.to),
+      };
+    }
     this.viewportW = width;
     this.viewportH = height;
     this.hooks.onRenderNeeded?.();
@@ -514,12 +561,21 @@ export class WhiteboardEngine {
     this.startCameraSpringTo(target, nowMs, durationMs);
   }
 
+  /** Where the camera comes to rest: its spring's end, or where it is. */
+  getRestingCamera(): WhiteboardCamera {
+    return this.activeSpring ? this.activeSpring.to : this.camera;
+  }
+
+  isCameraMoving(): boolean {
+    return this.activeSpring !== null;
+  }
+
   /**
    * True while the camera rests at `target` or its spring still heads there:
    * nothing else (a wheel, a pan, another spring, a resize) moved it since.
    */
   isCameraHeadingTo(target: WhiteboardCamera): boolean {
-    const end = this.activeSpring ? this.activeSpring.to : this.camera;
+    const end = this.getRestingCamera();
     const eps = 1e-3;
     return (
       Math.abs(end.x - target.x) <= eps &&
@@ -713,6 +769,7 @@ export class WhiteboardEngine {
       altKey?: boolean;
       metaOrCtrlKey?: boolean;
       nowMs?: number;
+      readOnly?: boolean;
     } = {}
   ): void {
     if (!Number.isFinite(screenX) || !Number.isFinite(screenY)) return;
@@ -723,6 +780,7 @@ export class WhiteboardEngine {
     const altKey = options.altKey ?? this.modifiers.altKey;
     const metaOrCtrlKey = options.metaOrCtrlKey ?? this.modifiers.metaOrCtrlKey;
     const nowMs = options.nowMs ?? 0;
+    const isReadOnly = options.readOnly === true;
     this.modifiers = { ...this.modifiers, shiftKey, altKey, metaOrCtrlKey };
 
     // Middle mouse or Space + Left mouse => Pan
@@ -737,8 +795,12 @@ export class WhiteboardEngine {
 
     const world = screenToWorld(this.camera, screenX, screenY);
 
-    // Active crop mode takes precedence
+    // Active crop mode takes precedence (never mutates when readOnly)
     if (this.mode === "crop" && this.cropSession) {
+      if (isReadOnly) {
+        this.cancelCrop();
+        return;
+      }
       const cropHandle = this.hitTestCropHandle(screenX, screenY);
       if (cropHandle) {
         this.cropSession = {
@@ -755,8 +817,8 @@ export class WhiteboardEngine {
       return;
     }
 
-    // 1. Check resize handles on single selection
-    const resizeHit = this.hitTestResizeHandle(screenX, screenY);
+    // 1. Check resize handles on single selection (disabled in read-only mode)
+    const resizeHit = isReadOnly ? null : this.hitTestResizeHandle(screenX, screenY);
     if (resizeHit) {
       const node = this.doc.nodes.find((n) => n.id === resizeHit.nodeId);
       if (node) {
@@ -786,6 +848,13 @@ export class WhiteboardEngine {
         }
       } else if (!this.selectedIds.has(hit.id)) {
         this.selectedIds = new Set([hit.id]);
+      }
+
+      if (isReadOnly) {
+        this.activeAltDistances = [];
+        this.hooks.onRenderNeeded?.();
+        this.hooks.onUiStateChanged?.();
+        return;
       }
 
       // Start drag if at least one selected node is unlocked
@@ -1149,6 +1218,8 @@ export class WhiteboardEngine {
       const sel = [...this.selectedIds];
       this.commitNodesMutation("update-node", beforeNodes, afterNodes, sel, sel, nowMs);
     } else {
+      const hlc = this.hlcClock.next(nowMs);
+      afterNodes[idx] = stampNodeMutation(beforeNodes[idx]!, afterNodes[idx]!, hlc);
       this.doc.nodes = afterNodes;
       this.doc.updated_at_ms = nowMs;
       this.grid.rebuild(this.doc.nodes);
@@ -1159,12 +1230,23 @@ export class WhiteboardEngine {
     return true;
   }
 
+  /** Sets the camera directly without committing or persisting (used by Follow Mode spring). */
+  setCameraDirect(next: WhiteboardCamera): void {
+    this.activeSpring = null;
+    this.camera = {
+      x: next.x,
+      y: next.y,
+      zoom: Math.max(0.02, Math.min(64, next.zoom)),
+    };
+  }
+
   /**
    * Reconciles a merged remote document into the live engine without disturbing
    * the user's current camera or selection, and without re-triggering a save.
    */
   syncRemoteDocument(reconciled: WhiteboardDocument): void {
     this.doc = cloneBoard(reconciled);
+    this.observeDocumentHlcs(this.doc);
     const validIds = new Set(this.doc.nodes.map((n) => n.id));
     for (const id of this.selectedIds) {
       if (!validIds.has(id)) {
@@ -1188,18 +1270,30 @@ export class WhiteboardEngine {
   ): boolean {
     const idx = this.doc.nodes.findIndex((n) => n.id === nodeId);
     if (idx === -1) return false;
+    const hlc = this.hlcClock.next(nowMs);
+    const prevNode = cloneNode(this.doc.nodes[idx]!);
     const nextNodes = this.doc.nodes.map((n, i) =>
       i === idx
-        ? { ...cloneNode(updater(cloneNode(n))), updated_at_ms: nowMs }
+        ? stampNodeMutation(
+            prevNode,
+            { ...cloneNode(updater(cloneNode(n))), updated_at_ms: nowMs },
+            hlc
+          )
         : cloneNode(n)
     );
     let z = nextZIndex(nextNodes);
     for (const sib of siblings) {
-      nextNodes.push({
-        ...cloneNode(sib),
-        z_index: z++,
-        updated_at_ms: nowMs,
-      });
+      nextNodes.push(
+        stampNodeMutation(
+          null,
+          {
+            ...cloneNode(sib),
+            z_index: z++,
+            updated_at_ms: nowMs,
+          },
+          hlc
+        )
+      );
     }
     this.doc.nodes = nextNodes;
     this.doc.updated_at_ms = nowMs;
@@ -1440,8 +1534,9 @@ export class WhiteboardEngine {
     if (this.mode !== "idle") this.handlePointerCancel();
     const cmd = this.undoStack.pop()!;
     this.redoStack.push(cmd);
-    this.doc.nodes = applyNodeDeltas(this.doc.nodes, cmd.deltas, "undo");
-    this.doc.updated_at_ms = nowMs;
+    const beforeNodes = this.doc.nodes.map(cloneNode);
+    const nextNodes = applyNodeDeltas(this.doc.nodes, cmd.deltas, "undo");
+    this.applyStampedDocumentNodes(beforeNodes, nextNodes, nowMs);
     const existingIds = new Set(this.doc.nodes.map((n) => n.id));
     this.selectedIds = new Set(cmd.beforeSelection.filter((id) => existingIds.has(id)));
     this.grid.rebuild(this.doc.nodes);
@@ -1456,8 +1551,9 @@ export class WhiteboardEngine {
     if (this.mode !== "idle") this.handlePointerCancel();
     const cmd = this.redoStack.pop()!;
     this.undoStack.push(cmd);
-    this.doc.nodes = applyNodeDeltas(this.doc.nodes, cmd.deltas, "redo");
-    this.doc.updated_at_ms = nowMs;
+    const beforeNodes = this.doc.nodes.map(cloneNode);
+    const nextNodes = applyNodeDeltas(this.doc.nodes, cmd.deltas, "redo");
+    this.applyStampedDocumentNodes(beforeNodes, nextNodes, nowMs);
     const existingIds = new Set(this.doc.nodes.map((n) => n.id));
     this.selectedIds = new Set(cmd.afterSelection.filter((id) => existingIds.has(id)));
     this.grid.rebuild(this.doc.nodes);
@@ -1471,6 +1567,59 @@ export class WhiteboardEngine {
   // Internal Helpers
   // ---------------------------------------------------------------------------
 
+  private applyStampedDocumentNodes(
+    beforeNodes: readonly WhiteboardNode[],
+    afterNodes: readonly WhiteboardNode[],
+    nowMs: number
+  ): WhiteboardNode[] {
+    const hlc = this.hlcClock.next(nowMs);
+    const beforeMap = new Map<string, WhiteboardNode>();
+    for (const b of beforeNodes) beforeMap.set(b.id, b);
+    const afterIds = new Set<string>();
+
+    const stampedNodes = afterNodes.map((rawAfter) => {
+      const cloned = cloneNode(rawAfter);
+      afterIds.add(cloned.id);
+      const prev = beforeMap.get(cloned.id) ?? null;
+      return stampNodeMutation(prev, cloned, hlc);
+    });
+
+    const deletedIds: string[] = [];
+    for (const b of beforeNodes) {
+      if (!afterIds.has(b.id)) deletedIds.push(b.id);
+    }
+
+    if (deletedIds.length > 0) {
+      this.doc.tombstones = recordTombstones(
+        this.doc.tombstones,
+        deletedIds,
+        hlc,
+        nowMs
+      );
+    } else if (this.doc.tombstones) {
+      // Clear tombstones for any node restored via Undo/Redo.
+      let pruned = false;
+      const nextTombstones = { ...this.doc.tombstones };
+      for (const id of afterIds) {
+        if (id in nextTombstones) {
+          delete nextTombstones[id];
+          pruned = true;
+        }
+      }
+      if (pruned) {
+        if (Object.keys(nextTombstones).length > 0) {
+          this.doc.tombstones = nextTombstones;
+        } else {
+          delete this.doc.tombstones;
+        }
+      }
+    }
+
+    this.doc.nodes = stampedNodes;
+    this.doc.updated_at_ms = nowMs;
+    return stampedNodes;
+  }
+
   private commitNodesMutation(
     label: string,
     beforeNodes: WhiteboardNode[],
@@ -1479,7 +1628,12 @@ export class WhiteboardEngine {
     afterSelection: string[],
     nowMs: number
   ): void {
-    const deltas = computeNodeDeltas(beforeNodes, afterNodes);
+    const stampedAfterNodes = this.applyStampedDocumentNodes(
+      beforeNodes,
+      afterNodes,
+      nowMs
+    );
+    const deltas = computeNodeDeltas(beforeNodes, stampedAfterNodes);
     this.undoStack.push({
       label,
       deltas,
@@ -1490,8 +1644,6 @@ export class WhiteboardEngine {
       this.undoStack.shift();
     }
     this.redoStack = [];
-    this.doc.nodes = afterNodes.map(cloneNode);
-    this.doc.updated_at_ms = nowMs;
     this.selectedIds = new Set(afterSelection);
     this.grid.rebuild(this.doc.nodes);
     this.hooks.onDocumentCommitted?.(this.doc);
@@ -1779,6 +1931,15 @@ function applyNodeDeltas(
     if (target === null) {
       if (idx >= 0) {
         next.splice(idx, 1);
+      }
+    } else if (delta.before !== null && delta.after !== null && idx >= 0) {
+      const from = direction === "undo" ? delta.after : delta.before;
+      const to = target;
+      const current = next[idx]!;
+      for (const field of MERGEABLE_NODE_FIELDS) {
+        if (!nodeFieldEqual(from, to, field)) {
+          copyNodeField(current, to, field);
+        }
       }
     } else if (idx >= 0) {
       next[idx] = cloneNode(target);

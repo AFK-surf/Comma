@@ -85,6 +85,8 @@ pub struct StationsState {
   mut key : String
   mut endpoint : String
   mut opening : Int
+  // How long that opening is waited for (`Timer::MeshOpenTimeout`)
+  mut opening_timer : Int
   mut me : Option[comma_protocol::StationsMe]
   mut me_reading : Bool
   // workspace → its credential and when it expires (s)
@@ -159,7 +161,7 @@ pub struct StationsState {
 }
 
 pub fn new_stations_state() -> StationsState {
-  StationsState::{ key: "", endpoint: "", opening: -1, me: None, me_reading: false, creds: Map::new(), creds_reading: Map::new(), refusing: Map::new(), queue: [], uploads: Map::new(), upload_queue: [], saves: Map::new(), asked: Map::new(), profiles: Map::new(), runtime_updates: Map::new(), sent_as: Map::new(), outboxes: Map::new(), firsts: Map::new(), open: Map::new(), opens: 0, lists: Map::new(), lists_made: 0, mesh: false, listed: Map::new(), rehold: [], held: Map::new(), followed: Map::new(), attempts: 0, unwritten: Map::new(), write_timer: -1, always: false, always_held: Map::new(), always_seen: "", ver: 0, relays: Map::new(), relay_asked: Map::new(), relay_carries: Map::new(), relay_gone: Map::new(), duplexes: Map::new(), duplex_ver: 0, duplex_gen: 0, vias: Map::new(), mesh_epoch: 0, computer_holds: Map::new(), computer_hold_targets: Map::new(), computer_mesh_held: Map::new(), computer_hold_retried: Map::new(), computer_release_timers: Map::new(), computer_linked: Map::new(), computer_hold_pending: Map::new(), computer_reconnect_timers: Map::new(), computer_reconnect_tries: Map::new() }
+  StationsState::{ key: "", endpoint: "", opening: -1, opening_timer: -1, me: None, me_reading: false, creds: Map::new(), creds_reading: Map::new(), refusing: Map::new(), queue: [], uploads: Map::new(), upload_queue: [], saves: Map::new(), asked: Map::new(), profiles: Map::new(), runtime_updates: Map::new(), sent_as: Map::new(), outboxes: Map::new(), firsts: Map::new(), open: Map::new(), opens: 0, lists: Map::new(), lists_made: 0, mesh: false, listed: Map::new(), rehold: [], held: Map::new(), followed: Map::new(), attempts: 0, unwritten: Map::new(), write_timer: -1, always: false, always_held: Map::new(), always_seen: "", ver: 0, relays: Map::new(), relay_asked: Map::new(), relay_carries: Map::new(), relay_gone: Map::new(), duplexes: Map::new(), duplex_ver: 0, duplex_gen: 0, vias: Map::new(), mesh_epoch: 0, computer_holds: Map::new(), computer_hold_targets: Map::new(), computer_mesh_held: Map::new(), computer_hold_retried: Map::new(), computer_release_timers: Map::new(), computer_linked: Map::new(), computer_hold_pending: Map::new(), computer_reconnect_timers: Map::new(), computer_reconnect_tries: Map::new() }
 }
 
 pub enum StationsReq {
@@ -383,6 +385,9 @@ fn Core::stations_pump(self : Core) -> Unit {
       let id = self.fresh_id()
       st.opening = id
       self.emit(Effect::MeshOpen(id, st.key, me.relay_urls, me.route_policy))
+      // (a request gives up after `STATION_TIMEOUT_MS`, its endpoint's opening counted (index.ts `#request`): a host
+      // that never says how the opening went holds nothing for good)
+      st.opening_timer = self.set_timer(Timer::MeshOpenTimeout(id), comma_protocol::STATION_TIMEOUT_MS.to_int64())
     }
     return
   }
@@ -579,11 +584,25 @@ fn Core::stations_fail_ws(self : Core, ws : String, code : String, message : Str
   }
 }
 
+// Not opened in time: what waits for it fails as from a station that cannot be reached (tasks.ts `reached`). The next
+// request asks for it anew (a host that has it by then says so at once); this one's answer, come late, is not heard.
+fn Core::on_mesh_open_timeout(self : Core, id : Int) -> Unit {
+  let st = self.stations
+  if id != st.opening {
+    return
+  }
+  st.opening = -1
+  st.opening_timer = -1
+  self.stations_fail_all("machine_offline", "The station did not answer.")
+}
+
 fn Core::on_mesh_opened(self : Core, id : Int, r : Result[(String, String), String]) -> Unit {
   let st = self.stations
   if id != st.opening {
     return
   }
+  self.cancel_timer(st.opening_timer)
+  st.opening_timer = -1
   st.opening = -1
   match r {
     Ok((endpoint, key)) => {

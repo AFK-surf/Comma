@@ -46,6 +46,7 @@ int32_t comma_cstr_len(const char *s, int32_t cap) {
 static uint64_t comma_now_ms(void) { return (uint64_t)GetTickCount64(); }
 
 int32_t comma_sock_shutdown(int32_t fd);
+static void comma_tls_wake_fd(int32_t fd);
 
 /* For tests: how long every name lookup takes at the least, in ms (0: as long as it does). */
 static volatile LONG comma_test_gai_ms = 0;
@@ -256,11 +257,13 @@ int32_t comma_sock_deadline_disarm(int64_t handle) {
 
 /* A `shutdown` here refuses the reads and writes begun after it, but leaves one already blocked as it is (until the peer
  * closes, or Windows lets the half-closed connection go, 2 minutes later): that one is cancelled by itself. In this order,
- * so one begun in between is either refused or cancelled, never missed. */
+ * so one begun in between is either refused or cancelled, never missed. A TLS connection past its handshake waits on
+ * events of its own, which neither reaches: it is woken by itself, and what it then asks of the socket is refused. */
 int32_t comma_sock_shutdown(int32_t fd) {
     if (fd < 0) return -1;
     int32_t rc = shutdown((SOCKET)fd, SD_BOTH) == 0 ? 0 : -1;
     CancelIoEx((HANDLE)(SOCKET)fd, NULL);
+    comma_tls_wake_fd(fd);
     return rc;
 }
 
@@ -1838,6 +1841,11 @@ void comma_duplex_close(int32_t h) {
 #define COMMA_TLS_SLOT_MAX 256
 static void *comma_tls_conn_slots[COMMA_TLS_SLOT_MAX + 1];
 static void *comma_tls_list_slots[COMMA_TLS_SLOT_MAX + 1];
+static int32_t comma_tls_conn_fds[COMMA_TLS_SLOT_MAX + 1]; /* each connection's socket (-1: not known) */
+/* How long each one's read, and each piece of its write, may wait (0: as long as it takes). */
+static int32_t comma_tls_conn_read_ms[COMMA_TLS_SLOT_MAX + 1];
+static int32_t comma_tls_conn_write_ms[COMMA_TLS_SLOT_MAX + 1];
+static int32_t comma_tls_conn_cut[COMMA_TLS_SLOT_MAX + 1]; /* a write of it ended part way: nothing more may follow */
 
 #ifdef _WIN32
 static INIT_ONCE comma_tls_slot_once = INIT_ONCE_STATIC_INIT;
@@ -1874,10 +1882,12 @@ static int32_t comma_tls_conn_reserve(void) {
     return h;
 }
 
-static void comma_tls_conn_commit(int32_t h, void *p) {
+static void comma_tls_conn_commit(int32_t h, void *p, int32_t fd) {
     comma_tls_slot_lock();
     if (h > 0 && h <= COMMA_TLS_SLOT_MAX) {
         comma_tls_conn_slots[h] = p;
+        comma_tls_conn_fds[h] = fd;
+        comma_tls_conn_read_ms[h] = comma_tls_conn_write_ms[h] = comma_tls_conn_cut[h] = 0;
     }
     comma_tls_slot_unlock();
 }
@@ -1890,6 +1900,19 @@ static void *comma_tls_conn_get(int32_t h) {
     return (p == COMMA_TLS_SLOT_RESERVED) ? NULL : p;
 }
 
+#ifdef _WIN32
+/* Ends the wait of the TLS connection over `fd`, if there is one, or the next it begins. Under the lock its slot is
+ * emptied with before it is closed, so never one already closed. */
+static void comma_tls_wake_fd(int32_t fd) {
+    comma_tls_slot_lock();
+    for (int32_t i = 1; i <= COMMA_TLS_SLOT_MAX; i++) {
+        void *c = comma_tls_conn_slots[i];
+        if (c && c != COMMA_TLS_SLOT_RESERVED && comma_tls_conn_fds[i] == fd) (void)pion_tls_wake(c);
+    }
+    comma_tls_slot_unlock();
+}
+#endif
+
 int32_t comma_mactls_wrap(int32_t fd, const char *host, int32_t verify_cert, char *err_buf, int32_t err_cap) {
     /* Reserve the handle slot BEFORE handing `fd` to `pion_tls_wrap_fd` so slot exhaustion NEVER double-closes `fd`. */
     int32_t h = comma_tls_conn_reserve();
@@ -1899,10 +1922,10 @@ int32_t comma_mactls_wrap(int32_t fd, const char *host, int32_t verify_cert, cha
     }
     void *c = pion_tls_wrap_fd(fd, host, verify_cert, err_buf, err_cap);
     if (!c) {
-        comma_tls_conn_commit(h, NULL);
+        comma_tls_conn_commit(h, NULL, -1);
         return -1;
     }
-    comma_tls_conn_commit(h, c);
+    comma_tls_conn_commit(h, c, fd);
     return h;
 }
 
@@ -1913,9 +1936,45 @@ int32_t comma_mactls_read(int32_t h, uint8_t *buf, int32_t cap) {
 }
 
 int32_t comma_mactls_write(int32_t h, const uint8_t *buf, int32_t len, char *err_buf, int32_t err_cap) {
-    void *c = comma_tls_conn_get(h);
-    if (!c) return -1;
-    return pion_tls_write(c, buf, len, err_buf, err_cap);
+    if (h <= 0 || h > COMMA_TLS_SLOT_MAX || len < 0 || (!buf && len > 0)) return -1;
+    comma_tls_slot_lock();
+    void *c = comma_tls_conn_slots[h];
+    int32_t ms = comma_tls_conn_write_ms[h], cut = comma_tls_conn_cut[h];
+    comma_tls_slot_unlock();
+    if (!c || c == COMMA_TLS_SLOT_RESERVED) return -1;
+    if (cut) {
+        comma_set_err(err_buf, err_cap, "TLS write: an earlier one ended part way");
+        return -1;
+    }
+    /* Held to a time, a record's worth at a time: a long message over a slow line is not late while it still goes. (One
+     * thread writes a connection: two at once would have their pieces mixed.) */
+    int32_t most = ms > 0 ? 16384 : len, off = 0;
+    while (off < len) {
+        int32_t n = len - off < most ? len - off : most;
+        if (pion_tls_write(c, buf + off, n, err_buf, err_cap) != n) {
+            comma_tls_slot_lock();
+            if (comma_tls_conn_slots[h] == c) comma_tls_conn_cut[h] = 1;
+            comma_tls_slot_unlock();
+            return -1;
+        }
+        off += n;
+    }
+    return len;
+}
+
+/* How long a read (`write` 0) or each piece of a write (1) of `h` may wait, the other's as it was: past the handshake the
+ * TLS stack waits by its own clock, not by the socket's SO_RCVTIMEO and SO_SNDTIMEO. */
+int32_t comma_mactls_set_timeout(int32_t h, int32_t write, int32_t timeout_ms) {
+    if (h <= 0 || h > COMMA_TLS_SLOT_MAX) return -1;
+    int32_t rc = -1;
+    comma_tls_slot_lock();
+    void *c = comma_tls_conn_slots[h];
+    if (c && c != COMMA_TLS_SLOT_RESERVED) {
+        (write ? comma_tls_conn_write_ms : comma_tls_conn_read_ms)[h] = timeout_ms > 0 ? timeout_ms : 0;
+        rc = pion_tls_set_timeout(c, comma_tls_conn_read_ms[h], comma_tls_conn_write_ms[h]);
+    }
+    comma_tls_slot_unlock();
+    return rc;
 }
 
 int32_t comma_mactls_protocol(int32_t h, char *buf, int32_t cap) {
@@ -1968,10 +2027,10 @@ int32_t comma_test_tls_accept(int32_t lh_id, char *err_buf, int32_t err_cap) {
     sni[0] = '\0';
     void *c = pion_tls_accept(lh, &fd, sni, (int32_t)sizeof sni, err_buf, err_cap);
     if (!c) {
-        comma_tls_conn_commit(h, NULL);
+        comma_tls_conn_commit(h, NULL, -1);
         return -1;
     }
-    comma_tls_conn_commit(h, c);
+    comma_tls_conn_commit(h, c, -1);
     return h;
 }
 

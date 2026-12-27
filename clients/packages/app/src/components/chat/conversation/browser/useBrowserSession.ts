@@ -18,7 +18,8 @@ const ignore = () => undefined;
 export function useBrowserSession(
   workspaceId: string,
   binding: BrowserBinding,
-  onRefresh: () => void
+  onRefresh: () => void,
+  onClosed?: () => void
 ) {
   const call = useCall();
   const [browser] = useState(binding);
@@ -33,21 +34,45 @@ export function useBrowserSession(
   // synchronous inline <-> floating <-> docked surface transitions.
   const { value } = useTopic({ topic: "browserView", ...view }, { lingerMs: 50 });
   const alive = useRef(true);
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
+  const onClosedRef = useRef(onClosed);
+  onClosedRef.current = onClosed;
+  const notifiedClosed = useRef(false);
   useEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
     };
   }, []);
+  const notifyClosed = () => {
+    if (!alive.current || notifiedClosed.current) return;
+    notifiedClosed.current = true;
+    onRefreshRef.current();
+    onClosedRef.current?.();
+  };
+  const closed = value?.closed === true;
+  useEffect(() => {
+    if (closed) {
+      notifyClosed();
+    } else {
+      notifiedClosed.current = false;
+    }
+  }, [closed]);
   const { canvas, viewport } = useBrowserStream(value?.frame ?? null);
   const controlling = value?.controlling ?? false;
 
   const command = (
     operation: "take_control" | "return_control" | "close" | "clear_storage"
   ) => {
-    void call("browserView.command", { ...view, operation }).then(({ closed }) => {
-      if (closed && alive.current) onRefresh();
-    }, ignore);
+    if (operation === "close" || operation === "clear_storage")
+      notifiedClosed.current = false;
+    void call("browserView.command", { ...view, operation }).then(
+      ({ closed: done }) => {
+        if (done) notifyClosed();
+      },
+      ignore
+    );
   };
 
   return {

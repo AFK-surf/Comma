@@ -120,6 +120,54 @@ test "stations: a station that cannot be reached is offline, a build without the
   }
 }
 
+fn start_failed(h : FakeHost, key : String) -> String {
+  match h.core.started_task(key) {
+    Some(StartState::StartFailed(code, _)) => code
+    Some(StartState::Starting) => "starting"
+    _ => "other"
+  }
+}
+
+test "stations: an endpoint that never says how it opened holds no new Task for good: 30 s, then it could not be reached; the next Task asks for it anew" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::StartStationTask("key_computer_3", "", "Build", "mac-1", "claude", "", "", "", ""))
+  debug_assert(h.respond("GET", "/v1/comma/stations/me", 200, ME), "me")
+  debug_assert(h.mesh_opens.length() == 1, "the endpoint is asked for")
+  h.advance(29999L)
+  debug_assert(start_failed(h, "key_computer_3") == "starting", "still being made")
+  h.advance(1L)
+  debug_assert(start_failed(h, "key_computer_3") == "machine_offline", "30 s: \{start_failed(h, "key_computer_3")}")
+  let first = h.mesh_opens[0].0
+  h.cmd(CoreCmd::StartStationTask("key_computer_4", "", "Build", "mac-1", "claude", "", "", "", ""))
+  let second = h.mesh_opens[h.mesh_opens.length() - 1].0
+  debug_assert(second != first, "asked for anew")
+  // (the first one's answer, late, is not the second's)
+  h.mesh_opened(first, Ok(("ep_0", KEY64)))
+  debug_assert(credential_asks(h) == 0 && start_failed(h, "key_computer_4") == "starting", "the late answer is not heard")
+  h.mesh_opened(second, Ok(("ep_1", KEY64)))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_1\",\"expires_at\":9999999999}"), "credential")
+  debug_assert(h.mesh_asks.length() == 1, "only the second is sent")
+}
+
+test "stations: an endpoint opened in time ends its wait: what is asked over it is not failed at 30 s" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::StartStationTask("key_computer_6", "", "Build", "mac-1", "claude", "", "", "", ""))
+  debug_assert(h.respond("GET", "/v1/comma/stations/me", 200, ME), "me")
+  let given_up = h.now + 30000L
+  let waits = fn() {
+    for id in h.timers.keys() { if h.timers.get(id) == Some(given_up) { return true } }
+    false
+  }
+  debug_assert(waits(), "its opening is waited for, 30 s")
+  h.advance(29000L)
+  h.mesh_opened(h.mesh_opens[0].0, Ok(("ep_1", KEY64)))
+  debug_assert(!waits(), "opened: nothing waits for it any more")
+  h.advance(1500L)
+  debug_assert(start_failed(h, "key_computer_6") == "starting", "its credential is still read")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_1\",\"expires_at\":9999999999}"), "credential")
+  debug_assert(h.mesh_asks.length() == 1, "then sent")
+}
+
 // An open station chat: its summary and its first page answered.
 fn review_chat_host() -> FakeHost {
   let h = signed_in_host()

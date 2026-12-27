@@ -31,7 +31,7 @@ defmodule SalixAgent.Tools.PluginInstall do
          "Only the Workspace owner can install; the requester is the sender of the message you are answering. " <>
          "plugin_id is the plugin's id (e.g. notion, app-store-connect); an unknown id fails with the plugins there are. reason says in one plain sentence, in the user's language, what the user gets here (avoid internal jargon, API keys, or install mechanics). " <>
          "Optional conversation_id targets a specific Comma Task or chat in this Workspace so the install card appears directly inside that Task. " <>
-         "An already-installed plugin answers status installed immediately. Otherwise the Comma chat or Task shows the user an install card with the reason: do not post a link or steps. " <>
+         "An already-installed plugin answers status installed immediately, except feishu and lark while the owner's own account is not signed in: they show the card. Otherwise the Comma chat or Task shows the user an install card with the reason: do not post a link or steps. " <>
          "The call waits until they install it and returns status installed (or declined / expired). " <>
          "While a card for the same plugin is still shown in this chat, another call shows no second card and returns status already_requested. " <>
          "Status installed means the plugin is enabled in this Workspace: if the user only asked to install or connect it, confirm directly without re-checking plugin definitions or connections; otherwise continue their request.",

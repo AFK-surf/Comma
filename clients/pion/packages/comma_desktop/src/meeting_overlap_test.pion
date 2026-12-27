@@ -26,9 +26,9 @@ fn mo_begun(app : comma_bridge::DemoApp, b : comma_bridge::Bridge, audio : Audio
 }
 
 // Its Task told that it records.
-fn mo_told(app : comma_bridge::DemoApp, b : comma_bridge::Bridge, mh : MoreHost, occ : String) -> Unit {
-  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0)), "entered: " + lane_debug(app, b, mh))
-  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "recording", 1)), "told it records: " + lane_debug(app, b, mh))
+fn mo_told(app : comma_bridge::DemoApp, b : comma_bridge::Bridge, mh : MoreHost, occ : String, task~ : String = "t_meet") -> Unit {
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0).replace("t_meet", task)), "entered: " + lane_debug(app, b, mh))
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "recording", 1).replace("t_meet", task)), "told it records: " + lane_debug(app, b, mh))
 }
 
 fn mo_saved(audio : AudioHost, mh : MoreHost, t : ui::Tester, path : String) -> Unit {
@@ -111,8 +111,8 @@ test "MoreHost: a meeting started while the one before it is sent records at onc
   let second_key = mh.meeting_key
   debug_assert(devices.length() == 2 && second != first && second_key != first_key, "a capture and a Task of its own")
   // (the first's end, said while the second records)
-  mo_sent(app, b, mh, first, "up_1", "t_first")
-  mo_told(app, b, mh, second)
+  mo_sent(app, b, mh, first, "up_1", "t_meet")
+  mo_told(app, b, mh, second, task="t_second")
   debug_assert(mo_live(b) && mh.meeting && mh.meeting_key == second_key, "the second goes on: " + lane_debug(app, b, mh))
   debug_assert(mo_entry(b, first).final_.is_some() && mo_entry(b, second).final_.is_none(), "only the first is finished")
   debug_assert(mo_opens(b, first_key) && mo_toast(b, second_key) is None, "the first says it is saved, with its Task")
@@ -178,7 +178,7 @@ test "MoreHost: a meeting whose capture broke off says so once it is saved behin
   frames(t)
   mo_do(b, comma_app_state::MeetingEvent::StartManual(70000L))
   let _ = mo_begun(app, b, audio, mh, behind=true)
-  mo_sent(app, b, mh, first, "up_1", "t_first")
+  mo_sent(app, b, mh, first, "up_1", "t_meet")
   let mut said = 0
   for n in signals::untracked(fn() { b.model.ui.notice_queue.get() }) {
     if n.key == "meeting-interrupted-" + first_key && n.title.contains("the microphone went") {
@@ -213,7 +213,7 @@ test "MoreHost: a meeting met while the one before it is sent, or could not be, 
         // (the offer or the recording stays as the first ends)
         let before = recorder(b)
         let _ = app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(b.ports.core.meeting_occurrence("us.zoom.xos:80000"), "awaiting_recording", 0))
-        mo_sent(app, b, mh, first, "up_1", "t_first")
+        mo_sent(app, b, mh, first, "up_1", "t_meet")
         debug_assert(recorder(b) == before && mo_opens(b, first_key), "the first said in its toast alone, auto=\{auto}")
       }
       t.dispose()
@@ -267,13 +267,13 @@ test "MoreHost: a meeting whose Task refuses it while another records says so in
     None => debug_assert(false, "said")
   }
   let said = signals::untracked(fn() { b.model.ui.notice_queue.get() }).length()
-  mo_told(app, b, mh, second)
+  mo_told(app, b, mh, second, task="t_second")
   mh.lane_rev = -1
   mh.sync_lane()
   debug_assert(signals::untracked(fn() { b.model.ui.notice_queue.get() }).length() == said, "said once")
   mh.effect(comma_app_state::MoreCmd::RetryPendingSync(first, false))
   mh.sync_lane()
-  mo_sent(app, b, mh, first, "up_1", "t_first")
+  mo_sent(app, b, mh, first, "up_1", "t_meet")
   debug_assert(mo_live(b) && mo_opens(b, first_key) && mh.earlier.length() == 0, "saved after its Retry")
   t.dispose()
 }
@@ -306,7 +306,7 @@ test "MoreHost: a meeting that could not start after one being sent leaves that 
   mo_do(b, comma_app_state::MeetingEvent::StartManual(70000L))
   let failed = recorder(b)
   debug_assert(!mh.meeting && !mo_live(b) && failed is comma_app_state::MeetingRecorder::UploadFailed(_, _), "it did not start: " + lane_debug(app, b, mh))
-  mo_sent(app, b, mh, first, "up_1", "t_first")
+  mo_sent(app, b, mh, first, "up_1", "t_meet")
   debug_assert(mo_opens(b, first_key), "the first says it is saved")
   debug_assert(recorder(b) == failed, "the card still says the second did not start")
   t.dispose()

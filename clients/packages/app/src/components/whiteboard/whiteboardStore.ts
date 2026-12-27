@@ -7,6 +7,7 @@ import type { WhiteboardAsset } from "./engine/schema";
 
 export interface IncomingWhiteboardImage {
   id: string;
+  kind?: "image" | "video" | undefined;
   groupId: string;
   conversationId: string;
   boardId: string;
@@ -14,7 +15,12 @@ export interface IncomingWhiteboardImage {
   asset: WhiteboardAsset;
   naturalWidth: number;
   naturalHeight: number;
+  durationMs?: number | undefined;
+  posterPath?: string | undefined;
+  posterBlob?: Blob | undefined;
   blob?: Blob | undefined;
+  /** The flight that carries it over from the chat (`whiteboardFlyTransition`). */
+  flightId?: number | undefined;
 }
 
 type Listener = (item: IncomingWhiteboardImage) => void;
